@@ -2,7 +2,7 @@
 
 Parser combinators spend input-length fuel so malformed input cannot loop forever.
 
-Declarations: 28.
+[Module index](README.md) · 28 declarations
 
 ## inductive PRes
 

@@ -2,7 +2,7 @@
 
 Extra list algorithms stay outside prelude to keep bootstrap cones small.
 
-Declarations: 34.
+[Module index](README.md) · 34 declarations
 
 ## def concat_map
 

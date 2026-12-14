@@ -8,15 +8,15 @@
 
 ## Summary
 
-This proposal makes the declaring source unit part of imported name lookup.
-An alias in `import "path.ouro" as A` names that unit in the importing file.
-`A.member` selects one of its direct declarations. Plain imports expose
-short names when lookup is unique.
+Under the proposal, `import "path.ouro" as A` binds `A` to the declaring
+source unit. `A.member` selects a direct declaration of that unit. Plain
+imports expose short names when lookup is unique.
 
-The RFC remains proposed. The compiler already supports aliases, selective
-imports, scoped opens, and private declarations. See the [module syntax
-reference](../syntax.md#modules-and-imports) and [import migration
-guide](../stability.md#import-migration) for current behavior.
+The compiler already supports aliases, selective imports, scoped opens and
+private declarations. Check the [implemented lookup rules](../syntax.md#modules-and-imports)
+and [migration examples](../stability.md#import-migration) when updating
+source. The [remaining design questions](#diagnostics-and-remaining-design)
+are still open.
 
 ## Motivation
 
@@ -161,10 +161,14 @@ selection of both, rejected ambiguous bare use, rejected unknown alias and
 member, direct versus transitive qualification, and path normalization.
 Fixtures must cover local binder and record-projection collisions, file-local
 alias scope, generated record declarations, cycles, and an invalid imported
-body that remains rejected when unused. Selective fixtures need local renames,
-empty clauses, hidden bare/qualified/open/constructor/accessor references,
+body that remains rejected when unused.
+
+Selective fixtures need local renames, empty clauses, hidden
+bare/qualified/open/constructor/accessor references,
 cross-file selectors, transitive plain inheritance, and an independent plain
-path. Parser, source-span, formatter, dependency-tool, package, and checker
+path.
+
+Parser, source-span, formatter, dependency-tool, package, and checker
 suites retain their existing gates. [Stage-loop evidence](../build.md#generated-artifacts-and-stage-loop)
 is required before any generated bootstrap update.
 

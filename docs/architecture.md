@@ -1,16 +1,20 @@
-# Architecture
+# Compiler architecture
 
-Ouro checks a source module and its imports before it emits executable code.
-The [C path](#transitional-c-path) supports bootstrap and evaluation. The
-[Windows backend](#direct-windows-backend) emits PE32+ executables directly.
-The [Linux backend](#experimental-linux-backend) supports a smaller scalar
-subset. These paths share a checker and have different runtime requirements.
+The frontend resolves imports and lowers source to Core. The checker
+validates the ordered declarations before any backend emits code. A
+successful check can cover a library with no executable entry point.
 
-Use the [systems inventory](#systems-contract-support) to trace a primitive
-from its checked signature to its machine representation. The
-[test map](#from-a-feature-to-its-tests) identifies fixtures for individual
-stages. [Design](design.md#native-toolchain-contract) defines the requirements
-for a standalone native toolchain.
+| Output | Path through the compiler |
+| --- | --- |
+| Host executable or browser library | [C extraction](#transitional-c-path), also used for bootstrap and evaluation |
+| Windows x86-64 PE32+ | [Direct native backend](#direct-windows-backend) and [managed heap](#windows-heap-and-liveness) |
+| Linux x86-64 ELF64 | [Experimental scalar subset](#experimental-linux-backend) |
+
+Follow the [pipeline](#main-layers) to locate a stage, the
+[systems inventory](#systems-contract-support) to trace a primitive to its
+machine representation, or the [test map](#from-a-feature-to-its-tests)
+to find fixtures. The [standalone toolchain contract](design.md#native-toolchain-contract)
+defines release requirements.
 
 ## Main layers
 
@@ -26,9 +30,8 @@ Root module and source files for its imports
        └─ native replay and scalar lowering -> MIR -> Linux x86-64 ELF64
 ```
 
-An ordinary `check` can stop after building the checked program. It accepts
-library modules without an executable entry point. A build also needs a
-supported entry, operations and target ABI. To verify the resulting program's
+An ordinary `check` can stop at `CheckedProgram`. A build also needs a
+supported entry point, operations and target ABI. To verify the resulting program's
 behavior, run the artifact on the target. A cache hit or matching generated
 files alone cannot establish that behavior.
 
@@ -329,26 +332,31 @@ corruption introduced between collections on the next collection.
 
 A call with up to four arguments can reuse the current frame when its
 continuation only copies and returns its result. This path unlinks the
-shadow frame and uses a Windows-recognized tail-jump epilog; calls with
-stack arguments or further computation retain ordinary call/return.
+shadow frame and uses a Windows-recognized tail-jump epilog. Calls with
+stack arguments or further computation retain ordinary call and return.
+
 Constructors, closures, partial application, and deferred `Runtime` actions use
-this heap, including checked Windows externs passed as function values.
+the managed heap, including checked Windows externs passed as function values.
 String intrinsics used as values are eta-expanded from their normalized checked
 signatures, rechecked, and passed through ordinary managed closure conversion.
-Partial applications use those closures; saturated calls keep direct intrinsic
-lowering. Selection follows registered identities, not source spelling.
-The registered `Nat` representation stores variable-length unsigned limbs;
-successor, predecessor, machine-word conversions, and decimal rendering retain
+Partial applications use those closures. Saturated calls keep direct intrinsic
+lowering. The compiler selects operations by registered identity.
+
+The registered `Nat` representation stores variable-length unsigned limbs.
+Successor, predecessor, machine-word conversions and decimal rendering retain
 values beyond 64 bits. Native addition with either operand zero and subtraction
 of zero reuse the unchanged immutable operand after validating both inputs.
+
 The managed lowerer recognizes the closed binary encoding of checked `Nat`
 literals from 256 through the maximum `U64`. It emits one packed `Nat` value.
 A different term, a wider literal, or an exhausted recognition budget uses
-ordinary lowering. [Binary literal lowering](../compiler/native/lower_binary_nat.ouro)
+ordinary lowering. See [binary literal lowering](../compiler/native/lower_binary_nat.ouro).
+
 Machine-word arithmetic keeps its separate width and overflow contracts.
 Exact checked Nat addition, subtraction, equality, and comparison bodies can
 select operations over complete limb values. Selection is independent of
 display names.
+
 Multiplication has a bounded machine-word path when the checked body and its
 addition dependency match their Core templates. If both operands fit in `U32`,
 the path returns the full `U64` product as a `Nat`. Exact repeated-subtraction
@@ -385,22 +393,27 @@ See the [runtime surface](effects_design.md#runtime-surface) for user-facing
 behavior and the [trusted boundary](tcb.md#current-host-assumptions) for host
 assumptions.
 
-`IO A` is a transparent alias of `Runtime A`; ordinary `io_pure` and `io_bind`
+`IO A` is a transparent alias of `Runtime A`. The `io_pure` and `io_bind`
 wrappers retain their public types. The standard library and raw runtime share
 the same data-type identities through the declarations in `std/types.ouro`.
 The raw vocabulary imports that module without executable standard-library
-helpers. Managed entry accepts `U32`, `Runtime U32`, or
-`Runtime Unit`; completing a Unit action returns status zero after cleanup.
-`runtime_loop` evaluates its test and step actions at each iteration and keeps
-the current managed state rooted. Standard output, error output, flush, and
-process exit have checked action identities. The native stream adapter copies
-bounded chunks into raw staging storage, preserving source roots until the
-synchronous write completes and releasing staging storage after failure.
-Standard input actions allocate their managed result before acquiring one
-bounded raw staging page. They copy only initialized input bytes, retain
-the result as a GC root, and release staging after success or failure.
+helpers.
+
+Managed entry accepts `U32`, `Runtime U32`, or `Runtime Unit`; completing a Unit
+action returns status zero after cleanup. `runtime_loop` evaluates its test and
+step actions at each iteration and keeps the current managed state rooted.
+
+Standard output, error output, flush, and process exit have checked action
+identities. The native stream adapter copies bounded chunks into raw staging
+storage, preserving source roots until the synchronous write completes and
+releasing staging storage after failure. Standard input actions allocate their
+managed result before acquiring one bounded raw staging page. They copy only
+initialized input bytes, retain the result as a GC root, and release staging after
+success or failure.
+
 The checked clock action reads Windows UTC when executed, releases its raw
 buffer, and converts FILETIME to decimal Unix-epoch milliseconds in Ouro.
+
 Realpath actions open the current target when executed, resolve its final
 Unicode path, remove the exact Windows extended prefix, and normalize path
 separators to `/`. The result remains a GC root through handle and raw-page
@@ -642,11 +655,15 @@ explicit-length little-endian decoding with the same checked range contract.
 `primitive_validate_layout` checks a supplied `PrimitiveRawLayout` and returns
 `Either PrimitiveError PrimitiveCheckedLayout`. It requires a positive size at
 most 2^31 minus one, a power-of-two alignment through 4096, and a size divisible
-by that alignment. Fields have unique IDs and ordered nonoverlapping ranges.
+by that alignment.
+
+Fields have unique IDs and ordered nonoverlapping ranges.
 Bounds use `offset <= size` and `width <= size - offset` before calculating the
 end. Unpacked fields require offsets divisible by the scalar width and aggregate
 alignment at least that width. Packed fields bypass just those field alignment
-checks. Invalid sizes, alignments and field ranges yield `PrimitiveInvalidLayout`.
+checks.
+
+Invalid sizes, alignments and field ranges yield `PrimitiveInvalidLayout`.
 The validator also rechecks normalized ABI field types. Production source
 declarations and MIR currently have no raw aggregate layout consumer.
 [Layout validator](../compiler/primitive_registry.ouro) ·
@@ -656,13 +673,16 @@ declarations and MIR currently have no raw aggregate layout consumer.
 In the Windows managed heap, a raw pointer box is a managed object whose address
 payload is untraced. The box can be rooted and gives no ownership of the storage
 the payload points to. `MirRawToBits`, `MirRawFromBits`, and `MirPointerAdd` use raw
-pointers. Managed indexed access keeps the `MirManagedPtr` owner and `MirUSize`
+pointers.
+
+Managed indexed access keeps the `MirManagedPtr` owner and `MirUSize`
 offset as separate operands of `MirLoadAt` or `MirStoreAt`. Liveness keeps a
 needed owner rooted across a preceding safepoint. Code generation computes the
-effective address inside the memory instruction. The collector uses typed
-descriptors and shadow roots. It traces only owned managed objects. The Windows
-private heap stores managed objects, and the collector uses a separate raw page
-reservation for its worklist.
+effective address inside the memory instruction.
+
+The collector uses typed descriptors and shadow roots. It traces only owned
+managed objects. The Windows private heap stores managed objects, and the
+collector uses a separate raw page reservation for its worklist.
 [MIR types](../compiler/native/mir_types.ouro) ·
 [Liveness](../compiler/native/mir_live.ouro) ·
 [Shadow roots](../compiler/native/codegen_roots.ouro) ·

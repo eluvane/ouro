@@ -2,7 +2,7 @@
 
 JSON-RPC framing is byte-exact: Content-Length counts the body after the blank header line. Malformed envelopes decode to neutral fields so servers can still return protocol errors.
 
-Declarations: 43.
+[Module index](README.md) · 43 declarations
 
 ## def rpc_crlf
 

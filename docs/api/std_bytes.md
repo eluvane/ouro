@@ -2,7 +2,7 @@
 
 Encode bytes as hexadecimal or Base64. The hexadecimal decoder returns `Nothing` for invalid input. The Base64 helpers also look up individual alphabet symbols. `CheckedBytes` holds validated bytes in an immutable list with its length.
 
-Declarations: 48.
+[Module index](README.md) · 48 declarations
 
 ## def n256
 

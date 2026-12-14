@@ -2,11 +2,14 @@
 
 <a name="ourosmith"></a>
 
-Anvil generates test programs and typed Core from seeds. Ouro programs
-generate and check Core. Python supervises processes, checks independent
-surface and runtime expectations and validates reports. Use a
-[profile](#profiles-and-expectations) to test a range of seeds or
-[replay a finding](#findings-and-replay) to investigate one failure.
+Use Anvil to generate tests from a seed or
+[replay a failure](#findings-and-replay). Ouro programs generate and check
+typed Core. Python supervises the processes, checks independent expectations
+for source and runtime behavior, and validates the reports.
+
+Choose a [profile](#profiles-and-expectations) for a range of seeds.
+Check [process limits](#process-limits-and-fault-injection) before changing
+parallelism or interpreting an incomplete run.
 
 ## Run Anvil
 
@@ -23,9 +26,9 @@ directory inside the checkout for each result you want to keep. A profile
 run removes its old `report.json` before starting. When it writes a new
 report, it replaces the entire `findings/` directory for that run.
 
-Choose one command. `--list` checks the strategy inventory and writes
-`_build/smith/inventory/inventory.json`. The two profile commands execute
-generated cases and write `report.json` in the selected directory.
+To inspect the strategy inventory, use `--list`. It writes
+`_build/smith/inventory/inventory.json`. To execute generated cases, choose
+one of the profile commands. Look for `report.json` in the selected directory.
 
 ```sh
 python3 scripts/anvil.py --list
@@ -128,13 +131,15 @@ compares all emitted bytes after checking framing. Snapshot equality establishes
 transformation consistency; compiler acceptance, typed Core laws, and independent
 runtime expectations are checked separately. There is no second Core decoder or
 normalizer in the Python harness.
+
 Analyzer families and general autofix semantics also require separate gates;
 the fixer property covers its generated rewrite, checking, linting, runtime
 result, and idempotence. Separate parameterized text contracts preserve the
 formatter and fixer rules previously recorded in goldens, including incomplete
 editor inputs. These text contracts assert exact output and check-mode status;
-they do not assert that incomplete input typechecks. Documentation compares a
-complete generated page against known signatures and prose associations.
+they do not assert that incomplete input typechecks.
+
+Documentation compares a complete generated page against known signatures and prose associations.
 Lint contracts retain positive protection for imported constructors, refined
 pattern slots, multi-match rows, and handler scopes. Refined-pattern lint
 checks do not claim runtime support beyond the maintained pattern language.
@@ -276,15 +281,18 @@ directory records the selections, reports and failures.
 and by `OURO_SCHEDULER_JOBS` when set.
 Import and cache properties also compare single-worker results with the
 configured worker count.
+
 Surface expression samples and independent tool recipes use the same worker
 count in separate pools. Each worker owns its files and report; results merge
 in seed or recipe order. Recipes that invoke wrappers with shared build
 outputs run serially after the independent recipes.
+
 The parser contract and analyzer line scanner also run serially by default.
 The analyzer's typecheck and compilation
 phases, and those of the stdlib and IO integration recipes, use the same
 900-second preparation deadline as native law drivers for their complete
 dependency graphs. Small generated checker cases still use `--timeout`.
+
 Generated programs retain the ordinary runtime deadline. Command logs record
 each phase's deadline, duration, and peak memory.
 
@@ -380,10 +388,13 @@ categories and gaps. The retirement criteria include complete category
 mappings, preserved unique contracts, independent oracles, fault evidence
 for each critical layer,
 deterministic PR runs, a complete nightly run, updated consumers, recovery
-evidence, and passing aggregate gates. The migration command reports missing
-evidence and does not delete files. `validate` records every required command,
-its exit status and log, source and binary hashes, repeated PR fingerprints,
-and the complete fault catalogue. A changed tree invalidates that evidence.
+evidence, and passing aggregate gates.
+
+The migration command reports missing evidence and does not delete files.
+`validate` records every required command, its exit status and log, source and
+binary hashes, repeated PR fingerprints, and the complete fault catalogue. A
+changed tree invalidates that evidence.
+
 The matrix retains the original Git revision and tree, file hashes, and category
 mappings. After retirement, the audit reconstructs these from local Git objects
 before checking fresh validation results. Missing history, altered categories,

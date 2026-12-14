@@ -1,6 +1,6 @@
 # std/fs_bounded.ouro
 
-Declarations: 1.
+[Module index](README.md) · 1 declaration
 
 ## def fs_read_bounded_checked
 

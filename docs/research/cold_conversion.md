@@ -1,12 +1,14 @@
 # Conversion during Ouro source checks
 
-The partial comparator decided 66,542 of 67,159 conversion calls on seven
-source roots. The six-round WSL2 series showed no consistent reduction in
-whole-check wall time. A call count gives each comparison the same weight,
-even when the cost of reduction varies.
+The partial comparator decided [66,542 of 67,159 conversion calls](#recorded-requests)
+across seven source roots. The [six-round WSL2 comparison](#whole-check-measurements)
+showed no consistent reduction in total checking time. Counting calls gives
+a cheap comparison the same weight as an expensive reduction.
 
-The original proposal targeted a full self-build by an installed native
-Windows compiler. This study covers three narrower questions.
+These [historical measurements](#reproduction-and-scope) cover individual
+source checks and a separate C-hosted bootstrap experiment. They leave the
+original question of a full self-build by an installed native Windows
+compiler unanswered.
 
 | Question | Evidence |
 | --- | --- |
@@ -14,9 +16,8 @@ Windows compiler. This study covers three narrower questions.
 | Does using the candidate reduce checking time? | [Whole-check timings](#whole-check-measurements) with and without instrumentation |
 | Where else does the frontend spend time? | [Resolver and lowering profiles](#stock-compiler-and-resolver-measurements) and [one cold C-hosted bootstrap pair](#cold-windows-source-bootstrap) with a resolver change |
 
-These are [historical working-tree measurements](#reproduction-and-scope).
-The bootstrap pair tested an index in the module resolver. It did not
-test a replacement for conversion.
+The bootstrap pair changed the module resolver's index. Both builds used
+the same conversion algorithm.
 
 ## What executes
 
@@ -117,11 +118,13 @@ collection, checking and exit all contribute to wall time. The ordinary
 file cache was warm. The baseline uses the uninstrumented executable.
 Reference and hybrid use the instrumented executable. Six rounds exercised
 all six orders of the three variants.
-The delta is the median of the six within-round differences, hybrid minus
-instrumented reference. The range gives the smallest and largest such
-difference.
 
-| Root | Baseline median | Reference median | Hybrid median | Paired delta | Paired range |
+For each round, subtract the instrumented reference time from the hybrid
+time. A negative difference favors the hybrid. The three variant columns
+show median times. The last two columns give the median and range of the
+six paired differences.
+
+| Root | Baseline (ms) | Reference (ms) | Hybrid (ms) | Paired delta (ms) | Paired range (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Core suite | 83.850 | 86.590 | 87.757 | −1.116 | −19.726 to +11.189 |
 | Result | 173.082 | 188.191 | 186.293 | −6.663 | −119.127 to +12.954 |
@@ -141,11 +144,13 @@ The stock experiment links the same frontend with `runtime/bootstrap.c`,
 the repository runtime and the existing stage0 C backend. The
 [comparison script](../../scripts/conversion_stock_check.py) invokes each
 compiler image directly. By default it passes `check ROOT 16000 --emit-checked-program PATH`
-and one `--unit FILE` per source file. The WSL run covered the core suite,
-result library, bad import, rejected constructor and lexer.
+and one `--unit FILE` per source file.
+
+The WSL run covered the core suite, result library, bad import, rejected constructor and lexer.
 Control, live verification, hybrid, capture, and the
-previously built P2 agreed on all five. For the lexer, the complete
-4,990,604-byte checked program had SHA-256
+previously built P2 agreed on all five.
+
+For the lexer, the complete 4,990,604-byte checked program had SHA-256
 `cefdfc77b95fc3de0b4a640cb77a5d10407d31371c0018e7fca93c2f9f959873`.
 The 32,768 recorded queries from the first lexer window and the full
 population counts matched the stock CLI. Windows also reproduced the
@@ -188,11 +193,14 @@ The original working-tree sources produced an installed Windows x64 P2 in
 1,215.881 seconds on an i5-14600KF. A second cold build changed one file,
 `compiler/module_names_base.ouro`. Its map validator indexes numeric IDs
 directly and reuses the error-key index for reference overlap. The original
-and indexed builds had the same ordered import graph. The clock covered the complete
-`scripts/ouro_build.py build` process. The build, C output and cache
-directories were new. Both Ouro cache reuse and ccache were disabled.
+and indexed builds had the same ordered import graph.
+
+The clock covered the complete `scripts/ouro_build.py build` process. The build, C
+output and cache directories were new. Both Ouro cache reuse and ccache were disabled.
 The source manifest had been read before timing, and Windows retained its
-ordinary file cache. The build used GCC at `-O1`, reproducible output,
+ordinary file cache.
+
+The build used GCC at `-O1`, reproducible output,
 four logical CPUs, two requested frontend workers and a 6,144 MiB scheduler
 budget. Each Windows Job had an 8,192 MiB commit limit and a 6,144 MiB host
 reserve. Peak commit was 3,050.8 MiB for the original build and 3,052.7 MiB
@@ -210,11 +218,13 @@ for the indexed build.
 Each span runs from the first command start to the last command finish in
 that stage. The build also performs preparation, verification and installation.
 The P2 phase checked 19 roots and built and ran the compiler ABI laws.
+
 Within each build P1 and P2 generated identical frontend and backend C and
 identical executable bytes. The original P2 SHA-256 was
 `affa49555863b17ac5d60ae6e24404e2a715f28a042a7c49e939cf2231dd2229`
 and the indexed P2 SHA-256 was
 `cc26495da3496265fce51c228a176e7787fe41405dd7ace75f719343e913fd5b`.
+
 The indexed build took 1.013 seconds longer in this single pair.
 This measurement covers the C-hosted source bootstrap. The RFC's one-to-three
 second target measures one full self-build by an installed native compiler.

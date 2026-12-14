@@ -1,16 +1,17 @@
 # Ouro for VS Code
 
-The extension highlights `.ouro` files. Configure the experimental language
-server for diagnostics, hover, definition lookup, completion, symbols and
-formatting. The server communicates over standard input and output.
-[Supported requests and limits](../../docs/tooling.md#language-server)
+The extension highlights `.ouro` files. For diagnostics, hover, navigation,
+completion, symbols and formatting, also [configure the language server](#toolchain).
+It runs over standard input and output and requires a trusted workspace.
+See the [experimental server's supported requests and limits](../../docs/tooling.md#language-server).
 
 ## Build
 
 Install Node.js and npm, and use a VS Code version compatible with
 `^1.91.0` as declared in the [extension manifest](package.json). Run these
-commands from the repository root. `npm ci` installs the locked dependencies
-and replaces any existing `node_modules` in the extension directory.
+commands in a POSIX-compatible shell from the repository root. `npm ci`
+replaces the extension's `node_modules` with the locked dependencies.
+It needs registry access for packages missing from the local cache.
 
 ```sh
 cd editors/vscode
@@ -62,7 +63,7 @@ workspace folder. For a checkout at `/home/me/ouro`, use these settings.
 }
 ```
 
-### Check the connection
+## Check the connection
 
 With the checkout open, select **Go to Definition** on `add` in the
 definition of `four` in [nat.ouro](../../samples/examples/nat.ouro).
@@ -88,8 +89,9 @@ imports the server reads. For the hosted setup, use the toolchain checkout.
 After rebuilding the server or editing launch settings, run
 **Ouro: Restart Language Server** from the Command Palette.
 
-- If launch fails, check Workspace Trust, the executable path and the
-  selected root. Native `coil lsp` [rejects hosted overrides](../../docs/tooling.md#native-tool-dispatch).
+- If the server does not start, check Workspace Trust and the executable
+  path in **User** settings. An empty command disables launch. Check
+  that the selected root contains the source and its imports. Native `coil lsp` [rejects hosted overrides](../../docs/tooling.md#native-tool-dispatch).
 - If formatting fails or a hosted check reports a scratch file error,
   ensure the selected root has an existing, writable `_build/` directory.
 - If a hosted check reports an unsaved import, save that dependency and

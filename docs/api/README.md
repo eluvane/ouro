@@ -1,6 +1,8 @@
-# Ouro standard library API
+# Ouro API reference
 
-Browse declaration signatures and source comments by module. `ouro doc` generates this reference from the standard library.
+Choose a module to see its signatures and source comments in declaration order.
+`ouro doc` lists declarations in the input files without following imports or
+typechecking the source.
 
 - [std/args.ouro](std_args.md) — 24 declarations
 - [std/assoc.ouro](std_assoc.md) — 22 declarations

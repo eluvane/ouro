@@ -7,13 +7,28 @@
 </p>
 
 Ouro is an experimental dependently typed programming language. The compiler
-checks each definition against its declared type, including definitions in
-imported modules. The [pre-1.0 compatibility policy](docs/stability.md)
-describes what can change between releases.
+checks definitions across the entire import graph. The
+[pre-1.0 compatibility policy](docs/stability.md) explains which changes
+can break existing programs.
 
-In [this example](samples/examples/nat.ouro), `Z` represents zero and `S`
-constructs the successor of a natural number. The recursive call to `add`
-uses `n'`, the smaller number obtained by matching `S n'`.
+## Quick start
+
+[Build the compiler](docs/getting_started.md#build-the-bootstrap-toolchain)
+with a POSIX shell, Python and a C compiler. From the repository root, evaluate
+`four` in the [addition example](samples/examples/nat.ouro). The evaluator
+writes a temporary file beside the source and compiles and runs C on the host.
+
+```sh
+sh scripts/ouro1.sh eval samples/examples/nat.ouro --print four
+```
+
+Expect `S (S (S (S Z))) : Nat` on stdout. Each application of `S` adds one
+to the number inside it. The base case `Z` represents zero.
+
+## How addition works
+
+`add` matches its first argument. At zero it returns the second argument.
+For `S n'`, the recursive call uses the smaller value `n'`.
 
 <!-- readme-example: samples/examples/nat.ouro -->
 ```ouro
@@ -36,20 +51,11 @@ def two : Nat := 2;
 def four : Nat := add two two;
 ```
 
-## Quick start
+## Build targets
 
-Follow [Getting started](docs/getting_started.md#build-the-bootstrap-toolchain)
-to build the compiler. From the repository root, evaluate the example in a
-POSIX shell.
-
-```sh
-sh scripts/ouro1.sh eval samples/examples/nat.ouro --print four
-```
-
-The result on stdout is `S (S (S (S Z))) : Nat`. The evaluator compiles
-and runs C on the host. The default [native program build](docs/tooling.md#native-program-compile)
-produces a Windows x86-64 executable. The [browser target](docs/tooling.md#browser-library-build)
-builds a WebAssembly library with a separate toolchain.
+For a standalone executable, the default [native build](docs/tooling.md#native-program-compile)
+targets Windows x86-64. The [browser build](docs/tooling.md#browser-library-build)
+requires a separate toolchain and produces a WebAssembly library.
 
 ## Explore Ouro
 

@@ -1,7 +1,12 @@
 # Analyzer internals
 
-These Ouro programs extract repository and source facts and report policy
-findings. The compiler checker retains authority over program acceptance.
+Use the analyzer to inspect repository policy and source facts. For a
+diagnostic, start with the [family inventory](#analyzer-families) and
+[diagnostic contract](#diagnostic-contract). For changes to a rule, check
+the [fixture requirements](#fixture-contract). The compiler retains
+authority over program acceptance.
+
+## How the hosted analyzer selects checks
 
 The `ouro1 analyze` wrapper coordinates two Ouro programs.
 
@@ -14,9 +19,12 @@ The `ouro1 analyze` wrapper coordinates two Ouro programs.
   compiler frontend and runs the requested structured families. The shared
   frontend and `Ast` dependencies are linked into this binary.
 
+## Compare a clean input and a failing fixture
+
 After [building the bootstrap toolchain](../../docs/getting_started.md#build-the-bootstrap-toolchain),
 run the wrapper from the repository root in a POSIX-compatible shell.
-Start with one source or a pair of diagnostic fixtures.
+The first command checks a source file. The next two compare taint
+fixtures. Expect the last command to exit with status 1.
 
 ```sh
 sh scripts/ouro1.sh analyze --strict --enable-cfg --scope tools/analyze/cfg.ouro
@@ -58,10 +66,13 @@ not fall back to discovery. Without `OURO_ROOT`, the entry starts at the canonic
 caller directory and selects the nearest regular `Ouro.seal`. It inspects at
 most 128 directories, including the caller, and obtains each parent through OS
 realpath of `current/..`. Drive, share, extended UNC and slash roots stop the
-search. A wrong-kind or unavailable listed marker, an unreadable directory,
+search.
+
+A wrong-kind or unavailable listed marker, an unreadable directory,
 failed canonicalization, a repeated or non-immediate parent, no marker or limit
 exhaustion fails nonzero. An unavailable file kind alone does not establish
 absence: checked directory listing requires the existing listable guard.
+
 Scope and API-baseline arguments remain relative to the original caller; the
 entry does not change cwd or mutate `OURO_ROOT`. The shared quality-root and LSP
 authorization owners remain unchanged. The directory bound limits traversal
@@ -74,10 +85,11 @@ workers use a 500 MiB Windows Job committed-memory cap; drive workers, including
 family queries, use 3072 MiB. The base number does not exceed the 512000 KiB
 `analyzer-batch` numeric ceiling. The drive number uses the existing process
 owner's 3072 MiB cap and is below the 3300000 KiB
-`analyzer-drive-largest-file` numeric ceiling. These are separate runtime caps,
-not conversions of RSS measurements. The old analyzer supervisor and RSS
-watcher have no per-worker deadline; 120 seconds is a new bounded scheduling
-contract whose compatibility requires actual probes. The report verifier's
+`analyzer-drive-largest-file` numeric ceiling.
+
+These are separate runtime caps, not conversions of RSS measurements. The old
+analyzer supervisor and RSS watcher have no per-worker deadline; 120 seconds is a
+new bounded scheduling contract whose compatibility requires actual probes. The report verifier's
 30-second policy and the tool-build 900-second policy are not worker defaults.
 
 Keep `scripts/analyze_precision_suite.sh`, `scripts/memory_budget_suite.py`,
@@ -304,14 +316,18 @@ Both modes write `_build/redundant-work/report.md` and `report.json`.
 
 The audit selects `--enable-redundant-work` in Drive. This mode extends
 `OURO-PERF004` to local bindings and enables `OURO-PERF006` for `length`
-scans on recurring structural list tails. `OURO-PERF007` uses the same
-evaluation paths as `OURO-PERF004`. It finds repeated direct calls with equal
-local binding identities and written literals. Local callees must be fully
+scans on recurring structural list tails.
+
+`OURO-PERF007` uses the same evaluation paths as `OURO-PERF004`. It finds repeated
+direct calls with equal local binding identities and written literals. Local callees must be fully
 applied and have a body with a call or list construction. The rule skips
-projections and compositions of already classified cheap local calls. For an
-imported callee, the rule requires a use of the same call as a `match` subject or `if`
+projections and compositions of already classified cheap local calls.
+
+For an imported callee, the rule requires a use of the same call as a `match` subject or `if`
 condition in the definition. The rule skips explicitly ascribed calls,
-`if let` arms, and `??` fallbacks. Deferred bodies have separate evaluation paths. Local
+`if let` arms, and `??` fallbacks.
+
+Deferred bodies have separate evaluation paths. Local
 opens, `?` tokens, and explicit effects limit coverage. Verify inferred
 arguments, purity and cost before reusing the result. Shed also reports matching `take`
 and `drop` prefixes as `OURO-CLIPPY-PERF-024`.
@@ -366,13 +382,15 @@ may already remove the reported C work; a warning is not a measured speedup.
 
 The literal-concatenation contract preserves list type, element values, order
 and element references. Resource exhaustion, tracing temporary allocations and
-interpreter allocation identity are outside this equivalence claim. The fixer
-rederives the AST certificate from current bytes, validates the supplied edit,
+interpreter allocation identity are outside this equivalence claim.
+
+The fixer rederives the AST certificate from current bytes, validates the supplied edit,
 parses and compiles the candidate without executing it, and requires selected
 findings to disappear. It refuses overlapping edits, stale bytes, symlinks,
-hard links, read-only sources and unsupported metadata. Checked same-directory
-replacement preserves ownership, permissions and extended attributes, advances
-mtime, and retains recovery until verification. Comparison and rename are
+hard links, read-only sources and unsupported metadata.
+
+Checked same-directory replacement preserves ownership, permissions and extended
+attributes, advances mtime, and retains recovery until verification. Comparison and rename are
 separate operations: an uncooperative editor can race between them. Observed
 unexpected concurrent bytes are preserved and recovery retained.
 

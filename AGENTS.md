@@ -2,24 +2,31 @@
 
 ## Scope and sources
 
-Follow the maintainer's request. Use this file for automation policy and the topic pages
-indexed in docs/README.md for product contracts. Human contributors start with
-CONTRIBUTING.md. Check that cited files exist. Do not infer policy from filenames.
+Follow the maintainer's request. This policy applies to repository automation.
+[Contributing](CONTRIBUTING.md) covers human contributions. The
+[documentation index](docs/README.md) lists the product contracts. Check that
+cited files exist. Do not infer policy from filenames.
 
-Confirm the task and run git status --short. Keep the agreed repository, branch, base
-and scope. Preserve user edits, supplied names and revisions. Ask only for missing
-information that affects the task. Before editing, read the relevant docs, source,
-callers, tests, fixtures and rules for generated artifacts.
+1. Confirm the task and run `git status --short`. Keep the agreed repository,
+   branch, base and scope. Preserve user edits, supplied names and revisions.
+2. Ask only for missing information that affects the task. Before editing,
+   read the relevant documentation, source, callers, tests, fixtures and
+   generated artifact rules.
+3. Choose the [focused checks](docs/ci.md#validation-matrix) for the affected
+   behavior. Use the references below to verify commands and contracts.
 
-Use docs/getting_started.md and docs/tooling.md for commands and examples. Use
-docs/build.md and docs/ci.md for builds, caches, bootstrap and generated output. For
-compiler work, read docs/architecture.md alongside the build guide.
+| Task | References |
+| --- | --- |
+| Commands and examples | [Getting started](docs/getting_started.md) and [Tooling](docs/tooling.md) |
+| Builds, caches, bootstrap and generated output | [Build](docs/build.md) and [CI](docs/ci.md) |
+| Compiler work | [Architecture](docs/architecture.md) alongside the build guide |
+| Toolchain changes | [Native toolchain contract](docs/design.md#native-toolchain-contract) and [roadmap](docs/roadmap.md) |
 
-Follow docs/design.md#native-toolchain-contract and docs/roadmap.md. Treat docs/ouro.md
-as historical. Keep the checker, runtime, bootstrap inputs, build entry points and
-required gates until replacements meet their contracts and consumers have migrated.
-Matching stages and cache hits do not prove correct behavior. Require evidence from an
-isolated host and from built artifacts before claiming toolchain independence.
+Treat [the original proposal](docs/ouro.md) as historical. Keep the checker,
+runtime, bootstrap inputs, build entry points and required gates until replacements
+meet their contracts and consumers have migrated. Matching stages and cache hits
+do not prove correct behavior. Require evidence from an isolated host and from
+built artifacts before claiming toolchain independence.
 
 ## Implementation and compatibility
 

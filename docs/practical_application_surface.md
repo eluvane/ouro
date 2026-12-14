@@ -1,17 +1,13 @@
-# Practical application surface
+# Build and use the sample data CLI
 
-[`tools/app_surface.ouro`](../tools/app_surface.ouro) validates and minifies
-JSON, projects CSV columns, reads configuration, scans directories, and
-runs `echo`. This walkthrough uses two repository files and a small CSV
-table to show what each command prints.
+[`ouro-app-surface`](../tools/app_surface.ouro) validates and minifies JSON,
+selects CSV columns, reads configuration, scans directories and runs `echo`.
+Use the repository fixtures to compare stdout, stderr and exit status.
 
-## What it exercises
-
-The entry point handles arguments, IO, and exit status.
-[`tools/app_surface_lib.ouro`](../tools/app_surface_lib.ouro) builds the
-reports and implements the transformations. JSON minification, CSV
-selection, and TSV projection return `Either AppSurfaceError String`.
-The CLI renders the error with `app_surface_error_message`.
+The CLI uses input paths directly. Choose files and a scan root you intend
+to read. [Workspace path validation](#safety-model) is a separate helper.
+JSON validation checks syntax only. See [data limits](#data-limits) before
+trying other inputs.
 
 ## Build and run
 
@@ -106,6 +102,12 @@ The captured text stays out of the report.
 
 ## Writing a similar tool
 
+The entry point handles arguments, IO and exit status.
+[`tools/app_surface_lib.ouro`](../tools/app_surface_lib.ouro) builds reports
+and implements the transformations. JSON minification, CSV selection and
+TSV projection return `Either AppSurfaceError String`. The CLI renders errors
+with `app_surface_error_message`.
+
 Use [`std/cli.ouro`](practical_stdlib.md#cli-arguments) for typed arguments,
 [`std/fsx.ouro`](practical_stdlib.md#filesystem-workspace-and-config) for checked
 file operations, and the [JSON and CSV helpers](practical_stdlib.md#json-csv-and-tables)
@@ -115,9 +117,7 @@ for parsed data.
 
 The CLI reads the paths supplied to its JSON, CSV, and config commands
 through `fsx_read_text`. `fs scan` uses `fs_walk_checked` from the supplied
-root and reports truncation, unreadable entries, and unsafe paths. The caller
-controls the file paths and scan root. Each command uses its supplied path
-directly.
+root and reports truncation, unreadable entries, and unsafe paths.
 
 The application tests exercise `app_path_within_workspace` separately from
 the CLI. That helper rejects absolute paths and lexical `..` escapes before

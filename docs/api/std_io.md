@@ -2,7 +2,7 @@
 
 IO helpers wrap the checked primitives in `std/runtime.ouro`. That module imports the checked GC runtime for native `IO Unit` entries. See [Effects and IO](../effects_design.md#runtime-surface) for runtime behavior.
 
-Declarations: 26.
+[Module index](README.md) · 26 declarations
 
 ## def io_unit
 

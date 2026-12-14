@@ -1,6 +1,6 @@
 # std/executable.ouro
 
-Declarations: 1.
+[Module index](README.md) · 1 declaration
 
 ## def executable_path_checked
 

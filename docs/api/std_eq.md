@@ -2,7 +2,7 @@
 
 Identity elimination is kernel-sensitive; dependent matches must specialize the motive before returning.
 
-Declarations: 13.
+[Module index](README.md) · 13 declarations
 
 ## inductive Nat
 

@@ -1,6 +1,6 @@
 # std/executable_model.ouro
 
-Declarations: 7.
+[Module index](README.md) · 7 declarations
 
 ## inductive ExecutablePathError
 

@@ -2,7 +2,7 @@
 
 Small shared data types and list helpers that the compiler cones are allowed to import.
 
-Declarations: 17.
+[Module index](README.md) · 17 declarations
 
 ## def maybe
 

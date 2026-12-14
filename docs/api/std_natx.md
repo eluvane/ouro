@@ -2,7 +2,7 @@
 
 Nat helpers are built from prelude primitives to avoid giant Peano literals.
 
-Declarations: 41.
+[Module index](README.md) · 41 declarations
 
 ## def eq_nat
 

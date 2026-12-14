@@ -2,7 +2,7 @@
 
 Pure pull iterators with explicit failure and bounded materialization.
 
-Declarations: 9.
+[Module index](README.md) · 9 declarations
 
 ## inductive IterStep
 

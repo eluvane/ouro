@@ -2,7 +2,7 @@
 
 Tactics are data only; this module does not add proof automation to the kernel.
 
-Declarations: 21.
+[Module index](README.md) · 21 declarations
 
 ## inductive Lst
 

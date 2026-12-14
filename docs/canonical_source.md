@@ -1,9 +1,12 @@
 # Canonical compact source pipeline
 
-The [source driver](../compiler/driver.ouro) passes tokens to the parser.
-It can compile a file without writing a compact copy or computing a semantic
-hash. The [release bootstrap](#materialization) separately compacts a private
-copy of the sources and checks it with the compiler.
+Ordinary compilation works on tokens in memory. The
+[release bootstrap](#materialization) also creates a private compact source
+tree and checks it against the original. The compact copy can have different
+line numbers. Use the original files for tools that need comments or layout.
+
+The [source driver](../compiler/driver.ouro) follows this path without
+writing a compact copy or computing a semantic hash.
 
 ```text
 original source bytes
@@ -43,10 +46,9 @@ or the end of input. The byte range starts at the first dash and includes
 the terminating LF when present. Directives such as `@entry`, `@export`,
 `@doc`, and `@bound` stay outside the token stream.
 
-Documentation comments and prose comments are not copied into the semantic
-artifact. Source-aware tools that need comments, such as formatter, LSP,
-analyzer, fixer, and documentation tooling, remain on the original-source side
-of the boundary.
+The semantic artifact omits prose and documentation comments. The formatter,
+language server, analyzer, fixer and documentation generator read the
+original source.
 
 ## Source mapping
 

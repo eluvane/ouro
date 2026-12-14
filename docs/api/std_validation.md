@@ -2,7 +2,7 @@
 
 Accumulating validation helpers over Either (List E) A.
 
-Declarations: 20.
+[Module index](README.md) · 20 declarations
 
 ## def Validation
 

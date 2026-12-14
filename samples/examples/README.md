@@ -1,8 +1,9 @@
 # Example gallery
 
-Choose a small program by task. The
-[command reference](../../docs/tooling.md) covers checking, evaluation, and
-execution. Follow the [tutorial](../tutorial/README.md) for a guided sequence.
+To run a first example, [evaluate an addition](../../README.md#quick-start).
+For examples that read input or launch a process, follow the
+[C host instructions](../../docs/practical_programs.md#runnable-examples).
+The [tutorial](../tutorial/README.md) introduces the language in six lessons.
 
 ## Core language
 
@@ -26,7 +27,7 @@ execution. Follow the [tutorial](../tutorial/README.md) for a guided sequence.
 - [`json_demo.ouro`](json_demo.ouro) — JSON parsing and output.
 - [`cli_argv_env.ouro`](cli_argv_env.ouro) — arguments and environment variables.
 
-## Workflow acceptance programs
+## Inputs and expected output
 
 The [sample registry](../../tools/test/sample_cases.ouro) selects which
 programs to check and which to build and run. For example, the suite feeds
@@ -36,7 +37,7 @@ The filter keeps lines containing lowercase `ouro`.
 
 See the [practical and workflow programs](../../docs/practical_programs.md#runnable-examples)
 for `practical_*` and `workflow_*` inputs, and the [application walkthrough](../../docs/practical_application_surface.md)
-for the combined JSON/CSV/config/filesystem/process tool.
+for a CLI that validates JSON, projects CSV columns and runs a child process.
 
 ## Libraries and tools
 
@@ -48,8 +49,11 @@ Regression-only programs live in `tests/`, including the practical and workflow
 stdlib tests and rejected effect programs. Run them through the maintained test
 and sample suites described in [CI](../../docs/ci.md).
 
+## Examples outside the sample suite
+
 `future/` contains sketches for syntax and synthesis.
-[`net_client.ouro`](net_client.ouro) runs separately from the sample suite.
-It uses the [Windows native HTTP transport](../../docs/effects_design.md#networking)
+
+[`net_client.ouro`](net_client.ouro) uses the
+[Windows native HTTP transport](../../docs/effects_design.md#networking)
 to POST to `http://127.0.0.1:8765/echo`. Supply a local server for that route.
 The program prints the response body and ignores the status and reason.

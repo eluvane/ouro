@@ -1,6 +1,6 @@
 # std/json_types.ouro
 
-Declarations: 1.
+[Module index](README.md) · 1 declaration
 
 ## inductive Json
 

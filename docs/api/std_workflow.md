@@ -2,7 +2,7 @@
 
 Small command workflow abstraction: args, config, validation, action, report.
 
-Declarations: 20.
+[Module index](README.md) · 20 declarations
 
 ## inductive CommandError
 

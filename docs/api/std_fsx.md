@@ -2,7 +2,7 @@
 
 Higher-level checked filesystem helpers built from std/fs.
 
-Declarations: 11.
+[Module index](README.md) · 11 declarations
 
 ## def fsx_read_text
 

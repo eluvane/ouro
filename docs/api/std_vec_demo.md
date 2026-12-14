@@ -1,6 +1,6 @@
 # std/vec_demo.ouro
 
-Declarations: 4.
+[Module index](README.md) · 4 declarations
 
 ## inductive Nat
 

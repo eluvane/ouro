@@ -2,7 +2,7 @@
 
 Small reporting and timing helpers for CLI/data tools.
 
-Declarations: 23.
+[Module index](README.md) · 23 declarations
 
 ## inductive Duration
 

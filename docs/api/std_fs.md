@@ -2,7 +2,7 @@
 
 Filesystem helpers expose raw runtime prims plus checked wrappers that return Either FsError A with stable error codes.
 
-Declarations: 40.
+[Module index](README.md) · 40 declarations
 
 ## def fs_read
 

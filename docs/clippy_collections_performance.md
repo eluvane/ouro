@@ -1,14 +1,14 @@
 # Collection and string composition diagnostics
 
-[Shed](clippy_grade_firewall.md) reports redundant list and string
-traversals when it can establish a [composition law](#rule-laws).
-This page covers `OURO-CLIPPY-PERF-008` through `OURO-CLIPPY-PERF-023` and
+[Shed](clippy_grade_firewall.md) reports a redundant traversal only when
+it can establish a [composition law](#rule-laws). These laws cover
+`OURO-CLIPPY-PERF-008` through `OURO-CLIPPY-PERF-023` and
 `OURO-CLIPPY-REDUNDANT-022` through `OURO-CLIPPY-REDUNDANT-025`.
-See [collection composition laws](clippy_grade_firewall.md#collection-composition-laws)
-for the separate `OURO-CLIPPY-COLLECTION-*` family.
+For `OURO-CLIPPY-COLLECTION-*`, see the separate
+[collection rules](clippy_grade_firewall.md#collection-composition-laws).
 
-For example, the [PERF-008 fixture](../tests/clippy_semantic/fixtures/collections-perf-008-bad.ouro)
-imports `std/listx.ouro` and constructs a temporary list just to count
+The [PERF-008 fixture](../tests/clippy_semantic/fixtures/collections-perf-008-bad.ouro)
+imports `std/listx.ouro`. This excerpt builds a temporary list to count
 its elements.
 
 ```ouro
@@ -18,7 +18,7 @@ def collection_example (xs : List Bool) : Nat :=
 
 The [matching good fixture](../tests/clippy_semantic/fixtures/collections-perf-008-good.ouro)
 uses `length Bool xs`. The two expressions return the same count. Removing
-the map also skips every call to `notb`. This is why the rule requires
+the map also skips every call to `notb`. The rule therefore requires
 [callback totality](#callback-totality-and-ownership) even when the mapped
 values never reach the caller.
 

@@ -1,18 +1,18 @@
 # Shared work across Ouro toolchain requests
 
-This study of `main@06d648a` asked whether sharing work could make a
-toolchain operation 20× faster. The study found no evidence of that speedup.
-It would require the same result and resource budget in at most 5% of
-the baseline time. Cold operations and repeated requests have separate
-baselines.
+The [baseline measurements](#baseline-and-reproduction) at `06d648a` did
+not demonstrate a 20× speedup for any operation. Meeting that target would
+require an equivalent result in at most 5% of the baseline time, within
+the same resource budget. Cold operations and repeated requests need
+separate baselines.
 
-The recorded C emission run for `pipeline.ouro` spent about 51 of its
-56 seconds before returning checked bodies. That leaves too little time in
-the C backend for a 20× improvement from backend changes alone. Repeated
-editor navigation offers a separate experiment. Bootstrap batches may
-share work across roots when their contexts match.
+In one [traced C emission run](#direct-measurements)
+for `pipeline.ouro`, 50.832 of 55.719 seconds elapsed before
+`compile_units` returned. Even eliminating the remaining time would fall
+short of the target. Repeated editor navigation and sharing work across
+bootstrap roots with matching contexts need separate experiments.
 
-| Hypothesis | What exists today | What to measure |
+| Hypothesis | Implementation or evidence | What to measure |
 | --- | --- | --- |
 | [A. Declaration positions](#a-index-declaration-positions-for-a-cold-compilation) | [Compiler preflight](../../compiler/compiler.ouro) indexes the first and last positions of each name. | The effect on preflight and on the complete cold check. |
 | [B. Shared operations](#b-share-equal-operations-across-a-batch-of-roots) | The import collector shares file reads within a batch. | How often preprocessing or parsing receives equivalent inputs and state. |
@@ -694,5 +694,4 @@ the positional index separately from the rest of checking. Before
 adding shared work to bootstrap, measure equal contexts and their
 weight on the critical path. For lint and analysis, separate
 isolation cost from rule execution. Drop the 20× target for any
-workload whose mandatory work already exceeds the 5% budget. The
-study did not demonstrate 20× for any workload.
+workload whose mandatory work already exceeds the 5% budget.

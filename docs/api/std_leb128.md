@@ -1,6 +1,6 @@
 # std/leb128.ouro
 
-Declarations: 4.
+[Module index](README.md) · 4 declarations
 
 ## inductive ByteLeb128Error
 

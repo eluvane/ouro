@@ -2,7 +2,7 @@
 
 Bounded line-oriented data processing over in-memory text.
 
-Declarations: 36.
+[Module index](README.md) · 36 declarations
 
 ## inductive LineRecord
 

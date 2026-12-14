@@ -91,7 +91,7 @@ def native_text{seed} : String := "intrinsic Decoy : Type; extern Decoy : Type;"
         ("extern", f"pid{seed}", f"extern pid{seed} : Action{seed} Word{seed}", f"Foreign signature {seed}."),
         ("def", f"native_text{seed}", f"def native_text{seed} : String", "Native words inside a body remain source text."),
     ]
-    paragraphs = [header, f"Declarations: {len(sections)}."]
+    paragraphs = [header, f"[Module index](README.md) · {len(sections)} declarations"]
     for kind, identifier, declaration, comment in sections:
         paragraphs.extend([f"## {kind} {identifier}", f"```ouro\n{declaration}\n```"])
         if comment:

@@ -2,7 +2,7 @@
 
 Sequential Windows native timing helpers. They block the current thread; they do not provide a scheduler, concurrency, or an async/network runtime.
 
-Declarations: 2.
+[Module index](README.md) · 2 declarations
 
 ## def sleep_s
 

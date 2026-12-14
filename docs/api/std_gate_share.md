@@ -2,7 +2,7 @@
 
 Count source bytes by file category and compute the Ouro byte share.
 
-Declarations: 25.
+[Module index](README.md) · 25 declarations
 
 ## inductive CodeBucket
 

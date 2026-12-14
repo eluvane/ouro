@@ -2,7 +2,7 @@
 
 An alias qualifies declarations owned by its directly imported file.
 
-Declarations: 3.
+[Module index](README.md) · 3 declarations
 
 ## def one
 

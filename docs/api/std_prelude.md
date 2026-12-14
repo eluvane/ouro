@@ -2,7 +2,7 @@
 
 The prelude imports only shared types to limit the checker dependency closure.
 
-Declarations: 12.
+[Module index](README.md) · 12 declarations
 
 ## def add
 

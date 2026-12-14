@@ -2,7 +2,7 @@
 
 Nested inductive demo for strict positivity under an inductive head.
 
-Declarations: 5.
+[Module index](README.md) · 5 declarations
 
 ## inductive Nat
 

@@ -2,7 +2,7 @@
 
 Check required configuration fields and apply environment overrides.
 
-Declarations: 18.
+[Module index](README.md) · 18 declarations
 
 ## inductive ConfigKind
 

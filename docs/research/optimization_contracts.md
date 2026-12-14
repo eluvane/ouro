@@ -1,17 +1,18 @@
 # Ouro optimization contracts
 
-This record maps the optimization proposals from revision
-`7893ec8c418b2786a5d1d538e8cd9027850f90f8` to the current compiler and
-[RFC 0005](../rfc/0005-performance-execution-contracts.md). The tables
-identify implemented cases, their limits and the evidence to collect.
-Compiler laws, target execution and measured speedups are separate claims.
+Find a transformation in the [proposal inventory](#proposal-inventory),
+check its [implementation limits](#contracts-for-the-current-slices), then
+choose a [validation procedure](#validation-order). The inventory maps
+revision `7893ec8c418b2786a5d1d538e8cd9027850f90f8` to the compiler and
+[RFC 0005](../rfc/0005-performance-execution-contracts.md).
 
-Use the [proposal inventory](#proposal-inventory) to find a transformation
-and the [validation procedures](#validation-order) to test it. For compiler
-latency, see [conversion and resolver measurements](cold_conversion.md)
+Read the [acceptance state](#acceptance-state) separately for each claim.
+A compiler law, an executed target case and a measured speedup require
+different evidence. See [contract-first development](../contract_first.md)
+and the [optimization standard](../code_optimization.md) for the criteria.
+
+For compiler latency, see [conversion and resolver measurements](cold_conversion.md)
 and [shared work across requests](toolchain_performance_architecture.md).
-[Contract-first development](../contract_first.md) ·
-[Optimization standard](../code_optimization.md)
 
 ## Dependencies
 
@@ -343,9 +344,9 @@ The seed controls which variant runs first in each pair. The runner checks
 exit status, stdout and stderr bytes and verifies the input and binary
 directories again after sampling. In `report.json`, each entry in
 `wall_time_ratios` is the baseline time divided by the paired candidate
-time. The runner excludes warm-ups.
-A ratio above one means the candidate was faster for that pair.
-`median_wall_time_ratio` summarizes those ratios. Agreement between tools
-still requires an independent correctness check. This command measures
-hosted lint. Assess generated Windows code with matched target workloads,
+time. A ratio above one favors the candidate.
+`median_wall_time_ratio` summarizes the paired ratios after warm-up.
+
+Agreement between tools still requires an independent correctness check.
+This command measures hosted lint. Assess generated Windows code with matched target workloads,
 allocation measurements and image sizes.

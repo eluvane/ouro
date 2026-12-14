@@ -1,7 +1,8 @@
-# Ouro concept and native transition
+# Ouro's original research proposal
 
-This page preserves Ouro's early research proposal. Its comparison with other
-systems reflects the references checked on 2026-07-27.
+The proposal records the early design for checked generation and
+self-applicable metaprogramming. Its comparisons reflect the sources checked
+on 2026-07-27. Use [the current design](design.md) for release requirements.
 
 ## Current direction: standalone native Ouro
 
@@ -15,24 +16,27 @@ dependencies.
 
 ## Historical research concept
 
-Sections 1–27 and the appendices preserve the original proposal. Its fixed
-independent kernel, optional self-hosting, backend alternatives and phase
-order have been superseded. The proposed experiments and checkpoints impose
-no release gates. The implementation notes, including the stage0 and syntax
-status in section 27, describe the project at the time. For current behavior
-see [Syntax](syntax.md) and [Tooling](tooling.md).
+Sections 1–27 and the appendices preserve the original proposal. Later
+decisions supersede its independent kernel, optional self-hosting, backend
+alternatives and phase order. Its experiments and checkpoints impose no
+release gates. Section 27 describes stage0 and syntax at the time. For
+current behavior see [Syntax](syntax.md) and [Tooling](tooling.md).
 
-The following labels apply only within the historical proposal.
+| Research question | Original discussion |
+| --- | --- |
+| What would disprove the central claim? | [Hypothesis and experiments](#3-main-hypothesis-and-falsification-criteria) |
+| What has to be trusted? | [Architecture](#7-architectural-boundaries) and [trust model](#11-trust-model-and-full-tcb) |
+| What could a generator guarantee? | [Guarantee levels](#10-verified-generation-guarantee-levels) and [self-generation](#15-self-hosting-and-self-generation-levels) |
+| How would progress be measured? | [Benchmarks](#19-research-scenarios-and-benchmarks) and [success metrics](#22-success-metrics-and-falsifiability) |
+| Which claims remained open? | [Evidence gaps](#25-claims-requiring-further-evidence) and [sources](#appendix-a-external-cross-check-and-sources) |
 
-- **Fixed** — a direction invariant that changes only through an explicit
-  architectural review.
-- **Working hypothesis** — a decision that is good enough for the next prototype
-  but not final.
-- **Open question** — a fork where the project does not yet have enough data.
-- **Research goal** — a high-risk research target outside the promises of the
-  first version.
-- **Fallback** — an intentionally allowed simplification or move to an existing
-  platform.
+The labels below apply only within the historical proposal.
+
+- **Fixed** requires explicit architectural review to change.
+- **Working hypothesis** guides the next prototype and can change with evidence.
+- **Open question** identifies a choice that needs more data.
+- **Research goal** lies outside the first version's commitments.
+- **Fallback** permits a simpler design or a move to an existing platform.
 
 ## 1. Executive summary
 

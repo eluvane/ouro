@@ -2,7 +2,7 @@
 
 One-shot handler for a name request. An unhandled `perform` fails compilation.
 
-Declarations: 2.
+[Module index](README.md) · 2 declarations
 
 ## effect Ask
 

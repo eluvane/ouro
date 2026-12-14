@@ -1,6 +1,6 @@
 # std/fs_bounded_model.ouro
 
-Declarations: 5.
+[Module index](README.md) · 5 declarations
 
 ## inductive FsBoundedReadError
 

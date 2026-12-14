@@ -2,10 +2,14 @@
 
 <a name="clippy-grade-deny-firewall"></a>
 
-Shed provides the `semantic` family of `ouro1 lint`. It uses the compiler
-lexer, parser, import resolver, and a read-only declaration index. It includes
-clone analysis. The other lint families cover language and proven style rules.
-`analyze` also provides repository graph and structured analysis.
+Shed checks the `semantic` family of `ouro1 lint`, including clone
+analysis. It uses the compiler lexer, parser, import resolver and a
+read-only declaration index. See the [semantic boundary](#semantic-boundary)
+for what the analysis can prove.
+
+To interpret a finding, look up the [rule ID](#active-rules) and the
+[conditions for a fix](#fix-publication-and-convergence). For repository
+graphs and structured analysis, use the [analyzer](../tools/analyze/README.md).
 
 ## Run it
 
@@ -105,6 +109,7 @@ Each definition is traversed once into shared call/value/binder/flow facts.
 Repeated-work rules compare all argument identities, resolved callee, branch,
 effect epoch, registered purity and relevant cost. Higher-order arguments are
 part of the key. Constant inputs do not establish expensive repeated work.
+
 Checked-result obligations come only from explicitly registered checked APIs
 and activate when an IO action is executed. Each execution of an opaque action
 has a fresh value identity and effect boundary, including repeated executions
@@ -369,6 +374,7 @@ and six accounting/pointer invariant failures. Five checked helper refusals
 cover missing, axiom, extern, pointee and result contracts. Its reports pin the
 complete source closures, producer, generated source, images and raw streams;
 timeouts, memory failures and missing rows cannot satisfy the native section.
+
 The C IO selftest separately requires typed `Nothing` on repeated executions.
 These component checks do not replace complete structural-worker session,
 protocol, analyzer-result and resource acceptance against the actual native
@@ -405,7 +411,9 @@ different request IDs. A handled root error emits its frame, retains the last
 valid reusable state and continues within the resource limits. Failure is
 sticky: any error requires the final `error` status and exit 1. A successful
 completed prefix ends with `recycle`; a prefix containing handled errors ends
-with `error` and exit 1. The supervisor verifies either prefix and sends every
+with `error` and exit 1.
+
+The supervisor verifies either prefix and sends every
 remaining request to a fresh worker, retaining all fatal findings from the
 prefix. All-success sessions exit 0, including a validated recycle boundary.
 A crash, unexpected stderr, missing trailer, duplicate ID, wrong count,

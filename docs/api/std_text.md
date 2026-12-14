@@ -2,7 +2,7 @@
 
 Text-processing helpers for CLI and data programs.
 
-Declarations: 19.
+[Module index](README.md) · 19 declarations
 
 ## def str_split_last
 

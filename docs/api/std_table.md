@@ -2,7 +2,7 @@
 
 Header-aware table helpers over the bounded CSV parser.
 
-Declarations: 13.
+[Module index](README.md) · 13 declarations
 
 ## def table_from_csv
 

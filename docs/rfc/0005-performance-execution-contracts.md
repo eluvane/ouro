@@ -5,11 +5,15 @@
 
 ## Summary
 
-This decision covers [erased proof parameters](#proof-parameters-and-bounds),
-[affine buffer programs](#affine-execution), and [specialized Win64
-execution](#win64-execution). The compiler must check the full ordered
-program and its imports before lowering it for execution. The scope is
-experimental and limited to the operations defined here.
+The compiler must check the full ordered program and its imports before it
+can erase a proof or specialize execution. The decision covers three
+experimental cases.
+
+- [Proof erasure](#proof-parameters-and-bounds) determines which arguments can be omitted at runtime.
+- [Affine execution](#affine-execution) constrains how a program uses buffers.
+- [Win64 execution](#win64-execution) specifies the supported native operations.
+
+See the [validation requirements](#validation) for the evidence each optimization needs.
 
 ## Motivation
 

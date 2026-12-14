@@ -1,6 +1,6 @@
 # std/http_server.ouro
 
-Declarations: 2.
+[Module index](README.md) · 2 declarations
 
 ## inductive HttpServeError
 

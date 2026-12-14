@@ -1,16 +1,22 @@
-# Packages
+# Manage local packages
 
-Declare direct dependencies in `Ouro.seal`. The package tool resolves them
-and their dependencies from a local registry, copies each package into
-`_ouro_pkgs/`, and records its version, source and tree digest in `Ouro.lock`.
-Import the installed source through ordinary relative paths.
+Declare direct dependencies in [`Ouro.seal`](#seal). The package tool
+resolves the full dependency graph from a [local registry](#local-registry),
+copies the sources to `_ouro_pkgs/` and records versions, sources and tree
+digests in [`Ouro.lock`](#lockfile-and-verification). Import the installed
+files with [relative paths](#installation-and-imports).
+
+**Before reinstalling**, run `verify` against a trusted lock to check for
+drift. `install`, `lock` and `update` all replace installed packages and the
+lockfile. Back up the lock and installed tree together and preserve any
+local edits outside `_ouro_pkgs/`. See [publication and recovery](#publication-and-recovery).
 
 ## Try the sample registry
 
 After [building the bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain),
 run this example from the checkout root in a POSIX-compatible shell. It
-creates a new project under `_build/`. Choose a fresh directory if the
-example has already run.
+creates a project in `_build/pkg-example/`. If that directory already
+exists, choose a fresh name for both `mkdir` and `cd`.
 
 ```sh
 (
@@ -88,8 +94,7 @@ arguments. Replace `NAME`, `DIR`, and `RANGE` with your values.
 
 `--help` and `help` print usage and exit 0. A missing value for `--name`,
 `--registry`, or `--range` is an error. `add` and `remove` change only
-`Ouro.seal`. Run `install` after changing dependencies. To check for drift
-against a trusted lock, run `verify` **before** reinstalling.
+`Ouro.seal`. Run `install` after changing dependencies.
 
 ## Seal
 

@@ -1,7 +1,9 @@
 # Trusted computing base
 
-The trusted computing base depends on the claim being made. To review a
-change, identify which part of the toolchain must behave correctly.
+The trusted computing base (TCB) consists of the components that must
+work correctly for a specific claim to hold. Begin a review by identifying
+that claim. Compiler acceptance, executable behavior and reproducible
+builds depend on different components.
 
 | Question | What to examine |
 | --- | --- |
@@ -74,7 +76,9 @@ The module resolver validates those grants against the file's effective
 import scope, so a selective edge cannot expose a hidden accessor through
 record syntax. Raw source cannot spell the marker separator, and each
 generated reference still passes through module resolution and the complete
-declaration checker. The text-only record preprocessor rejects output that
+declaration checker.
+
+The text-only record preprocessor rejects output that
 would require this metadata. Dotted expression references left after import
 preprocessing still undergo projection validation when the record registry is empty.
 Comments and quoted literals cannot activate that path, and an unknown prefix
@@ -234,28 +238,33 @@ can select the single-pass implementation. The source definition reduces to a
 pair of `take` and `drop`, including for open arguments. The emission pass checks
 the complete selector and both operation types against the registered `Nat`,
 `List` and `Pair` identities. A checked theorem must map `P (reference A n xs)`
-to `P (implementation A n xs)` for every predicate `P` on the result. The
-strict proof check follows that theorem's dependencies. A missing certificate
+to `P (implementation A n xs)` for every predicate `P` on the result.
+
+The strict proof check follows that theorem's dependencies. A missing certificate
 or exhausted proof budget uses the original body. Errors from preparing the
-original body still stop emission. The logical reference keeps its two list
-operations for open reduction. Its line-scoped `PERF-024` exception is paired
-with the managed phase test, which requires the single-pass callee in both
-emission paths for the actual standard library.
+original body still stop emission.
+
+The logical reference keeps its two list operations for open reduction. Its
+line-scoped `PERF-024` exception is paired with the managed phase test, which
+requires the single-pass callee in both emission paths for the actual standard library.
 
 [Executable erasure](../compiler/execution_erasure.ouro) uses the checked
 `ouro.erased.apply` and `ouro.erased.function` identities. When either marker
 is present, source checking and native preparation inspect all reached
 definition bodies. A relevance walk rejects runtime occurrences of erased
-binders, including through nested lambdas and fixpoints. The bounded
-[dependency walk](../compiler/proof_dependencies.ouro) inspects the original
-checked witness, its declared type and their transitive checked signatures
+binders, including through nested lambdas and fixpoints.
+
+The bounded [dependency walk](../compiler/proof_dependencies.ouro) inspects the
+original checked witness, its declared type and their transitive checked signatures
 and bodies. It includes inductive constructor types and intrinsic
 specializations. It rejects axioms,
 externs, runtime actions, erasure markers and unbound references. Both walks
-fail on resource exhaustion. The emission view leaves the accepted logical
-terms intact and uses type-erased binders to preserve local indices. Calls
-to a named erased telescope must provide checked witnesses for its marked
-slots. The projected call retains the original order of the other operands.
+fail on resource exhaustion.
+
+The emission view leaves the accepted logical terms intact and uses type-erased
+binders to preserve local indices. Calls to a named erased telescope must provide
+checked witnesses for its marked slots. The projected call retains the original
+order of the other operands.
 [Checked execution erasure](syntax.md#checked-execution-erasure)
 
 The [`ouro.checked-program.v1` dump](kernel_core_artifact.md#current-checked-snapshot)
@@ -312,6 +321,7 @@ the platform allocation assumptions; checker acceptance, object headers,
 descriptor checks and exact shadow-root tracing retain their existing owners.
 The private heap is used only for published managed objects. Its allocation
 path cannot collect or call user code between an OS allocation and publication.
+
 Only exact owned allocation bases reach `HeapFree`; mappedness and
 `HeapValidate` are not accepted as ownership proofs. Empty-owner destruction
 requires an empty allocation list and zero object/requested-byte counters.
@@ -325,15 +335,19 @@ The split frontend host bounds temporary allocations around the canonical
 Ouro lexer, lowerer, preflight compiler, elaborator, and declaration checker.
 Preflight and elaboration callbacks retain their results before releasing their
 temporary storage; the Ouro pipeline still selects each pass and fallback.
+
 The indexed preflight derives first and last name positions from the
 ordered surface declarations. An earlier first position identifies a duplicate.
 A later last position identifies a future reference for the same fuel-bounded
-surface traversal. For multi-file compilation, the split frontend supplies an
+surface traversal.
+
+For multi-file compilation, the split frontend supplies an
 item scope to `compile_program_with_location_indexed_with`. Each item borrows
 the prepared indexes and the ordered traversal's arguments. Older export tables
-use the same item scope with the list-based callback. The lifetime adapter
-retains the failure phase and error, or the future suffix and Core term, in the
-caller before releasing the isolated context. Both routes preserve declaration
+use the same item scope with the list-based callback.
+
+The lifetime adapter retains the failure phase and error, or the future suffix and
+Core term, in the caller before releasing the isolated context. Both routes preserve declaration
 order, fuel, first-error metadata and context advancement.
 Downstream declaration checking determines compiler acceptance.
 The fallback depth predicate preserves the existing threshold condition;
@@ -376,13 +390,15 @@ the result returns to the caller's restored allocator and shares caller-owned
 terms and earlier accepted entries. The ordinary public entry still selects the
 canonical checker; declaration order, metadata equality, complete body lists,
 fuel failures, and rejection semantics remain Ouro-owned.
+
 Indexed normalization, type-former classification, managed preparation, and
 per-function lowering use nested temporary allocation contexts. Each wrapper
 returns the complete canonical result, including typed failures, to the restored
 caller; immutable arguments and captured lookup environments remain borrowed
 from that caller. These boundaries do not cache callback results or implement
-normalization, classification, checking, or MIR decisions in C. Managed finish
-stays outside them because its compiler and generated-getter state retain
+normalization, classification, checking, or MIR decisions in C.
+
+Managed finish stays outside them because its compiler and generated-getter state retain
 allocator pins. This temporary C-host lifetime mechanism is not evidence of
 native toolchain independence.
 
@@ -394,25 +410,30 @@ arguments before entering the context. Both raw curry applications run inside
 that context. Its complete Ordering returns to the caller before comparison
 temporaries are freed. The Ouro body still compares full canonical Nat values
 and chooses the lexicographic result; C does not compare names or narrow bytes.
+
 The installer requires the exact public body, imports, Nat/List/Ordering shapes,
 original source owner and getter, binary curry, cache and installed wrapper.
 It retains every generated helper body. The internal `source_name_compare_scope`
-export alias leaves user homonyms intact. Source, installer and runtime hashes
-bind the frontend caches. Selected TU hits replay the installed-form guard;
-full and packed hits verify signatures and output hashes.
+export alias leaves user homonyms intact.
+
+Source, installer and runtime hashes bind the frontend caches. Selected TU hits
+replay the installed-form guard; full and packed hits verify signatures and output hashes.
 This boundary limits retained work across comparisons. It does not limit the
 cost or peak storage of one comparison or establish native acceptance.
+
 The canonical `std/data.ouro::elem` uses the same scope at erased arity three.
 The predicate, target and list remain borrowed from the caller. All three raw
 curry applications run inside one context after the third argument arrives.
 The complete Bool returns before that context is freed. The Ouro body keeps
 both eager `orb` operands, full list traversal and the supplied predicate;
 the wrapper does not implement membership or change callback evaluation order.
+
 The installer checks the exact public `elem` and `orb` bodies, sole imports,
 Bool/List declarations and representations, original owners and unique getters,
 all six generated helpers, cache and installed form. The `orb` dependency is
 resolved locally; only the internal `elem_scope` alias enters the closed route
 inventory. Generic name hooks and user homonyms keep their existing behavior.
+
 Source, installer and runtime hashes bind the frontend caches. Selected TU
 hits replay the installed-body guard; full and packed hits verify signatures
 and output hashes. This boundary limits retained work between
@@ -449,9 +470,11 @@ The compiler checks and emits every body before selecting the dispatch table.
 Each slot must resolve to exactly one generated wrapper name and retains its
 original getter ID. The linker can then discard code unreachable from these
 wrappers. Diagnostic builds keep the full table.
+
 The C driver binds a global ID to a word operation using the checked primitive
-key. Its allowlist is shared with the browser runtime. The cached function
-belongs to the static heap. Partial applications and results live in the
+key. Its allowlist is shared with the browser runtime.
+
+The cached function belongs to the static heap. Partial applications and results live in the
 caller's heap context. The runtime validates word representations and constructs
 checked results using the registered `Maybe` and `Bool` layouts. The browser
 mode rejects simultaneous host IO shims. Unsupported operation references fail
@@ -510,8 +533,7 @@ frame before it dispatches a call. The message carries decimal strings for
 copy these arrays at the message boundary. One call may be active per
 listener. [Message protocol](../runtime/browser/webextension/protocol.mjs)
 
-The
-[public digest adapter](../runtime/browser/crypto-provider.mjs) copies an
+The [public digest adapter](../runtime/browser/crypto-provider.mjs) copies an
 accepted `Uint8Array` before it dispatches the task. Its test supplies a
 subrange of nonshared `WebAssembly.Memory`. In Node, `grow(0)` and `grow(1)`
 both detach the previous view. The digest covers the original snapshot
@@ -537,20 +559,24 @@ lowers raw contracts through the existing Ouro step with per-contract storage.
 It preserves contract order, typed failures, and all scalar fallback inputs;
 malformed host result or list shapes fail explicitly. These lifetime boundaries
 do not replace managed finish or the complete MIR check.
+
 The PE byte-check callback retains its captured input before the allocation
 mark and its typed error or unvisited suffix before releasing temporary storage.
 Ouro computes the suffix inside that same callback. Byte validity and error
 order remain with the same Ouro validator; the C callback does not inspect or
 rewrite image bytes.
+
 Bulk PE fixup planning derives a symbol index that retains the first original
 symbol for each ID. The existing resolver still checks that symbol's section
 and RVA; slot, target and ordering diagnostics keep their original precedence.
 Complete image validation continues to reject duplicate and malformed symbols.
+
 The temporary C host evaluates the complete canonical fixup plan in a nested
 allocation context, retaining its full patch list or typed error before freeing
 the symbol-index and traversal temporaries. Curried arguments and the caller
 remain live. The wrapper does not resolve targets, inspect slots or change
 patch bytes, ordering, validation or diagnostic precedence.
+
 Inside that plan, a pure Ouro step checks one fixup and returns its complete
 patch and next cursor, or the first typed error. Its unary host runner enters
 a nested allocation context after the thunk captures its lookup, symbol index,
@@ -559,12 +585,14 @@ shares immutable caller-owned inputs before releasing step temporaries.
 Bounds, original zero-slot checks, relative origin, target resolution, ordering
 and cursor traversal remain in the same Ouro order. The public planner keeps
 its signature and patch-list construction. This limits temporary lifetime to
-one fixup; it does not bound the cost of an individual fixup.
+one fixup. The cost of an individual fixup remains unbounded by this scope.
+
 The current native builder binds this runner to its canonical source closure,
 exact step and state declarations, and generated unary body, getter, cache and
 export inventory. Changed bodies, owners, layouts or declarations fail before
 publication. Source, installer, route and runtime hashes remain in the existing
 content-addressed build key.
+
 Patch application, indexed fixup resolution, function scanning and 32-bit field
 encoding also run in nested allocation contexts. These boundaries preserve
 their complete canonical result and caller-owned inputs while releasing
@@ -576,8 +604,9 @@ and may share storage with the caller.
 
 ### MIR budgets and validation order
 
-The MIR node, byte, and flow budget ceilings are `pe_byte3_place`. They admit
-`native_compiler_limits`. The Ouro checker returns `MirResourceExhausted`
+The MIR node, byte and flow budgets each have a ceiling of 16,777,216
+(`pe_byte3_place`, or 256 cubed). `native_compiler_limits` sets all three
+budgets to that ceiling. The Ouro checker returns `MirResourceExhausted`
 when a requested budget exceeds its ceiling or validation exhausts an active
 budget. The C-hosted `mir_check_bounds` adapter checks the same ceilings for
 host-representable budgets and calls the canonical Ouro counting and budget
@@ -588,14 +617,16 @@ adapter. [MIR budget definitions](../compiler/native/mir_model.ouro) and
 The N1 producer host requires `mir_check_program` to accept the complete
 lowered program before GC inference, annotation, GC checking, and
 `codegen_checked`. Per-function lifetime callbacks preserve the Ouro checker's
-result while reclaiming its temporary allocations. Inside a function, the
-canonical type, reachability, and initialized-use callbacks run in nested
+result while reclaiming its temporary allocations.
+
+Inside a function, the canonical type, reachability, and initialized-use callbacks run in nested
 allocation contexts. Each callback copies its complete typed result back
 before freeing its context. Each instruction's
 canonical type judgment also runs in a nested context after its program,
 locals and function arguments are supplied. It returns the complete typed
-result and borrows those caller-owned inputs. The outer
-function mark and captured program remain live. Phase order, declared-flow
+result and borrows those caller-owned inputs.
+
+The outer function mark and captured program remain live. Phase order, declared-flow
 facts, fuel, and error selection stay in the existing Ouro callbacks.
 
 [Function validation](../compiler/native/mir_flow.ouro) uses
@@ -628,14 +659,16 @@ argument and are cleared before frontend compilation resets permanent storage.
 Neither successful GC annotation nor executable
 encoding substitutes for MIR validation. The Ouro
 `managed_validate_parts` / `native_emit_image` path retains the same check.
+
 C wraps around `mir_gc_infer`, `mir_gc_annotate`, `mir_gc_check`,
 `x64_encode`, `codegen_assemble`, `codegen_parts`,
 `codegen_instruction`, `codegen_block`, and `codegen_body` substitute
 equivalent host walks for the same Ouro functions so a compiler-sized
 image can finish on the C-hosted producer. Liveness facts are computed by the
 canonical Ouro solver in a nested allocation context. The host retains its
-complete facts or typed error before releasing temporary storage. The same
-two-argument lifetime wrapper retains the result of each Jacobi round. Ouro
+complete facts or typed error before releasing temporary storage.
+
+The same two-argument lifetime wrapper retains the result of each Jacobi round. Ouro
 resolves edges, schedules predecessors, reads frozen input facts and checks
 convergence and fuel. Accelerated function emission runs that same
 liveness check first for managed-root
@@ -700,17 +733,20 @@ Transitional flat tools and split frontend units bind the existing C `add`,
 `mul` and saturating `sub` fast paths to the canonical `std/prelude.ouro`
 declarations. The subtraction contract requires the complete typed recursive
 body and both value curry parameters. Runtime regressions must cover full Nat
-values, Peano and packed inputs, saturation and retained partial applications. If
-`std/data.ouro` belongs to the ordered source closure, the same installer binds
+values, Peano and packed inputs, saturation and retained partial applications.
+
+If `std/data.ouro` belongs to the ordered source closure, the same installer binds
 its exact `compareNat` declaration to the existing C comparison. It checks the
 Nat layout and the unrepresented, nullary Ordering constructors `LT`, `EQ`,
 `GT` in declaration order. Closures without `std/data.ouro` retain the existing
 add/mul/sub contract and do not require that owner.
+
 If `compiler/base.ouro` belongs to the closure, its exact public `eqNat`
 body and sole `std/data.ouro` import also bind the existing C equality.
 The installer requires the canonical Nat shape and representation and Bool
 constructors `True`, `False` in that order with the `ouro.bool` representation.
 Closures without that source owner do not receive this equality binding.
+
 The same producer entry point also binds the canonical `std/prelude.ouro`
 `length` declaration to the existing C List length operation. This separate
 List contract requires the exact body and sole `std/types.ouro` import, the
@@ -721,6 +757,7 @@ must count compact Lists, concatenation nodes and packed bytes without losing
 branches or narrowing the Nat result. The source and generated-family guards
 do not establish those runtime properties; focused runtime regressions are
 required before this binding is accepted.
+
 The canonical `append` declaration also binds the existing C concatenation
 operation under the same Nat and List layout contract. Its Type binder is
 erased. The generated fix captures `xs`, then matches `Nil` and `Cons` before
@@ -729,10 +766,12 @@ all five helper bodies, including the constructor tag, field order, recursive
 self and tail arguments. This binding preserves user homonyms and introduces
 no new runtime operation. Concatenation nodes must preserve List element order
 and values when unfolded; their runtime laws require behavioral regressions.
+
 The installer checks exact source bodies and imports, ordered source owners,
 distinct getters, caches, the required value curry parameters, and complete generated helper
 families before publication. Imported private scopes retain the same Nat/List
 binding; user definitions with the same names retain their own bodies.
+
 The flat C build of the PE writer binds the canonical `std/data.ouro` list
 `drop` after checking its source and generated getter. The C runtime advances
 an immutable list cursor iteratively and can skip a packed byte range in one
@@ -740,12 +779,14 @@ step. Zero preserves the original list. The runtime must preserve the suffix
 for ordinary constructors, packed bytes and concatenations, including counts
 larger than a host word. The PE writer still checks the original section
 bounds and the prolog at the resulting cursor.
+
 The installer removes the replaced canonical function bodies only when no
 remaining generated code refers to them. Raw and already-bound producer forms
 must satisfy the same contract. Cache keys bind the selected source owners and
 binding helpers; installed cache readback requires the exact bound form.
 An unbound fast Nat, List length or append call is rejected. This does not
 change checker acceptance or establish native toolchain independence.
+
 The separately pinned historical bootstrap bridge retains its archived
 arithmetic bindings. Its regeneration mode has distinct cache keys and is not
 exposed by the current tool or frontend CLI.
@@ -779,12 +820,14 @@ declaration ID remain required.
 Native file adapters use checked `ouro.fs.read_file` and `ouro.fs.write_file`
 identities with the existing String/Runtime/Unit types. Their raw helpers use
 the same checked-body, complete-pointee and matching-contract requirements.
+
 C host filesystem read/write and string `of_char_codes` are length-based
 temporary adapters for native PE emission.
 The temporary C host also executes the checked Runtime pure, bind and loop
 operations, checked Nat-to-U8/U32/U64 conversion and wrapping U8 subtraction.
 These adapters preserve deferred, reusable actions and reject malformed loop
 flags; they do not implement Windows extern calls or authorize programs.
+
 Windows handle validity, size queries, binary transfers, reparse attributes,
 truncation and close results remain runtime assumptions. The write guard
 inspects the opened final component before truncation. File scopes track raw
@@ -823,7 +866,9 @@ and the existing raw helper bodies and pointee contracts are checked before
 lowering. Native OS status propagation, binary length and cleanup remain
 runtime assumptions. Returning a read error requires successful local raw
 cleanup; failed close or release remains terminal rather than discarding an
-unconsumed owner. Existing primitive equality codes and the archived bridge
+unconsumed owner.
+
+Existing primitive equality codes and the archived bridge
 are retained. Current P1 compiler roots do not import this stdlib intrinsic;
 P2 uses the current registry when checking the stdlib consumers. A new
 source-bound bootstrap receipt is still required for a changed registry.
@@ -866,10 +911,12 @@ The native bounded analyzer entry selects explicit, provisional worker limits:
 120 seconds, one CPU and 16 MiB per captured stream. Base and drive workers use
 500 MiB and 3072 MiB Windows Job committed-memory caps respectively. Job commit
 is a different metric from the retained RSS budgets; these caps do not establish
-their parity or native IO acceptance. The existing analyzer precision, memory
-and launcher gates remain required. The separate raw base sibling is bound to
-`tools/analyze/main.ouro` as `ouro-analyze-base.exe`; the scheduler owns
-`ouro-analyze.exe`, avoiding self-dispatch. Exact native analyzer IO owner paths
+their parity or native IO acceptance.
+
+The existing analyzer precision, memory and launcher gates remain required. The
+separate raw base sibling is bound to `tools/analyze/main.ouro` as
+`ouro-analyze-base.exe`; the scheduler owns `ouro-analyze.exe`, avoiding
+self-dispatch. Exact native analyzer IO owner paths
 receive the host-tool layer, while pure policy and basename homonyms retain
 their existing restrictions. No primitive identity or checker authority is
 added. [Analyzer internals](../tools/analyze/README.md#native-bounded-entry)
@@ -911,10 +958,11 @@ this query does not establish canonical identity, source provenance or byte
 integrity. The source owns one disjoint buffer allocation until the complete
 managed String exists, then releases its base once. A failed release returns
 a typed cleanup error with any earlier error retained; the reservation may
-remain live until termination. Error categories do not assume numeric
-`GetLastError` preservation across managed foreign-call return boxing. No
-new primitive identity, compiler raw-helper root or checker reduction rule
-authorizes this API. OS path-query, conversion and release behavior remain
+remain live until termination.
+
+Error categories do not assume numeric `GetLastError` preservation across managed
+foreign-call return boxing. No new primitive identity, compiler raw-helper root or
+checker reduction rule authorizes this API. OS path-query, conversion and release behavior remain
 runtime assumptions.
 
 Sequential sleep uses an ordinary typed Win64 `Sleep` extern and the existing
@@ -933,12 +981,13 @@ and existing String/List/Nat/Pair/Runtime representations. Raw helper selection
 still requires checked ordinary bodies, complete pointee types and matching
 lowering contracts. The runtime assumes Win64 structure layout, strict UTF
 conversion, handle duplication, `CreateProcessW` job-list attachment, nested
-job restrictions and kill-on-close semantics. The job is unnamed and its only
-handle is not inherited. This prevents a create-then-assign interval in which
-parent termination could abandon an uncontained child. Windows 10 / Server
-2016 is the documented floor for job-list creation; enclosing job restrictions
-return their OS error without an uncontained retry. These are runtime OS
-assumptions, not proofs of checker or GC correctness.
+job restrictions and kill-on-close semantics.
+
+The job is unnamed and its only handle is not inherited. This prevents a
+create-then-assign interval in which parent termination could abandon an
+uncontained child. Windows 10 / Server 2016 is the documented floor for job-list
+creation; enclosing job restrictions return their OS error without an uncontained
+retry. These are runtime OS assumptions, not proofs of checker or GC correctness.
 
 Bounded capture adds the closed `ouro.process.capture_bounded` identity and
 checked helper bodies. It reuses creation-time Job assignment and capture-file
@@ -1001,7 +1050,9 @@ action; ordinary source receives no context pointer or mutable metadata.
 Compiler-owned lowering obtains the current context through `MirManagedContext`
 when the deferred action runs. Its ordinary raw helper must have a checked
 body, complete `RawPtr U8 -> Runtime USize` type and the corresponding raw
-lowering contract. Full import/declaration checking, replay, role validation,
+lowering contract.
+
+Full import/declaration checking, replay, role validation,
 fuel limits and MIR/GC validation remain required. A name, axiom or foreign
 binding alone cannot authorize that helper. The maintained native allocator,
 sweeper and readonly helper are runtime correctness assumptions; type checking
@@ -1033,15 +1084,19 @@ native-stage evidence or a replacement for the C lifetime owner.
 
 ## Guardrails
 
-The [hardening profile](../scripts/kernel_profile.py) requires all retained
-laws in three modes. It builds without a cache, builds with a fresh cache,
-then reuses that cache. Each mode requires source and producer receipts and
-an execution within budget. The profile also requires all three
-[boundary checks](#pure-dependency-closure).
-The scale and depth profiles require complete probe protocols, current inputs,
-and exact typed results. Crashes, timeouts, missing rows, and stale receipts
-cannot satisfy these contracts. [CI](ci.md#local-profiles) owns their commands
-and required profiles.
+The [hardening profile](../scripts/kernel_profile.py) runs the retained
+laws in three modes, in order.
+
+1. Build with caching disabled.
+2. Build with a fresh cache.
+3. Reuse the cache from the second build.
+
+Each mode requires source and producer receipts and execution within budget.
+The profile also requires all three [boundary checks](#pure-dependency-closure).
+
+The scale and depth profiles require complete probe protocols, current inputs
+and exact typed results. Crashes, timeouts, missing rows and stale receipts
+fail these contracts. See the [CI commands and required profiles](ci.md#local-profiles).
 
 ## Assurance limits
 

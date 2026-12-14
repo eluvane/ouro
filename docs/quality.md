@@ -1,8 +1,15 @@
 # Quality tools
 
-Use `ouro1 lint` to check Ouro source and `ouro1 analyze` to inspect
-repository policy or individual definitions. The compiler determines
-whether a program passes typechecking.
+Use `ouro1 lint` for source diagnostics and `ouro1 analyze` for repository
+policy or individual definitions. The compiler decides whether a program
+passes typechecking.
+
+- For a reported finding, look up the [diagnostic](#diagnostic-registry)
+  and its [severity in the selected profile](#levels-and-profiles).
+- Before changing source automatically, check the
+  [rewrite requirements](#precision-and-safe-rewrites).
+- For a new rule, identify its [analyzer family](#analyzer-families) and
+  [required fixtures](#fixtures-and-reports).
 
 ## Commands
 
@@ -87,8 +94,9 @@ The production fixer uses `fx_converge` and `fx_format_converged` in
 a converged rewrite plan, checked formatting, and no reopened rewrite after
 formatting. The compiler worker checks each saved transition in application order
 and checks the final candidate separately. Missing imports and
-exhausted import or rewrite budgets are errors, not partial success. A
-formatting-only change is reported as such. Existing `FxEdit` rule intents drive
+exhausted import or rewrite budgets are errors, not partial success.
+
+A formatting-only change is reported as such. Existing `FxEdit` rule intents drive
 both rewriting and convergence checks; ambiguous diagnostics such as a zero
 divisor do not acquire a guessed replacement. Root import discovery uses the same
 syntax-normalized snapshot as compiler preflight, so identical duplicate aliases
@@ -108,10 +116,12 @@ retains its separate contract.
 `fix --write` and `fmt --write` run `ouro-fix-check` before replacement. The
 worker accepts candidate bytes on stdin or `SOURCE file PATH`. It reads each
 normalized imported path once and checks file kinds in dependency order before
-passing the captured bytes to the compiler. POSIX C-host
-bounded capture returns OS status 120. The frontend then uses file mode and
+passing the captured bytes to the compiler.
+
+POSIX C-host bounded capture returns OS status 120. The frontend then uses file mode and
 `process_run_spec_checked`. On this path the 120-second deadline and memory
 cap do not apply. If the worker hangs, the caller can wait indefinitely.
+
 Formatter writes skip the gate only when the original
 is already a compiler rejection; a compiling file cannot be replaced by a
 rejected candidate. Token and fixpoint checks alone cannot establish
@@ -343,8 +353,8 @@ inconsistent clean-count banner merely because a process returned zero.
 [The diagnostic registry](../quality/diagnostics.json) defines repository
 quality diagnostics. Each entry records a stable `OURO-*` code, its analyzer,
 replacement guidance, fixture coverage, and level by profile. A `status` of
-`retired` means the rule is not active: the emitter is gone. Retirement is
-not an allow/warn hide and is recorded in `quality/lint_rule_audit.json`.
+`retired` means the emitter has been removed. The [rule audit](../quality/lint_rule_audit.json)
+records these removals separately from changes to severity.
 
 Shed uses stable rule IDs such as `OURO-CLIPPY-CHECKED-001` from
 [its rule inventory](../quality/clippy_grade_rules.json). Run `python3 scripts/shed.py --validate-rules`
@@ -444,8 +454,8 @@ kernel acceptance or makes analyzer output part of the logical TCB.
 
 ## Migration debt
 
-The [strict debt manifest](../quality/strict_debt_manifest.json) currently
-has no entries. Each entry identifies a diagnostic code, path scope,
+The [strict debt manifest](../quality/strict_debt_manifest.json) has no
+entries in this revision. Each entry identifies a diagnostic code, path scope,
 permitted count, reason, replacement and tracking design record. The actual
 count must match exactly. Growth fails the gate. A decrease requires
 updating the manifest and migration guidance. Do not reopen a retired

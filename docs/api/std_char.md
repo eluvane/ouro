@@ -2,7 +2,7 @@
 
 ASCII predicates only; Unicode stays a String/runtime concern.
 
-Declarations: 72.
+[Module index](README.md) · 72 declarations
 
 ## def ch_nul
 

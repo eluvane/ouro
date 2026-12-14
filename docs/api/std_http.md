@@ -2,7 +2,7 @@
 
 HTTP message codec and native Windows WinHTTP POST transport. Transport failures have status zero and an explicit reason. HTTP errors retain their actual status and binary response body; response headers are not collected by this transport. TLS certificate verification is OS-owned.
 
-Declarations: 27.
+[Module index](README.md) · 27 declarations
 
 ## intrinsic prim_http_request
 

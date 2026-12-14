@@ -1,34 +1,35 @@
-# Practical standard library surface
+# Ouro standard library guide
 
-Use these modules to parse data, read files, validate arguments, or run
-commands. For complete programs with inputs and expected output, start with
-[Practical programs](practical_programs.md#runnable-examples).
+[Choose a module by task](#modules) or look up a declaration in the
+[generated signature index](api/README.md). To run a complete example and
+compare its output, start with [practical programs](practical_programs.md#runnable-examples).
 
-Imports below assume a source file one directory below the repository root.
-Adjust the relative paths for your file. Put expression snippets inside a
-definition with the indicated inputs in scope.
+Imports here assume a file one directory below the repository root.
+Adjust paths relative to the importing file. Expression fragments belong
+inside definitions with the indicated inputs in scope. Check the
+[runtime limits](effects_design.md#runtime-surface) before choosing an IO
+operation for a particular host.
 
 ## Modules
 
-Choose a module by task. Look up exact signatures in the
-[standard-library API reference](api/README.md).
+Each module link opens its signatures. The task links explain how to use them.
 
 | Task | Modules |
 | --- | --- |
-| Shared types and [results](#fallible-values) | `std/types.ouro`, `std/prelude.ouro`, `std/data.ouro`, `std/result.ouro` |
-| [Function composition](#function-composition) and [callbacks](#callback-sections) | `std/logic.ouro` |
-| Lists and [iterators](#lazy-iterators) | `std/collections.ouro`, `std/iter.ouro`, `std/range.ouro` |
-| Text and [numbers](#numbers) | `std/string.ouro`, `std/text.ouro`, `std/num.ouro`, `std/format.ouro`, `std/utf8_scalar.ouro` |
-| [Bounded counts by domain](#bounded-counts) | `std/natx.ouro` |
-| [Checked bytes](#checked-bytes), views, hexadecimal and sequential binary reads | `std/bytes.ouro`, `std/byte_view.ouro`, `std/hex.ouro`, `std/byte_cursor.ouro`, `std/leb128.ouro` |
-| Validate an octet list against the browser's 16 KiB limit | `std/byte_validation.ouro` |
-| [SHA-256 and HMAC](#one-shot-sha-256-and-hmac), [incremental SHA-256](#incremental-sha-256) | `std/crypto.ouro` |
-| [CLI arguments](#cli-arguments) and configuration | `std/args.ouro`, `std/cli.ouro`, `std/config.ouro`, `std/configx.ouro` |
-| [IO and runtime actions](effects_design.md#runtime-surface) | `std/io.ouro`, `std/runtime.ouro`, `std/async.ouro`, `std/executable.ouro` |
-| [Files and workspace](#filesystem-workspace-and-config) | `std/fs.ouro`, `std/fsx.ouro`, `std/fs_walk.ouro`, `std/fs_bounded.ouro`, `std/fs_replace.ouro`, `std/workspace.ouro` |
-| [Line processing](#linedata-processors) and [structured data](#json-csv-and-tables) | `std/lines.ouro`, `std/json.ouro`, `std/jsonx.ouro`, `std/csv.ouro`, `std/table.ouro`, `std/tablex.ouro` |
-| [JSON-RPC](#json-rpc) and [HTTP](#http-messages-and-requests) | `std/jsonrpc.ouro`, `std/http.ouro` |
-| [Processes](#process-runners-and-command-workflows) and [reports](#validation-and-reports) | `std/process.ouro`, `std/processx.ouro`, `std/validation.ouro`, `std/report.ouro`, `std/workflow.ouro` |
+| Shared types and [results](#fallible-values) | [`std/types.ouro`](api/std_types.md), [`std/prelude.ouro`](api/std_prelude.md), [`std/data.ouro`](api/std_data.md), [`std/result.ouro`](api/std_result.md) |
+| [Function composition](#function-composition) and [callbacks](#callback-sections) | [`std/logic.ouro`](api/std_logic.md) |
+| Lists and [iterators](#lazy-iterators) | [`std/collections.ouro`](api/std_collections.md), [`std/iter.ouro`](api/std_iter.md), [`std/range.ouro`](api/std_range.md) |
+| Text and [numbers](#numbers) | [`std/string.ouro`](api/std_string.md), [`std/text.ouro`](api/std_text.md), [`std/num.ouro`](api/std_num.md), [`std/format.ouro`](api/std_format.md), [`std/utf8_scalar.ouro`](api/std_utf8_scalar.md) |
+| [Bounded counts by domain](#bounded-counts) | [`std/natx.ouro`](api/std_natx.md) |
+| [Checked bytes](#checked-bytes), views, hexadecimal and sequential binary reads | [`std/bytes.ouro`](api/std_bytes.md), [`std/byte_view.ouro`](api/std_byte_view.md), [`std/hex.ouro`](api/std_hex.md), [`std/byte_cursor.ouro`](api/std_byte_cursor.md), [`std/leb128.ouro`](api/std_leb128.md) |
+| Validate an octet list against the browser's 16 KiB limit | [`std/byte_validation.ouro`](api/std_byte_validation.md) |
+| [SHA-256 and HMAC](#one-shot-sha-256-and-hmac), [incremental SHA-256](#incremental-sha-256) | [`std/crypto.ouro`](api/std_crypto.md) |
+| [CLI arguments](#cli-arguments) and configuration | [`std/args.ouro`](api/std_args.md), [`std/cli.ouro`](api/std_cli.md), [`std/config.ouro`](api/std_config.md), [`std/configx.ouro`](api/std_configx.md) |
+| [IO and runtime actions](effects_design.md#runtime-surface) | [`std/io.ouro`](api/std_io.md), [`std/runtime.ouro`](api/std_runtime.md), [`std/async.ouro`](api/std_async.md), [`std/executable.ouro`](api/std_executable.md) |
+| [Files and workspace](#filesystem-workspace-and-config) | [`std/fs.ouro`](api/std_fs.md), [`std/fsx.ouro`](api/std_fsx.md), [`std/fs_walk.ouro`](api/std_fs_walk.md), [`std/fs_bounded.ouro`](api/std_fs_bounded.md), [`std/fs_replace.ouro`](api/std_fs_replace.md), [`std/workspace.ouro`](api/std_workspace.md) |
+| [Line processing](#linedata-processors) and [structured data](#json-csv-and-tables) | [`std/lines.ouro`](api/std_lines.md), [`std/json.ouro`](api/std_json.md), [`std/jsonx.ouro`](api/std_jsonx.md), [`std/csv.ouro`](api/std_csv.md), [`std/table.ouro`](api/std_table.md), [`std/tablex.ouro`](api/std_tablex.md) |
+| [JSON-RPC](#json-rpc) and [HTTP](#http-messages-and-requests) | [`std/jsonrpc.ouro`](api/std_jsonrpc.md), [`std/http.ouro`](api/std_http.md) |
+| [Processes](#process-runners-and-command-workflows) and [reports](#validation-and-reports) | [`std/process.ouro`](api/std_process.md), [`std/processx.ouro`](api/std_processx.md), [`std/validation.ouro`](api/std_validation.md), [`std/report.ouro`](api/std_report.md), [`std/workflow.ouro`](api/std_workflow.md) |
 
 [`std/practical.ouro`](../std/practical.ouro) groups common collection,
 text, CLI, file, data, and workflow imports. Import specialized modules
@@ -473,18 +474,23 @@ The compiler checks the registered `Nat`, bound, and range representations
 before constructing the value. An alias to the registered `NatRange` keeps
 that identity. An unrelated type with the same shape does not.
 
-Use the following helpers for computed endpoints or a different step.
-`nat_range_exclusive start stop` omits `stop`; `nat_range_inclusive start stop`
-includes it when the step lands exactly on it. Both start with step one. The
-original endpoints determine direction: `start < stop` ascends, `start > stop`
-descends, equal endpoints give an empty exclusive range or one inclusive item.
-`nat_range_by step range` replaces the step magnitude and returns
-`Either NatRangeError NatRange`; step zero returns `RangeZeroStep`. The public
-`MkNatRange` constructor is checked again by `iter_from_nat_range`, and a
-forged zero-step cursor returns `IterFail RangeZeroStep` when pulled.
-A directly constructed cursor holds a resume position: the pull checks both
-interval bounds, but does not require the position to align with the step.
-`iter_from_nat_range` starts its cursor at the declared `start`.
+For computed endpoints, choose how to treat the final value.
+
+| Constructor | When the iteration reaches `stop` |
+| --- | --- |
+| `nat_range_exclusive start stop` | Omit `stop`. Equal endpoints give an empty range. |
+| `nat_range_inclusive start stop` | Include `stop` if a step lands on it. Equal endpoints give one item. |
+
+Both start with step one. The range ascends when `start < stop` and descends
+when `start > stop`. To change the magnitude, use `nat_range_by step range`.
+It returns `Either NatRangeError NatRange`. A zero step gives `RangeZeroStep`.
+
+`iter_from_nat_range` rechecks a public `MkNatRange` value and starts its
+cursor at `start`. A directly constructed cursor can resume at any position
+within the interval. Pulling it checks both bounds without requiring step
+alignment. A forged zero-step cursor yields `IterFail RangeZeroStep`.
+
+This example collects the descending range from five through zero.
 
 ```ouro
 import "../std/practical.ouro";
@@ -591,7 +597,9 @@ sharing, and checks the same handle for early EOF, later growth and a changed
 final length. Such changes fail without returning a prefix; a one-byte EOF
 probe uses fixed scratch. This is not an atomic snapshot and cannot detect
 every rewrite that leaves the size unchanged. Ancestor traversal is not a
-confinement guarantee. OS errors retain their numeric Win32 status; invalid
+confinement guarantee.
+
+OS errors retain their numeric Win32 status; invalid
 paths and excessive sizes have typed errors. Raw buffer exhaustion,
 adapter-detected storage/progress guards and failed cleanup terminate with status 73 after
 attempting all remaining owned cleanup. Shared managed-heap exhaustion remains
@@ -840,10 +848,13 @@ set an explicit child cwd. The `process_run_spec_captured_bounded_at` and
 `process_run_spec_captured_bounded_at_with_input` wrappers take the same limits
 and directory followed by a `CommandSpec`. They return
 `IO (Either ProcessDirectoryError ProcessCaptureResult)`.
+
 `ProcessInvalidDirectory` identifies an invalid path, and
 `ProcessDirectoryCapture` retains a capture failure.
 `process_directory_error_code` and `process_directory_error_message`
-render either case. Directory validation requires a drive-rooted path or a
+render either case.
+
+Directory validation requires a drive-rooted path or a
 double-backslash Windows prefix (including UNC), with strict UTF-8 and no NUL.
 Relative and drive-relative paths are refused before checking the limits
 or launching a process. The path and arguments stay literal, and the
@@ -934,7 +945,7 @@ It requires the Windows native backend and launches no external `sleep` command.
 ## Acceptance programs
 
 The [practical programs](practical_programs.md) and
-[application surface](practical_application_surface.md) show these modules in
+[sample data CLI](practical_application_surface.md) show these modules in
 small executable tools.
 
 ## Running checks

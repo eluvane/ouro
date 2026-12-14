@@ -1,11 +1,15 @@
 # Ouro documentation
 
-Follow [Getting started](getting_started.md) to build the compiler and
-evaluate the [addition example](../README.md#quick-start). For a guide to
-the implementation, start with the [compiler pipeline](architecture.md#main-layers).
+[Build the compiler and evaluate an expression](getting_started.md) to
+try Ouro from a source checkout. If you already have the toolchain, look
+up a [language form](syntax.md), a [command](tooling.md) or a
+[standard-library function](api/README.md). For compiler changes, trace
+the [pipeline](architecture.md#main-layers) to the
+[tests for each feature](architecture.md#from-a-feature-to-its-tests).
 
 ## Getting started
 
+- [Addition and structural recursion](../README.md#quick-start)
 - [Tutorial](../samples/tutorial/README.md), [example gallery](../samples/examples/README.md) and [IO demos](../samples/demo/README.md)
 - [Practical programs](practical_programs.md) and [application walkthrough](practical_application_surface.md)
 - [Standard library guide](practical_stdlib.md) and [generated signatures by module](api/README.md)
@@ -39,7 +43,7 @@ the implementation, start with the [compiler pipeline](architecture.md#main-laye
 
 ## Compiler and trust
 
-- [Architecture](architecture.md) and [tests by feature](architecture.md#from-a-feature-to-its-tests)
+- [Architecture](architecture.md) and [native toolchain contract](design.md#native-toolchain-contract)
 - [Canonical source pipeline](canonical_source.md) and [compiler checking](kernel_design.md)
 - [Build and bootstrap](build.md), [stage0 inputs](../compiler/stage0/README.md) and [stage comparison](build.md#generated-artifacts-and-stage-loop)
 - [Systems contract support](architecture.md#systems-contract-support)

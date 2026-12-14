@@ -2,7 +2,7 @@
 
 User-level test helpers. A test program prints one line per case and exits nonzero on failure.
 
-Declarations: 9.
+[Module index](README.md) · 9 declarations
 
 ## inductive Test
 

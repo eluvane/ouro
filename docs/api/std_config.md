@@ -2,7 +2,7 @@
 
 Bounded key=value config support for small tools.
 
-Declarations: 23.
+[Module index](README.md) · 23 declarations
 
 ## inductive ConfigError
 
