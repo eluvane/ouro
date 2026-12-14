@@ -748,6 +748,67 @@ private def lower_test_compare_fold (sig : CheckEnvironment) (word : PrimitiveWo
       (lower_test_binary_values sig word operation (lower_boolean_type lower_fixture_fuel sig)
         (MirBits typ left) (MirBits typ right));
 
+private def lower_test_numeric_environment (test : CheckEnvironment -> Bool) : Bool :=
+    let declarations : String := lower_fixture_join
+      ["inductive Truth : Type := | Yes : Truth | No : Truth; representation Truth := \"ouro.bool\"; ",
+       "intrinsic I8 : Type := \"ouro.i8\"; intrinsic I16 : Type := \"ouro.i16\"; intrinsic U16 : Type := \"ouro.u16\"; ",
+       "intrinsic I32 : Type := \"ouro.i32\"; intrinsic U32 : Type := \"ouro.u32\"; intrinsic I64 : Type := \"ouro.i64\"; ",
+       "intrinsic F32 : Type := \"ouro.f32\"; intrinsic F64 : Type := \"ouro.f64\";"] in
+    match compile_checked_source lower_fixture_fuel (prim_string_to_char_codes declarations) with
+    | CErr _ => False | COk program => test (check_environment_from_entries (checked_program_entries program)) end;
+
+private def lower_test_extended_integer_folds : Bool :=
+    lower_test_numeric_environment (fun (sig : CheckEnvironment) =>
+      let high : Nat := lower_test_max_byte in
+      let zero : X64Word32 := X64Bytes32 0 0 0 0 in
+      let signed8 : X64Word64 := X64Words64 (X64Bytes32 128 0 0 0) zero in
+      let signed16 : X64Word64 := X64Words64 (X64Bytes32 0 128 0 0) zero in
+      let signed64 : X64Word64 := X64Words64 zero (X64Bytes32 0 0 0 128) in
+      let one : MirValue := MirBits MirU32 (X64Words64 (X64Bytes32 1 0 0 0) zero) in
+      all Bool (fun (passed : Bool) => passed)
+        [notb (lower_nat_fits PrimitiveWordI8 (LowerNatBits signed8 False)),
+         notb (lower_nat_fits PrimitiveWordI16 (LowerNatBits signed16 False)),
+         notb (lower_nat_fits PrimitiveWordI64 (LowerNatBits signed64 False)),
+         lower_nat_fits PrimitiveWordU16 (LowerNatBits signed16 False),
+         lower_test_convert_bits sig PrimitiveWordI8 PrimitiveWordI16 PrimitiveSignExtend signed8
+           [128, high, 0, 0, 0, 0, 0, 0],
+         lower_test_convert_bits sig PrimitiveWordI16 PrimitiveWordI64 PrimitiveSignExtend signed16
+           [0, 128, high, high, high, high, high, high],
+         lower_test_convert_bits sig PrimitiveWordI32 PrimitiveWordU16 PrimitiveNarrowWrap
+           (X64Words64 (X64Bytes32 7 11 13 17) zero) [7, 11, 0, 0, 0, 0, 0, 0],
+         lower_test_compare_fold sig PrimitiveWordI8 PrimitiveWordLess signed8 lower_zero 1,
+         lower_test_compare_fold sig PrimitiveWordI64 PrimitiveWordLess signed64 lower_zero 1,
+         lower_test_word_fold sig PrimitiveWordI16 PrimitiveShiftRight signed16 one [0, 192, 0, 0, 0, 0, 0, 0]]);
+
+private def lower_test_single_instruction (test : MirInstruction -> Bool)
+    (result : Either NativeLowerError LowerResult) : Bool :=
+    match result with | Left _ => False
+    | Right lowered => let (LowerResultOf _ value state) := lowered in
+      let (LowerStateOf _ _ instructions _) := state in
+      match value, instructions with
+      | Just item, Cons instruction rest => if let MirUse _ := (item : MirValue) then
+          andb (nullb MirInstruction rest) (test instruction) else False
+      | Just _, Nil => False | Nothing, Nil => False | Nothing, Cons _ _ => False end end;
+
+private def lower_test_float_runtime_ops : Bool :=
+    lower_test_numeric_environment (fun (sig : CheckEnvironment) =>
+      let minus_zero : X64Word64 := X64Words64 (X64Bytes32 0 0 0 128) codegen_zero in
+      let nan : X64Word64 := X64Words64 codegen_zero (X64Bytes32 0 0 248 127) in
+      all Bool (fun (passed : Bool) => passed)
+        [lower_test_convert_bits sig PrimitiveWordF32 PrimitiveWordU32 PrimitiveReinterpret minus_zero
+           [0, 0, 0, 128, 0, 0, 0, 0],
+         lower_test_single_instruction (fun (item : MirInstruction) =>
+           if let MirConvert _ op _ := item then if let MirIntToFloat := (op : MirConversion) then True else False else False)
+           (lower_test_convert_local sig PrimitiveWordI32 PrimitiveWordF32 PrimitiveIntToFloat lower_zero),
+         lower_test_single_instruction (fun (item : MirInstruction) =>
+           if let MirCompare _ op _ _ := item then if let MirEqual := (op : MirComparison) then True else False else False)
+           (lower_test_binary_values sig PrimitiveWordF64 PrimitiveWordEqual (lower_boolean_type lower_fixture_fuel sig)
+             (MirBits MirF64 nan) (MirBits MirF64 nan)),
+         lower_test_single_instruction (fun (item : MirInstruction) =>
+           if let MirBinaryOp _ op _ _ := item then if let MirDiv := (op : MirBinary) then True else False else False)
+           (lower_test_binary_values sig PrimitiveWordF32 PrimitiveFloatDiv (lower_word_type lower_fixture_fuel sig PrimitiveWordF32)
+             (MirBits MirF32 minus_zero) (MirBits MirF32 lower_zero))]);
+
 private def lower_test_word_arithmetic_boundaries : Bool :=
     lower_test_constant_program (fun (program : CheckedProgram) =>
       let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
@@ -859,7 +920,9 @@ def lower_test_nat_fuel : Bool :=
         (lower_nat_decode(checked_program_entries program, [] : List LowerBinding, family, 1, CConstruct family 0 0))));
 
 def lower_constant_tests : List LowerTest :=
-    [LowerTestOf("Bool case parameter metadata is replayed", fun (_ : Unit) => lower_test_constant_case 0),
+    [LowerTestOf("Integer literal folds respect 8, 16 and 64 bit signs and widths", fun (_ : Unit) => lower_test_extended_integer_folds),
+     LowerTestOf("Floating literals retain their bits and use floating MIR operations", fun (_ : Unit) => lower_test_float_runtime_ops),
+     LowerTestOf("Bool case parameter metadata is replayed", fun (_ : Unit) => lower_test_constant_case 0),
      LowerTestOf("Bool case branch arities are replayed", fun (_ : Unit) => lower_test_constant_case 1),
      LowerTestOf("Bool case branch count is replayed", fun (_ : Unit) => lower_test_constant_case 2),
      LowerTestOf("Bool constructor ordinal is replayed", fun (_ : Unit) => lower_test_constant_case 3),

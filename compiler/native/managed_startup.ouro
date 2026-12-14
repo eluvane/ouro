@@ -13,17 +13,9 @@ def managed_startup_operation (primitive : PrimitiveId) : Maybe Bool :=
 
 def managed_startup_environment_partial (compiler : ManagedCompiler) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    let caller : LowerState := managed_flow state in
-    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
-      (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
-        lower_bind ManagedResult ManagedResult
-          (managed_startup_environment_action(compiler, MirUse 1, managed_with_flow(reserved, lower_empty_state 2)))
-          (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf action after =>
-            let function : MirFunction := managed_finish_function symbol
-              ([111,117,114,111,95,101,110,118,95,112,97,114,116,105,97,108] : List Nat)
-              ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) action after in
-            managed_emit_callable compiler 3 symbol False ([] : List MirValue)
-              (managed_with_flow(managed_add_function function after, caller)) end) end);
+    managed_unary compiler
+      ([111,117,114,111,95,101,110,118,95,112,97,114,116,105,97,108] : List Nat)
+      (managed_startup_environment_action compiler) state;
 
 def managed_startup_value (compiler : ManagedCompiler) (environment : Bool) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -36,6 +28,5 @@ def managed_startup_primitive (compiler : ManagedCompiler) (step : ManagedStep) 
     | False => lower_bind Unit ManagedResult (lower_require(nullb CoreTerm arguments, LowerInvalidCall 0))
         (fun (_ : Unit) => managed_startup_argv_action compiler state)
     | True => lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
-        lower_bind ManagedResult ManagedResult (step scope term state)
-          (fun (value : ManagedResult) => match value with | ManagedResultOf name next =>
-            managed_startup_environment_action compiler name next end)) end;
+        managed_then (step scope term state) (fun name next =>
+          managed_startup_environment_action compiler name next)) end;

@@ -12,20 +12,31 @@ def mir_program_instructions (program : MirProgram) : List MirInstruction :=
         | MirFunctionDef _ _ _ _ _ _ blocks => concat_map MirBlock MirInstruction
             (fun (block : MirBlock) => match block with | MirBlockDef _ instructions _ => instructions end) blocks end) functions end;
 
-def mir_managed_descriptors (program : MirProgram) : List Nat :=
-    foldr MirInstruction (List Nat) (fun (instruction : MirInstruction) (ids : List Nat) =>
+-- Descriptor table order follows the last allocation of each ID in the MIR.
+def mir_managed_allocation_ids (select_id : Nat -> Nat -> Nat) (program : MirProgram) : List Nat :=
+    let add_allocation (instruction : MirInstruction) (ids : List Nat) : List Nat :=
       match instruction with
-      | MirManagedAlloc _ _ _ descriptor _ => mir_add descriptor ids | MirManagedContext _ => ids
+      | MirManagedAlloc _ _ collector descriptor _ => mir_add (select_id collector descriptor) ids
+      | MirManagedContext _ => ids
       | MirMove _ _ => ids | MirBinaryOp _ _ _ _ => ids | MirCompare _ _ _ _ => ids
       | MirConvert _ _ _ => ids | MirLoad _ _ _ => ids | MirStore _ _ _ => ids
       | MirLoadAt _ _ _ => ids | MirStoreAt _ _ _ => ids
-      | MirAddress _ _ => ids | MirPointerAdd _ _ _ => ids | MirCall _ _ _ _ => ids end)
-      ([] : List Nat) (mir_program_instructions program);
+      | MirAddress _ _ => ids | MirPointerAdd _ _ _ => ids | MirCall _ _ _ _ => ids end in
+    let add_block (block : MirBlock) (ids : List Nat) : List Nat := match block with
+      | MirBlockDef _ instructions _ => foldr MirInstruction (List Nat) add_allocation ids instructions end in
+    match program with | MirProgramDef functions _ _ _ =>
+      foldr MirFunction (List Nat) (fun (function : MirFunction) (ids : List Nat) => match function with
+        | MirFunctionDef _ _ _ _ _ _ blocks => foldr MirBlock (List Nat) add_block ids blocks end)
+        ([] : List Nat) functions end;
+
+def mir_managed_descriptors (program : MirProgram) : List Nat :=
+    mir_managed_allocation_ids (fun (_ : Nat) (descriptor : Nat) => descriptor) program;
 
 def mir_function_has_roots (function : MirFunction) : Bool :=
     match function with | MirFunctionDef _ _ args locals _ _ _ =>
-      any MirLocal (fun (local : MirLocal) => mir_type_equal(mir_local_type local, MirManagedPtr))
-        (append MirLocal args locals) end;
+      let has_root : List MirLocal -> Bool := any MirLocal
+        (fun (local : MirLocal) => mir_type_equal(mir_local_type local, MirManagedPtr)) in
+      if has_root args then True else has_root locals end;
 
 def mir_managed_enabled (program : MirProgram) : Bool :=
     match program with | MirProgramDef functions _ _ _ =>

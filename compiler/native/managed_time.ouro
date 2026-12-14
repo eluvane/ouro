@@ -52,78 +52,62 @@ def managed_time_unix_epoch : MirValue :=
 
 def managed_time_milliseconds (negative : MirValue) (ticks : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_string_choose MirUSize negative
-        (fun (before : ManagedState) => lower_bind ManagedResult ManagedResult
-          (managed_binary MirUSize MirSub managed_time_unix_epoch ticks before)
-          (fun (difference : ManagedResult) => match difference with | ManagedResultOf elapsed next =>
-            managed_binary MirUSize MirAdd elapsed (managed_bits(MirUSize, sub(mul 100 100, 1))) next end))
-        (managed_binary MirUSize MirSub ticks managed_time_unix_epoch) state)
-      (fun (selected : ManagedResult) => match selected with | ManagedResultOf absolute next =>
-        managed_binary MirUSize MirDiv absolute (managed_bits(MirUSize, mul 100 100)) next end);
+    managed_then (managed_string_choose MirUSize negative
+        (fun (before : ManagedState) => managed_then (managed_binary MirUSize MirSub managed_time_unix_epoch ticks before)
+          (fun elapsed next =>
+            managed_binary MirUSize MirAdd elapsed (managed_bits(MirUSize, sub(mul 100 100, 1))) next))
+        (managed_binary MirUSize MirSub ticks managed_time_unix_epoch) state) (fun absolute next =>
+        managed_binary MirUSize MirDiv absolute (managed_bits(MirUSize, mul 100 100)) next);
 
 -- Both query failure and release failure are observed after the release call.
 -- The staging word is initialized even when the raw query preserves it.
 def managed_time_read_allocated (runtime : ManagedTimeRuntime) (buffer : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     match runtime with | ManagedTimeRuntimeOf _ release query exit =>
-      lower_bind ManagedResult ManagedResult
-        (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local) (MirDirect query)
+      managed_then (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local) (MirDirect query)
           ([buffer] : List MirValue))
-          (managed_emit(MirStore(buffer, codegen_disp 0, managed_bits MirUSize 0), state)))
-        (fun (queried : ManagedResult) => match queried with | ManagedResultOf status next =>
-          lower_bind ManagedResult ManagedResult (managed_load MirUSize buffer 0 next)
-            (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf ticks after_load =>
-              lower_bind ManagedResult ManagedResult
-                (managed_fresh MirU8 (fun (local : Nat) => MirCall MirMayGc (Just Nat local) (MirDirect release)
-                  ([buffer] : List MirValue)) after_load)
-                (fun (released : ManagedResult) => match released with | ManagedResultOf closed after_release =>
-                  lower_bind ManagedState ManagedResult (managed_stdio_require exit closed after_release)
-                    (fun (cleaned : ManagedState) => lower_bind ManagedResult ManagedResult
-                      (managed_compare MirEqual status (managed_bits MirU32 0) cleaned)
-                      (fun (tested : ManagedResult) => match tested with | ManagedResultOf success after_test =>
-                        lower_map ManagedState ManagedResult
-                          (fun (finished : ManagedState) => ManagedResultOf ticks finished)
-                          (managed_stdio_require exit success after_test) end)) end) end) end) end;
+          (managed_emit(MirStore(buffer, codegen_disp 0, managed_bits MirUSize 0), state))) (fun status next =>
+          managed_then (managed_load MirUSize buffer 0 next) (fun ticks after_load =>
+            managed_then (managed_fresh MirU8 (fun (local : Nat) => MirCall MirMayGc (Just Nat local) (MirDirect release)
+                ([buffer] : List MirValue)) after_load) (fun closed after_release =>
+                lower_bind ManagedState ManagedResult (managed_stdio_require exit closed after_release)
+                  (fun (cleaned : ManagedState) => managed_then (managed_compare MirEqual status (managed_bits MirU32 0) cleaned)
+                    (fun success after_test =>
+                      lower_map ManagedState ManagedResult
+                        (fun (finished : ManagedState) => ManagedResultOf ticks finished)
+                        (managed_stdio_require exit success after_test)))))) end;
 
 def managed_time_read (runtime : ManagedTimeRuntime) (state : ManagedState)
     : Either NativeLowerError ManagedResult := match runtime with | ManagedTimeRuntimeOf allocate _ _ exit =>
-      lower_bind ManagedResult ManagedResult
-        (managed_fresh MirRawPtr (fun (local : Nat) => MirCall MirMayGc (Just Nat local) (MirDirect allocate)
-          ([managed_bits MirUSize 8, managed_bits MirUSize 8] : List MirValue)) state)
-        (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf buffer next =>
-          lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next)
-            (fun (tested : ManagedResult) => match tested with | ManagedResultOf present after =>
+      managed_then (managed_fresh MirRawPtr (fun (local : Nat) => MirCall MirMayGc (Just Nat local) (MirDirect allocate)
+          ([managed_bits MirUSize 8, managed_bits MirUSize 8] : List MirValue)) state) (fun buffer next =>
+          managed_then (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next)
+            (fun present after =>
               lower_bind ManagedState ManagedResult (managed_stdio_require exit present after)
-                (managed_time_read_allocated runtime buffer) end) end) end;
+                (managed_time_read_allocated runtime buffer))) end;
 
 -- Milliseconds are rounded toward the preceding instant, including dates
 -- before 1970. The negative branch cannot overflow: its distance is at most
 -- the 1601-to-1970 offset, leaving room for the 9999-tick ceiling adjustment.
 def managed_time_text (compiler : ManagedCompiler) (ticks : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_compare MirLess ticks managed_time_unix_epoch state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf negative next =>
-        lower_bind ManagedResult ManagedResult (managed_time_milliseconds negative ticks next)
-          (fun (converted : ManagedResult) => match converted with | ManagedResultOf milliseconds after =>
-            lower_bind ManagedResult ManagedResult (managed_nat_from_word compiler PrimitiveWordUSize milliseconds after)
-              (fun (boxed : ManagedResult) => match boxed with | ManagedResultOf natural after_box =>
-                lower_bind ManagedResult ManagedResult (managed_string_of_nat_value compiler natural after_box)
-                  (fun (decimal : ManagedResult) => match decimal with | ManagedResultOf text after_text =>
-                    managed_string_choose MirManagedPtr negative
-                      (fun (signed : ManagedState) => lower_bind ManagedResult ManagedResult
-                        (managed_string_literal compiler ([45] : List Nat) signed)
-                        (fun (prefix : ManagedResult) => match prefix with | ManagedResultOf minus after_prefix =>
-                          managed_string_concat_values compiler minus text after_prefix end))
-                      (fun (positive : ManagedState) => Right NativeLowerError ManagedResult
-                        (ManagedResultOf text positive)) after_text end) end) end) end);
+    managed_then (managed_compare MirLess ticks managed_time_unix_epoch state) (fun negative next =>
+      managed_then (managed_time_milliseconds negative ticks next) (fun milliseconds after =>
+        managed_then (managed_nat_from_word compiler PrimitiveWordUSize milliseconds after)
+          (fun natural after_box =>
+            managed_then (managed_string_of_nat_value compiler natural after_box) (fun text after_text =>
+              managed_string_choose MirManagedPtr negative
+                (fun (signed : ManagedState) => managed_then (managed_string_literal compiler ([45] : List Nat) signed)
+                  (fun minus after_prefix =>
+                    managed_string_concat_values compiler minus text after_prefix))
+                (fun (positive : ManagedState) => Right NativeLowerError ManagedResult
+                  (ManagedResultOf text positive)) after_text))));
 
 def managed_time_body (compiler : ManagedCompiler) (runtime : ManagedTimeRuntime)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_nat_helper ([111,117,114,111,95,116,105,109,101,95,110,111,119] : List Nat)
-        ([] : List MirLocal) ([] : List MirValue) MirUSize (managed_time_read runtime) state)
-      (fun (read : ManagedResult) => match read with | ManagedResultOf ticks next =>
-        managed_time_text compiler ticks next end);
+    managed_then (managed_nat_helper ([111,117,114,111,95,116,105,109,101,95,110,111,119] : List Nat)
+        ([] : List MirLocal) ([] : List MirValue) MirUSize (managed_time_read runtime) state) (fun ticks next =>
+        managed_time_text compiler ticks next);
 
 def managed_time_action (compiler : ManagedCompiler) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=

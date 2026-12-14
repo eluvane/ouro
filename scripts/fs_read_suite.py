@@ -225,7 +225,7 @@ def run_native_section(producer, work, run, build_timeout, verify_inputs, *, par
         result = run("native-build-read-status", [str(producer), NATIVE_ENTRY, logical, *before["units"]], build_timeout)
         if not result.ok or result.stdout != logical + "\n":
             raise ValueError("read status native build failed")
-        image = inspect_image(output, ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"),
+        image = inspect_image(output, ("kernel32.dll", "shell32.dll"),
                               {"kernel32.dll": ("CreateFileW", "ReadFile", "GetFileSizeEx", "CloseHandle")})
         report["image"] = image
         unchanged()
@@ -350,8 +350,8 @@ def run_native_bounded_section(producer, directory, run, build_timeout, before, 
         symbols = ({"kernel32.dll": ("CreateFileW", "ReadFile", "GetFileSizeEx",
                                     "GetFileInformationByHandleEx", "CloseHandle")}
                    if name in ("probe", "calls") else None)
-        report["images"][name] = dict(path=str(output), **inspect_image(
-            output, ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"), symbols))
+        imports = ("kernel32.dll",) if name == "pure" else ("kernel32.dll", "shell32.dll")
+        report["images"][name] = dict(path=str(output), **inspect_image(output, imports, symbols))
         unchanged()
         if name in ("pure", "order"):
             expected = bounded_law_output("fs-bounded" if name == "pure" else "fs-bounded-order",

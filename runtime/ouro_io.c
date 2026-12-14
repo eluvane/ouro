@@ -15,6 +15,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -556,6 +557,269 @@ static ouro_v *f_u32_sub(ouro_env *env, ouro_v *left)
 {
 	(void)env;
 	return ouro_clos(f_u32_sub_right, ouro_cons(left, 0));
+}
+
+enum scalar_kind {
+	SC_I8, SC_I16, SC_U16, SC_I64, SC_F32, SC_F64, SC_I32, SC_U32, SC_U8, SC_U64
+};
+
+static const struct {
+	const char *key;
+	unsigned width;
+	int is_signed;
+} scalar_kinds[] = {
+	[SC_I8]  = {"i8", 8, 1},   [SC_I16] = {"i16", 16, 1}, [SC_U16] = {"u16", 16, 0},
+	[SC_I64] = {"i64", 64, 1}, [SC_F32] = {"f32", 32, 0}, [SC_F64] = {"f64", 64, 0},
+	[SC_I32] = {"i32", 32, 1}, [SC_U32] = {"u32", 32, 0}, [SC_U8] = {"u8", 8, 0},
+	[SC_U64] = {"u64", 64, 0}
+};
+
+static uint64_t scalar_mask(enum scalar_kind kind)
+{
+	return UINT64_MAX >> (64 - scalar_kinds[kind].width);
+}
+
+static uint64_t scalar_sign(enum scalar_kind kind)
+{
+	return scalar_kinds[kind].is_signed ? UINT64_C(1) << (scalar_kinds[kind].width - 1) : 0;
+}
+
+static uint64_t scalar_bits(enum scalar_kind kind, ouro_v *value)
+{
+	uint64_t bits;
+	if (value == NULL || (value->tag != OURO_TAG_NAT && value->tag != OURO_TAG_BIG_NAT) ||
+	    !ouro_nat_to_u64(value, &bits) || bits > scalar_mask(kind)) {
+		fprintf(stderr, "ouro run: invalid %s runtime value\n", scalar_kinds[kind].key);
+		exit(70);
+	}
+	return bits;
+}
+
+enum scalar_op {
+	SC_ADD, SC_SUB, SC_MUL, SC_AND, SC_OR, SC_XOR, SC_SHL, SC_SHR, SC_EQ, SC_LT,
+	SC_ADD_CHECKED, SC_SUB_CHECKED, SC_MUL_CHECKED, SC_DIV_CHECKED, SC_REM_CHECKED, SC_FDIV
+};
+
+static ouro_v *scalar_checked_arithmetic(enum scalar_op op, uint64_t a, uint64_t b,
+					uint64_t mask, uint64_t sign)
+{
+	uint64_t value, left, right, limit;
+	int negative;
+	if (op == SC_ADD_CHECKED) {
+		value = (a + b) & mask;
+		if (sign ? (~(a ^ b) & (a ^ value) & sign) != 0 : a > mask - b)
+			return v_nothing();
+	} else if (op == SC_SUB_CHECKED) {
+		value = (a - b) & mask;
+		if (sign ? ((a ^ b) & (a ^ value) & sign) != 0 : a < b)
+			return v_nothing();
+	} else {
+		left = (a & sign) ? (-a & mask) : a;
+		right = (b & sign) ? (-b & mask) : b;
+		negative = ((a ^ b) & sign) != 0;
+		if (op == SC_MUL_CHECKED) {
+			limit = sign ? (negative ? sign : sign - 1) : mask;
+			if (right && left > limit / right)
+				return v_nothing();
+			value = left * right;
+		} else {
+			if (!right || (sign && a == sign && b == mask))
+				return v_nothing();
+			if (op == SC_DIV_CHECKED)
+				value = left / right;
+			else {
+				value = left % right;
+				negative = (a & sign) != 0;
+			}
+		}
+		if (negative)
+			value = -value & mask;
+	}
+	return v_just(ouro_nat_u64(value));
+}
+
+static ouro_v *scalar_integer(enum scalar_kind kind, enum scalar_op op, uint64_t left, uint64_t right)
+{
+	uint64_t mask = scalar_mask(kind), sign = scalar_sign(kind);
+	unsigned count;
+	switch (op) {
+	case SC_ADD: return ouro_nat_u64((left + right) & mask);
+	case SC_SUB: return ouro_nat_u64((left - right) & mask);
+	case SC_MUL: return ouro_nat_u64((left * right) & mask);
+	case SC_AND: return ouro_nat_u64(left & right);
+	case SC_OR:  return ouro_nat_u64(left | right);
+	case SC_XOR: return ouro_nat_u64(left ^ right);
+	case SC_EQ:  return v_bool(left == right);
+	case SC_LT:  return v_bool((left ^ sign) < (right ^ sign));
+	case SC_SHL: return ouro_nat_u64((left << (right & (scalar_kinds[kind].width - 1))) & mask);
+	case SC_SHR:
+		count = (unsigned)(right & (scalar_kinds[kind].width - 1));
+		return ouro_nat_u64((left >> count) | ((left & sign) ? (mask ^ (mask >> count)) : 0));
+	case SC_ADD_CHECKED: case SC_SUB_CHECKED: case SC_MUL_CHECKED:
+	case SC_DIV_CHECKED: case SC_REM_CHECKED:
+		return scalar_checked_arithmetic(op, left, right, mask, sign);
+	default: abort();
+	}
+}
+
+#if FLT_RADIX != 2 || FLT_MANT_DIG != 24 || FLT_MAX_EXP != 128 || DBL_MANT_DIG != 53 || DBL_MAX_EXP != 1024
+#error "Ouro floating words require IEEE binary32 and binary64"
+#endif
+typedef char ouro_float_widths[(sizeof(float) == sizeof(uint32_t) && sizeof(double) == sizeof(uint64_t)) ? 1 : -1];
+
+static double scalar_float_value(enum scalar_kind kind, uint64_t bits)
+{
+	if (kind == SC_F32) {
+		uint32_t word = (uint32_t)bits;
+		float single;
+		memcpy(&single, &word, sizeof single);
+		return single;
+	} else {
+		double wide;
+		memcpy(&wide, &bits, sizeof wide);
+		return wide;
+	}
+}
+
+static ouro_v *scalar_float_bits(enum scalar_kind kind, double number)
+{
+	if (kind == SC_F32) {
+		float single = (float)number;
+		uint32_t word;
+		memcpy(&word, &single, sizeof word);
+		return ouro_nat_u64(word);
+	} else {
+		uint64_t word;
+		memcpy(&word, &number, sizeof word);
+		return ouro_nat_u64(word);
+	}
+}
+
+static ouro_v *scalar_float(enum scalar_kind kind, enum scalar_op op, uint64_t a, uint64_t b)
+{
+	double left = scalar_float_value(kind, a), right = scalar_float_value(kind, b);
+	double value;
+	switch (op) {
+	case SC_ADD: value = kind == SC_F32 ? (float)left + (float)right : left + right; break;
+	case SC_SUB: value = kind == SC_F32 ? (float)left - (float)right : left - right; break;
+	case SC_MUL: value = kind == SC_F32 ? (float)left * (float)right : left * right; break;
+	case SC_FDIV:
+		if (right == 0.0) {
+			uint64_t sign = UINT64_C(1) << (scalar_kinds[kind].width - 1);
+			uint64_t infinity = kind == SC_F32 ? UINT32_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+			if ((a & (sign - 1)) > infinity || left == 0.0)
+				return ouro_nat_u64(kind == SC_F32 ? UINT32_C(0x7fc00000) : UINT64_C(0x7ff8000000000000));
+			return ouro_nat_u64(infinity | ((a ^ b) & sign));
+		}
+		value = kind == SC_F32 ? (float)left / (float)right : left / right;
+		break;
+	case SC_EQ: return v_bool(left == right);
+	case SC_LT: return v_bool(left < right);
+	default: abort();
+	}
+	return scalar_float_bits(kind, value);
+}
+
+static ouro_v *scalar_apply_right(ouro_env *env, ouro_v *value)
+{
+	enum scalar_kind kind = (enum scalar_kind)ouro_get(env, 2)->n;
+	enum scalar_op op = (enum scalar_op)ouro_get(env, 1)->n;
+	uint64_t left = scalar_bits(kind, env->v);
+	uint64_t right = scalar_bits(op == SC_SHL || op == SC_SHR ? SC_U32 : kind, value);
+	if (kind == SC_F32 || kind == SC_F64)
+		return scalar_float(kind, op, left, right);
+	return scalar_integer(kind, op, left, right);
+}
+
+static ouro_v *scalar_apply_left(ouro_env *env, ouro_v *value)
+{
+	return ouro_clos(scalar_apply_right, ouro_cons(value, env));
+}
+
+static ouro_v *scalar_from_nat(ouro_env *env, ouro_v *value)
+{
+	enum scalar_kind kind = (enum scalar_kind)env->v->n;
+	return word_from_nat(value, scalar_mask(kind) ^ scalar_sign(kind));
+}
+
+static ouro_v *scalar_to_nat(ouro_env *env, ouro_v *value)
+{
+	(void)scalar_bits((enum scalar_kind)env->v->n, value);
+	return value;
+}
+
+static const struct {
+	const char *key;
+	enum scalar_kind from, to;
+} scalar_conversions[] = {
+	{"i8.i32.sext", SC_I8, SC_I32}, {"i16.i32.sext", SC_I16, SC_I32},
+	{"i32.i64.sext", SC_I32, SC_I64}, {"u16.u32.zext", SC_U16, SC_U32},
+	{"u8.i8.reinterpret", SC_U8, SC_I8}, {"i8.u8.reinterpret", SC_I8, SC_U8},
+	{"u16.i16.reinterpret", SC_U16, SC_I16}, {"i16.u16.reinterpret", SC_I16, SC_U16},
+	{"u64.i64.reinterpret", SC_U64, SC_I64}, {"i64.u64.reinterpret", SC_I64, SC_U64},
+	{"u32.f32.reinterpret", SC_U32, SC_F32}, {"f32.u32.reinterpret", SC_F32, SC_U32},
+	{"u64.f64.reinterpret", SC_U64, SC_F64}, {"f64.u64.reinterpret", SC_F64, SC_U64},
+	{"u32.i32.reinterpret", SC_U32, SC_I32}, {"i32.u32.reinterpret", SC_I32, SC_U32},
+	{"u32.u64.zext", SC_U32, SC_U64}, {"u64.u32.narrow.wrap", SC_U64, SC_U32},
+	{"i32.f32.float", SC_I32, SC_F32}, {"i32.f64.float", SC_I32, SC_F64}
+};
+
+static ouro_v *scalar_convert(ouro_env *env, ouro_v *value)
+{
+	unsigned index = (unsigned)env->v->n;
+	enum scalar_kind from = scalar_conversions[index].from, to = scalar_conversions[index].to;
+	uint64_t bits = scalar_bits(from, value);
+	uint64_t sign = scalar_sign(from);
+	if (from == SC_I32 && (to == SC_F32 || to == SC_F64)) {
+		double number = (bits & sign) ? -(double)(UINT64_C(0x100000000) - bits) : (double)bits;
+		return scalar_float_bits(to, number);
+	}
+	if (scalar_kinds[from].width < scalar_kinds[to].width && (bits & sign))
+		bits |= ~scalar_mask(from);
+	return ouro_nat_u64(bits & scalar_mask(to));
+}
+
+static ouro_v *scalar_primitive(const char *name)
+{
+	static const struct {
+		const char *integer, *floating;
+		enum scalar_op op;
+	} ops[] = {
+		{"add.wrap", "add", SC_ADD}, {"sub.wrap", "sub", SC_SUB}, {"mul.wrap", "mul", SC_MUL},
+		{"and", NULL, SC_AND}, {"or", NULL, SC_OR}, {"xor", NULL, SC_XOR},
+		{"shl", NULL, SC_SHL}, {"shr", NULL, SC_SHR}, {"eq", "eq", SC_EQ}, {"lt", "lt", SC_LT},
+		{"add.checked", NULL, SC_ADD_CHECKED}, {"sub.checked", NULL, SC_SUB_CHECKED},
+		{"mul.checked", NULL, SC_MUL_CHECKED}, {"div.checked", NULL, SC_DIV_CHECKED},
+		{"rem.checked", NULL, SC_REM_CHECKED}, {NULL, "div", SC_FDIV}
+	};
+	size_t i, k;
+	if (strncmp(name, "convert.", 8) == 0) {
+		for (i = 0; i < sizeof scalar_conversions / sizeof scalar_conversions[0]; i++)
+			if (strcmp(name + 8, scalar_conversions[i].key) == 0)
+				return ouro_clos(scalar_convert, ouro_cons(ouro_nat((unsigned long)i), NULL));
+		return NULL;
+	}
+	for (k = 0; k < sizeof scalar_kinds / sizeof scalar_kinds[0]; k++) {
+		size_t length = strlen(scalar_kinds[k].key);
+		int floating = k == SC_F32 || k == SC_F64;
+		const char *suffix;
+		if (strncmp(name, scalar_kinds[k].key, length) != 0 || name[length] != '.')
+			continue;
+		suffix = name + length + 1;
+		if (!floating && strcmp(suffix, "from_nat.checked") == 0)
+			return ouro_clos(scalar_from_nat, ouro_cons(ouro_nat((unsigned long)k), NULL));
+		if (!floating && strcmp(suffix, "to_nat.bits") == 0)
+			return ouro_clos(scalar_to_nat, ouro_cons(ouro_nat((unsigned long)k), NULL));
+		for (i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+			const char *op = floating ? ops[i].floating : ops[i].integer;
+			if (op && strcmp(suffix, op) == 0) {
+				ouro_env *env = ouro_cons(ouro_nat((unsigned long)k), NULL);
+				return ouro_clos(scalar_apply_left, ouro_cons(ouro_nat(ops[i].op), env));
+			}
+		}
+		break;
+	}
+	return NULL;
 }
 
 static ouro_v *runtime_loop_run(ouro_env *env, ouro_v *unit)
@@ -3669,6 +3933,11 @@ static ouro_v *io_prim_new(const char *name)
 		return ouro_clos(f_u32_add, 0);
 	if (strcmp(name, "ouro.u32.sub.wrap") == 0)
 		return ouro_clos(f_u32_sub, 0);
+	if (strncmp(name, "ouro.", 5) == 0) {
+		ouro_v *scalar = scalar_primitive(name + 5);
+		if (scalar != NULL)
+			return scalar;
+	}
 	if (strcmp(name, "io_pure") == 0)
 		return ouro_clos(f_io_pure, 0);
 	if (strcmp(name, "io_bind") == 0)

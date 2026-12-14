@@ -108,12 +108,10 @@ def managed_file_cleanup (compiler : ManagedCompiler) (scope : ManagedFileScope)
     : Either NativeLowerError ManagedResult :=
     match scope with | ManagedFileScopeOf buffers stream => match stream with
       | Nothing => managed_startup_release_all compiler buffers (managed_bits MirU8 1) state
-      | Just stream_handle => lower_bind ManagedResult ManagedResult
-          (managed_file_call compiler ManagedFileClose ([stream_handle] : List MirValue) state)
-          (fun (closed : ManagedResult) => match closed with | ManagedResultOf status next =>
-            lower_bind ManagedResult ManagedResult (managed_startup_zero status next)
-              (fun (checked : ManagedResult) => match checked with | ManagedResultOf okay after =>
-                managed_startup_release_all compiler buffers okay after end) end) end end;
+      | Just stream_handle => managed_then (managed_file_call compiler ManagedFileClose ([stream_handle] : List MirValue) state)
+        (fun status next =>
+            managed_then (managed_startup_zero status next) (fun okay after =>
+              managed_startup_release_all compiler buffers okay after)) end end;
 
 -- Failure paths terminate after cleanup; they never join with a fake IO value.
 def managed_file_require (compiler : ManagedCompiler) (scope : ManagedFileScope) (condition : MirValue)
@@ -137,21 +135,18 @@ def managed_file_status (compiler : ManagedCompiler) (scope : ManagedFileScope) 
 def managed_file_buffer (compiler : ManagedCompiler) (scope : ManagedFileScope) (bytes : MirValue)
     (body : MirValue -> ManagedFileScope -> ManagedState -> Either NativeLowerError ManagedResult)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_file_call compiler ManagedFileAllocate ([bytes, managed_bits MirUSize 8] : List MirValue) state)
-      (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf buffer next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next)
-          (fun (checked : ManagedResult) => match checked with | ManagedResultOf okay after =>
-            lower_bind ManagedState ManagedResult (managed_file_require compiler scope okay after)
-              (body(buffer, managed_file_own buffer scope)) end) end);
+    managed_then (managed_file_call compiler ManagedFileAllocate ([bytes, managed_bits MirUSize 8] : List MirValue) state)
+      (fun buffer next =>
+        managed_then (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next) (fun okay after =>
+          lower_bind ManagedState ManagedResult (managed_file_require compiler scope okay after)
+            (body(buffer, managed_file_own buffer scope))));
 
 def managed_file_complete (compiler : ManagedCompiler) (scope : ManagedFileScope) (value : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (managed_stdio_exit_symbol compiler) (fun (exit : Nat) =>
-      lower_bind ManagedResult ManagedResult (managed_file_cleanup compiler scope state)
-        (fun (cleaned : ManagedResult) => match cleaned with | ManagedResultOf okay next =>
-          lower_map ManagedState ManagedResult (fun (finished : ManagedState) => ManagedResultOf value finished)
-            (managed_stdio_require exit okay next) end));
+      managed_then (managed_file_cleanup compiler scope state) (fun okay next =>
+        lower_map ManagedState ManagedResult (fun (finished : ManagedState) => ManagedResultOf value finished)
+          (managed_stdio_require exit okay next)));
 
 -- Host root lists for managed_source keep-importers.
 def managed_stdin_reader_name : List Nat :=

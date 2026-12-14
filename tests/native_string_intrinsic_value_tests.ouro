@@ -4,6 +4,9 @@ import "../compiler/native/managed_terms.ouro",
   "../compiler/native/managed_strings.ouro",
   "../compiler/native/mir.ouro",
   "compiler_startup_test_support.ouro";
+import "../compiler/native/managed_string_ops.ouro" exposing (ManagedBytesCopy, managed_bytes_copy, managed_bytes_copy_fresh);
+import "../compiler/native/managed_string_search.ouro" exposing (managed_string_find_bytes, managed_string_order_loop);
+import "../compiler/native/managed_string_replace.ouro" exposing (managed_string_replace_scan);
 
 def intrinsic_value_items (signature : CoreTerm) (operation : PrimitiveStringOp)
     (annotation : CoreTerm) (body : CoreTerm) : List FileItem :=
@@ -46,15 +49,18 @@ def intrinsic_unary_signature : CoreTerm := CPi(CConst 4, CInd 1);
 def intrinsic_binary_signature : CoreTerm := CPi(CConst 4, CPi(CConst 4, CConst 4));
 def intrinsic_ternary_signature : CoreTerm := CPi(CConst 4, intrinsic_binary_signature);
 
+private def intrinsic_bytes_function (name : List Nat) (args : List MirLocal) (typ : MirType)
+    (result : ManagedResult) : MirFunction :=
+    let (ManagedResultOf value state) := result in
+    let flow : LowerState := managed_flow state in
+    let (LowerStateOf _ locals _ _) := flow in
+    MirFunctionDef 0 name args (reverse MirLocal locals) (Just MirType typ) 0
+      (lower_finish_blocks (MirReturn (Just MirValue value)) flow);
+
 def intrinsic_equal_fixture (_ : Unit) : Either NativeLowerError MirFunction :=
     let initial : ManagedState := ManagedStateOf(100, [], [], [], [], lower_empty_state 3, NativeOriginsDisabled) in
-    lower_map ManagedResult MirFunction (fun (result : ManagedResult) => match result with
-      | ManagedResultOf value state => match managed_flow state with
-        | LowerStateOf _ locals _ _ =>
-            MirFunctionDef 0 [101, 113, 117, 97, 108]
-              [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr, MirLocalDef 2 MirUSize]
-              (reverse MirLocal locals) (Just MirType MirU8) 0
-              (lower_finish_blocks (MirReturn (Just MirValue value)) (managed_flow state)) end end)
+    lower_map ManagedResult MirFunction (intrinsic_bytes_function [101, 113, 117, 97, 108]
+      [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr, MirLocalDef 2 MirUSize] MirU8)
       (managed_bytes_equal (MirUse 0) (managed_bits MirUSize 43)
         (MirUse 1) (managed_bits MirUSize 40) (MirUse 2) initial);
 
@@ -73,30 +79,114 @@ def intrinsic_equal_readonly (locals : List MirLocal) (instruction : MirInstruct
     | MirStoreAt _ _ _ => False | MirAddress _ _ => False | MirPointerAdd _ _ _ => False
     | MirCall _ _ _ _ => False | MirManagedAlloc _ _ _ _ _ => False | MirManagedContext _ => False end;
 
-def intrinsic_equal_shape (function : MirFunction) : Bool :=
+private def intrinsic_bytes_check (function : MirFunction) (check : List MirLocal -> List MirInstruction -> Bool) : Bool :=
     match function with | MirFunctionDef _ _ arguments remaining _ _ blocks =>
       let locals : List MirLocal := append MirLocal arguments remaining in
       let instructions : List MirInstruction := concat_map MirBlock MirInstruction
         (fun (block : MirBlock) => match block with | MirBlockDef _ body _ => body end) blocks in
-      andb (pe_bytes_equal (concat_map MirInstruction Nat (intrinsic_equal_load_widths locals) instructions)
-        [64, 64, 8, 8]) (all MirInstruction (intrinsic_equal_readonly locals) instructions) end;
+      check locals instructions end;
 
-def intrinsic_equal_valid (function : MirFunction) : Bool :=
+def intrinsic_equal_shape (function : MirFunction) : Bool :=
+    intrinsic_bytes_check function (fun (locals : List MirLocal) (instructions : List MirInstruction) =>
+      andb (pe_bytes_equal (concat_map MirInstruction Nat (intrinsic_equal_load_widths locals) instructions)
+        [64, 64, 8, 8]) (all MirInstruction (intrinsic_equal_readonly locals) instructions));
+
+private def intrinsic_bytes_valid (function : MirFunction) : Bool :=
     let entry : MirFunction := MirFunctionDef 1 [109, 97, 105, 110] [] [] (Just MirType MirU8) 0
       [MirBlockDef 0 [] (MirReturn (Just MirValue (managed_bits MirU8 0)))] in
     match mir_validate mir_default_limits (MirProgramDef [function, entry] [] [] 1) with
     | Left _ => False | Right _ => True end;
 
+private def intrinsic_equal_exits (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let direct (block : MirBlock) : Bool :=
+      let (MirBlockDef _ body terminator) := block in
+      if let MirBranch _ _ mismatch := (terminator : MirTerminator) then
+        andb (any MirInstruction (fun (item : MirInstruction) => if let MirLoadAt _ _ _ := item then True else False) body)
+          (any MirBlock (fun (target : MirBlock) => let (MirBlockDef id _ term) := target in
+            if let MirReturn _ := (term : MirTerminator) then eqNat id mismatch else False) blocks)
+      else False in
+    eqNat (length MirBlock (filter MirBlock direct blocks)) 2;
+
 def intrinsic_equal_tests (_ : Unit) : List StartupTest :=
     match intrinsic_equal_fixture MkUnit with
     | Left _ => [startup_test_assert "byte comparison emits owner-preserving word and byte loads" False,
+        startup_test_assert "word and byte mismatches branch directly to the result" False,
         startup_test_assert "byte comparison passes typed MIR and GC validation" False]
     | Right function =>
         [startup_test_assert "byte comparison emits owner-preserving word and byte loads" (intrinsic_equal_shape function),
-         startup_test_assert "byte comparison passes typed MIR and GC validation" (intrinsic_equal_valid function)] end;
+         startup_test_assert "word and byte mismatches branch directly to the result" (intrinsic_equal_exits function),
+         startup_test_assert "byte comparison passes typed MIR and GC validation" (intrinsic_bytes_valid function)] end;
+
+private def intrinsic_find_valid (_ : Unit) : Bool :=
+    let initial : ManagedState := ManagedStateOf 100 [] [] [] [] (lower_empty_state 4) NativeOriginsDisabled in
+    match managed_string_find_bytes (MirUse 0) (MirUse 2) (MirUse 1) (MirUse 3) initial with
+    | Left _ => False
+    | Right result =>
+        let function : MirFunction := intrinsic_bytes_function [102, 105, 110, 100]
+          [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr, MirLocalDef 2 MirUSize, MirLocalDef 3 MirUSize]
+          MirUSize result in
+        andb (intrinsic_bytes_valid function) (intrinsic_equal_shape function)
+    end;
+
+private def intrinsic_scan_valid (args : List MirLocal) (typ : MirType) (widths : List Nat)
+    (lower : ManagedState -> Either NativeLowerError ManagedResult) : Bool :=
+    let initial : ManagedState := ManagedStateOf 100 [] [] [] []
+      (lower_empty_state (length MirLocal args)) NativeOriginsDisabled in
+    match lower initial with
+    | Left _ => False
+    | Right result =>
+        let function : MirFunction := intrinsic_bytes_function [115, 99, 97, 110] args typ result in
+        let allowed (locals : List MirLocal) (item : MirInstruction) : Bool :=
+          if let MirBinaryOp _ op _ _ := item then if let MirAdd := op then True else False
+          else intrinsic_equal_readonly locals item in
+        andb (intrinsic_bytes_valid function)
+          (intrinsic_bytes_check function (fun (locals : List MirLocal) (instructions : List MirInstruction) =>
+            andb (pe_bytes_equal (concat_map MirInstruction Nat (intrinsic_equal_load_widths locals) instructions) widths)
+              (all MirInstruction (allowed locals) instructions)))
+    end;
+
+private def intrinsic_copy_access (locals : List MirLocal) (instruction : MirInstruction) : List Nat :=
+    let access (expected : Nat) (owner : MirValue) (value : MirValue) : List Nat :=
+      if let MirUse id := owner then
+        if eqNat id expected then match mir_type_of_value locals value with
+          | Left _ => [0] | Right typ => [id, mir_type_bits typ] end
+        else [0]
+      else [0] in
+    if let MirLoadAt id owner _ := instruction then access 0 owner (MirUse id)
+    else if let MirStoreAt owner _ value := instruction then access 1 owner value
+    else if intrinsic_equal_readonly locals instruction then [] else [0];
+
+private def intrinsic_copy_shape (copy : ManagedBytesCopy) (expected : List Nat) : Bool :=
+    let initial : ManagedState := ManagedStateOf 100 [] [] [] [] (lower_empty_state 3) NativeOriginsDisabled in
+    match copy (MirUse 0) (managed_bits MirUSize 43) (MirUse 1) (managed_bits MirUSize 41) (MirUse 2) initial with
+    | Left _ => False
+    | Right state =>
+        let function : MirFunction := managed_finish_function 0 [99, 111, 112, 121]
+          [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr, MirLocalDef 2 MirUSize] (MirUse 1) state in
+        andb (intrinsic_bytes_valid function)
+          (intrinsic_bytes_check function (fun (locals : List MirLocal) (instructions : List MirInstruction) =>
+            pe_bytes_equal (concat_map MirInstruction Nat (intrinsic_copy_access locals) instructions) expected))
+    end;
 
 def main : IO Unit :=
     startup_test_run (append StartupTest [
+      startup_test_assert "substring search validates both exits and reads only through managed owners"
+        (intrinsic_find_valid MkUnit),
+      startup_test_assert "string order reads two unsigned bytes without combining flags per byte"
+        (intrinsic_scan_valid [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr,
+            MirLocalDef 2 MirUSize, MirLocalDef 3 MirUSize] MirU8 [8, 8]
+          (managed_string_order_loop (MirUse 0) (MirUse 2) (MirUse 1) (MirUse 3))),
+      startup_test_assert "replacement scan reuses the supplied word limit and last position"
+        (intrinsic_scan_valid [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr,
+            MirLocalDef 2 MirManagedPtr, MirLocalDef 3 MirUSize, MirLocalDef 4 MirUSize,
+            MirLocalDef 5 MirUSize, MirLocalDef 6 MirUSize, MirLocalDef 7 MirUSize] MirUSize [64, 64, 8, 8]
+          (managed_string_replace_scan (MirUse 0) (MirUse 3) (MirUse 1) (MirUse 4)
+            (MirUse 5) (MirUse 6) (MirUse 2) (MirUse 7) (Nothing MirValue))),
+      startup_test_assert "fresh string copy validates word and byte transfers between managed owners"
+        (intrinsic_copy_shape managed_bytes_copy_fresh [0, 64, 1, 64, 0, 8, 1, 8]),
+      startup_test_assert "ordinary copy keeps byte loads and stores"
+        (intrinsic_copy_shape managed_bytes_copy [0, 8, 1, 8]),
       startup_test_eq "unary intrinsic identity becomes one managed closure"
         (intrinsic_value_lower (intrinsic_value_items intrinsic_unary_signature PrimitiveStringLength
           intrinsic_unary_signature (CConst 5))) "1",

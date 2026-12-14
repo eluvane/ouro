@@ -52,13 +52,10 @@ def managed_fs_mutation_query (compiler : ManagedCompiler) (create : Bool) (scop
     lower_bind CoreTerm ManagedResult (managed_fs_mutation_expected compiler) (fun (expected : CoreTerm) =>
       lower_bind LowerContract ManagedResult
         (managed_runtime_contract compiler primitive_default_fuel (managed_fs_mutation_name create) expected)
-        (fun (contract : LowerContract) => lower_bind ManagedResult ManagedResult
-          (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
-            (MirDirect (lower_contract_id contract)) ([wide, units] : List MirValue)) state)
-          (fun (queried : ManagedResult) => match queried with | ManagedResultOf status next =>
-            lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual status (managed_bits MirU32 87) next)
-              (fun (checked : ManagedResult) => match checked with | ManagedResultOf valid after =>
-                managed_startup_check compiler scope valid (managed_unit_value compiler) after end) end)));
+        (fun (contract : LowerContract) => managed_then (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
+            (MirDirect (lower_contract_id contract)) ([wide, units] : List MirValue)) state) (fun status next =>
+            managed_then (managed_compare MirNotEqual status (managed_bits MirU32 87) next) (fun valid after =>
+              managed_startup_check compiler scope valid (managed_unit_value compiler) after))));
 
 def managed_fs_mutation_storage (compiler : ManagedCompiler) (create : Bool) (value : MirValue) (bytes : MirValue)
     (count : MirValue) (scope : ManagedStartupScope) (state : ManagedState)
@@ -74,23 +71,14 @@ def managed_fs_mutation_action (compiler : ManagedCompiler) (create : Bool) (pat
 
 def managed_fs_mutation_value (compiler : ManagedCompiler) (create : Bool) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    let caller : LowerState := managed_flow state in
-    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
-      (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
-        lower_bind ManagedResult ManagedResult
-          (managed_fs_mutation_action(compiler, create, MirUse 1, managed_with_flow(reserved, lower_empty_state 2)))
-          (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf action after =>
-            let name : List Nat := match create with
-              | True => ([111,117,114,111,95,102,115,95,109,107,100,105,114] : List Nat)
-              | False => ([111,117,114,111,95,102,115,95,114,101,109,111,118,101] : List Nat) end in
-            let function : MirFunction := managed_finish_function symbol name
-              ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) action after in
-            managed_emit_callable compiler 3 symbol False ([] : List MirValue)
-              (managed_with_flow(managed_add_function function after, caller)) end) end);
+    let name : List Nat := match create with
+      | True => ([111,117,114,111,95,102,115,95,109,107,100,105,114] : List Nat)
+      | False => ([111,117,114,111,95,102,115,95,114,101,109,111,118,101] : List Nat) end in
+    managed_unary compiler name
+      (managed_fs_mutation_action compiler create) state;
 
 def managed_fs_mutation_primitive (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (create : Bool) (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
-      lower_bind ManagedResult ManagedResult (step scope term state)
-        (fun (value : ManagedResult) => match value with | ManagedResultOf path next =>
-          managed_fs_mutation_action compiler create path next end));
+      managed_then (step scope term state) (fun path next =>
+        managed_fs_mutation_action compiler create path next));

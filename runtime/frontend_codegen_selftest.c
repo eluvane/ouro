@@ -230,23 +230,25 @@ static int test_nat_lists_equal(ouro_v *left, ouro_v *right)
 	return same;
 }
 
+static ouro_v *test_instruction_bytes(ouro_v *assemble, ouro_v *result)
+{
+	ouro_v *output;
+	if (result == 0 || result->tag != 1 || result->n != 1)
+		return 0;
+	output = ouro_apply(ouro_apply(ouro_apply(assemble, OURO_F(result, 0)),
+		ouro_nat(4096)), ouro_nat(0));
+	if (output == 0 || output->tag != 1 || output->n != 1)
+		return 0;
+	output = OURO_F(output, 0);
+	return output != 0 && output->tag == 0 && output->n == 3 ? OURO_F(output, 0) : 0;
+}
+
 static int test_bytes_equal(ouro_v *fast, ouro_v *pure)
 {
 	ouro_v *assemble = FIND(lo, "codegen_assemble");
-	ouro_v *left;
-	ouro_v *right;
-	if (fast == 0 || pure == 0 || fast->tag != 1 || pure->tag != 1
-	    || fast->n != 1 || pure->n != 1)
-		return 0;
-	left = ouro_apply(ouro_apply(ouro_apply(assemble, OURO_F(fast, 0)),
-		ouro_nat(4096)), ouro_nat(0));
-	right = ouro_apply(ouro_apply(ouro_apply(assemble, OURO_F(pure, 0)),
-		ouro_nat(4096)), ouro_nat(0));
-	if (left == 0 || right == 0 || left->tag != 1 || right->tag != 1
-	    || left->n != 1 || right->n != 1)
-		return 0;
-	return test_nat_lists_equal(OURO_F(OURO_F(left, 0), 0),
-		OURO_F(OURO_F(right, 0), 0));
+	ouro_v *left = test_instruction_bytes(assemble, fast);
+	ouro_v *right = test_instruction_bytes(assemble, pure);
+	return left != 0 && right != 0 && test_nat_lists_equal(left, right);
 }
 
 /* Count only the zeroing stores before the first call's argument load. */
@@ -298,6 +300,32 @@ static ouro_v *test_replace_field(ouro_v *value, int index, ouro_v *replacement)
 	return ouro_ctor(value->tag, value->n, fields);
 }
 
+static int test_pe_patch_bytes(ouro_v *actual, const unsigned char *expected, unsigned long size);
+
+static int test_root_clear_loop(ouro_v *atoms, unsigned long start, unsigned char count)
+{
+	/* JNE must reach SUB. A four-byte displacement extends the loop by three bytes. */
+	const unsigned char compact[] = {
+		0xb8, 0, 0, 0, 0, 0x41, 0xba, count, 0, 0, 0,
+		0x41, 0x81, 0xea, 1, 0, 0, 0,
+		0x4a, 0x89, 0x44, 0xd4, (unsigned char)start,
+		0x0f, 0x85, 0xee, 0xff, 0xff, 0xff
+	};
+	const unsigned char wide[] = {
+		0xb8, 0, 0, 0, 0, 0x41, 0xba, count, 0, 0, 0,
+		0x41, 0x81, 0xea, 1, 0, 0, 0,
+		0x4a, 0x89, 0x84, 0xd4, (unsigned char)start, (unsigned char)(start >> 8),
+		(unsigned char)(start >> 16), (unsigned char)(start >> 24),
+		0x0f, 0x85, 0xeb, 0xff, 0xff, 0xff
+	};
+	ouro_v *bytes;
+	if (atoms == 0)
+		return 0;
+	bytes = test_instruction_bytes(FIND(lo, "codegen_assemble"), cgn_right(atoms));
+	return bytes != 0 && (start < 128 ? test_pe_patch_bytes(bytes, compact, sizeof compact)
+		: test_pe_patch_bytes(bytes, wide, sizeof wide));
+}
+
 static int test_root_clear_context(void)
 {
 	ouro_v *slots = test_nil();
@@ -327,15 +355,16 @@ static int test_root_clear_context(void)
 		    (unsigned long long)(i + 1) * (retained + 4096ULL) + 1048576ULL)
 			return test_fail("root-clear temporary work retained");
 	}
-	if (!test_bytes_equal(cgn_right(first), cgn_right(reference))
+	if (!test_root_clear_loop(reference, 4104, 126)
+	    || !test_bytes_equal(cgn_right(first), cgn_right(reference))
 	    || !test_bytes_equal(cgn_right(last), cgn_right(reference)))
 		return test_fail("root-clear retained bytes changed");
 	{
 		ouro_v *clear = ouro_apply(wrapped, slots);
 		ouro_v *left = ouro_apply(clear, test_cons(ouro_nat(0), test_nil()));
 		ouro_v *right = ouro_apply(clear, test_cons(ouro_nat(127), test_nil()));
-		if (!test_clear_prefix(cgn_right(left), 4096, 5112, 1)
-		    || !test_clear_prefix(cgn_right(right), 5112, 4096, 1)
+		if (!test_root_clear_loop(left, 4104, 127)
+		    || !test_root_clear_loop(right, 4096, 127)
 		    || !test_bytes_equal(cgn_right(ouro_apply(clear, live)), cgn_right(reference)))
 			return test_fail("prepared root stores changed across safepoints");
 	}
@@ -1799,6 +1828,138 @@ static int test_frame_slots(void)
 	free(slots.entries);
 	if (found == 0)
 		return test_fail("slot lookup accepted a malformed list tail");
+	slots = (cgn_frame_slots){ .source = test_cons(
+		test_slot(70000, CGN_F64 + 1, 32), source) };
+	found = cgn_slot(&slots, 70000, &offset, &type);
+	free(slots.entries);
+	if (found == 0)
+		return test_fail("slot lookup assigned a width to an unknown type");
+	return 0;
+}
+
+static int test_packed_slot_moves(void)
+{
+	static const unsigned long widths[] = {
+		[CGN_U8] = 1, [CGN_I8] = 1, [CGN_U16] = 2, [CGN_I16] = 2,
+		[CGN_U32] = 4, [CGN_I32] = 4, [CGN_F32] = 4,
+		[CGN_U64] = 8, [CGN_I64] = 8, [CGN_F64] = 8,
+		[CGN_USIZE] = 8, [CGN_RAW_PTR] = 8, [CGN_MANAGED_PTR] = 8
+	};
+	static const struct {
+		unsigned long size;
+		unsigned char bytes[10];
+	} moves[] = {
+		[1] = {9, {0x0f, 0xb6, 0x44, 0x24, 32, 0x88, 0x44, 0x24, 33}},
+		[2] = {10, {0x0f, 0xb7, 0x44, 0x24, 32, 0x66, 0x89, 0x44, 0x24, 34}},
+		[4] = {8, {0x8b, 0x44, 0x24, 32, 0x89, 0x44, 0x24, 36}},
+		[8] = {10, {0x48, 0x8b, 0x44, 0x24, 32, 0x48, 0x89, 0x44, 0x24, 40}}
+	};
+	ouro_v *wrapped = FIND(lo, "codegen_instruction");
+	ouro_v *assemble = FIND(lo, "codegen_assemble");
+	ouro_v *move = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(1), test_use(0)});
+	int type;
+
+	if (g_raw_cgi == 0)
+		return test_fail("instruction hook missing");
+	for (type = 0; type < (int)(sizeof widths / sizeof widths[0]); type++) {
+		unsigned long width = widths[type];
+		ouro_v *slots = test_cons(test_slot(0, type, 32),
+			test_cons(test_slot(1, type, 32 + width), test_nil()));
+		ouro_v *args[] = {test_nil(), slots, ouro_nat(7), ouro_nat(0), move};
+		unsigned long fast_count = g_cgi_count;
+		ouro_v *fast = test_instruction_bytes(assemble, test_apply(wrapped, args, 5));
+		ouro_v *pure = test_instruction_bytes(assemble, test_apply(g_raw_cgi, args, 5));
+
+		if (g_cgi_count != fast_count + 1 || fast == 0 || pure == 0
+		    || !test_pe_patch_bytes(fast, moves[width].bytes, moves[width].size)
+		    || !test_pe_patch_bytes(pure, moves[width].bytes, moves[width].size)) {
+			fprintf(stderr, "FRONTEND_CODEGEN_SELFTEST: FAIL packed slot move type=%d width=%lu\n",
+				type, width);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int test_u64_literal_moves(void)
+{
+	static const unsigned char compact[] = {
+		0xb8, 255, 255, 255, 255, 0x48, 0x89, 0x44, 0x24, 32
+	};
+	static const unsigned char wide[] = {
+		0x48, 0xb8, 0, 0, 0, 0, 1, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 32
+	};
+	ouro_v *wrapped = FIND(lo, "codegen_instruction");
+	ouro_v *assemble = FIND(lo, "codegen_assemble");
+	ouro_v *slots = test_cons(test_slot(0, CGN_U64, 32), test_nil());
+	ouro_v *args[] = {test_nil(), slots, ouro_nat(7), ouro_nat(0), 0};
+	ouro_v *invalid = test_replace_field(cgn_word32(0), 3, ouro_nat(256));
+	ouro_v *words[][2] = {
+		{cgn_word32(0xffffffffUL), cgn_word32(0)},
+		{cgn_word32(0), cgn_word32(1)},
+		{invalid, cgn_word32(0)},
+		{cgn_word32(0), invalid}
+	};
+	size_t i;
+
+	if (g_raw_cgi == 0)
+		return test_fail("instruction hook missing");
+	for (i = 0; i < sizeof words / sizeof words[0]; i++) {
+		ouro_v *bits = ouro_ctor(1, 2, (ouro_v *[]){cgn_unit(CGN_U64), ouro_ctor(0, 2, words[i])});
+		unsigned long fast_count = g_cgi_count;
+		ouro_v *fast, *pure;
+
+		args[4] = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(0), bits});
+		fast = test_apply(wrapped, args, 5);
+		pure = test_apply(g_raw_cgi, args, 5);
+		if (g_cgi_count != fast_count + 1 || fast == 0 || pure == 0 || fast->tag != 1 || pure->tag != 1)
+			return test_fail("U64 literal selection failed");
+		if (i < 2) {
+			ouro_v *bytes = test_instruction_bytes(assemble, fast);
+			if (bytes == 0 || !test_pe_patch_bytes(bytes, i == 0 ? compact : wide,
+				i == 0 ? sizeof compact : sizeof wide) || !test_bytes_equal(fast, pure))
+				return test_fail("U64 literal encoding changed");
+		} else {
+			ouro_v *error = cgasm_try(OURO_F(fast, 0), ouro_nat(0), ouro_nat(0));
+			if (error == 0 || error->tag != 0 || OURO_F(error, 0)->tag != 1
+			    || !test_pe_value_equal(error, cgasm_try(OURO_F(pure, 0), ouro_nat(0), ouro_nat(0))))
+				return test_fail("U64 literal lost its invalid byte error");
+		}
+	}
+	return 0;
+}
+
+static int test_numeric_slot_dispatch(void)
+{
+	ouro_v *items[] = {test_slot(0, CGN_I8, 32), test_slot(1, CGN_U8, 33),
+		test_slot(2, CGN_I16, 34), test_slot(3, CGN_I32, 36), test_slot(4, CGN_F32, 40)};
+	/* The Ouro selector owns F32 addition, signed I16 comparison, I8 sign extension and I32 to F32 conversion. */
+	ouro_v *instructions[] = {
+		ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(4), cgn_unit(0), test_use(4), test_use(4)}),
+		ouro_ctor(2, 4, (ouro_v *[]){ouro_nat(1), cgn_unit(2), test_use(2), test_use(2)}),
+		ouro_ctor(3, 3, (ouro_v *[]){ouro_nat(3), cgn_unit(2), test_use(0)}),
+		ouro_ctor(3, 3, (ouro_v *[]){ouro_nat(4), cgn_unit(6), test_use(3)})
+	};
+	ouro_v *args[] = {test_nil(), cgasm_list(items, 5), ouro_nat(7), ouro_nat(0), 0};
+	ouro_v *wrapped = FIND(lo, "codegen_instruction");
+	ouro_v *assemble = FIND(lo, "codegen_assemble");
+	size_t i;
+
+	if (g_raw_cgi == 0)
+		return test_fail("instruction hook missing");
+	for (i = 0; i < sizeof instructions / sizeof instructions[0]; i++) {
+		unsigned long fallbacks = g_cgi_fallback;
+		ouro_v *selected, *pure;
+
+		args[4] = instructions[i];
+		selected = test_instruction_bytes(assemble, test_apply(wrapped, args, 5));
+		pure = test_instruction_bytes(assemble, test_apply(g_raw_cgi, args, 5));
+		if (g_cgi_fallback != fallbacks + 1 || selected == 0 || pure == 0
+		    || !test_pe_byte_lists_equal(selected, pure)) {
+			fprintf(stderr, "FRONTEND_CODEGEN_SELFTEST: FAIL numeric slot dispatch case=%zu\n", i);
+			return 1;
+		}
+	}
 	return 0;
 }
 
@@ -1896,6 +2057,7 @@ static int test_block_positions(void)
 
 static int test_slot_root_state(void)
 {
+	static const unsigned long starts[] = {32, 128};
 	ouro_v *root = test_cons(test_slot(3, 6, 32), test_nil());
 	ouro_v *scalar = test_cons(test_slot(4, 2, 40), test_nil());
 	ouro_v *empty_forms[] = {0, ouro_nat(0), ouro_packed(0, 0),
@@ -1919,6 +2081,18 @@ static int test_slot_root_state(void)
 	if (cgb_slot_roots(&slots) != -1 || cgb_zero_roots(&slots) != 0
 	    || slots.roots != CGN_ROOTS_UNKNOWN)
 		return test_fail("root presence skipped a malformed slot-list tail");
+	for (i = 0; i < sizeof starts / sizeof starts[0]; i++) {
+		int id;
+		ouro_v *source = test_cons(test_slot(8, CGN_RAW_PTR, starts[i] + 64), test_nil());
+
+		for (id = 7; id >= 0; id--)
+			source = test_cons(test_slot((unsigned long)id, CGN_MANAGED_PTR,
+				starts[i] + 8UL * (unsigned long)id), source);
+		slots = (cgn_frame_slots){ .source = source };
+		if (!test_root_clear_loop(cgb_zero_roots(&slots), starts[i], 8)
+		    || slots.roots != CGN_ROOTS_PRESENT)
+			return test_fail("prologue root loop changed its range or backedge");
+	}
 	return 0;
 }
 
@@ -2122,6 +2296,47 @@ static int test_tail_chain_body(void)
 	pure = test_apply6(g_raw_cgb, args);
 	if (!test_bytes_equal(fast, pure))
 		return test_fail("indexed tail continuation changed bytes from the raw block callback");
+	return 0;
+}
+
+static int test_repeated_root_clear(void)
+{
+	/* Slot 32 stays live. The first call clears 40 and 48. Only 40 is rewritten before the third call. */
+	static const unsigned char expected[] = {
+		0xb8, 0, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 40, 0x48, 0x89, 0x44, 0x24, 48,
+		0x48, 0x8b, 0x44, 0x24, 32, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+		0x48, 0x8b, 0x44, 0x24, 32, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0,
+		0x48, 0x8b, 0x44, 0x24, 32, 0x48, 0x89, 0x44, 0x24, 40,
+		0xb8, 0, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 40,
+		0x48, 0x8b, 0x44, 0x24, 32, 0x48, 0x89, 0xc1, 0xe8, 0, 0, 0, 0, 0x0f, 0x0b
+	};
+	ouro_v *slots = test_cons(test_slot(0, CGN_MANAGED_PTR, 32),
+		test_cons(test_slot(1, CGN_MANAGED_PTR, 40), test_cons(test_slot(2, CGN_MANAGED_PTR, 48), test_nil())));
+	ouro_v *call = test_call(1, test_nil(), test_cons(test_use(0), test_nil()));
+	ouro_v *move = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(1), test_use(0)});
+	ouro_v *instructions[] = {call, call, move, call};
+	ouro_v *block = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(0), cgasm_list(instructions, 4), cgn_unit(3)});
+	ouro_v *blocks = test_cons(block, test_nil());
+	ouro_v *function = ouro_ctor(0, 7, (ouro_v *[]){ouro_nat(7), ouro_string_codes("repeat"),
+		test_cons(test_local(0, CGN_MANAGED_PTR), test_nil()),
+		test_cons(test_local(1, CGN_MANAGED_PTR), test_cons(test_local(2, CGN_MANAGED_PTR), test_nil())),
+		test_nil(), ouro_nat(0), blocks});
+	ouro_v *program = ouro_ctor(0, 4, (ouro_v *[]){test_cons(function, test_nil()),
+		test_nil(), test_nil(), ouro_nat(7)});
+	ouro_v *roots = ouro_apply(FIND(lo, "mir_live_roots"), function);
+	ouro_v *analysis = live_exact(ouro_nat(2), roots, blocks);
+	ouro_v *args[] = {program, slots, ouro_nat(88), 0, blocks, block};
+	ouro_v *fast, *bytes;
+
+	(void)FIND(lo, "codegen_block");
+	if (analysis == 0 || analysis->tag != 1 || analysis->n != 1)
+		return test_fail("repeated safepoint root analysis");
+	args[3] = OURO_F(analysis, 0);
+	fast = cgb_try(program, slots, args[2], args[3], blocks, block);
+	bytes = test_instruction_bytes(FIND(lo, "codegen_assemble"), fast);
+	if (bytes == 0 || !test_pe_patch_bytes(bytes, expected, sizeof expected)
+	    || !test_bytes_equal(fast, test_apply6(g_raw_cgb, args)))
+		return test_fail("repeated safepoints lost the live root or cleared the wrong slots");
 	return 0;
 }
 
@@ -2890,6 +3105,8 @@ int main(int argc, char **argv)
 		if (result == 0)
 			result = test_roots();
 		if (result == 0)
+			result = test_repeated_root_clear();
+		if (result == 0)
 			result = test_assembly_labels();
 		if (result == 0)
 			result = test_assembly_buffer_growth();
@@ -2897,6 +3114,12 @@ int main(int argc, char **argv)
 			result = test_prepared_code_concat();
 		if (result == 0)
 			result = test_frame_slots();
+		if (result == 0)
+			result = test_packed_slot_moves();
+		if (result == 0)
+			result = test_u64_literal_moves();
+		if (result == 0)
+			result = test_numeric_slot_dispatch();
 		if (result == 0)
 			result = test_literal_shift_dispatch();
 	}

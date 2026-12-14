@@ -19,22 +19,9 @@ def startup_helper_source (mode : Nat) : String :=
           | True => "def raw_windows_argv_open (owner : AliasPointer Size) (count : AliasPointer AliasWord) : Deferred AliasWord := pure Word zero;"
           | False => "def raw_windows_argv_open (owner : Pointer Size) (count : Pointer Word) : Effect Word := pure Word zero;" end end end);
 
-def startup_helper_compiler (program : CheckedProgram) (contracts : List LowerContract) : ManagedCompiler :=
-    managed_helper_test_compiler program contracts;
-
-def startup_helper_contracts (mode : Nat) (contract : LowerContract) : List LowerContract :=
-    managed_helper_test_contracts PrimitiveArgv mode contract;
-
-def startup_helper_resolve (mode : Nat) (program : CheckedProgram) : Either NativeLowerError Nat :=
-    managed_helper_test_resolve mode (managed_startup_helper_name ManagedStartupArgvOpen)
-      (fun (compiler : ManagedCompiler) => managed_startup_expected compiler ManagedStartupArgvOpen)
-      (startup_helper_contracts mode) program;
-
-def startup_helper_status (result : Either NativeLowerError Nat) : String :=
-    managed_helper_test_status result;
-
-def startup_helper_probe (mode : Nat) : String :=
-    managed_helper_test_probe (startup_helper_source mode) (startup_helper_resolve mode);
+def startup_helper_resolve : Nat -> CheckedProgram -> Either NativeLowerError Nat :=
+    managed_helper_test_resolve PrimitiveArgv (managed_startup_helper_name ManagedStartupArgvOpen)
+      (fun (compiler : ManagedCompiler) => managed_startup_expected compiler ManagedStartupArgvOpen);
 
 -- All candidates share one checked program and one derived environment. A
 -- successful lookup must not authorize another body, type, or raw contract.
@@ -46,9 +33,9 @@ def startup_helper_shared_checks (compiler : ManagedCompiler) (expected : CoreTe
     : List StartupTest :=
     let name : List Nat := managed_startup_helper_name ManagedStartupArgvOpen in
     let definition (fuel : Nat) (candidate : List Nat) (wanted : CoreTerm) : String :=
-      startup_helper_status (managed_runtime_definition compiler fuel candidate wanted) in
+      managed_helper_test_status (managed_runtime_definition compiler fuel candidate wanted) in
     let linked (contracts : List LowerContract) : String :=
-      startup_helper_status (lower_map LowerContract Nat lower_contract_id
+      managed_helper_test_status (lower_map LowerContract Nat lower_contract_id
         (managed_runtime_contract (managed_compiler_with_raw compiler contracts) primitive_default_fuel name expected)) in
     [startup_test_eq "shared environment links the aliased signature"
        (definition primitive_default_fuel name expected) "linked",
@@ -65,19 +52,19 @@ def startup_helper_shared_checks (compiler : ManagedCompiler) (expected : CoreTe
      startup_test_eq "shared environment still links after rejected candidates"
        (definition primitive_default_fuel name expected) "linked",
      startup_test_eq "raw contract replacement retains the shared alias environment"
-       (linked (startup_helper_contracts 0 contract)) "linked",
+       (linked (managed_helper_test_contracts PrimitiveArgv 0 contract)) "linked",
      startup_test_eq "shared environment does not authorize a missing raw contract"
-       (linked (startup_helper_contracts 2 contract)) "call",
+       (linked (managed_helper_test_contracts PrimitiveArgv 2 contract)) "call",
      startup_test_eq "shared environment does not authorize a changed raw Core contract"
-       (linked (startup_helper_contracts 4 contract)) "metadata",
+       (linked (managed_helper_test_contracts PrimitiveArgv 4 contract)) "metadata",
      startup_test_eq "shared environment does not authorize a primitive helper binding"
-       (linked (startup_helper_contracts 5 contract)) "body"];
+       (linked (managed_helper_test_contracts PrimitiveArgv 5 contract)) "body"];
 
 def startup_helper_shared_laws : List StartupTest :=
     match compile_checked_source(mul 100 50, prim_string_to_char_codes startup_helper_shared_source) with
     | CErr _ => [startup_test_assert "shared environment fixture source is accepted" False]
     | COk program =>
-      let compiler : ManagedCompiler := startup_helper_compiler(program, [] : List LowerContract) in
+      let compiler : ManagedCompiler := managed_helper_test_compiler program [] in
       let laws : Either NativeLowerError (List StartupTest) :=
         lower_bind CoreTerm (List StartupTest) (managed_startup_expected compiler ManagedStartupArgvOpen)
           (fun (expected : CoreTerm) => lower_bind Nat (List StartupTest)
@@ -96,7 +83,7 @@ def startup_symbol_lookup_probe (declarations : String) : String :=
     match compile_checked_source 5000 (prim_string_to_char_codes
         (prim_string_concat startup_helper_prefix declarations)) with
     | CErr _ => "source-rejected"
-    | COk program => startup_helper_status
+    | COk program => managed_helper_test_status
         (managed_source_symbol program (managed_startup_helper_name ManagedStartupArgvOpen))
     end;
 
@@ -104,7 +91,7 @@ def startup_symbol_link_probe (declarations : String) : String :=
     match compile_checked_source 5000 (prim_string_to_char_codes
         (prim_string_concat startup_helper_prefix declarations)) with
     | CErr _ => "source-rejected"
-    | COk program => startup_helper_status (startup_helper_resolve 0 program)
+    | COk program => managed_helper_test_status (startup_helper_resolve 0 program)
     end;
 
 def startup_symbol_definition (name : String) : String :=
@@ -127,7 +114,7 @@ def startup_symbol_module_compile (scoped : Bool) : CompResult CheckedProgram :=
 def startup_symbol_module_probe (scoped : Bool) : String :=
     match startup_symbol_module_compile scoped with
     | CErr _ => "source-rejected"
-    | COk program => startup_helper_status (startup_helper_resolve 0 program)
+    | COk program => managed_helper_test_status (startup_helper_resolve 0 program)
     end;
 
 def startup_symbol_scoped_identity (_ : Unit) : Bool :=
@@ -154,7 +141,7 @@ def startup_symbol_scoped_identity (_ : Unit) : Bool :=
 def startup_symbol_duplicate_probe (mode : Nat) : String :=
     match compile_checked_source 5000 (prim_string_to_char_codes (startup_helper_source 0)) with
     | CErr _ => "source-rejected"
-    | COk program => startup_helper_status (lower_bind Nat Nat
+    | COk program => managed_helper_test_status (lower_bind Nat Nat
         (managed_source_symbol program (managed_startup_helper_name ManagedStartupArgvOpen))
         (fun (id : Nat) => match lower_find_entry id (checked_program_entries program) with
           | Nothing => Left NativeLowerError Nat (LowerUnknownGlobal id)
@@ -280,13 +267,5 @@ def startup_symbol_laws : List StartupTest :=
 
 def main : IO Unit :=
     startup_test_run (append StartupTest
-      [startup_test_eq "checked startup body links the same raw definition" (startup_helper_probe 0) "linked",
-       startup_test_eq "startup helper accepts normalized pointer, word and Runtime aliases" (startup_helper_probe 1) "linked",
-       startup_test_eq "checked body without compiled raw contract is rejected" (startup_helper_probe 2) "call",
-       startup_test_eq "another raw contract ID cannot authorize the helper" (startup_helper_probe 3) "call",
-       startup_test_eq "same raw ID with different Core contract is rejected" (startup_helper_probe 4) "metadata",
-       startup_test_eq "primitive binding cannot replace a compiled helper body" (startup_helper_probe 5) "body",
-       startup_test_eq "a helper axiom cannot supply an implementation" (startup_helper_probe 7) "body",
-       startup_test_eq "helper normalization preserves fuel failure" (startup_helper_probe 8) "resource",
-       startup_test_eq "a foreign declaration cannot masquerade as a checked helper body" (startup_helper_probe 9) "body"]
+      (managed_helper_test_cases "startup" (managed_helper_test_probe startup_helper_source startup_helper_resolve) [])
       (append StartupTest startup_helper_shared_laws startup_symbol_laws));

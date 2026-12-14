@@ -120,8 +120,81 @@ def mir_test_wide_predecessor_intersection (initialize_both : Bool) : Bool :=
       (map MirLocal Nat mir_local_id mir_test_wide_locals) with
     | Left _ => False | Right actual => pe_bytes_equal actual expected end;
 
+private def mir_test_allocation_order : MirProgram :=
+    let allocate (collector : Nat) (descriptor : Nat) : MirInstruction :=
+      MirManagedAlloc 7 11 collector descriptor (mir_fixture_nat MirUSize 40) in
+    let locals : List MirLocal := [MirLocalDef 7 MirManagedPtr, MirLocalDef 9 MirRawPtr] in
+    let first : MirFunction := mir_fixture_function locals
+      [MirBlockDef 0 [allocate 20 100, MirManagedContext 9, allocate 21 101] (MirJump 1),
+       MirBlockDef 1 [allocate 20 102] MirTrap] in
+    let second : MirFunction := MirFunctionDef 2 [102] [] locals mir_fixture_void 0
+      [MirBlockDef 0 [allocate 22 101] MirTrap] in
+    MirProgramDef [first, second] [] [] 1;
+
+private def mir_test_new_scalar_types : List Test :=
+    let zero (ty : MirType) : MirValue := mir_fixture_nat ty 0 in
+    let single (ty : MirType) (instruction : MirInstruction) : MirProgram :=
+      mir_fixture_program (mir_fixture_function [MirLocalDef 10 ty] [MirBlockDef 0 [instruction] MirTrap]) in
+    let external (signature : MirSignature) : MirProgram :=
+      MirProgramDef [mir_fixture_function [] [MirBlockDef 0 [] MirTrap]] []
+        [mir_fixture_kernel [MirExternDef MirNoGc 101 [102] signature]] 1 in
+    let signature : MirSignature := MirSignatureOf [MirF32] (Just MirType MirF64) in
+    let float_function : MirFunction := MirFunctionDef 2 [102] [MirLocalDef 4 MirF32] []
+      (Just MirType MirF32) 0 [MirBlockDef 0 [] (MirReturn (Just MirValue (MirUse 4)))] in
+    let call : MirFunction := mir_fixture_function [MirLocalDef 10 MirF32]
+      [MirBlockDef 0 [MirCall MirNoGc (Just Nat 10) (MirDirect 2) [zero MirF32]] MirTrap] in
+    [mir_test_accept "MIR directly calls a typed floating-point function" (MirProgramDef [call, float_function] [] [] 1),
+     mir_test_bad "MIR rejects high bits in an I8 literal" MirInvalidLiteral
+       (single MirI8 (MirMove 10 (mir_fixture_nat MirI8 256))),
+     mir_test_bad "MIR rejects high bits in a U16 literal" MirInvalidLiteral
+       (single MirU16 (MirMove 10 (mir_fixture_bits MirU16 (X64Bytes32 0 0 1 0) codegen_zero))),
+     mir_test_bad "MIR rejects high bits in an F32 literal" MirInvalidLiteral
+       (single MirF32 (MirMove 10 (mir_fixture_bits MirF32 codegen_zero (pe_word32 1)))),
+     mir_test_bad "MIR requires matching float widths" (MirTypeMismatch 10)
+       (single MirF64 (MirBinaryOp 10 MirMul (zero MirF64) (zero MirF32))),
+     mir_test_bad "MIR rejects floating-point bit operations" (MirTypeMismatch 10)
+       (single MirF32 (MirBinaryOp 10 MirXor (zero MirF32) (zero MirF32))),
+     mir_test_bad "MIR rejects a floating-point shift" (MirTypeMismatch 10)
+       (single MirF64 (MirBinaryOp 10 MirShr (zero MirF64) (zero MirU32))),
+     mir_test_bad "MIR rejects floating-point remainder" (MirTypeMismatch 10)
+       (single MirF64 (MirBinaryOp 10 MirRem (zero MirF64) (zero MirF64))),
+     mir_test_bad "MIR sign extension requires a signed source" (MirInvalidConversion 10)
+       (single MirI64 (MirConvert 10 MirSignExtend (zero MirU16))),
+     mir_test_bad "MIR zero extension requires an unsigned source" (MirInvalidConversion 10)
+       (single MirI64 (MirConvert 10 MirZeroExtend (zero MirI16))),
+     mir_test_bad "MIR numeric float conversion requires I32" (MirInvalidConversion 10)
+       (single MirF64 (MirConvert 10 MirIntToFloat (zero MirU32))),
+     mir_test_bad "MIR F32 bit conversion requires U32" (MirInvalidConversion 10)
+       (single MirI32 (MirConvert 10 MirReinterpret (zero MirF32))),
+     mir_test_bad "MIR cannot reinterpret F64 as a managed root" (MirInvalidConversion 10)
+       (single MirManagedPtr (MirConvert 10 MirReinterpret (zero MirF64))),
+     mir_test_bad "MIR floats cannot supply memory addresses" (MirTypeMismatch 0)
+       (single MirI16 (MirLoad 10 (zero MirF64) (codegen_disp 0))),
+     mir_test_bad "MIR rejects a floating-point parameter on a raw external" (MirInvalidCall 101)
+       (external (MirSignatureOf [MirF64] mir_fixture_void)),
+     mir_test_bad "MIR rejects a floating-point result on a raw external" (MirInvalidCall 101)
+       (external (MirSignatureOf [] (Just MirType MirF32))),
+     mir_test_bad "MIR rejects an indirect floating-point signature" (MirInvalidCall 1)
+       (single MirF64 (MirCall MirMayGc (Just Nat 10) (MirIndirect signature (zero MirRawPtr)) [zero MirF32])),
+     assert_true "new boxed scalars have a 40-byte descriptor with zero traced slots"
+       (all Nat (fun (kind : Nat) =>
+         let bytes : List Nat := mir_managed_descriptor_bytes kind in
+         andb (mir_managed_descriptor_valid bytes)
+           (pe_bytes_equal (drop Nat 8 bytes) (append Nat (pe_le64_rva 40) (pe_zeros 24)))) [18, 19, 20, 21, 22, 23]),
+     assert_true "reserved or unknown descriptor kinds cannot describe a boxed scalar"
+       (all Nat (fun (kind : Nat) => nullb Nat (mir_managed_descriptor_bytes kind)) [0, 16, 17, 24])];
+
 def mir_validation_tests : List Test :=
-    [assert_true "MIR set equality accepts identical natural IDs above one byte"
+    append Test mir_test_new_scalar_types [assert_true "MIR descriptors keep the order of their last allocations across functions and blocks"
+        (pe_bytes_equal (mir_managed_descriptors mir_test_allocation_order) [100, 102, 101]),
+      assert_true "MIR collectors keep the order of their last allocations across functions and blocks"
+        (pe_bytes_equal (mir_managed_collectors mir_test_allocation_order) [21, 20, 22]),
+      assert_true "MIR finds a managed parameter with no managed locals"
+        (mir_function_has_roots (MirFunctionDef 1 [101] [MirLocalDef 3 MirManagedPtr] [] mir_fixture_void 0 [])),
+      assert_true "MIR finds a managed local with no managed parameters"
+        (mir_function_has_roots (mir_fixture_function [MirLocalDef 3 MirManagedPtr] [])),
+      assert_true "MIR scalar parameters and locals have no managed roots" (notb (mir_function_has_roots mir_fixture_sum)),
+      assert_true "MIR set equality accepts identical natural IDs above one byte"
         (mir_set_equal([256, pe_byte2_place] : List Nat, [256, pe_byte2_place] : List Nat)),
       assert_true "MIR set equality accepts permuted natural IDs"
         (mir_set_equal([256, 7, pe_byte2_place] : List Nat, [pe_byte2_place, 256, 7] : List Nat)),

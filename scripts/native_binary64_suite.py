@@ -126,7 +126,7 @@ def stage_abi_image(image: Path, directory: Path, compiler: str) -> Path:
     if os.name != "nt":
         raise ValueError("Windows x86-64 is required for the binary64 ABI fixture")
     staged = Path(shutil.copyfile(image, directory / "source_binary64_abi.exe"))
-    inspect_image(staged, ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll", ABI_DLL),
+    inspect_image(staged, ("kernel32.dll", "shell32.dll", ABI_DLL),
                   {ABI_DLL: ABI_EXPORTS})
     source = Path(__file__).resolve().parents[1] / "tests/native_managed/binary64_probe.c"
     result = subprocess.run([compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared",

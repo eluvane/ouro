@@ -57,6 +57,7 @@ EXTERNAL_SUITES = {
     "PrimitiveManagedAllocatedRequestedBytes": "scripts/frontend_host_suite.py",
 }
 for _name in """PrimitiveU8Type PrimitiveU32Type PrimitiveU64Type PrimitiveI32Type PrimitiveUSizeType
+PrimitiveI8Type PrimitiveI16Type PrimitiveU16Type PrimitiveI64Type PrimitiveF32Type PrimitiveF64Type
 PrimitiveRawPtrType PrimitiveRuntimeType PrimitiveRawFnType PrimitiveWordOperation PrimitiveWordConversion
 PrimitiveWordFromNat PrimitiveWordToNat PrimitiveRuntimePure PrimitiveRuntimeBind PrimitiveRuntimeLoop
 PrimitiveRawNull PrimitiveRawLoad PrimitiveRawStore PrimitiveRawAddWrap PrimitiveRawCast PrimitiveRawToBits

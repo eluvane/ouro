@@ -1,0 +1,126 @@
+import "managed_model.ouro", "managed_terms_common.ouro", "managed_nat_shapes.ouro",
+  "lower_model.ouro", "lower_ops.ouro", "../file_check_environment.ouro", "../file_elab_core.ouro",
+  "../file_elab_lookup.ouro", "../primitive_contracts.ouro", "../primitive_model.ouro";
+
+private def join_list (family index : Nat) : CoreTerm := CApp (CInd family) (CRel index);
+
+private def join_case (family : Nat) (motive empty nonempty : CoreTerm) : CoreTerm :=
+    CCase (MkCaseInfo family 1 ([0, 2] : List Nat)) motive (CRel 0) ([empty, nonempty] : List CoreTerm);
+
+private def join_map_template (family : Nat) (append_id : Maybe Nat) : CoreTerm :=
+    let list : Nat -> CoreTerm := join_list family in
+    let range : CoreTerm := match append_id with | Nothing => CRel 1 | Just _ => list 1 end in
+    let combine : CoreTerm := match append_id with
+      | Nothing => CConstruct family 1 1 | Just id => CConst id end in
+    let step : CoreTerm := mk_app combine [CRel 5, CApp (CRel 4) (CRel 1), CApp (CRel 3) (CRel 0)] in
+    let cases : CoreTerm := join_case family (CLam (list 4) (list 4))
+      (CApp (CConstruct family 0 1) (CRel 3)) (CLam (CRel 4) (CLam (list 5) step)) in
+    CLam (CSort 0) (CLam (CSort 0) (CLam (CPi (CRel 1) range)
+      (CFix 0 0 1 (CPi (list 2) (list 2)) (CLam (list 3) cases))));
+
+private def join_append_template (family : Nat) : CoreTerm :=
+    let list : Nat -> CoreTerm := join_list family in
+    let step : CoreTerm := mk_app (CConstruct family 1 1)
+      [CRel 5, CRel 2, CApp (CApp (CRel 4) (CRel 1)) (CRel 0)] in
+    let cases : CoreTerm := join_case family (CLam (list 2) (CPi (list 3) (list 4)))
+      (CLam (list 2) (CRel 0)) (CLam (CRel 2) (CLam (list 3) (CLam (list 4) step))) in
+    CLam (CSort 0) (CFix 0 0 1 (CPi (list 0) (CPi (list 1) (list 2))) (CLam (list 1) cases));
+
+private def join_intersperse_template (family : Nat) : CoreTerm :=
+    let list : Nat -> CoreTerm := join_list family in
+    let nil (index : Nat) : CoreTerm := CApp (CConstruct family 0 1) (CRel index) in
+    let cons (index head : Nat) (tail : CoreTerm) : CoreTerm :=
+      mk_app (CConstruct family 1 1) [CRel index, CRel head, tail] in
+    let motive : CoreTerm := CLam (list 5) (CApp (CLam (list 6) (list 7)) (cons 6 2 (CRel 0))) in
+    let last : CoreTerm := CLetIn (cons 5 1 (nil 5)) (list 5) (CRel 0) in
+    let more : CoreTerm := cons 7 3 (cons 7 6 (CApp (CRel 5) (CRel 2))) in
+    let tail : CoreTerm := join_case family motive last (CLam (CRel 5) (CLam (list 6) more)) in
+    let cases : CoreTerm := join_case family (CLam (list 3) (list 4)) (nil 3)
+      (CLam (CRel 3) (CLam (list 4) tail)) in
+    CLam (CSort 0) (CLam (CRel 0) (CFix 0 0 1 (CPi (list 1) (list 2)) (CLam (list 2) cases)));
+
+private def join_intrinsic (env : CheckEnvironment) (id : Nat) (expected : PrimitiveId) : Bool :=
+    if let Just entry := check_environment_lookup id env then
+      if let Just binding := lower_entry_primitive entry then
+        if let PrimitiveIntrinsicBinding actual _ _ _ := binding then primitive_id_equal actual expected
+        else False
+      else False
+    else False;
+
+private def join_body_is (env : CheckEnvironment) (fuel id : Nat) (expected : CoreTerm) : Bool :=
+    if let Just body := check_environment_const id env then eqTerm fuel body expected else False;
+
+private def join_dependency (env : CheckEnvironment) (fuel id : Nat) (accept : Nat -> CoreTerm -> Bool) : Bool :=
+    if let Just body := check_environment_const id env then
+      if let Right ids := managed_core_globals fuel body then
+        if let Right target := lower_single Nat ids then accept target body else False
+      else False
+    else False;
+
+private def join_conversion (env : CheckEnvironment) (fuel id : Nat)
+    (argument : CoreTerm) (operation : PrimitiveStringOp) : Bool :=
+    join_dependency env fuel id (fun (target : Nat) (body : CoreTerm) =>
+      if eqTerm fuel body (CLam argument (CApp (CConst target) (CRel 0))) then
+        join_intrinsic env target (PrimitiveStringOperation operation)
+      else False);
+
+private def join_flatten (env : CheckEnvironment) (fuel family id : Nat) : Bool :=
+    let list : CoreTerm := join_list family 0 in
+    join_dependency env fuel id (fun (concat_id : Nat) (body : CoreTerm) =>
+      if eqTerm fuel body (CLam (CSort 0) (mk_app (CConst concat_id) [list, CRel 0, CLam list (CRel 0)])) then
+        join_dependency env fuel concat_id (fun (append_id : Nat) (definition : CoreTerm) =>
+          if eqTerm fuel definition (join_map_template family (Just Nat append_id)) then
+            join_body_is env fuel append_id (join_append_template family)
+          else False)
+      else False);
+
+-- The first five references supply candidate IDs. The full comparison also
+-- checks the type argument and both occurrences of the encoder.
+private def join_definition (env : CheckEnvironment) (fuel family natural : Nat)
+    (text body : CoreTerm) (ids : List Nat) : Bool :=
+    if let Just decode := compiler_nth Nat ids 0 then
+    if let Just flatten_id := compiler_nth Nat ids 1 then
+    if let Just separate := compiler_nth Nat ids 2 then
+    if let Just encode := compiler_nth Nat ids 3 then
+    if let Just map_id := compiler_nth Nat ids 4 then
+      let bytes : CoreTerm := CApp (CInd family) (CInd natural) in
+      let encoded : CoreTerm := mk_app (CConst map_id) [text, bytes, CConst encode, CRel 0] in
+      let separated : CoreTerm := mk_app (CConst separate) [bytes, CApp (CConst encode) (CRel 1), encoded] in
+      let result : CoreTerm := CApp (CConst decode) (mk_app (CConst flatten_id) [CInd natural, separated]) in
+      if eqTerm fuel body (CLam text (CLam (CApp (CInd family) text) result)) then
+        if join_conversion env fuel decode bytes PrimitiveStringOfCodes then
+          if join_conversion env fuel encode text PrimitiveStringToCodes then
+            if join_body_is env fuel map_id (join_map_template family (Nothing Nat)) then
+              if join_body_is env fuel separate (join_intersperse_template family) then
+                join_flatten env fuel family flatten_id
+              else False
+            else False
+          else False
+        else False
+      else False
+    else False else False else False else False else False;
+
+private def join_candidate (compiler : ManagedCompiler) (fuel id : Nat) (items body : CoreTerm) : Bool :=
+    let env : CheckEnvironment := managed_compiler_environment compiler in
+    let text : CoreTerm := CConst id in
+    if join_intrinsic env id PrimitiveStringType then
+      let entries : List Entry := managed_compiler_entries compiler in
+      if let Just family := managed_nat_registered entries PrimitiveListRole then
+        if eqTerm fuel items (CApp (CInd family) text) then
+          if let Just natural := managed_nat_registered entries PrimitiveNatRole then
+            if let Right ids := managed_core_globals fuel body then
+              join_definition env fuel family natural text body ids
+            else False
+          else False
+        else False
+      else False
+    else False;
+
+def managed_join_recognize (compiler : ManagedCompiler) (fuel : Nat) (annotation body : CoreTerm) : Bool :=
+    if let CPi text rest := annotation then
+      if let CConst id := (text : CoreTerm) then
+        if let CPi items result := (rest : CoreTerm) then
+          if eqTerm fuel result text then join_candidate compiler fuel id items body else False
+        else False
+      else False
+    else False;

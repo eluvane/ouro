@@ -10,22 +10,19 @@ def managed_realpath_int_max : MirValue :=
 
 def managed_realpath_prefix (source : MirValue) (bytes : MirValue) (prefix : List Nat)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_compare MirGreaterEqual bytes (managed_bits(MirUSize, length Nat prefix)) state)
-      (fun (bounded : ManagedResult) => match bounded with | ManagedResultOf fits next =>
+    managed_then (managed_compare MirGreaterEqual bytes (managed_bits(MirUSize, length Nat prefix)) state)
+      (fun fits next =>
         managed_string_choose MirU8 fits
           ((fix compare (pending : List Nat) (offset : Nat) (equal : MirValue) (current : ManagedState)
               : Either NativeLowerError ManagedResult :=
             match pending with | Nil => Right NativeLowerError ManagedResult (ManagedResultOf equal current)
-            | Cons byte rest => lower_bind ManagedResult ManagedResult (managed_load MirU8 source offset current)
-                (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf actual after =>
-                  lower_bind ManagedResult ManagedResult (managed_compare MirEqual actual (managed_bits MirU8 byte) after)
-                    (fun (tested : ManagedResult) => match tested with | ManagedResultOf same final =>
-                      lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirAnd equal same final)
-                        (fun (combined : ManagedResult) => match combined with | ManagedResultOf all finished =>
-                          compare rest (S offset) all finished end) end) end) end)
+            | Cons byte rest => managed_then (managed_load MirU8 source offset current) (fun actual after =>
+                  managed_then (managed_compare MirEqual actual (managed_bits MirU8 byte) after)
+                    (fun same final =>
+                      managed_then (managed_binary MirU8 MirAnd equal same final) (fun all finished =>
+                        compare rest (S offset) all finished))) end)
             prefix 0 (managed_bits MirU8 1))
-          (fun (short : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf(managed_bits MirU8 0, short))) next end);
+          (fun (short : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf(managed_bits MirU8 0, short))) next);
 
 def managed_realpath_copy (source : MirValue) (first : MirValue) (target : MirValue)
     (start : MirValue) (bytes : MirValue) (state : ManagedState) : Either NativeLowerError ManagedState :=
@@ -58,69 +55,61 @@ def managed_realpath_copy (source : MirValue) (first : MirValue) (target : MirVa
 
 def managed_realpath_normalize_from (compiler : ManagedCompiler) (source : MirValue) (bytes : MirValue)
     (skip : Nat) (prefix : Nat) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirSub bytes (managed_bits MirUSize skip) state)
-      (fun (sized : ManagedResult) => match sized with | ManagedResultOf remaining next =>
-        lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirAdd remaining (managed_bits MirUSize prefix) next)
-          (fun (lengthened : ManagedResult) => match lengthened with | ManagedResultOf count after =>
-            lower_bind ManagedResult ManagedResult (managed_string_allocate compiler count after)
-              (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf value final =>
-                let initialized : ManagedState := match eqNat prefix 2 with | False => final
-                  | True => managed_emit_all ([MirStore(value, codegen_disp 40, managed_bits MirU8 47),
-                      MirStore(value, codegen_disp 41, managed_bits MirU8 47)] : List MirInstruction) final end in
-                lower_map ManagedState ManagedResult (fun (finished : ManagedState) => ManagedResultOf value finished)
-                  (managed_realpath_copy source (managed_bits MirUSize skip) value
-                    (managed_bits(MirUSize, add 40 prefix)) remaining initialized) end) end) end);
+    managed_then (managed_binary MirUSize MirSub bytes (managed_bits MirUSize skip) state)
+      (fun remaining next =>
+        managed_then (managed_binary MirUSize MirAdd remaining (managed_bits MirUSize prefix) next)
+          (fun count after =>
+            managed_then (managed_string_allocate compiler count after) (fun value final =>
+              let initialized : ManagedState := match eqNat prefix 2 with | False => final
+                | True => managed_emit_all ([MirStore(value, codegen_disp 40, managed_bits MirU8 47),
+                    MirStore(value, codegen_disp 41, managed_bits MirU8 47)] : List MirInstruction) final end in
+              lower_map ManagedState ManagedResult (fun (finished : ManagedState) => ManagedResultOf value finished)
+                (managed_realpath_copy source (managed_bits MirUSize skip) value
+                  (managed_bits(MirUSize, add 40 prefix)) remaining initialized))));
 
 -- Prefix probes guard every fixed-offset load, including empty and short
 -- inputs. UNC matching is case-sensitive, as in the retained C contract.
 def managed_realpath_normalize (compiler : ManagedCompiler) (source : MirValue) (bytes : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_realpath_prefix source bytes ([92,92,63,92,85,78,67,92] : List Nat) state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf unc next =>
+    managed_then (managed_realpath_prefix source bytes ([92,92,63,92,85,78,67,92] : List Nat) state)
+      (fun unc next =>
         managed_string_choose MirManagedPtr unc (managed_realpath_normalize_from compiler source bytes 8 2)
-          (fun (ordinary : ManagedState) => lower_bind ManagedResult ManagedResult
-            (managed_realpath_prefix source bytes ([92,92,63,92] : List Nat) ordinary)
-            (fun (checked : ManagedResult) => match checked with | ManagedResultOf extended after =>
+          (fun (ordinary : ManagedState) => managed_then (managed_realpath_prefix source bytes ([92,92,63,92] : List Nat) ordinary)
+            (fun extended after =>
               managed_string_choose MirManagedPtr extended (managed_realpath_normalize_from compiler source bytes 4 0)
-                (managed_realpath_normalize_from compiler source bytes 0 0) after end)) next end);
+                (managed_realpath_normalize_from compiler source bytes 0 0) after)) next);
 
 def managed_realpath_string_complete (compiler : ManagedCompiler) (scope : ManagedFileScope)
     (source : MirValue) (bytes : MirValue) (count : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_startup_count count state)
-      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf actual next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirEqual actual bytes next)
-          (fun (tested : ManagedResult) => match tested with | ManagedResultOf exact after =>
-            lower_bind ManagedState ManagedResult (managed_file_require compiler scope exact after)
-              (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult
-                (managed_realpath_normalize compiler source bytes checked)
-                (fun (normalized : ManagedResult) => match normalized with | ManagedResultOf value finished =>
-                  managed_file_complete compiler scope value finished end)) end) end);
+    managed_then (managed_startup_count count state) (fun actual next =>
+      managed_then (managed_compare MirEqual actual bytes next) (fun exact after =>
+        lower_bind ManagedState ManagedResult (managed_file_require compiler scope exact after)
+          (fun (checked : ManagedState) => managed_then (managed_realpath_normalize compiler source bytes checked)
+            (fun value finished =>
+              managed_file_complete compiler scope value finished))));
 
 def managed_realpath_string_fill (compiler : ManagedCompiler) (wide : MirValue) (units : MirValue)
     (count : MirValue) (bytes : MirValue) (buffer : MirValue) (scope : ManagedFileScope) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_realpath_call compiler ManagedRealpathFromWide
-      ([wide, units, buffer, bytes, count] : List MirValue) state)
-      (fun (filled : ManagedResult) => match filled with | ManagedResultOf status next =>
+    managed_then (managed_realpath_call compiler ManagedRealpathFromWide
+      ([wide, units, buffer, bytes, count] : List MirValue) state) (fun status next =>
         lower_bind ManagedState ManagedResult (managed_file_status compiler scope status next)
-          (managed_realpath_string_complete compiler scope buffer bytes count) end);
+          (managed_realpath_string_complete compiler scope buffer bytes count));
 
 def managed_realpath_string (compiler : ManagedCompiler) (scope : ManagedFileScope) (wide : MirValue)
     (units : MirValue) (count : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_realpath_call compiler ManagedRealpathFromWide
+    managed_then (managed_realpath_call compiler ManagedRealpathFromWide
       ([wide, units, managed_bits MirRawPtr 0, managed_bits MirUSize 0, count] : List MirValue) state)
-      (fun (queried : ManagedResult) => match queried with | ManagedResultOf status next =>
+      (fun status next =>
         lower_bind ManagedState ManagedResult (managed_file_status compiler scope status next)
-          (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_startup_count count checked)
-            (fun (sized : ManagedResult) => match sized with | ManagedResultOf bytes after =>
-              lower_bind ManagedResult ManagedResult (managed_compare MirGreater bytes (managed_bits MirUSize 0) after)
-                (fun (tested : ManagedResult) => match tested with | ManagedResultOf positive final =>
+          (fun (checked : ManagedState) => managed_then (managed_startup_count count checked)
+            (fun bytes after =>
+              managed_then (managed_compare MirGreater bytes (managed_bits MirUSize 0) after)
+                (fun positive final =>
                   lower_bind ManagedState ManagedResult (managed_file_require compiler scope positive final)
-                    (fun (nonempty : ManagedState) => lower_bind ManagedResult ManagedResult
-                      (managed_compare MirLessEqual bytes managed_realpath_int_max nonempty)
-                      (fun (bounded : ManagedResult) => match bounded with | ManagedResultOf fits ready =>
+                    (fun (nonempty : ManagedState) => managed_then (managed_compare MirLessEqual bytes managed_realpath_int_max nonempty)
+                      (fun fits ready =>
                         lower_bind ManagedState ManagedResult (managed_file_require compiler scope fits ready)
                           (managed_file_buffer compiler scope bytes
-                            (managed_realpath_string_fill compiler wide units count bytes)) end)) end) end)) end);
+                            (managed_realpath_string_fill compiler wide units count bytes))))))));

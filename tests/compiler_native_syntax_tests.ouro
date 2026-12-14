@@ -435,6 +435,26 @@ private def native_syntax_digit_boundary : Bool :=
         (andb (accepts 3 48 [120, 70, 59] 15 [59])
           (andb (rejects 0 []) (andb (rejects 1 [49]) (rejects 2 [97])))));
 
+private def native_syntax_pattern_binder_tail : Bool :=
+  let tokens : List Token := [TIdent 7, THole (Nothing Nat), THole (Just Nat 9), TBar] in
+  let scan (fuel : Nat) : ParseResult Value := parse fuel MPatternVars tokens 4 (VNat 0) in
+  match scan 3 with
+  | PErr _ => False
+  | POk result tail pos => match asListNat result with
+    | Nothing => False
+    | Just names => andb (source_bytes_equal names [7, 0])
+        (andb (eqNat pos 6) (andb (source_bytes_equal (map Token Nat token_tag tail) [tagHole, tagBar])
+          (match scan 2 with | PErr failed => eqNat failed 6 | POk _ _ _ => False end)))
+    end
+  end;
+
+private def native_syntax_do_prefix_order : Bool :=
+  let number (item : Expr) : Nat := if let ENat n := (item : Expr) then n else 0 in
+  if let EDo statements := (parse_b_do_prefix [ENat 2, ENat 1] (ENat 3) : Expr) then
+    andb (source_bytes_equal (map Expr Nat number statements) [1, 2, 3])
+      (eqNat (number (parse_b_do_prefix [] (ENat 3))) 3)
+  else False;
+
 def native_syntax_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-keyword/intrinsic-id-17" (native_syntax_keyword "intrinsic" 17)
     , MkPair String Bool "native-keyword/extern-id-18" (native_syntax_keyword "extern" 18)
@@ -469,6 +489,8 @@ def native_syntax_laws : List (Pair String Bool) :=
     , native_syntax_expect "native-parse/if-shape"
         "def chosen : Nat := if flag then left else right;"
         "def:chosen:Nat=if;"
+    , MkPair String Bool "native-parse/pattern-binders-stop-at-named-hole" native_syntax_pattern_binder_tail
+    , MkPair String Bool "native-parse/do-prefix-preserves-order" native_syntax_do_prefix_order
     , native_syntax_expect "native-parse/if-let-shape"
         "def chosen : Nat := if let Just value := input then value else fallback;"
         "def:chosen:Nat=if-let;"

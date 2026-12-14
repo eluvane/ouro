@@ -87,11 +87,11 @@ def managed_stdio_require (exit : Nat) (condition : MirValue) (state : ManagedSt
       (lower_loop_blocks (managed_flow state));
 
 def managed_stdio_chunk (remaining : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_compare MirLess remaining (managed_bits MirUSize managed_stdio_chunk_bytes) state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf smaller after =>
+    managed_then (managed_compare MirLess remaining (managed_bits MirUSize managed_stdio_chunk_bytes) state)
+      (fun smaller after =>
         managed_string_choose MirUSize smaller
           (fun (selected : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf remaining selected))
-          (fun (selected : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf(managed_bits MirUSize managed_stdio_chunk_bytes, selected))) after end);
+          (fun (selected : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf(managed_bits MirUSize managed_stdio_chunk_bytes, selected))) after);
 
 def managed_stdio_copy_chunk (writer : Nat) (value : MirValue) (buffer : MirValue) (written : MirValue)
     (offset : MirValue) (bytes : MirValue) (state : ManagedState) : Either NativeLowerError ManagedFields :=
@@ -121,11 +121,11 @@ def managed_stdio_write_loop (writer : Nat) (value : MirValue) (buffer : MirValu
               ([MirMove(offset, managed_bits MirUSize 0), MirMove(success, managed_bits MirU8 1)] : List MirInstruction) ready in
             lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initial))
               (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish flow =>
-                lower_bind ManagedResult ManagedResult (managed_compare MirLess (MirUse offset) bytes
+                managed_then (managed_compare MirLess (MirUse offset) bytes
                   (managed_with_flow(initial, lower_switch_block header (MirJump header) flow)))
-                  (fun (bounds : ManagedResult) => match bounds with | ManagedResultOf remaining after_bounds =>
-                    lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirAnd remaining (MirUse success) after_bounds)
-                      (fun (condition : ManagedResult) => match condition with | ManagedResultOf running after_condition =>
+                  (fun remaining after_bounds =>
+                    managed_then (managed_binary MirU8 MirAnd remaining (MirUse success) after_bounds)
+                      (fun running after_condition =>
                         lower_bind ManagedFields ManagedResult
                           (managed_stdio_copy_chunk writer value buffer written (MirUse offset) bytes
                             (managed_switch_block body (MirBranch running body finish) after_condition))
@@ -136,66 +136,56 @@ def managed_stdio_write_loop (writer : Nat) (value : MirValue) (buffer : MirValu
                                   ManagedResultOf (MirUse success) (managed_switch_block finish (MirJump header)
                                     (managed_emit(MirMove success okay, after))))
                                   (managed_nat_when okay (fun (entered : ManagedState) => Right NativeLowerError ManagedState
-                                    (managed_emit(MirBinaryOp offset MirAdd (MirUse offset) count, entered))) after_chunk) end) end) end) end) end) end) end);
+                                    (managed_emit(MirBinaryOp offset MirAdd (MirUse offset) count, entered))) after_chunk) end) end))) end) end) end);
 
 -- Status: 0 complete, 1 write failed, 2 release failed, 3 both failed,
 -- 4 allocation failed. The action converts every nonzero status to exit 73.
 def managed_stdio_release_status (release : Nat) (buffer : MirValue) (write_ok : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_fresh MirU8 (fun (local : Nat) => MirCall(MirMayGc, Just Nat local, MirDirect release, [buffer] : List MirValue)) state)
-      (fun (freed : ManagedResult) => match freed with | ManagedResultOf release_ok after_release =>
-        lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirSub (managed_bits MirU8 1) write_ok after_release)
-          (fun (write : ManagedResult) => match write with | ManagedResultOf write_failed after_write =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirSub (managed_bits MirU8 1) release_ok after_write)
-              (fun (cleanup : ManagedResult) => match cleanup with | ManagedResultOf release_failed after_cleanup =>
-                lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirShl release_failed (managed_bits MirU32 1) after_cleanup)
-                  (fun (flag : ManagedResult) => match flag with | ManagedResultOf shifted after =>
-                    managed_binary MirU8 MirOr write_failed shifted after end) end) end) end);
+    managed_then (managed_fresh MirU8 (fun (local : Nat) => MirCall(MirMayGc, Just Nat local, MirDirect release, [buffer] : List MirValue)) state)
+      (fun release_ok after_release =>
+        managed_then (managed_binary MirU8 MirSub (managed_bits MirU8 1) write_ok after_release)
+          (fun write_failed after_write =>
+            managed_then (managed_binary MirU8 MirSub (managed_bits MirU8 1) release_ok after_write)
+              (fun release_failed after_cleanup =>
+                managed_then (managed_binary MirU8 MirShl release_failed (managed_bits MirU32 1) after_cleanup)
+                  (fun shifted after =>
+                    managed_binary MirU8 MirOr write_failed shifted after))));
 
 def managed_stdio_write_allocated (runtime : ManagedStdioRuntime) (value : MirValue) (bytes : MirValue)
     (buffer : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     match runtime with | ManagedStdioRuntimeOf _ release writer =>
-      lower_bind ManagedResult ManagedResult
-        (managed_fresh MirRawPtr (fun (local : Nat) => MirPointerAdd local buffer (managed_bits MirUSize managed_stdio_chunk_bytes)) state)
-        (fun (scratch : ManagedResult) => match scratch with | ManagedResultOf written next =>
-          lower_bind ManagedResult ManagedResult (managed_stdio_write_loop writer value buffer written bytes next)
-            (fun (result : ManagedResult) => match result with | ManagedResultOf complete after =>
-              managed_stdio_release_status release buffer complete after end) end) end;
+      managed_then (managed_fresh MirRawPtr (fun (local : Nat) => MirPointerAdd local buffer (managed_bits MirUSize managed_stdio_chunk_bytes)) state)
+        (fun written next =>
+          managed_then (managed_stdio_write_loop writer value buffer written bytes next) (fun complete after =>
+            managed_stdio_release_status release buffer complete after)) end;
 
 def managed_stdio_write_nonempty (runtime : ManagedStdioRuntime) (value : MirValue) (bytes : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     match runtime with | ManagedStdioRuntimeOf allocate _ _ =>
-      lower_bind ManagedResult ManagedResult
-        (managed_fresh MirRawPtr (fun (local : Nat) => MirCall MirMayGc (Just Nat local) (MirDirect allocate)
+      managed_then (managed_fresh MirRawPtr (fun (local : Nat) => MirCall MirMayGc (Just Nat local) (MirDirect allocate)
           ([managed_bits MirUSize managed_stdio_buffer_bytes, managed_bits MirUSize 8] : List MirValue)) state)
-        (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf buffer next =>
-          lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next)
-            (fun (checked : ManagedResult) => match checked with | ManagedResultOf okay after =>
-              managed_string_choose MirU8 okay (managed_stdio_write_allocated runtime value bytes buffer)
-                (fun (failed : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf(managed_bits MirU8 4, failed))) after end) end) end;
+        (fun buffer next =>
+          managed_then (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next) (fun okay after =>
+            managed_string_choose MirU8 okay (managed_stdio_write_allocated runtime value bytes buffer)
+              (fun (failed : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf(managed_bits MirU8 4, failed))) after)) end;
 
 def managed_stdio_write_status (compiler : ManagedCompiler) (runtime : ManagedStdioRuntime)
     (value : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_string_size compiler value state)
-      (fun (size : ManagedResult) => match size with | ManagedResultOf bytes next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual bytes (managed_bits MirUSize 0) next)
-          (fun (checked : ManagedResult) => match checked with | ManagedResultOf nonempty after =>
-            managed_string_choose MirU8 nonempty (managed_stdio_write_nonempty runtime value bytes)
-              (fun (empty : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf(managed_bits MirU8 0, empty))) after end) end);
+    managed_then (managed_string_size compiler value state) (fun bytes next =>
+      managed_then (managed_compare MirNotEqual bytes (managed_bits MirUSize 0) next) (fun nonempty after =>
+        managed_string_choose MirU8 nonempty (managed_stdio_write_nonempty runtime value bytes)
+          (fun (empty : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf(managed_bits MirU8 0, empty))) after));
 
 def managed_stdio_write_body (compiler : ManagedCompiler) (runtime : ManagedStdioRuntime) (exit : Nat)
     (captures : List MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind MirValue ManagedResult (lower_single MirValue captures) (fun (value : MirValue) =>
-      lower_bind ManagedResult ManagedResult
-        (managed_nat_helper ([111,117,114,111,95,115,116,100,105,111,95,119,114,105,116,101] : List Nat)
+      managed_then (managed_nat_helper ([111,117,114,111,95,115,116,100,105,111,95,119,114,105,116,101] : List Nat)
           ([MirLocalDef 0 MirManagedPtr] : List MirLocal) ([value] : List MirValue) MirU8
-          (managed_stdio_write_status compiler runtime (MirUse 0)) state)
-        (fun (written : ManagedResult) => match written with | ManagedResultOf status next =>
-          lower_bind ManagedResult ManagedResult (managed_compare MirEqual status (managed_bits MirU8 0) next)
-            (fun (checked : ManagedResult) => match checked with | ManagedResultOf success after =>
-              lower_bind ManagedState ManagedResult (managed_stdio_require exit success after)
-                (managed_unit_value compiler) end) end));
+          (managed_stdio_write_status compiler runtime (MirUse 0)) state) (fun status next =>
+          managed_then (managed_compare MirEqual status (managed_bits MirU8 0) next) (fun success after =>
+            lower_bind ManagedState ManagedResult (managed_stdio_require exit success after)
+              (managed_unit_value compiler))));
 
 def managed_stdio_write_action (compiler : ManagedCompiler) (stderr : Bool) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -248,17 +238,9 @@ def managed_stdio_unary (compiler : ManagedCompiler) (operation : ManagedStdioOp
 -- the argument into an action; constructing either callable performs no IO.
 def managed_stdio_partial (compiler : ManagedCompiler) (operation : ManagedStdioOperation) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    let caller : LowerState := managed_flow state in
-    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
-      (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
-        lower_bind ManagedResult ManagedResult
-          (managed_stdio_unary(compiler, operation, MirUse 1, managed_with_flow(reserved, lower_empty_state 2)))
-          (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf action after =>
-            let function : MirFunction := managed_finish_function symbol
-              ([111,117,114,111,95,115,116,100,105,111,95,112,97,114,116,105,97,108] : List Nat)
-              ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) action after in
-            managed_emit_callable compiler 3 symbol False ([] : List MirValue)
-              (managed_with_flow(managed_add_function function after, caller)) end) end);
+    managed_unary compiler
+      ([111,117,114,111,95,115,116,100,105,111,95,112,97,114,116,105,97,108] : List Nat)
+      (managed_stdio_unary compiler operation) state;
 
 def managed_stdio_value (compiler : ManagedCompiler) (operation : ManagedStdioOperation) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -272,5 +254,5 @@ def managed_stdio_primitive (compiler : ManagedCompiler) (step : ManagedStep) (s
       lower_bind Unit ManagedResult (lower_require(nullb CoreTerm arguments, LowerInvalidCall 0))
         (fun (_ : Unit) => managed_stdio_flush compiler state)
     else lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
-        lower_bind ManagedResult ManagedResult (step scope term state) (fun (value : ManagedResult) => match value with
-          | ManagedResultOf argument next => managed_stdio_unary compiler operation argument next end));
+        managed_then (step scope term state)
+          (fun argument next => managed_stdio_unary compiler operation argument next));

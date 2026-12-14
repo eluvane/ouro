@@ -4,26 +4,41 @@ import "codegen_roots.ouro", "codegen_registers.ouro", "codegen_memory.ouro", "c
   "pe_model.ouro", "mir_flow.ouro", "mir_live.ouro", "mir_tail_loop.ouro", "../file_check_environment.ouro";
 
 def codegen_condition (ty : MirType) (comparison : MirComparison) : X64Condition :=
-    let signed : Bool := mir_type_equal ty MirI32 in
+    let signed : Bool := mir_type_signed ty in
     match comparison with | MirEqual => X64Equal | MirNotEqual => X64NotEqual
     | MirLess => match signed with | True => X64Less | False => X64Below end
     | MirLessEqual => match signed with | True => X64LessEqual | False => X64BelowEqual end
     | MirGreater => match signed with | True => X64Greater | False => X64Above end
     | MirGreaterEqual => match signed with | True => X64GreaterEqual | False => X64AboveEqual end end;
 
+-- Narrow loads zero-extend. Signed operations on I8 and I16 use 32-bit operands.
+private def codegen_signed_operand (ty : MirType) (reg : X64Register) : List CodegenAtom :=
+    if mir_type_equal ty MirI8 then codegen_raw [X64SignExtend8 reg reg]
+    else if mir_type_equal ty MirI16 then codegen_raw [X64SignExtend16 reg reg] else [];
+
+private def codegen_compare_minimum (ty : MirType) : List CodegenAtom :=
+    let bits : Nat := mir_type_bits ty in
+    if eq_nat bits 64 then codegen_raw
+      [X64MovImm64 X64Rdx (X64Words64 codegen_zero (X64Bytes32 0 0 0 128)),
+       X64ArithmeticReg X64Bits64 X64Compare X64Rax X64Rdx]
+    else let minimum : X64Word32 := if eq_nat bits 8 then X64Bytes32 128 0 0 0
+      else if eq_nat bits 16 then X64Bytes32 0 128 0 0 else X64Bytes32 0 0 0 128 in
+      codegen_raw [X64ArithmeticImm32 X64Bits32 X64Compare X64Rax minimum];
+
 def codegen_division (ty : MirType) (remainder : Bool) (block : Nat) (site : Nat) : List CodegenAtom :=
     let width : X64Width := codegen_width ty in
     let nonzero : CodegenLabel := CodegenSiteLabel block site 0 in
     let safe : CodegenLabel := CodegenSiteLabel block site 1 in
-    let signed : Bool := mir_type_equal ty MirI32 in
+    let signed : Bool := mir_type_signed ty in
     codegen_join ([
       codegen_raw ([X64ArithmeticImm32 width X64Compare X64R10 codegen_zero] : List X64Instruction),
       ([CodegenJumpIf X64NotEqual nonzero, CodegenInstruction X64Trap, CodegenMark nonzero] : List CodegenAtom),
       match signed with | False => ([] : List CodegenAtom) | True => codegen_join ([
-        codegen_raw ([X64ArithmeticImm32 X64Bits32 X64Compare X64Rax (X64Bytes32 0 0 0 128)] : List X64Instruction),
+        codegen_signed_operand ty X64R10, codegen_compare_minimum ty,
         ([CodegenJumpIf X64NotEqual safe] : List CodegenAtom),
-        codegen_raw ([X64ArithmeticImm32 X64Bits32 X64Compare X64R10 (X64Bytes32 255 255 255 255)] : List X64Instruction),
-        ([CodegenJumpIf X64NotEqual safe, CodegenInstruction X64Trap, CodegenMark safe] : List CodegenAtom)]
+        codegen_raw ([X64ArithmeticImm32 width X64Compare X64R10 (X64Bytes32 255 255 255 255)] : List X64Instruction),
+        ([CodegenJumpIf X64NotEqual safe, CodegenInstruction X64Trap, CodegenMark safe] : List CodegenAtom),
+        codegen_signed_operand ty X64Rax]
           : List (List CodegenAtom)) end,
       codegen_raw ([match signed with | True => X64SignExtendDividend width
         | False => X64ArithmeticReg width X64Xor X64Rdx X64Rdx end,
@@ -33,7 +48,10 @@ def codegen_division (ty : MirType) (remainder : Bool) (block : Nat) (site : Nat
         | True => codegen_raw ([X64Mov width X64Rax X64Rdx] : List X64Instruction) end] : List (List CodegenAtom));
 
 private def codegen_right_shift (ty : MirType) : X64Shift :=
-    match mir_type_equal ty MirI32 with | True => X64ShiftArithmeticRight | False => X64ShiftRight end;
+    match mir_type_signed ty with | True => X64ShiftArithmeticRight | False => X64ShiftRight end;
+
+private def codegen_shift_operand (ty : MirType) (direction : X64Shift) : List CodegenAtom :=
+    if let X64ShiftArithmeticRight := direction then codegen_signed_operand ty X64Rax else [];
 
 -- All MIR operand widths divide 256, so only the low byte contributes to the count.
 -- Validate the encoded word so the ordinary path still reports invalid bytes.
@@ -46,24 +64,36 @@ private def codegen_literal_shift (ty : MirType) (direction : X64Shift) (count :
         | Right bytes => match bytes with | Nil => Nothing (List CodegenAtom)
           | Cons byte _ => let masked : Nat := mod_nat byte (mir_type_bits ty) in
               Just (List CodegenAtom) (match masked with | Z => ([] : List CodegenAtom)
-                | S _ => codegen_raw [X64ShiftImm (codegen_width ty) direction X64Rax masked] end)
+                | S _ => append CodegenAtom (codegen_shift_operand ty direction)
+                    (codegen_raw [X64ShiftImm (codegen_width ty) direction X64Rax masked]) end)
           end end end end;
+
+private def codegen_float_binary (width : X64Width) (operation : X64FloatOperation)
+    (target source : X64Register) : List CodegenAtom :=
+    codegen_raw [X64MovToXmm width X64Xmm0 target, X64MovToXmm width X64Xmm1 source,
+      X64FloatBinary width operation X64Xmm0 X64Xmm1, X64MovFromXmm width target X64Xmm0];
 
 private def codegen_binary_atoms_at (ty : MirType) (operation : MirBinary) (block : Nat) (site : Nat)
     (target : X64Register) (source : X64Register) : List CodegenAtom :=
     let width : X64Width := codegen_width ty in
     match operation with
-    | MirAdd => codegen_raw ([X64ArithmeticReg width X64Add target source] : List X64Instruction)
-    | MirSub => codegen_raw ([X64ArithmeticReg width X64Subtract target source] : List X64Instruction)
-    | MirMul => codegen_raw ([X64Multiply width target (X64RegisterOperand source)] : List X64Instruction)
+    | MirAdd => if mir_type_float ty then codegen_float_binary width X64FloatAdd target source
+        else codegen_raw [X64ArithmeticReg width X64Add target source]
+    | MirSub => if mir_type_float ty then codegen_float_binary width X64FloatSub target source
+        else codegen_raw [X64ArithmeticReg width X64Subtract target source]
+    | MirMul => if mir_type_float ty then codegen_float_binary width X64FloatMul target source
+        else codegen_raw [X64Multiply width target (X64RegisterOperand source)]
     | MirAnd => codegen_raw ([X64ArithmeticReg width X64And target source] : List X64Instruction)
     | MirOr => codegen_raw ([X64ArithmeticReg width X64Or target source] : List X64Instruction)
     | MirXor => codegen_raw ([X64ArithmeticReg width X64Xor target source] : List X64Instruction)
-    | MirDiv => codegen_division ty False block site | MirRem => codegen_division ty True block site
+    | MirDiv => if mir_type_float ty then codegen_float_binary width X64FloatDiv target source
+        else codegen_division ty False block site
+    | MirRem => codegen_division ty True block site
     | MirShl => codegen_raw ([X64ArithmeticImm32 X64Bits32 X64And X64Rcx (pe_word32 (sub(mir_type_bits ty, 1))),
         X64ShiftCL width X64ShiftLeft X64Rax] : List X64Instruction)
-    | MirShr => codegen_raw ([X64ArithmeticImm32 X64Bits32 X64And X64Rcx (pe_word32 (sub(mir_type_bits ty, 1))),
-        X64ShiftCL width (codegen_right_shift ty) X64Rax] : List X64Instruction) end;
+    | MirShr => append CodegenAtom (codegen_signed_operand ty X64Rax)
+        (codegen_raw [X64ArithmeticImm32 X64Bits32 X64And X64Rcx (pe_word32 (sub(mir_type_bits ty, 1))),
+          X64ShiftCL width (codegen_right_shift ty) X64Rax]) end;
 
 def codegen_binary_atoms (ty : MirType) (operation : MirBinary) (block : Nat) (site : Nat) : List CodegenAtom :=
     codegen_binary_atoms_at ty operation block site X64Rax X64R10;
@@ -90,9 +120,23 @@ private def codegen_binary_with (lookup_slot : CodegenSlotLookup) (block : Nat) 
 
 private def codegen_compare_flags (lookup_slot : CodegenSlotLookup) (ty : MirType)
     (left : MirValue) (right : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
+    let width : X64Width := codegen_width ty in
+    let flags : List CodegenAtom := if mir_type_float ty then
+      codegen_raw [X64MovToXmm width X64Xmm0 X64Rax, X64MovToXmm width X64Xmm1 X64R10,
+        X64FloatCompare width X64Xmm0 X64Xmm1]
+      else codegen_join [codegen_signed_operand ty X64Rax, codegen_signed_operand ty X64R10,
+        codegen_raw [X64ArithmeticReg width X64Compare X64Rax X64R10]] in
     codegen_parts ([codegen_load_value_with lookup_slot X64Rax left, codegen_load_value_with lookup_slot X64R10 right,
-      codegen_ready (codegen_raw [X64ArithmeticReg (codegen_width ty) X64Compare X64Rax X64R10])]
+      codegen_ready flags]
         : List (Either(NativeCodegenError, List CodegenAtom)));
+
+-- An unordered SSE comparison sets parity, carry and zero together.
+private def codegen_compare_jumps (ty : MirType) (operation : MirComparison)
+    (yes no : CodegenLabel) : List CodegenAtom :=
+    let ordered : List CodegenAtom := [CodegenJumpIf (codegen_condition ty operation) yes, CodegenJump no] in
+    if mir_type_float ty then
+      Cons CodegenAtom (CodegenJumpIf X64Parity (if let MirNotEqual := operation then yes else no)) ordered
+    else ordered;
 
 private def codegen_comparison_with (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat) (id : Nat)
     (operation : MirComparison) (left : MirValue) (right : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
@@ -100,9 +144,9 @@ private def codegen_comparison_with (lookup_slot : CodegenSlotLookup) (block : N
       let yes : CodegenLabel := CodegenSiteLabel block site 0 in
       let finish : CodegenLabel := CodegenSiteLabel block site 1 in
       codegen_parts ([codegen_compare_flags lookup_slot ty left right,
-        codegen_ready ([CodegenInstruction (X64MovImm32 X64Rax codegen_zero),
-          CodegenJumpIf(codegen_condition ty operation, yes), CodegenJump finish,
-          CodegenMark yes, CodegenInstruction (X64MovImm32(X64Rax, pe_word32 1)), CodegenMark finish] : List CodegenAtom),
+        codegen_ready (Cons CodegenAtom (CodegenInstruction (X64MovImm32 X64Rax codegen_zero))
+          (append CodegenAtom (codegen_compare_jumps ty operation yes finish)
+            [CodegenMark yes, CodegenInstruction (X64MovImm32(X64Rax, pe_word32 1)), CodegenMark finish])),
         codegen_save_with lookup_slot id X64Rax] : List (Either(NativeCodegenError, List CodegenAtom))) end;
 
 def codegen_argument_register (index : Nat) : X64Register :=
@@ -158,10 +202,16 @@ def codegen_managed_alloc (program : MirProgram) (slots : List CodegenSlot) (blo
     : Either NativeCodegenError (List CodegenAtom) :=
     codegen_managed_alloc_with program (codegen_slot_list slots) block site id allocator collector descriptor bytes;
 
-private def codegen_conversion_atoms (conversion : MirConversion) (reg : X64Register) : List CodegenAtom :=
+private def codegen_conversion_atoms (lookup_slot : CodegenSlotLookup) (conversion : MirConversion)
+    (value : MirValue) (into : MirType) (reg : X64Register) : Either NativeCodegenError (List CodegenAtom) :=
     match conversion with
-    | MirSignExtend => codegen_raw [X64SignExtend32 reg reg]
-    | MirNarrow => [] | MirZeroExtend => [] | MirReinterpret => [] | MirRawToBits => [] | MirRawFromBits => [] end;
+    | MirSignExtend => mapRight NativeCodegenError MirType (List CodegenAtom) (fun (source : MirType) =>
+        if let MirI32 := source then codegen_raw [X64SignExtend32 reg reg] else codegen_signed_operand source reg)
+        (codegen_value_type_with lookup_slot value)
+    | MirIntToFloat => let width : X64Width := codegen_width into in
+        codegen_ready (codegen_raw [X64I32ToFloat width X64Xmm0 reg, X64MovFromXmm width reg X64Xmm0])
+    | MirNarrow => codegen_ready [] | MirZeroExtend => codegen_ready [] | MirReinterpret => codegen_ready []
+    | MirRawToBits => codegen_ready [] | MirRawFromBits => codegen_ready [] end;
 
 private def codegen_instruction_with (program : MirProgram) (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
     (instruction : MirInstruction) : Either NativeCodegenError (List CodegenAtom) := match instruction with
@@ -169,9 +219,12 @@ private def codegen_instruction_with (program : MirProgram) (lookup_slot : Codeg
         : List (Either(NativeCodegenError, List CodegenAtom)))
     | MirBinaryOp id operation left right => codegen_binary_with lookup_slot block site id operation left right
     | MirCompare id operation left right => codegen_comparison_with lookup_slot block site id operation left right
-    | MirConvert id conversion value => codegen_parts ([codegen_load_value_with lookup_slot X64Rax value,
-        codegen_ready (codegen_conversion_atoms conversion X64Rax), codegen_save_with lookup_slot id X64Rax]
-          : List (Either(NativeCodegenError, List CodegenAtom)))
+    | MirConvert id conversion value => match lookup_slot id with
+      | Left err => Left NativeCodegenError (List CodegenAtom) err
+      | Right slot => let (CodegenSlotAt _ ty _) := slot in
+          codegen_parts [codegen_load_value_with lookup_slot X64Rax value,
+            codegen_conversion_atoms lookup_slot conversion value ty X64Rax, codegen_ready (codegen_save_slot slot X64Rax)]
+      end
     | MirLoad id address disp => codegen_load_memory_with lookup_slot id address disp
     | MirStore address disp value => codegen_store_memory_with lookup_slot address disp value
     | MirLoadAt id address offset => codegen_load_indexed_memory_with lookup_slot id address offset
@@ -215,10 +268,12 @@ def codegen_terminator (program : MirProgram) (slots : List CodegenSlot) (alloca
     (block : Nat) (site : Nat) (term : MirTerminator) : Either NativeCodegenError (List CodegenAtom) :=
     codegen_terminator_with (codegen_load_value slots) program slots allocation block site term;
 
-def codegen_live_instructions (slots : List CodegenSlot) (facts : List MirBlockFact)
+private def codegen_root_ids (slots : List CodegenSlot) : List Nat :=
+    map NativeRootSlot Nat (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in id)
+      (codegen_root_slots slots);
+
+private def codegen_live_from_roots (roots : List Nat) (facts : List MirBlockFact)
     : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
-    let roots : List Nat := map NativeRootSlot Nat
-      (fun (root : NativeRootSlot) => match root with | NativeRootAt id _ => id end) (codegen_root_slots slots) in
     fun (block : MirBlock) => match block with | MirBlockDef _ instructions _ => match roots with
       | Nil => Right NativeCodegenError (List (Pair(MirInstruction, List Nat)))
           (map MirInstruction (Pair(MirInstruction, List Nat)) (fun (instruction : MirInstruction) =>
@@ -227,6 +282,50 @@ def codegen_live_instructions (slots : List CodegenSlot) (facts : List MirBlockF
         | Left err => Left(NativeCodegenError, List (Pair(MirInstruction, List Nat)), NativeMirError err)
         | Right after => match mir_live_instructions roots instructions after with | MkPair _ annotated =>
           Right NativeCodegenError (List (Pair(MirInstruction, List Nat))) annotated end end end end;
+
+def codegen_live_instructions (slots : List CodegenSlot) (facts : List MirBlockFact)
+    : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
+    codegen_live_from_roots (codegen_root_ids slots) facts;
+
+private def codegen_written_roots (is_root : Nat -> Bool) (dirty : List Nat) (instruction : MirInstruction)
+    : List Nat :=
+    match mir_destination instruction with
+    | Nothing => dirty
+    | Just id => if is_root id then mir_add id dirty else dirty end;
+
+-- Assume every root may hold a pointer at block entry. At a safepoint,
+-- replace the live set with the IDs to clear. The call reads its operands
+-- before writing its result, even if they share a slot.
+private def codegen_plan_clears (is_root : Nat -> Bool) (roots : List Nat) (annotated : List (Pair MirInstruction (List Nat)))
+    : List (Pair MirInstruction (List Nat)) :=
+    (fix plan (items : List (Pair MirInstruction (List Nat))) (dirty : List Nat) : List (Pair MirInstruction (List Nat)) :=
+      match items with | Nil => ([] : List (Pair MirInstruction (List Nat))) | Cons item rest =>
+        let (MkPair instruction live) := item in
+        if mir_live_safepoint instruction then
+          let keep : Nat -> Bool := mir_id_membership live in
+          let clear : List Nat := filter Nat (fun (id : Nat) => notb (keep id)) dirty in
+          Cons (Pair MirInstruction (List Nat)) (MkPair MirInstruction (List Nat) instruction clear)
+            (plan rest (codegen_written_roots is_root live instruction))
+        else Cons (Pair MirInstruction (List Nat)) item
+          (plan rest (codegen_written_roots is_root dirty instruction)) end) annotated roots;
+
+def codegen_block_instructions (slots : List CodegenSlot) (facts : List MirBlockFact)
+    : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
+    let roots : List Nat := codegen_root_ids slots in
+    let annotate : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
+      codegen_live_from_roots roots facts in
+    match roots with | Nil => annotate
+    | Cons _ _ => let plan : List (Pair MirInstruction (List Nat)) -> List (Pair MirInstruction (List Nat)) :=
+        codegen_plan_clears (mir_id_membership roots) roots in
+      fun (block : MirBlock) => mapRight NativeCodegenError (List (Pair MirInstruction (List Nat)))
+        (List (Pair MirInstruction (List Nat))) plan (annotate block) end;
+
+def codegen_clear_planned_roots (slots : List CodegenSlot) : List Nat -> List CodegenAtom :=
+    let roots : List NativeRootSlot := codegen_root_slots slots in
+    fun (clear : List Nat) => match clear with | Nil => []
+      | Cons _ _ => let selected : Nat -> Bool := mir_id_membership clear in
+        codegen_clear_root_slots (filter NativeRootSlot
+          (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in selected id) roots) end;
 
 def codegen_tail_move : Nat -> MirInstruction -> Maybe Nat := mir_tail_move;
 def codegen_tail_return : List MirBlock -> Nat -> Nat -> MirTerminator -> Bool := mir_tail_return;
@@ -302,8 +401,7 @@ private def codegen_compare_branch (lookup_slot : CodegenSlotLookup) (read_once 
                 (let? (Left, Right) : Either NativeCodegenError (List CodegenAtom) do
                   let ty : MirType := codegen_value_type_with lookup_slot left?;
                   let flags : List CodegenAtom := codegen_compare_flags lookup_slot ty left right?;
-                  append CodegenAtom flags [CodegenJumpIf (codegen_condition ty operation) (CodegenBlockLabel yes),
-                    CodegenJump (CodegenBlockLabel no)] end)
+                  append CodegenAtom flags (codegen_compare_jumps ty operation (CodegenBlockLabel yes) (CodegenBlockLabel no)) end)
             end end end end end end;
 
 private def codegen_indexed_binary_rhs (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat) (loaded : Nat)
@@ -329,11 +427,12 @@ private def codegen_indexed_binary_rhs (lookup_slot : CodegenSlotLookup) (block 
 
 private def codegen_register_result (slot : CodegenSlot) (canonical : Bool)
     (target : X64Register) (assigned : Maybe X64Register) : List CodegenAtom :=
-    match slot with | CodegenSlotAt _ ty _ =>
+    match assigned with
+    | Nothing => codegen_save_slot slot target
+    | Just reg => let (CodegenSlotAt _ ty _) := slot in
       let normalize : List CodegenAtom := match canonical with | True => [] | False => codegen_normalize ty target end in
-      append CodegenAtom normalize (match assigned with | Nothing => codegen_register_spill slot target
-        | Just reg => match codegen_register_same reg target with
-          | True => [] | False => codegen_raw [X64Mov X64Bits64 reg target] end end) end;
+      append CodegenAtom normalize (match codegen_register_same reg target with
+        | True => [] | False => codegen_raw [X64Mov X64Bits64 reg target] end) end;
 
 private def codegen_selected_binary (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
     (bindings : List CodegenRegisterBinding) (slot : CodegenSlot) (assigned : Maybe X64Register)
@@ -350,7 +449,7 @@ private def codegen_selected_binary (lookup_slot : CodegenSlotLookup) (block : N
         match rhs with | Nothing => codegen_load_value_with lookup_slot X64R10 right | Just _ => codegen_ready [] end,
         codegen_ready (codegen_binary_atoms_at ty operation block site target
           (match rhs with | Nothing => X64R10 | Just reg => reg end)),
-        codegen_ready (codegen_register_result slot (notb (mir_type_equal ty MirU8)) target assigned)] end;
+        codegen_ready (codegen_register_result slot (leb_nat 32 (mir_type_bits ty)) target assigned)] end;
 
 private def CodegenInstructionEmitter : Type := Nat -> Nat -> MirInstruction -> Either NativeCodegenError (List CodegenAtom);
 
@@ -369,7 +468,7 @@ private def codegen_selected_instruction (emit_instruction : CodegenInstructionE
       | MirMove _ value => codegen_parts [load target value, finish False]
       | MirBinaryOp _ operation left right => codegen_selected_binary lookup_slot block site bindings slot assigned operation left right
       | MirConvert _ conversion value => codegen_parts [load target value,
-          codegen_ready (codegen_conversion_atoms conversion target), finish False]
+          codegen_conversion_atoms lookup_slot conversion value ty target, finish False]
       | MirLoad _ address disp => codegen_parts [load X64Rax address,
           codegen_ready (codegen_raw [codegen_memory_load_to ty target (X64Base X64Rax disp)]), finish True]
       | MirLoadAt _ address offset => codegen_parts [codegen_indexed_load_with load ty target address offset, finish True]
@@ -400,8 +499,8 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
     (facts : List MirBlockFact) (blocks : List MirBlock) (read_once : Nat -> Bool)
     : MirBlock -> Either NativeCodegenError (List CodegenAtom) :=
     let annotate : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
-      codegen_live_instructions slots facts in
-    let clear_roots : List Nat -> List CodegenAtom := codegen_clear_dead_roots slots in
+      codegen_block_instructions slots facts in
+    let clear_roots : List Nat -> List CodegenAtom := codegen_clear_planned_roots slots in
     fun (block : MirBlock) => match block with | MirBlockDef id _ term =>
       match annotate block with | Left err => Left NativeCodegenError (List CodegenAtom) err
       | Right instructions =>
@@ -412,10 +511,10 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
           match rest with
           | Nil => codegen_terminator_with (codegen_load_value_with lookup_slot) program slots allocation id site term
           | Cons item tail => match fuel with | Z => Left NativeCodegenError (List CodegenAtom) NativeCodeTooLarge
-          | S remaining => match item with | MkPair instruction live =>
+          | S remaining => match item with | MkPair instruction clear =>
             let ordinary (_ : Unit) : Either NativeCodegenError (List CodegenAtom) :=
               codegen_parts ([codegen_ready (match mir_live_safepoint instruction with
-                  | True => clear_roots live | False => ([] : List CodegenAtom) end),
+                  | True => clear_roots clear | False => ([] : List CodegenAtom) end),
                 emit_instruction id site instruction,
                 go(remaining, tail, S site)] : List (Either(NativeCodegenError, List CodegenAtom))) in
             let stack_selection (_ : Unit) : Either NativeCodegenError (List CodegenAtom) :=

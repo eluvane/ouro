@@ -10,6 +10,12 @@ def managed_unbox_scalar (compiler : ManagedCompiler) (typ : MirType) (value : M
     | MirU32 => managed_unbox_word compiler PrimitiveWordU32 value state
     | MirU64 => managed_unbox_word compiler PrimitiveWordU64 value state
     | MirI32 => managed_unbox_word compiler PrimitiveWordI32 value state
+    | MirI8 => managed_unbox_word compiler PrimitiveWordI8 value state
+    | MirI16 => managed_unbox_word compiler PrimitiveWordI16 value state
+    | MirU16 => managed_unbox_word compiler PrimitiveWordU16 value state
+    | MirI64 => managed_unbox_word compiler PrimitiveWordI64 value state
+    | MirF32 => managed_unbox_word compiler PrimitiveWordF32 value state
+    | MirF64 => managed_unbox_word compiler PrimitiveWordF64 value state
     | MirUSize => managed_unbox_word compiler PrimitiveWordUSize value state
     | MirRawPtr => managed_unbox_pointer compiler value state
     | MirManagedPtr => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 13) end;
@@ -20,6 +26,12 @@ def managed_box_scalar (compiler : ManagedCompiler) (typ : MirType) (value : Mir
     | MirU32 => managed_box_word compiler PrimitiveWordU32 value state
     | MirU64 => managed_box_word compiler PrimitiveWordU64 value state
     | MirI32 => managed_box_word compiler PrimitiveWordI32 value state
+    | MirI8 => managed_box_word compiler PrimitiveWordI8 value state
+    | MirI16 => managed_box_word compiler PrimitiveWordI16 value state
+    | MirU16 => managed_box_word compiler PrimitiveWordU16 value state
+    | MirI64 => managed_box_word compiler PrimitiveWordI64 value state
+    | MirF32 => managed_box_word compiler PrimitiveWordF32 value state
+    | MirF64 => managed_box_word compiler PrimitiveWordF64 value state
     | MirUSize => managed_box_word compiler PrimitiveWordUSize value state
     | MirRawPtr => managed_box_pointer compiler value state
     | MirManagedPtr => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 13) end;
@@ -60,10 +72,10 @@ def managed_external_call (compiler : ManagedCompiler) (contract : LowerContract
         (fun (unboxed : ManagedFields) => match unboxed with | ManagedFieldsOf arguments next =>
           match lower_type_mir result with
           | Nothing => managed_unit_value(compiler, managed_emit(MirCall(MirMayGc, Nothing Nat, MirDirect id, arguments), next))
-          | Just typ => lower_bind ManagedResult ManagedResult
-              (managed_fresh typ (fun (local : Nat) => MirCall(MirMayGc, Just Nat local, MirDirect id, arguments)) next)
-              (fun (called : ManagedResult) => match called with | ManagedResultOf value after =>
-                managed_box_typed compiler result typ value after end) end end) end;
+          | Just typ =>
+            managed_then (managed_fresh typ (fun (local : Nat) => MirCall(MirMayGc, Just Nat local, MirDirect id, arguments)) next)
+            (fun value after =>
+                managed_box_typed compiler result typ value after) end end) end;
 
 -- A partially applied extern is an ordinary unary closure. The final argument
 -- constructs a Runtime action; only invoking that action calls the OS.
@@ -80,14 +92,13 @@ def managed_external_value (compiler : ManagedCompiler) (contract : LowerContrac
               (managed_capture_scope (map(MirValue, Maybe MirValue, Just MirValue, captures)) 0
                 (managed_with_flow(reserved, lower_empty_state 2)))
               (fun (captured : Pair ManagedScope ManagedState) => match captured with | MkPair environment entered =>
-                lower_bind ManagedResult ManagedResult
-                  (partial rest (append(MirValue, managed_values environment, [MirUse 1] : List MirValue)) entered)
-                  (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf value after =>
+                managed_then (partial rest (append(MirValue, managed_values environment, [MirUse 1] : List MirValue)) entered)
+                  (fun value after =>
                     let function : MirFunction := managed_finish_function symbol
                       ([111,117,114,111,95,109,97,110,97,103,101,100,95,102,111,114,101,105,103,110] : List Nat)
                       ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
                     managed_emit_callable compiler 3 symbol False captures
-                      (managed_with_flow(managed_add_function function after, caller)) end) end) end) end;
+                      (managed_with_flow(managed_add_function function after, caller))) end) end) end;
 
 -- Only reuse a contract already compiled by the raw dependency pass. This is
 -- representation selection after checking, never a retry after failed checking.

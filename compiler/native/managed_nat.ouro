@@ -2,7 +2,7 @@
 -- little-endian U32 limbs at 40. Zero has no limbs; the highest limb is nonzero.
 -- The descriptor traces no references. Indexed accesses keep the owner live.
 import "managed_model.ouro", "mir_model.ouro", "x64.ouro", "codegen_model.ouro", "lower_model.ouro",
-  "pe_model.ouro", "../primitive_model.ouro", "../file_check_model.ouro", "../pipeline_abi.ouro";
+  "pe_model.ouro", "../primitive_model.ouro", "../primitive_contracts.ouro", "../file_check_model.ouro", "../pipeline_abi.ouro";
 
 inductive ManagedNatWordResult : Type :=
   | ManagedNatWordOf : MirValue -> MirValue -> ManagedState -> ManagedNatWordResult;
@@ -18,14 +18,13 @@ def managed_nat_helper (name : List Nat) (parameters : List MirLocal) (arguments
     let caller : LowerState := managed_flow state in
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
       (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
-        lower_bind ManagedResult ManagedResult
-          (body (managed_with_flow(reserved, lower_empty_state (length MirLocal parameters))))
-          (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf value after =>
+        managed_then (body (managed_with_flow(reserved, lower_empty_state (length MirLocal parameters))))
+          (fun value after =>
             match managed_flow after with | LowerStateOf _ locals _ _ =>
               let function : MirFunction := MirFunctionDef symbol name parameters (reverse MirLocal locals)
                 (Just MirType result_type) 0 (lower_finish_blocks(MirReturn (Just MirValue value), managed_flow after)) in
               managed_fresh result_type (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
-                (MirDirect symbol) arguments) (managed_with_flow(managed_add_function function after, caller)) end end) end);
+                (MirDirect symbol) arguments) (managed_with_flow(managed_add_function function after, caller)) end) end);
 
 def managed_nat_when (condition : MirValue) (action : ManagedState -> Either NativeLowerError ManagedState)
     (state : ManagedState) : Either NativeLowerError ManagedState :=
@@ -38,15 +37,13 @@ def managed_nat_when (condition : MirValue) (action : ManagedState -> Either Nat
 
 def managed_nat_limb_offset (index : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirShl index (managed_bits MirU32 2) state)
-      (fun (shifted : ManagedResult) => match shifted with | ManagedResultOf offset next =>
-        managed_binary MirUSize MirAdd offset (managed_bits MirUSize 40) next end);
+    managed_then (managed_binary MirUSize MirShl index (managed_bits MirU32 2) state) (fun offset next =>
+      managed_binary MirUSize MirAdd offset (managed_bits MirUSize 40) next);
 
 def managed_nat_load_limb (value : MirValue) (index : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_nat_limb_offset index state)
-      (fun (address : ManagedResult) => match address with | ManagedResultOf offset next =>
-        managed_fresh MirU32 (fun (local : Nat) => MirLoadAt local value offset) next end);
+    managed_then (managed_nat_limb_offset index state) (fun offset next =>
+      managed_fresh MirU32 (fun (local : Nat) => MirLoadAt local value offset) next);
 
 def managed_nat_store_limb (value : MirValue) (index : MirValue) (limb : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedState :=
@@ -71,24 +68,21 @@ def managed_nat_check_high (value : MirValue) (count : MirValue) (state : Manage
 def managed_nat_count_body (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler 8 value state)
-      (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize value 8 checked)
-        (fun (size : ManagedResult) => match size with | ManagedResultOf bytes next =>
-          lower_bind ManagedResult ManagedResult (managed_compare MirGreaterEqual bytes (managed_bits MirUSize 40) next)
-            (fun (tested : ManagedResult) => match tested with | ManagedResultOf valid after =>
-              lower_bind ManagedState ManagedResult (managed_guard valid after)
-                (fun (bounded : ManagedState) => lower_bind ManagedResult ManagedResult
-                  (managed_binary MirUSize MirSub bytes (managed_bits MirUSize 40) bounded)
-                  (fun (payload : ManagedResult) => match payload with | ManagedResultOf available ready =>
-                    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirShr available (managed_bits MirU32 2) ready)
-                      (fun (capacity : ManagedResult) => match capacity with | ManagedResultOf maximum after_capacity =>
-                        lower_bind ManagedResult ManagedResult (managed_load MirUSize value 32 after_capacity)
-                          (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf count after_count =>
-                            lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual count maximum after_count)
-                              (fun (range : ManagedResult) => match range with | ManagedResultOf fits after_range =>
-                                lower_bind ManagedState ManagedResult (managed_guard fits after_range)
-                                  (fun (count_checked : ManagedState) => lower_map ManagedState ManagedResult
-                                    (fun (complete : ManagedState) => ManagedResultOf count complete)
-                                    (managed_nat_check_high value count count_checked)) end) end) end) end)) end) end));
+      (fun (checked : ManagedState) => managed_then (managed_load MirUSize value 8 checked) (fun bytes next =>
+        managed_then (managed_compare MirGreaterEqual bytes (managed_bits MirUSize 40) next)
+          (fun valid after =>
+            lower_bind ManagedState ManagedResult (managed_guard valid after)
+              (fun (bounded : ManagedState) => managed_then (managed_binary MirUSize MirSub bytes (managed_bits MirUSize 40) bounded)
+                (fun available ready =>
+                  managed_then (managed_binary MirUSize MirShr available (managed_bits MirU32 2) ready)
+                    (fun maximum after_capacity =>
+                      managed_then (managed_load MirUSize value 32 after_capacity) (fun count after_count =>
+                        managed_then (managed_compare MirLessEqual count maximum after_count)
+                          (fun fits after_range =>
+                            lower_bind ManagedState ManagedResult (managed_guard fits after_range)
+                              (fun (count_checked : ManagedState) => lower_map ManagedState ManagedResult
+                                (fun (complete : ManagedState) => ManagedResultOf count complete)
+                                (managed_nat_check_high value count count_checked))))))))));
 
 def managed_nat_count (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -101,85 +95,76 @@ def managed_nat_allocate (compiler : ManagedCompiler) (count : MirValue) (state 
     : Either NativeLowerError ManagedResult :=
     let maximum : MirValue := MirBits MirUSize
       (X64Words64(X64Bytes32 244 255 255 255, X64Bytes32 255 255 255 63)) in
-    lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual count maximum state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf valid next =>
-        lower_bind ManagedState ManagedResult (managed_guard valid next)
-          (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult
-            (managed_binary MirUSize MirShl count (managed_bits MirU32 2) checked)
-            (fun (scaled : ManagedResult) => match scaled with | ManagedResultOf payload after =>
-              lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirAdd payload (managed_bits MirUSize 47) after)
-                (fun (padded : ManagedResult) => match padded with | ManagedResultOf bytes ready =>
-                  lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirShr bytes (managed_bits MirU32 3) ready)
-                    (fun (rounded : ManagedResult) => match rounded with | ManagedResultOf words after_round =>
-                      lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirShl words (managed_bits MirU32 3) after_round)
-                        (fun (aligned : ManagedResult) => match aligned with | ManagedResultOf size after_size =>
-                          lower_map ManagedResult ManagedResult (fun (allocated : ManagedResult) => match allocated with
-                            | ManagedResultOf value finish => ManagedResultOf value
-                                (managed_emit(MirStore value (codegen_disp 32) count, finish)) end)
-                            (managed_allocate_sized compiler 8 size after_size) end) end) end) end)) end);
+    managed_then (managed_compare MirLessEqual count maximum state) (fun valid next =>
+      lower_bind ManagedState ManagedResult (managed_guard valid next)
+        (fun (checked : ManagedState) => managed_then (managed_binary MirUSize MirShl count (managed_bits MirU32 2) checked)
+          (fun payload after =>
+            managed_then (managed_binary MirUSize MirAdd payload (managed_bits MirUSize 47) after)
+              (fun bytes ready =>
+                managed_then (managed_binary MirUSize MirShr bytes (managed_bits MirU32 3) ready)
+                  (fun words after_round =>
+                    managed_then (managed_binary MirUSize MirShl words (managed_bits MirU32 3) after_round)
+                      (fun size after_size =>
+                        lower_map ManagedResult ManagedResult (fun (allocated : ManagedResult) => match allocated with
+                          | ManagedResultOf value finish => ManagedResultOf value
+                              (managed_emit(MirStore value (codegen_disp 32) count, finish)) end)
+                          (managed_allocate_sized compiler 8 size after_size)))))));
 
 def managed_nat_unsigned (word : PrimitiveWord) (value : MirValue) (state : ManagedState)
-    : Either NativeLowerError ManagedResult := match word with
-    | PrimitiveWordU8 => managed_convert MirU64 MirZeroExtend value state
-    | PrimitiveWordU32 => managed_convert MirU64 MirZeroExtend value state
-    | PrimitiveWordU64 => Right NativeLowerError ManagedResult (ManagedResultOf value state)
-    | PrimitiveWordUSize => managed_convert MirU64 MirReinterpret value state
-    | PrimitiveWordI32 => lower_bind ManagedResult ManagedResult (managed_convert MirU32 MirReinterpret value state)
-        (fun (bits : ManagedResult) => match bits with | ManagedResultOf unsigned next =>
-          managed_convert MirU64 MirZeroExtend unsigned next end) end;
+    : Either NativeLowerError ManagedResult :=
+    if primitive_word_float word then Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive (PrimitiveWordToNat word))
+    else if let PrimitiveWordU64 := word then Right NativeLowerError ManagedResult (ManagedResultOf value state)
+    else if eqNat (primitive_word_bits word) 64 then managed_convert MirU64 MirReinterpret value state
+    else if primitive_word_signed word then
+      let width : Nat := primitive_word_bits word in
+      let unsigned : MirType := if eqNat width 8 then MirU8 else if eqNat width 16 then MirU16 else MirU32 in
+      lower_bind ManagedResult ManagedResult (managed_convert unsigned MirReinterpret value state)
+        (fun (bits : ManagedResult) => let (ManagedResultOf raw next) := bits in
+          managed_convert MirU64 MirZeroExtend raw next)
+    else managed_convert MirU64 MirZeroExtend value state;
 
 def managed_nat_word_count (value : MirValue) (high : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual value (managed_bits MirU64 0) state)
-      (fun (lower : ManagedResult) => match lower with | ManagedResultOf nonzero next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual high (managed_bits MirU32 0) next)
-          (fun (upper : ManagedResult) => match upper with | ManagedResultOf high_nonzero after =>
-            lower_bind ManagedResult ManagedResult (managed_convert MirUSize MirZeroExtend nonzero after)
-              (fun (first : ManagedResult) => match first with | ManagedResultOf low_count ready =>
-                lower_bind ManagedResult ManagedResult (managed_convert MirUSize MirZeroExtend high_nonzero ready)
-                  (fun (second : ManagedResult) => match second with | ManagedResultOf high_count finish =>
-                    managed_binary MirUSize MirAdd low_count high_count finish end) end) end) end);
+    managed_then (managed_compare MirNotEqual value (managed_bits MirU64 0) state) (fun nonzero next =>
+      managed_then (managed_compare MirNotEqual high (managed_bits MirU32 0) next) (fun high_nonzero after =>
+        managed_then (managed_binary MirU8 MirAdd nonzero high_nonzero after) (fun count ready =>
+          managed_convert MirUSize MirZeroExtend count ready)));
 
 def managed_nat_from_bits (compiler : ManagedCompiler) (value : MirValue) (low : MirValue)
     (high : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_nat_word_count value high state)
-      (fun (size : ManagedResult) => match size with | ManagedResultOf count next =>
-        lower_bind ManagedResult ManagedResult (managed_nat_allocate compiler count next)
-          (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf natural after =>
-            lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual count (managed_bits MirUSize 0) after)
-              (fun (tested : ManagedResult) => match tested with | ManagedResultOf nonzero ready =>
-                lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf natural finish)
-                  (managed_nat_when nonzero (fun (entered : ManagedState) => Right NativeLowerError ManagedState
-                    (managed_emit_all ([MirStore natural (codegen_disp 40) low,
-                      MirStore natural (codegen_disp 44) high] : List MirInstruction) entered)) ready) end) end) end);
+    managed_then (managed_nat_word_count value high state) (fun count next =>
+      managed_then (managed_nat_allocate compiler count next) (fun natural after =>
+        managed_then (managed_compare MirNotEqual count (managed_bits MirUSize 0) after)
+          (fun nonzero ready =>
+            lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf natural finish)
+              (managed_nat_when nonzero (fun (entered : ManagedState) => Right NativeLowerError ManagedState
+                (managed_emit_all ([MirStore natural (codegen_disp 40) low,
+                  MirStore natural (codegen_disp 44) high] : List MirInstruction) entered)) ready))));
 
--- I32.to_nat is its unsigned bit pattern, as required by the primitive ABI.
+-- Signed to_nat returns the unsigned bit pattern at the source width.
 def managed_nat_from_word (compiler : ManagedCompiler) (word : PrimitiveWord) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_nat_unsigned word value state)
-      (fun (converted : ManagedResult) => match converted with | ManagedResultOf bits next =>
-        lower_bind ManagedResult ManagedResult (managed_convert MirU32 MirNarrow bits next)
-          (fun (lower : ManagedResult) => match lower with | ManagedResultOf low after =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirU64 MirShr bits (managed_bits MirU32 32) after)
-              (fun (shifted : ManagedResult) => match shifted with | ManagedResultOf upper ready =>
-                lower_bind ManagedResult ManagedResult (managed_convert MirU32 MirNarrow upper ready)
-                  (fun (higher : ManagedResult) => match higher with | ManagedResultOf high finish =>
-                    managed_nat_from_bits compiler bits low high finish end) end) end) end);
+    managed_then (managed_nat_unsigned word value state) (fun bits next =>
+      managed_then (managed_convert MirU32 MirNarrow bits next) (fun low after =>
+        managed_then (managed_binary MirU64 MirShr bits (managed_bits MirU32 32) after) (fun upper ready =>
+          managed_then (managed_convert MirU32 MirNarrow upper ready) (fun high finish =>
+            managed_nat_from_bits compiler bits low high finish))));
 
-def managed_nat_word_max (word : PrimitiveWord) : MirValue := match word with
-    | PrimitiveWordU8 => managed_bits MirU64 255
-    | PrimitiveWordU32 => MirBits(MirU64, X64Words64(X64Bytes32 255 255 255 255, codegen_zero))
-    | PrimitiveWordI32 => MirBits(MirU64, X64Words64(X64Bytes32 255 255 255 127, codegen_zero))
-    | PrimitiveWordU64 => MirBits(MirU64, X64Words64(X64Bytes32 255 255 255 255, X64Bytes32 255 255 255 255))
-    | PrimitiveWordUSize => MirBits(MirU64, X64Words64(X64Bytes32 255 255 255 255, X64Bytes32 255 255 255 255)) end;
+def managed_word_bound_bits (word : PrimitiveWord) (low : Nat) (top : Nat) : X64Word64 :=
+    let width : Nat := primitive_word_bits word in
+    if eqNat width 8 then X64Words64 (X64Bytes32 top 0 0 0) codegen_zero
+    else if eqNat width 16 then X64Words64 (X64Bytes32 low top 0 0) codegen_zero
+    else if eqNat width 32 then X64Words64 (X64Bytes32 low low low top) codegen_zero
+    else X64Words64 (X64Bytes32 low low low low) (X64Bytes32 low low low top);
+
+def managed_nat_word_max (word : PrimitiveWord) : MirValue :=
+    MirBits MirU64 (managed_word_bound_bits word 255 (if primitive_word_signed word then 127 else 255));
 
 def managed_nat_narrow (word : PrimitiveWord) (value : MirValue) (state : ManagedState)
-    : Either NativeLowerError ManagedResult := match word with
-    | PrimitiveWordU8 => managed_convert MirU8 MirNarrow value state
-    | PrimitiveWordU32 => managed_convert MirU32 MirNarrow value state
-    | PrimitiveWordI32 => managed_convert MirI32 MirNarrow value state
-    | PrimitiveWordU64 => Right NativeLowerError ManagedResult (ManagedResultOf value state)
-    | PrimitiveWordUSize => managed_convert MirUSize MirReinterpret value state end;
+    : Either NativeLowerError ManagedResult :=
+    if primitive_word_float word then Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive (PrimitiveWordFromNat word))
+    else if let PrimitiveWordU64 := word then Right NativeLowerError ManagedResult (ManagedResultOf value state)
+    else managed_convert (lower_word word) (if eqNat (primitive_word_bits word) 64 then MirReinterpret else MirNarrow) value state;
 
 def managed_nat_small_high (value : MirValue) (cell : Nat) (state : ManagedState)
     : Either NativeLowerError ManagedState :=
@@ -196,9 +181,8 @@ def managed_nat_small_bits_body (value : MirValue) (count : MirValue) (state : M
     : Either NativeLowerError ManagedResult :=
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirU64 state)
       (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair cell next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual count (managed_bits MirUSize 0)
-          (managed_emit(MirMove(cell, managed_bits MirU64 0), next)))
-          (fun (tested : ManagedResult) => match tested with | ManagedResultOf nonzero after =>
+        managed_then (managed_compare MirNotEqual count (managed_bits MirUSize 0)
+          (managed_emit(MirMove(cell, managed_bits MirU64 0), next))) (fun nonzero after =>
             lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf(MirUse cell, finish))
               (managed_nat_when nonzero (fun (entered : ManagedState) =>
                 lower_bind ManagedResult ManagedState (managed_load MirU32 value 40 entered)
@@ -208,7 +192,7 @@ def managed_nat_small_bits_body (value : MirValue) (count : MirValue) (state : M
                         lower_bind ManagedResult ManagedState (managed_compare MirEqual count (managed_bits MirUSize 2)
                           (managed_emit(MirMove cell bits, after_low)))
                           (fun (upper : ManagedResult) => match upper with | ManagedResultOf two after_test =>
-                            managed_nat_when two (managed_nat_small_high value cell) after_test end) end) end)) after) end) end);
+                            managed_nat_when two (managed_nat_small_high value cell) after_test end) end) end)) after)) end);
 
 def managed_nat_small_bits (value : MirValue) (count : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=

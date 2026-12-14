@@ -3,7 +3,7 @@
 import "codegen_ops.ouro", "codegen_assembly.ouro", "image_types.ouro", "codegen_model.ouro",
   "codegen_roots.ouro", "mir_model.ouro", "x64.ouro", "pe_model.ouro",
   "mir_flow.ouro", "mir_managed.ouro", "mir_live.ouro", "pe_unwind.ouro",
-  "mir.ouro", "mir_dominating_guards.ouro", "mir_tail_loop.ouro", "pe.ouro";
+  "mir.ouro", "mir_reachable.ouro", "mir_dominating_guards.ouro", "mir_tail_loop.ouro", "pe.ouro";
 
 inductive CodegenFunctions : Type :=
   | CodegenFunctionsOf : List Nat -> List PeSymbol -> List PeFixup
@@ -190,11 +190,13 @@ private def codegen_apply_rewrite
         | Right verified => Right MirError MirCheckedProgram verified end end end;
 
 def codegen_optimize (limits : MirLimits) (checked : MirCheckedProgram) : Either MirError MirProgram :=
-    match codegen_apply_rewrite mir_dominating_guards_program limits checked with
+    match codegen_apply_rewrite mir_reachable_program limits checked with
     | Left error => Left MirError MirProgram error
-    | Right guarded => mapRight MirError MirCheckedProgram MirProgram
-        (fun (verified : MirCheckedProgram) => match verified with | MirChecked program => program end)
-        (codegen_apply_rewrite mir_tail_loop_program limits guarded) end;
+    | Right live => match codegen_apply_rewrite mir_dominating_guards_program limits live with
+      | Left error => Left MirError MirProgram error
+      | Right guarded => mapRight MirError MirCheckedProgram MirProgram
+          (fun (verified : MirCheckedProgram) => match verified with | MirChecked program => program end)
+          (codegen_apply_rewrite mir_tail_loop_program limits guarded) end end;
 
 def codegen_program (limits : MirLimits) (program : MirProgram) : Either NativeCodegenError NativeImage :=
     match mir_validate limits program with

@@ -43,12 +43,11 @@ def managed_rename_query (compiler : ManagedCompiler) (source : MirValue) (sourc
     lower_bind CoreTerm ManagedResult (managed_rename_expected compiler) (fun (expected : CoreTerm) =>
       lower_bind LowerContract ManagedResult
         (managed_runtime_contract compiler primitive_default_fuel managed_rename_name expected)
-        (fun (contract : LowerContract) => lower_bind ManagedResult ManagedResult
-          (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
+        (fun (contract : LowerContract) => managed_then (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
             (MirDirect (lower_contract_id contract))
             ([source, source_units, target, target_units, managed_bits MirU8 1] : List MirValue)) state)
-          (fun (renamed : ManagedResult) => match renamed with | ManagedResultOf status next =>
-            managed_nat_from_word compiler PrimitiveWordU32 status next end)));
+          (fun status next =>
+            managed_nat_from_word compiler PrimitiveWordU32 status next)));
 
 def managed_rename_target (compiler : ManagedCompiler) (target : MirValue) (scope : ManagedStartupScope)
     (source : MirValue) (source_units : MirValue) (_count : MirValue) (state : ManagedState)
@@ -68,8 +67,6 @@ def managed_rename_primitive (compiler : ManagedCompiler) (step : ManagedStep) (
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm arguments)
       (fun (pair : Pair CoreTerm CoreTerm) => match pair with | MkPair source target =>
-        lower_bind ManagedResult ManagedResult (step scope source state)
-          (fun (from : ManagedResult) => match from with | ManagedResultOf value next =>
-            lower_bind ManagedResult ManagedResult (step scope target next)
-              (fun (to : ManagedResult) => match to with | ManagedResultOf destination after =>
-                managed_rename_action compiler value destination after end) end) end);
+        managed_then (step scope source state) (fun value next =>
+          managed_then (step scope target next) (fun destination after =>
+            managed_rename_action compiler value destination after)) end);

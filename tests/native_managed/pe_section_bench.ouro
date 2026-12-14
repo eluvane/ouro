@@ -1,0 +1,45 @@
+import "../native_pe_inspect_fixtures.ouro", "../native_pe_section_adapter.ouro",
+  "../../std/io.ouro", "../../std/parse.ouro";
+
+private def pe_bench_repeat (inspect : String -> Either NativePeInspectError (List NativePeImportLibrary))
+    (image : String) : Nat -> Bool :=
+    fix repeat (count : Nat) : Bool := match count with
+    | Z => True
+    | S rest => match inspect image with
+      | Left _ => False
+      | Right imports =>
+          if native_pe_probe_imports_equal imports native_pe_probe_expected then repeat rest else False
+      end
+    end;
+
+private def pe_bench_usage : IO Unit :=
+    do eprintln "usage: pe-section-bench (base|view) COUNT"; exit 2
+
+private def pe_bench_run (inspect : String -> Either NativePeInspectError (List NativePeImportLibrary))
+    (count : Nat) : IO Unit :=
+    match pe_bench_repeat inspect native_pe_probe_image count with
+    | True => println (str_of_nat count)
+    | False => do eprintln "unexpected PE imports"; exit 1
+    end;
+
+private def pe_bench_select (mode : String) (text : String) : IO Unit :=
+    match parse_nat text with
+    | Nothing => pe_bench_usage
+    | Just count =>
+        if str_eq mode "base" then pe_bench_run native_pe_inspect_imports count
+        else if str_eq mode "view" then pe_bench_run native_pe_view_imports count
+        else pe_bench_usage
+    end;
+
+def main : IO Unit :=
+    do let! args := argv;
+       match tail String args with
+       | Nil => pe_bench_usage
+       | Cons mode rest => match rest with
+         | Nil => pe_bench_usage
+         | Cons text extra => match extra with
+           | Nil => pe_bench_select mode text
+           | Cons _ _ => pe_bench_usage
+           end
+         end
+       end

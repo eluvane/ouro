@@ -74,19 +74,29 @@ def native_debug_lower_auto (fuel : Nat) (limits : MirLimits) (entry : Nat) (che
       (native_debug_managed_rechecked limits entry) (fun (rechecked : NativeRecheckedProgram) =>
         native_debug_scalar_result (native_scalar_lower_rechecked limits entry rechecked));
 
--- PE-only runtime functions carry no declaration parent.
+-- Each emitted MIR function has a frame. The PE stack probe has none.
+-- Its ID can match a removed function. Keep foreign rows for validation.
 def native_debug_image_origins (lowered : NativeLoweredProgram) (image : NativeImage)
     (origins : List NativeFunctionOrigin) : List NativeFunctionOrigin :=
     match lowered with | NativeLoweredOf _ _ mir => match mir with | MirProgramDef functions _ _ _ =>
       let mir_symbols : EntryIndex := foldl MirFunction EntryIndex
         (fun (index : EntryIndex) (function : MirFunction) => entry_index_reserve (mir_function_id function) index)
         EntryIndexEmpty functions in
-      match image with | NativeImageOf pe _ => match pe with | PeImageFile _ addresses =>
-        append NativeFunctionOrigin origins
+      match image with | NativeImageOf pe frames => match pe with | PeImageFile _ addresses =>
+        let emitted : EntryIndex := foldl NativeFrameInfo EntryIndex
+          (fun (index : EntryIndex) (frame : NativeFrameInfo) => match frame with
+            | NativeFrameAt id _ _ _ => entry_index_reserve id index end) EntryIndexEmpty frames in
+        let retained : List NativeFunctionOrigin := filter NativeFunctionOrigin (fun (row : NativeFunctionOrigin) =>
+          let id : Nat := native_origin_symbol row in
+          match entry_index_lookup id emitted with
+          | Just _ => True
+          | Nothing => match entry_index_lookup id mir_symbols with | Just _ => False | Nothing => True end
+          end) origins in
+        append NativeFunctionOrigin retained
           (map PeFunctionAddress NativeFunctionOrigin (fun (address : PeFunctionAddress) =>
             NativeFunctionOriginOf (native_debug_address_id address) NativeFunctionUnknown)
             (filter PeFunctionAddress (fun (address : PeFunctionAddress) =>
-              match entry_index_lookup (native_debug_address_id address) mir_symbols with
+              match entry_index_lookup (native_debug_address_id address) emitted with
               | Nothing => True | Just _ => False end) addresses))
         end end
       end end;

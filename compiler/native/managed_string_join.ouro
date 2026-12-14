@@ -1,0 +1,85 @@
+import "managed_string_lists.ouro", "managed_string_ops.ouro", "managed_strings.ouro",
+  "managed_model.ouro", "mir_model.ouro", "lower_model.ouro", "lower_loop.ouro",
+  "lower_types.ouro", "../primitive_model.ouro";
+
+-- The first pass checks every list node, string and offset addition. The
+-- second pass reads the same immutable owners and makes no calls.
+private def managed_join_piece (target : Maybe MirValue) (position : Nat)
+    (source : MirValue) (count : MirValue) (state : ManagedState) : Either NativeLowerError ManagedState :=
+    match target with
+    | Nothing =>
+        lower_bind ManagedResult ManagedState (managed_binary MirUSize MirAdd (MirUse position) count state)
+          (fun (added : ManagedResult) => let (ManagedResultOf total next) := added in
+            lower_bind ManagedResult ManagedState (managed_compare MirGreaterEqual total (MirUse position) next)
+              (fun (tested : ManagedResult) => let (ManagedResultOf fits after) := tested in
+                lower_map ManagedState ManagedState (managed_emit (MirMove position total)) (managed_guard fits after)))
+    | Just output =>
+        lower_map ManagedState ManagedState (managed_emit (MirBinaryOp position MirAdd (MirUse position) count))
+          (managed_bytes_copy_fresh source (managed_bits MirUSize 40) output (MirUse position) count state)
+    end;
+
+private def managed_join_step (compiler : ManagedCompiler) (separator : MirValue) (width : MirValue)
+    (target : Maybe MirValue) (cursor gap position : Nat) (state : ManagedState) : Either NativeLowerError ManagedState :=
+    lower_bind ManagedResult ManagedState (managed_load MirManagedPtr (MirUse cursor) 56 state)
+      (fun (head : ManagedResult) => let (ManagedResultOf item next) := head in
+        lower_bind ManagedResult ManagedState (managed_load MirManagedPtr (MirUse cursor) 64 next)
+          (fun (tail : ManagedResult) => let (ManagedResultOf rest after_tail) := tail in
+            lower_bind ManagedResult ManagedState
+              (match target with | Nothing => managed_string_size compiler item after_tail
+               | Just _ => managed_load MirUSize item 32 after_tail end)
+              (fun (sized : ManagedResult) => let (ManagedResultOf length ready) := sized in
+                lower_bind ManagedState ManagedState (managed_join_piece target position separator (MirUse gap) ready)
+                  (fun (separated : ManagedState) => lower_map ManagedState ManagedState
+                    (managed_emit_all [MirMove cursor rest, MirMove gap width])
+                    (managed_join_piece target position item length separated)))));
+
+private def managed_join_tag (compiler : ManagedCompiler) (family : Nat) (target : Maybe MirValue)
+    (cursor : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    match target with
+    | Nothing => managed_string_list_tag compiler family cursor state
+    | Just _ => lower_bind ManagedResult ManagedResult (managed_load MirUSize cursor 40 state)
+        (fun (loaded : ManagedResult) => let (ManagedResultOf tag next) := loaded in
+          managed_convert MirU8 MirNarrow tag next)
+    end;
+
+-- Position includes the 40-byte header in both passes. Gap starts at zero
+-- and changes after the first item, even if that item is empty.
+private def managed_join_scan (compiler : ManagedCompiler) (family : Nat) (separator width items : MirValue)
+    (target : Maybe MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr state)
+      (fun (list : Pair Nat ManagedState) => let (MkPair cursor next) := list in
+        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize next)
+          (fun (prefix : Pair Nat ManagedState) => let (MkPair gap after_gap) := prefix in
+            lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize after_gap)
+              (fun (offset : Pair Nat ManagedState) => let (MkPair position after_offset) := offset in
+                let initialized : ManagedState := managed_emit_all
+                  [MirMove cursor items, MirMove gap (managed_bits MirUSize 0), MirMove position (managed_bits MirUSize 40)]
+                  after_offset in
+                lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
+                  (fun (labels : LowerLoopBlocks) => let (LowerLoopAt header body finish flow) := labels in
+                    lower_bind ManagedResult ManagedResult
+                      (managed_join_tag compiler family target (MirUse cursor)
+                        (managed_with_flow initialized (lower_switch_block header (MirJump header) flow)))
+                      (fun (tested : ManagedResult) => let (ManagedResultOf running after_test) := tested in
+                        lower_map ManagedState ManagedResult (fun (after_body : ManagedState) =>
+                          ManagedResultOf (MirUse position) (managed_switch_block finish (MirJump header) after_body))
+                          (managed_join_step compiler separator width target cursor gap position
+                            (managed_switch_block body (MirBranch running body finish) after_test)))))));
+
+def managed_string_join_values (compiler : ManagedCompiler) (separator : MirValue) (items : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind Nat ManagedResult (lower_role_identity (managed_compiler_entries compiler) PrimitiveListRole)
+      (fun (family : Nat) => lower_bind ManagedResult ManagedResult (managed_string_size compiler separator state)
+        (fun (sized : ManagedResult) => let (ManagedResultOf width next) := sized in
+          let scan : Maybe MirValue -> ManagedState -> Either NativeLowerError ManagedResult :=
+            managed_join_scan compiler family separator width items in
+          lower_bind ManagedResult ManagedResult (scan (Nothing MirValue) next)
+            (fun (measured : ManagedResult) => let (ManagedResultOf limit after_scan) := measured in
+              lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirSub limit (managed_bits MirUSize 40) after_scan)
+                (fun (payload : ManagedResult) => let (ManagedResultOf length ready) := payload in
+                  lower_bind ManagedResult ManagedResult (managed_string_allocate compiler length ready)
+                    (fun (allocated : ManagedResult) => let (ManagedResultOf output after_alloc) := allocated in
+                      lower_bind ManagedResult ManagedResult (scan (Just MirValue output) after_alloc)
+                        (fun (filled : ManagedResult) => let (ManagedResultOf written after_fill) := filled in
+                          lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf output finish)
+                            (managed_require_equal written limit after_fill)))))));

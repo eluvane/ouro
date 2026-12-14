@@ -63,10 +63,12 @@ def lower_direct (fuel : Nat) (step : LowerStep) (contracts : List LowerContract
             lower_invoke expected id values next end)) end end;
 
 def lower_binary_operation (word : PrimitiveWord) (operation : PrimitiveWordOp)
-    : Either NativeLowerError MirBinary := match operation with
+    : Either NativeLowerError MirBinary :=
+    if primitive_word_op_valid word operation then match operation with
     | PrimitiveAddWrap => Right NativeLowerError MirBinary MirAdd
     | PrimitiveSubWrap => Right NativeLowerError MirBinary MirSub
     | PrimitiveMulWrap => Right NativeLowerError MirBinary MirMul
+    | PrimitiveFloatDiv => Right NativeLowerError MirBinary MirDiv
     | PrimitiveBitAnd => Right NativeLowerError MirBinary MirAnd
     | PrimitiveBitOr => Right NativeLowerError MirBinary MirOr
     | PrimitiveBitXor => Right NativeLowerError MirBinary MirXor
@@ -78,7 +80,8 @@ def lower_binary_operation (word : PrimitiveWord) (operation : PrimitiveWordOp)
     | PrimitiveSubChecked => Left NativeLowerError MirBinary (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation))
     | PrimitiveMulChecked => Left NativeLowerError MirBinary (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation))
     | PrimitiveDivChecked => Left NativeLowerError MirBinary (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation))
-    | PrimitiveRemChecked => Left NativeLowerError MirBinary (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation)) end;
+    | PrimitiveRemChecked => Left NativeLowerError MirBinary (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation)) end
+    else Left NativeLowerError MirBinary (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation));
 
 def lower_word_type (fuel : Nat) (sig : CheckEnvironment) (word : PrimitiveWord)
     : Either NativeLowerError LowerType :=
@@ -150,7 +153,7 @@ private def lower_fold_byte_bitwise (keep : Bool -> Bool -> Bool) (left : Nat) (
       ([128, 64, 32, 16, 8, 4, 2, 1] : List Nat) left right 0;
 
 private def lower_fold_negative (ty : MirType) (bytes : List Nat) : Bool :=
-    andb (mir_type_equal ty MirI32) (geb_nat (nth Nat 0 3 bytes) 128);
+    if mir_type_signed ty then geb_nat (nth Nat 0 (sub (mir_type_bytes ty) 1) bytes) 128 else False;
 
 private def lower_fold_shift_bits (left : Bool) (divisor : Nat) (scale : Nat) : List Nat -> Nat -> List Nat :=
   fix shift (bytes : List Nat) (carry : Nat) : List Nat := match bytes with | Nil => ([] : List Nat)
@@ -176,7 +179,7 @@ private def lower_fold_shift (ty : MirType) (left : Bool) (bytes : List Nat) (lo
 
 private def lower_fold_binary_bytes (ty : MirType) (operation : MirBinary) (left : X64Word64) (right : X64Word64)
     : Maybe (List Nat) :=
-    let width : Nat := div_nat (mir_type_bits ty) 8 in
+    let width : Nat := mir_type_bytes ty in
     let lhs : List Nat := take Nat width (lower_fold_word_bytes left) in
     let rhs : List Nat := take Nat width (lower_fold_word_bytes right) in
     let bitwise : (Bool -> Bool -> Bool) -> Maybe (List Nat) := fun (keep : Bool -> Bool -> Bool) =>
@@ -192,10 +195,11 @@ private def lower_fold_binary_bytes (ty : MirType) (operation : MirBinary) (left
     | MirShr => Just (List Nat) (lower_fold_shift ty False lhs (nth Nat 0 0 rhs))
     | MirDiv => Nothing (List Nat) | MirRem => Nothing (List Nat) end;
 
+-- Floating arithmetic and comparisons need IEEE rounding, signed zero, and NaN handling.
 private def lower_fold_binary (ty : MirType) (operation : MirBinary) (dest : Maybe MirType)
     (left : MirValue) (right : MirValue) : Maybe MirValue :=
     match dest with | Nothing => Nothing MirValue
-    | Just into => if mir_type_equal into ty then
+    | Just into => if andb (mir_type_equal into ty) (notb (mir_type_float ty)) then
         let right_type : MirType := match operation with | MirShl => MirU32 | MirShr => MirU32
           | MirAdd => ty | MirSub => ty | MirMul => ty | MirAnd => ty | MirOr => ty
           | MirXor => ty | MirDiv => ty | MirRem => ty end in
@@ -217,7 +221,7 @@ private def lower_fold_less (ty : MirType) (left : List Nat) (right : List Nat) 
 private def lower_fold_comparison (ty : MirType) (comparison : MirComparison) (dest : Maybe MirType)
     (left : MirValue) (right : MirValue) : Maybe MirValue :=
     match dest with | Nothing => Nothing MirValue
-    | Just into => if mir_type_equal into MirU8 then
+    | Just into => if andb (mir_type_equal into MirU8) (notb (mir_type_float ty)) then
         match lower_fold_literal_pair ty ty left right with | Nothing => Nothing MirValue
         | Just words => let (MkPair lhs rhs) := words in
           let left_bytes : List Nat := lower_fold_word_bytes lhs in
@@ -238,9 +242,7 @@ def lower_binary_arithmetic (fuel : Nat) (step : LowerStep) (sig : CheckEnvironm
     lower_bind MirBinary LowerResult (lower_binary_operation word operation) (fun (binary : MirBinary) =>
       lower_bind LowerType LowerResult (lower_word_type fuel sig word) (fun (typ : LowerType) =>
         lower_bind Unit LowerResult (lower_type_same fuel expected typ) (fun (_ : Unit) =>
-          let right_type : Either NativeLowerError LowerType := match orb
-              (primitive_id_equal(PrimitiveWordOperation word operation, PrimitiveWordOperation word PrimitiveShiftLeft))
-              (primitive_id_equal(PrimitiveWordOperation word operation, PrimitiveWordOperation word PrimitiveShiftRight)) with
+          let right_type : Either NativeLowerError LowerType := match primitive_word_shift operation with
             | True => lower_word_type fuel sig PrimitiveWordU32
             | False => Right NativeLowerError LowerType typ end in
           lower_bind LowerType LowerResult right_type (fun (right : LowerType) =>
@@ -283,13 +285,16 @@ def lower_binary (fuel : Nat) (step : LowerStep) (sig : CheckEnvironment) (envir
       | False => lower_binary_arithmetic fuel step sig environment word operation args expected state end end;
 
 def lower_conversion_operation (from : PrimitiveWord) (into : PrimitiveWord) (conversion : PrimitiveConversion)
-    : Either NativeLowerError MirConversion := match conversion with
+    : Either NativeLowerError MirConversion :=
+    if primitive_conversion_valid from into conversion then match conversion with
     | PrimitiveNarrowWrap => Right NativeLowerError MirConversion MirNarrow
     | PrimitiveZeroExtend => Right NativeLowerError MirConversion MirZeroExtend
     | PrimitiveSignExtend => Right NativeLowerError MirConversion MirSignExtend
     | PrimitiveReinterpret => Right NativeLowerError MirConversion MirReinterpret
+    | PrimitiveIntToFloat => Right NativeLowerError MirConversion MirIntToFloat
     | PrimitiveConvertChecked => Left NativeLowerError MirConversion
-        (LowerUnsupportedPrimitive (PrimitiveWordConversion from into conversion)) end;
+        (LowerUnsupportedPrimitive (PrimitiveWordConversion from into conversion)) end
+    else Left NativeLowerError MirConversion (LowerUnsupportedPrimitive (PrimitiveWordConversion from into conversion));
 
 -- Keep invalid literals visible to the MIR verifier, even if narrowing could drop the bad bits.
 private def lower_fold_conversion (operation : MirConversion) (source : MirType) (dest : Maybe MirType)
@@ -299,16 +304,17 @@ private def lower_fold_conversion (operation : MirConversion) (source : MirType)
     | Just into, MirBits _ bits => match mir_expect_value ([] : List MirLocal) 0 source value with
       | Left _ => Nothing MirValue
       | Right _ => match mir_conversion_valid operation source into with | False => Nothing MirValue
-        | True => let (X64Words64 low _) := bits in
-          let (X64Bytes32 low_byte _ _ sign_byte) := low in
-          match operation with
-          | MirNarrow => let kept : X64Word32 := match mir_type_equal into MirU8 with
-              | True => X64Bytes32 low_byte 0 0 0 | False => low end in
-            Just MirValue (MirBits into (X64Words64 kept (X64Bytes32 0 0 0 0)))
+        | True => match operation with
+          | MirNarrow => Just MirValue (lower_fold_pack into
+              (take Nat (mir_type_bytes into) (lower_fold_word_bytes bits)))
           | MirZeroExtend => Just MirValue (MirBits into bits)
-          | MirSignExtend => let fill : Nat := match ltb_nat sign_byte 128 with | True => 0 | False => 255 end in
-            Just MirValue (MirBits into (X64Words64 low (X64Bytes32 fill fill fill fill)))
+          | MirSignExtend => let bytes : List Nat := lower_fold_word_bytes bits in
+            let size : Nat := mir_type_bytes source in
+            let fill : Nat := if lower_fold_negative source bytes then 255 else 0 in
+            let count : Nat := sub (mir_type_bytes into) size in
+            Just MirValue (lower_fold_pack into (append Nat (take Nat size bytes) (replicate Nat fill count)))
           | MirReinterpret => Just MirValue (MirBits into bits)
+          | MirIntToFloat => Nothing MirValue
           | MirRawToBits => Nothing MirValue | MirRawFromBits => Nothing MirValue end end end end;
 
 def lower_conversion (fuel : Nat) (step : LowerStep) (sig : CheckEnvironment) (environment : List LowerBinding)

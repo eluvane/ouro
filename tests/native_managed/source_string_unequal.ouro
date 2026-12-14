@@ -17,7 +17,7 @@ def source_equal_changed (bytes : List Nat) (position : Nat) : Bool :=
     let different : String := access_of_codes
       (append Nat (take Nat position bytes) (Cons Nat changed (drop Nat (S position) bytes))) in
     search_and (search_not (source_string_equal original different))
-      (search_not (search_starts original different));
+      (search_and (search_not (search_starts original different)) (search_index_missing original different));
 
 def source_equal_boundary (count : Nat) (bytes : List Nat) : Bool :=
     let prefix : List Nat := take Nat count bytes in
@@ -28,16 +28,27 @@ def source_equal_boundary (count : Nat) (bytes : List Nat) : Bool :=
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
 def source_equal_search_span (count : Nat) (offset : Nat) (bytes : List Nat) : Bool :=
-    let pattern : String := access_of_codes (take Nat count bytes) in
-    let prefix : String := access_of_codes (replicate Nat 90 offset) in
+    let codes : List Nat := take Nat count bytes in
+    let pattern : String := access_of_codes codes in
+    let padding : List Nat := replicate Nat 90 offset in
+    let prefix : String := access_of_codes padding in
     let suffix : String := access_of_codes [254, 253, 252, 251, 250, 249, 248, 247] in
     let pattern_suffix : String := source_concat pattern suffix in
+    let ending : String := source_concat prefix pattern in
     let input : String := source_concat prefix pattern_suffix in
+    let absent : String := source_concat pattern "x" in
+    let expected : Nat := match count with | Z => 0 | S _ => offset end in
     all Bool (fun (valid : Bool) => valid)
-      [search_starts pattern_suffix pattern,
-       search_ends (source_concat prefix pattern) pattern,
+      [access_codes_string ending (append Nat padding codes),
+       access_part pattern input offset count,
+       search_starts pattern_suffix pattern,
+       search_ends ending pattern,
        search_contains input pattern,
-       search_index_equals (match count with | Z => 0 | S _ => offset end) input pattern,
+       search_not (search_contains input absent),
+       search_index_missing input absent,
+       search_index_equals expected input pattern,
+       search_index_equals expected ending pattern,
+       search_index_equals expected (source_concat ending pattern) pattern,
        source_string_equal
          (match count with | Z => input | S _ => source_concat prefix (source_concat "R" suffix) end)
          (search_replace input pattern "R")];
@@ -48,7 +59,21 @@ def source_equal_boundaries (_ : Unit) : Bool :=
       (all Nat (fun (offset : Nat) => source_equal_search_span count offset bytes) [0, 1, 3, 7]))
       [0, 1, 7, 8, 9, 15, 16, 17];
 
+def source_order_replace_boundaries (_ : Unit) : Bool :=
+    let prefix : String := access_of_codes [0, 255, 1, 2, 3, 4, 5, 6] in
+    let high : String := source_concat prefix (access_of_codes [255]) in
+    let low : String := source_concat prefix (access_of_codes [0, 254]) in
+    let earlier : String := access_of_codes [0, 255] in
+    let later : String := access_of_codes [1, 0] in
+    let repeated : String := source_concat high (source_concat high prefix) in
+    all Bool (fun (valid : Bool) => valid)
+      [search_order high high, search_order prefix high, search_not (search_order high prefix),
+       search_order low high, search_not (search_order high low),
+       search_order earlier later, search_not (search_order later earlier),
+       source_string_equal prefix (search_replace prefix high "x"),
+       source_string_equal (source_concat "xx" prefix) (search_replace repeated high "x")];
+
 def main : Runtime U32 := runtime_bind U32 U32 source_zero
     (fun (zero : U32) => runtime_pure U32
-      (match source_equal_boundaries MkUnit with
+      (match search_and (source_equal_boundaries MkUnit) (source_order_replace_boundaries MkUnit) with
        | False => zero | True => source_unequal_case "ab" zero end));

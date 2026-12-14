@@ -21,15 +21,13 @@ def lower_nat_increment (value : LowerNatValue) : LowerNatValue :=
             LowerNatBits(X64Words64 after upper, orb overflow wrapped) end end end end end;
 
 def lower_nat_fits (word : PrimitiveWord) (value : LowerNatValue) : Bool :=
-    match value with | LowerNatBits bits overflow => andb (notb overflow)
-      (match x64_word64_bytes bits with | Left _ => False | Right _ =>
-        match bits with | X64Words64 low high => match low with | X64Bytes32 _ b c d =>
-          let upper_zero : Bool := match high with | X64Bytes32 e f g h =>
-            andb(eqNat e 0, andb(eqNat f 0, andb(eqNat g 0, eqNat h 0))) end in
-          match word with
-          | PrimitiveWordU8 => andb(upper_zero, andb(eqNat b 0, andb(eqNat c 0, eqNat d 0)))
-          | PrimitiveWordU32 => upper_zero | PrimitiveWordI32 => andb(upper_zero, ltb_nat d 128)
-          | PrimitiveWordU64 => True | PrimitiveWordUSize => True end end end end) end;
+    match value with | LowerNatBits bits overflow =>
+      if orb overflow (primitive_word_float word) then False else
+        match x64_word64_bytes bits with | Left _ => False | Right bytes =>
+          let size : Nat := primitive_word_size word in
+          if all Nat (fun (byte : Nat) => eqNat byte 0) (drop Nat size bytes) then
+            if primitive_word_signed word then ltb_nat (nth Nat 0 (sub size 1) bytes) 128 else True
+          else False end end;
 
 def lower_nat_word (word : PrimitiveWord) (value : LowerNatValue) : Maybe MirValue :=
     match lower_nat_fits word value with | False => Nothing MirValue
@@ -112,12 +110,10 @@ def lower_maybe_intrinsic (fuel : Nat) (sig : CheckEnvironment) (environment : L
       | Just binding => match binding with
         | PrimitiveExternBinding _ => Left NativeLowerError LowerMaybeResult LowerEffectMismatch
         | PrimitiveIntrinsicBinding primitive _ _ _ =>
-            (fix find (words : List PrimitiveWord) : Either NativeLowerError LowerMaybeResult :=
-              match words with | Nil => Left NativeLowerError LowerMaybeResult (LowerUnsupportedPrimitive primitive)
-              | Cons word rest => match primitive_id_equal(primitive, PrimitiveWordFromNat word) with
-                | True => lower_from_nat fuel sig environment family word args state
-                | False => find rest end end)
-              ([PrimitiveWordU8, PrimitiveWordU32, PrimitiveWordU64, PrimitiveWordI32, PrimitiveWordUSize] : List PrimitiveWord) end end end;
+            if let PrimitiveWordFromNat word := (primitive : PrimitiveId) then
+              if primitive_word_float word then Left NativeLowerError LowerMaybeResult (LowerUnsupportedPrimitive primitive)
+              else lower_from_nat fuel sig environment family word args state
+            else Left NativeLowerError LowerMaybeResult (LowerUnsupportedPrimitive primitive) end end end;
 
 def lower_maybe_constructor (fuel : Nat) (step : LowerStep) (sig : CheckEnvironment) (environment : List LowerBinding)
     (family : Nat) (actual : Nat) (index : Nat) (params : Nat) (args : List CoreTerm) (state : LowerState)

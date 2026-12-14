@@ -57,23 +57,20 @@ def managed_startup_release_all (compiler : ManagedCompiler) (buffers : List Mir
     (fix release (rest : List MirValue) (success : MirValue) (current : ManagedState)
         : Either NativeLowerError ManagedResult :=
       match rest with | Nil => Right NativeLowerError ManagedResult (ManagedResultOf success current)
-      | Cons buffer tail => lower_bind ManagedResult ManagedResult
-          (managed_startup_call compiler ManagedStartupRelease ([buffer] : List MirValue) current)
-          (fun (released : ManagedResult) => match released with | ManagedResultOf result next =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirAnd success result next)
-              (fun (combined : ManagedResult) => match combined with | ManagedResultOf all after => release tail all after end) end) end)
+      | Cons buffer tail => managed_then (managed_startup_call compiler ManagedStartupRelease ([buffer] : List MirValue) current)
+        (fun result next =>
+            managed_then (managed_binary MirU8 MirAnd success result next)
+              (fun all after => release tail all after)) end)
       buffers okay state;
 
 def managed_startup_cleanup (compiler : ManagedCompiler) (scope : ManagedStartupScope) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     match scope with | ManagedStartupScopeOf buffers owner => match owner with
       | Nothing => managed_startup_release_all compiler buffers (managed_bits MirU8 1) state
-      | Just cell => lower_bind ManagedResult ManagedResult
-          (managed_startup_call compiler ManagedStartupArgvClose ([cell] : List MirValue) state)
-          (fun (closed : ManagedResult) => match closed with | ManagedResultOf status next =>
-            lower_bind ManagedResult ManagedResult (managed_startup_zero status next)
-              (fun (checked : ManagedResult) => match checked with | ManagedResultOf okay after =>
-                managed_startup_release_all compiler buffers okay after end) end) end end;
+      | Just cell => managed_then (managed_startup_call compiler ManagedStartupArgvClose ([cell] : List MirValue) state)
+        (fun status next =>
+            managed_then (managed_startup_zero status next) (fun okay after =>
+              managed_startup_release_all compiler buffers okay after)) end end;
 
 def managed_startup_abort (compiler : ManagedCompiler) (scope : ManagedStartupScope) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -91,41 +88,35 @@ def managed_startup_check (compiler : ManagedCompiler) (scope : ManagedStartupSc
 def managed_startup_status (compiler : ManagedCompiler) (scope : ManagedStartupScope) (status : MirValue)
     (body : ManagedState -> Either NativeLowerError ManagedResult) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_startup_zero status state)
-      (fun (checked : ManagedResult) => match checked with | ManagedResultOf okay next =>
-        managed_startup_check compiler scope okay body next end);
+    managed_then (managed_startup_zero status state) (fun okay next =>
+      managed_startup_check compiler scope okay body next);
 
 def managed_startup_release_value (compiler : ManagedCompiler) (scope : ManagedStartupScope)
     (buffer : MirValue) (value : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_startup_call compiler ManagedStartupRelease ([buffer] : List MirValue) state)
-      (fun (released : ManagedResult) => match released with | ManagedResultOf okay next =>
+    managed_then (managed_startup_call compiler ManagedStartupRelease ([buffer] : List MirValue) state)
+      (fun okay next =>
         managed_startup_check compiler scope okay
-          (fun (after : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf value after)) next end);
+          (fun (after : ManagedState) => Right NativeLowerError ManagedResult (ManagedResultOf value after)) next);
 
 -- The callback returns an owned managed value. It remains a GC root during
 -- raw cleanup. Failed branches clean the complete enclosing scope and exit.
 def managed_startup_buffer (compiler : ManagedCompiler) (scope : ManagedStartupScope) (bytes : MirValue)
     (body : MirValue -> ManagedStartupScope -> ManagedState -> Either NativeLowerError ManagedResult)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_startup_call compiler ManagedStartupAllocate ([bytes, managed_bits MirUSize 8] : List MirValue) state)
-      (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf buffer next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next)
-          (fun (checked : ManagedResult) => match checked with | ManagedResultOf okay after =>
-            managed_startup_check compiler scope okay (fun (entered : ManagedState) =>
-              lower_bind ManagedResult ManagedResult (body buffer (managed_startup_own buffer scope) entered)
-                (fun (result : ManagedResult) => match result with | ManagedResultOf value finished =>
-                  managed_startup_release_value compiler scope buffer value finished end)) after end) end);
+    managed_then (managed_startup_call compiler ManagedStartupAllocate ([bytes, managed_bits MirUSize 8] : List MirValue) state)
+      (fun buffer next =>
+        managed_then (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next) (fun okay after =>
+          managed_startup_check compiler scope okay (fun (entered : ManagedState) =>
+            managed_then (body buffer (managed_startup_own buffer scope) entered) (fun value finished =>
+              managed_startup_release_value compiler scope buffer value finished)) after));
 
 def managed_startup_pointer (base : MirValue) (offset : Nat) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     managed_fresh MirRawPtr (fun (local : Nat) => MirPointerAdd local base (managed_bits MirUSize offset)) state;
 
 def managed_startup_count (cell : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_load MirU32 cell 0 state)
-      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf word next =>
-        managed_convert MirUSize MirZeroExtend word next end);
+    managed_then (managed_load MirU32 cell 0 state) (fun word next =>
+      managed_convert MirUSize MirZeroExtend word next);
 
 def managed_startup_optional (compiler : ManagedCompiler) (value : Maybe MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=

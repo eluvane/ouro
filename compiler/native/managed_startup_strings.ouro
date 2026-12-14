@@ -6,38 +6,32 @@ import "managed_startup_memory.ouro", "managed_model.ouro", "mir_model.ouro", "x
 
 def managed_startup_string_copy (compiler : ManagedCompiler) (source : MirValue) (bytes : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_string_allocate compiler bytes state)
-      (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf value next =>
-        lower_map ManagedState ManagedResult (fun (after : ManagedState) => ManagedResultOf value after)
-          (managed_bytes_copy source (managed_bits MirUSize 0) value (managed_bits MirUSize 40) bytes next) end);
+    managed_then (managed_string_allocate compiler bytes state) (fun value next =>
+      lower_map ManagedState ManagedResult (fun (after : ManagedState) => ManagedResultOf value after)
+        (managed_bytes_copy source (managed_bits MirUSize 0) value (managed_bits MirUSize 40) bytes next));
 
 def managed_startup_string_fill (compiler : ManagedCompiler) (scope : ManagedStartupScope)
     (wide : MirValue) (units : MirValue) (count : MirValue) (bytes : MirValue) (buffer : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_startup_call compiler ManagedStartupFromWide ([wide, units, buffer, bytes, count] : List MirValue) state)
-      (fun (converted : ManagedResult) => match converted with | ManagedResultOf status next =>
+    managed_then (managed_startup_call compiler ManagedStartupFromWide ([wide, units, buffer, bytes, count] : List MirValue) state)
+      (fun status next =>
         managed_startup_status compiler scope status (fun (entered : ManagedState) =>
-          lower_bind ManagedResult ManagedResult (managed_startup_count count entered)
-            (fun (written : ManagedResult) => match written with | ManagedResultOf actual after =>
-              lower_bind ManagedResult ManagedResult (managed_compare MirEqual actual bytes after)
-                (fun (checked : ManagedResult) => match checked with | ManagedResultOf complete final =>
-                  managed_startup_check compiler scope complete (managed_startup_string_copy compiler buffer bytes) final end) end)) next end);
+          managed_then (managed_startup_count count entered) (fun actual after =>
+            managed_then (managed_compare MirEqual actual bytes after) (fun complete final =>
+              managed_startup_check compiler scope complete (managed_startup_string_copy compiler buffer bytes) final))) next);
 
 def managed_startup_string (compiler : ManagedCompiler) (scope : ManagedStartupScope) (wide : MirValue)
     (units : MirValue) (count : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_startup_call compiler ManagedStartupFromWide
+    managed_then (managed_startup_call compiler ManagedStartupFromWide
         ([wide, units, managed_bits MirRawPtr 0, managed_bits MirUSize 0, count] : List MirValue) state)
-      (fun (queried : ManagedResult) => match queried with | ManagedResultOf status next =>
+      (fun status next =>
         managed_startup_status compiler scope status (fun (entered : ManagedState) =>
-          lower_bind ManagedResult ManagedResult (managed_startup_count count entered)
-            (fun (measured : ManagedResult) => match measured with | ManagedResultOf bytes after =>
-              lower_bind ManagedResult ManagedResult (managed_compare MirEqual bytes (managed_bits MirUSize 0) after)
-                (fun (checked : ManagedResult) => match checked with | ManagedResultOf empty final =>
-                  managed_string_choose MirManagedPtr empty (managed_string_allocate(compiler, managed_bits MirUSize 0))
-                    (managed_startup_buffer compiler scope bytes
-                      (fun (buffer : MirValue) (owned : ManagedStartupScope) (current : ManagedState) =>
-                        managed_startup_string_fill compiler owned wide units count bytes buffer current)) final end) end)) next end);
+          managed_then (managed_startup_count count entered) (fun bytes after =>
+            managed_then (managed_compare MirEqual bytes (managed_bits MirUSize 0) after) (fun empty final =>
+              managed_string_choose MirManagedPtr empty (managed_string_allocate(compiler, managed_bits MirUSize 0))
+                (managed_startup_buffer compiler scope bytes
+                  (fun (buffer : MirValue) (owned : ManagedStartupScope) (current : ManagedState) =>
+                    managed_startup_string_fill compiler owned wide units count bytes buffer current)) final))) next);
 
 -- This is an iteration limit, not a claim about the allocation's capacity.
 -- CommandLineToArgvW owns each terminated WCHAR string. A one-unit probe

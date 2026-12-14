@@ -127,8 +127,10 @@ FLAT_FRONTEND_REQUIRED = frozenset(
     if (module, alias, name, owners) not in PACKED_ONLY_FRONTEND_EXPORT_ROUTES
 ) | frozenset((
     # Native callbacks live in the flat host cone, outside the split lowerer.
+    "codegen_block_instructions",
     "codegen_block_selector",
     "codegen_clear_dead_roots",
+    "codegen_clear_planned_roots",
     "codegen_live_instructions",
     "lower_recheck_program_with",
     "mir_check_declared_flow_with",

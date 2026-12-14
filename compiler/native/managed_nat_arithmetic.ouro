@@ -13,50 +13,43 @@ def managed_nat_find_change (value : MirValue) (count : MirValue) (skip : MirVal
             lower_bind (Pair Nat ManagedState) ManagedResult
               (managed_fresh_block (managed_emit(MirMove(index, managed_bits MirUSize 0), managed_with_flow next flow)))
               (fun (extra : Pair Nat ManagedState) => match extra with | MkPair advance ready =>
-                lower_bind ManagedResult ManagedResult (managed_compare MirLess (MirUse index) count
-                  (managed_switch_block header (MirJump header) ready))
-                  (fun (bounded : ManagedResult) => match bounded with | ManagedResultOf within after_test =>
-                    lower_bind ManagedResult ManagedResult (managed_nat_load_limb value (MirUse index)
+                managed_then (managed_compare MirLess (MirUse index) count
+                  (managed_switch_block header (MirJump header) ready)) (fun within after_test =>
+                    managed_then (managed_nat_load_limb value (MirUse index)
                       (managed_switch_block body (MirBranch within body finish) after_test))
-                      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf limb after_load =>
-                        lower_bind ManagedResult ManagedResult (managed_compare MirEqual limb skip after_load)
-                          (fun (tested : ManagedResult) => match tested with | ManagedResultOf again after_compare =>
-                            Right NativeLowerError ManagedResult (ManagedResultOf (MirUse index)
-                              (managed_switch_block finish (MirJump header)
-                                (managed_emit (MirBinaryOp(index, MirAdd, MirUse index, managed_bits MirUSize 1))
-                                  (managed_switch_block advance (MirBranch again advance finish) after_compare))))
-                            end) end) end) end) end) end);
+                      (fun limb after_load =>
+                        managed_then (managed_compare MirEqual limb skip after_load) (fun again after_compare =>
+                          Right NativeLowerError ManagedResult (ManagedResultOf (MirUse index)
+                            (managed_switch_block finish (MirJump header)
+                              (managed_emit (MirBinaryOp(index, MirAdd, MirUse index, managed_bits MirUSize 1))
+                                (managed_switch_block advance (MirBranch again advance finish) after_compare))))
+                           ))) end) end) end);
 
 def managed_nat_changed_limb (successor : Bool) (value : MirValue) (count : MirValue)
     (index : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirU32 state)
       (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair cell next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirLess index count
-          (managed_emit(MirMove(cell, managed_bits MirU32 1), next)))
-          (fun (tested : ManagedResult) => match tested with | ManagedResultOf present after =>
+        managed_then (managed_compare MirLess index count
+          (managed_emit(MirMove(cell, managed_bits MirU32 1), next))) (fun present after =>
             lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf(MirUse cell, finish))
               (managed_nat_when present (fun (entered : ManagedState) => lower_map ManagedResult ManagedState
                 (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf limb ready =>
                   managed_emit (MirBinaryOp cell (match successor with | True => MirAdd | False => MirSub end)
-                    limb (managed_bits MirU32 1)) ready end) (managed_nat_load_limb value index entered)) after) end) end);
+                    limb (managed_bits MirU32 1)) ready end) (managed_nat_load_limb value index entered)) after)) end);
 
 def managed_nat_result_count (successor : Bool) (count : MirValue) (index : MirValue)
     (changed : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let limb_count_changes (current : ManagedState) : Either NativeLowerError ManagedResult :=
       match successor with | True => managed_compare MirEqual index count current
-      | False => lower_bind ManagedResult ManagedResult
-          (managed_binary MirUSize MirAdd index (managed_bits MirUSize 1) current)
-          (fun (after_index : ManagedResult) => match after_index with | ManagedResultOf following next =>
-            lower_bind ManagedResult ManagedResult (managed_compare MirEqual following count next)
-              (fun (high : ManagedResult) => match high with | ManagedResultOf last after =>
-                lower_bind ManagedResult ManagedResult (managed_compare MirEqual changed (managed_bits MirU32 0) after)
-                  (fun (zero : ManagedResult) => match zero with | ManagedResultOf vanished ready =>
-                    managed_binary MirU8 MirAnd last vanished ready end) end) end) end in
-    lower_bind ManagedResult ManagedResult (limb_count_changes state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf flag next =>
-        lower_bind ManagedResult ManagedResult (managed_convert MirUSize MirZeroExtend flag next)
-          (fun (extended : ManagedResult) => match extended with | ManagedResultOf delta after =>
-            managed_binary MirUSize (match successor with | True => MirAdd | False => MirSub end) count delta after end) end);
+      | False => managed_then (managed_binary MirUSize MirAdd index (managed_bits MirUSize 1) current)
+        (fun following next =>
+            managed_then (managed_compare MirEqual following count next) (fun last after =>
+              managed_then (managed_compare MirEqual changed (managed_bits MirU32 0) after)
+                (fun vanished ready =>
+                  managed_binary MirU8 MirAnd last vanished ready))) end in
+    managed_then (limb_count_changes state) (fun flag next =>
+      managed_then (managed_convert MirUSize MirZeroExtend flag next) (fun delta after =>
+        managed_binary MirUSize (match successor with | True => MirAdd | False => MirSub end) count delta after));
 
 def managed_nat_copy_limb (value : MirValue) (target : MirValue) (change : MirValue) (changed : MirValue)
     (fill : MirValue) (index : MirValue) (state : ManagedState) : Either NativeLowerError ManagedState :=
@@ -92,33 +85,28 @@ def managed_nat_copy (value : MirValue) (target : MirValue) (count : MirValue) (
 
 def managed_nat_adjust (compiler : ManagedCompiler) (successor : Bool) (value : MirValue)
     (count : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_nat_find_change value count
+    managed_then (managed_nat_find_change value count
       (match successor with | True => managed_nat_max_limb | False => managed_bits MirU32 0 end) state)
-      (fun (found : ManagedResult) => match found with | ManagedResultOf index next =>
-        lower_bind ManagedResult ManagedResult (managed_nat_changed_limb successor value count index next)
-          (fun (updated : ManagedResult) => match updated with | ManagedResultOf changed after =>
-            lower_bind ManagedResult ManagedResult (managed_nat_result_count successor count index changed after)
-              (fun (resized : ManagedResult) => match resized with | ManagedResultOf result_count ready =>
-                lower_bind ManagedResult ManagedResult (managed_nat_allocate compiler result_count ready)
-                  (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf target after_alloc =>
-                    lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf target finish)
-                      (managed_nat_copy value target result_count index changed
-                        (match successor with | True => managed_bits MirU32 0 | False => managed_nat_max_limb end) after_alloc) end) end) end) end);
+      (fun index next =>
+        managed_then (managed_nat_changed_limb successor value count index next) (fun changed after =>
+          managed_then (managed_nat_result_count successor count index changed after)
+            (fun result_count ready =>
+              managed_then (managed_nat_allocate compiler result_count ready) (fun target after_alloc =>
+                lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf target finish)
+                  (managed_nat_copy value target result_count index changed
+                    (match successor with | True => managed_bits MirU32 0 | False => managed_nat_max_limb end) after_alloc)))));
 
 def managed_nat_successor_body (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_nat_count compiler value state)
-      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf count next =>
-        managed_nat_adjust compiler True value count next end);
+    managed_then (managed_nat_count compiler value state) (fun count next =>
+      managed_nat_adjust compiler True value count next);
 
 def managed_nat_predecessor_body (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_nat_count compiler value state)
-      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf count next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual count (managed_bits MirUSize 0) next)
-          (fun (tested : ManagedResult) => match tested with | ManagedResultOf nonzero after =>
-            lower_bind ManagedState ManagedResult (managed_guard nonzero after)
-              (managed_nat_adjust compiler False value count) end) end);
+    managed_then (managed_nat_count compiler value state) (fun count next =>
+      managed_then (managed_compare MirNotEqual count (managed_bits MirUSize 0) next) (fun nonzero after =>
+        lower_bind ManagedState ManagedResult (managed_guard nonzero after)
+          (managed_nat_adjust compiler False value count)));
 
 def managed_nat_successor (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -186,6 +174,5 @@ def managed_nat_constructor (compiler : ManagedCompiler) (step : ManagedStep) (s
               (fun (argument : CoreTerm) => lower_bind (Maybe Nat) ManagedResult (managed_nat_literal family fuel argument)
                 (fun (literal : Maybe Nat) => match literal with
                   | Just value => managed_nat_literal_value compiler (S value) state
-                  | Nothing => lower_bind ManagedResult ManagedResult (step scope argument state)
-                      (fun (evaluated : ManagedResult) => match evaluated with | ManagedResultOf value next =>
-                        managed_nat_successor compiler value next end) end))) end);
+                  | Nothing => managed_then (step scope argument state) (fun value next =>
+                        managed_nat_successor compiler value next) end))) end);

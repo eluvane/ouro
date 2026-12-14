@@ -674,17 +674,26 @@ convergence and fuel. Accelerated function emission runs that same
 liveness check first for managed-root
 functions, preserving unknown-edge and convergence-budget failures.
 
-The [block selector](../compiler/native/codegen_ops.ouro) and the C host
-each prepare `codegen_live_instructions` for one frame and its liveness
-facts. The resulting closure captures the managed root IDs. When roots
-exist, each block checks its successors and propagates the first missing
-fact. Scalar frames receive empty live sets.
-The host retains that closure across block calls within the function.
-It copies each complete annotation result or error back to the caller
-before releasing the block's temporary allocations.
-`codegen_clear_dead_roots` prepares one store per managed slot in frame
-order. Each safepoint filters these stores against its own live set in
-a nested context. If all roots are live it emits no clearing instructions.
+The [Win64 block selector](../compiler/native/codegen_ops.ouro) and the C
+host use `codegen_block_instructions` for one frame and its liveness facts.
+When roots exist, each block checks its successors and propagates the
+first missing fact. Scalar frames receive empty live sets. The host retains
+the closure across block calls within the function. It copies each complete
+annotation result or error to the caller before releasing temporary storage.
+
+At block entry every managed slot may hold a pointer. Before a safepoint,
+the selector schedules every such slot outside the live set for clearing.
+Only live slots may still hold pointers after that clear. Every instruction
+with a managed destination adds it to the candidate set, including the
+result of the safepoint itself. This preserves the old value of a destination
+also read as a call argument. No assumption about cleared slots crosses
+a block boundary.
+
+The host delegates both entry initialization and safepoint clearing to
+the [Ouro root emitter](../compiler/native/codegen_roots.ouro).
+`codegen_clear_planned_roots` selects managed slots in frame order.
+The loop uses volatile R10 as an index and RAX as zero. Each indexed
+store covers one selected slot. A live slot or gap ends the run.
 
 The `codegen_instruction` wrapper covers managed allocation and managed
 context instructions. Unrecognized instruction shapes fall back to the
@@ -824,9 +833,13 @@ the same checked-body, complete-pointee and matching-contract requirements.
 C host filesystem read/write and string `of_char_codes` are length-based
 temporary adapters for native PE emission.
 The temporary C host also executes the checked Runtime pure, bind and loop
-operations, checked Nat-to-U8/U32/U64 conversion and wrapping U8 subtraction.
-These adapters preserve deferred, reusable actions and reject malformed loop
-flags; they do not implement Windows extern calls or authorize programs.
+operations and the pure [numeric operations](architecture.md#machine-words).
+The new integer bindings validate operand widths and represent signed values
+by their unsigned bits. Floating-point bindings rely on the host's binary32
+and binary64 arithmetic. The checker validates primitive identities and
+signatures. These operations add no kernel reduction rules. The adapters
+preserve deferred actions and reject malformed loop flags. Windows externs
+remain outside the C host.
 
 Windows handle validity, size queries, binary transfers, reparse attributes,
 truncation and close results remain runtime assumptions. The write guard

@@ -16,20 +16,19 @@ def record_test_preprocess (reg : RecReg) (source : List Nat)
     preprocess_records_reg (Nil Nat) record_test_no_imports reg source in
   let (MkPair _ result) := tagged in MkPair RecReg PrepResult next result;
 
+private def record_test_output (reg : RecReg) (input : List Nat)
+    (check : List Nat -> Bool) : Bool :=
+  let (MkPair _ result) := record_test_preprocess reg input in
+  if let PrepOk output := (result : PrepResult) then check output else False;
+
 def record_test_type_to_rec (reg : RecReg) (source : List Nat) : Maybe Nat :=
   type_to_rec reg (Nil Nat) record_test_no_imports source;
 
 private def record_test_first_type (reg : RecReg) (source : String) : Bool :=
-    match record_test_type_to_rec reg (str_codes source) with
-    | Nothing => False
-    | Just index => eqNat index Z
-    end;
+  if let Just index := record_test_type_to_rec reg (str_codes source) then eqNat index Z else False;
 
 private def record_test_unknown_type (reg : RecReg) (source : String) : Bool :=
-    match record_test_type_to_rec reg (str_codes source) with
-    | Nothing => True
-    | Just _ => False
-    end;
+  if let Nothing := record_test_type_to_rec reg (str_codes source) then True else False;
 
 def record_test_split (parts : Pair (List Nat) (List Nat)) : String :=
     let (MkPair before after) := parts in str_cat3(str_of_codes before, "|", str_of_codes after);
@@ -64,23 +63,15 @@ def record_test_before : List Nat -> List Nat -> List Nat -> Bool :=
   destructure_test_before;
 
 def record_test_comment_metadata : Bool :=
-  match parse_record (str_codes
-      "record R : Type -- sort\n where x : Nat -- field\n; end;") with
-  | RecPErr _ => False
-  | RecPOk info sort _ =>
-      match info with
-      | MkRecInfo _ _ _ fields _ =>
-          match fields with
-          | Nil => False
-          | Cons field _ =>
-              match field with
-              | MkRecField _ ty =>
-                  andb(source_bytes_equal sort (str_codes "Type -- sort\n "),
-                    source_bytes_equal ty (str_codes "Nat -- field\n"))
-              end
-          end
-      end
-  end;
+  if let RecPOk info sort _ := parse_record (str_codes
+      "record R : Type -- sort\n where x : Nat -- field\n; end;") then
+    let (MkRecInfo _ _ _ fields _) := info in
+    if let Cons field _ := (fields : List RecField) then
+      let (MkRecField _ ty) := field in
+      andb(source_bytes_equal sort (str_codes "Type -- sort\n "),
+        source_bytes_equal ty (str_codes "Nat -- field\n"))
+    else False
+  else False;
 
 def record_test_registry : RecReg := MkRecReg(0,
   [record_test_info(Nil Nat, str_codes "Point", str_codes "MkPoint", record_test_fields)],
@@ -98,19 +89,14 @@ def record_test_nested_registry : RecReg := MkRecReg(0,
   ], [], []);
 
 def record_test_nested_lowering : Bool :=
-  match record_test_preprocess record_test_nested_registry (str_codes
-      "def result : User := { make_user Z with address.city := rhs_city -- first\n, address.zip := rhs_zip };") with
-  | MkPair _ result =>
-      match result with
-      | PrepErr _ _ => False
-      | PrepOk source =>
-          andb(eqNat(record_test_count (str_codes "make_user Z") source, S Z),
-            andb(eqNat(record_test_count (str_codes "rhs_city") source, S Z),
-              andb(eqNat(record_test_count (str_codes "rhs_zip") source, S Z),
-                andb(record_test_before (str_codes "rhs_city") (str_codes "rhs_zip") source,
-                  eqNat(record_test_count (str_codes "User_address") source, S Z)))))
-      end
-  end;
+  record_test_output record_test_nested_registry (str_codes
+    "def result : User := { make_user Z with address.city := rhs_city -- first\n, address.zip := rhs_zip };")
+    (fun (source : List Nat) =>
+      andb(eqNat(record_test_count (str_codes "make_user Z") source, S Z),
+        andb(eqNat(record_test_count (str_codes "rhs_city") source, S Z),
+          andb(eqNat(record_test_count (str_codes "rhs_zip") source, S Z),
+            andb(record_test_before (str_codes "rhs_city") (str_codes "rhs_zip") source,
+              eqNat(record_test_count (str_codes "User_address") source, S Z))))));
 
 def record_test_nested_overlap (fields : String) : Bool :=
   let (MkPair _ result) :=
@@ -122,102 +108,69 @@ def record_test_nested_overlap (fields : String) : Bool :=
   end;
 
 def record_test_local_shadow : Bool :=
-  let (MkPair _ result) :=
-    record_test_preprocess record_test_nested_registry (str_codes
-      "def result : Nat := let item : Address := address in let item : Other := { city := Z } in item.city;") in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk source =>
+  record_test_output record_test_nested_registry (str_codes
+    "def result : Nat := let item : Address := address in let item : Other := { city := Z } in item.city;")
+    (fun (source : List Nat) =>
       andb(eqNat(record_test_count (str_codes "Other_city item") source, S Z),
-        eqNat(record_test_count (str_codes "Address_city item") source, Z))
-  end;
+        eqNat(record_test_count (str_codes "Address_city item") source, Z)));
 
 def record_test_block_local_context : Bool :=
-  let (MkPair _ result) :=
-    record_test_preprocess record_test_nested_registry (str_codes
-      "def result : Nat := let { let count : Nat := Z; let item : Address := { city := count, zip := Z }; item.city };") in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk source =>
+  record_test_output record_test_nested_registry (str_codes
+    "def result : Nat := let { let count : Nat := Z; let item : Address := { city := count, zip := Z }; item.city };")
+    (fun (source : List Nat) =>
       andb(eqNat(record_test_count (str_codes "MkAddress") source, S Z),
-        eqNat(record_test_count (str_codes "Address_city item") source, S Z))
-  end;
+        eqNat(record_test_count (str_codes "Address_city item") source, S Z)));
 
 def record_test_group_scope : Bool :=
   let registry : RecReg :=
     let (MkRecReg _ records names _) := record_test_nested_registry in
     MkRecReg Z records names [MkRecBind(str_codes "item", Z, Nil Nat)] in
-  let (MkPair _ result) :=
-    record_test_preprocess registry (str_codes
-      "def result : Nat := pair (let item : Other := { city := Z } in item.city) item.city;") in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk source =>
+  record_test_output registry (str_codes
+    "def result : Nat := pair (let item : Other := { city := Z } in item.city) item.city;")
+    (fun (source : List Nat) =>
       andb(eqNat(record_test_count (str_codes "Other_city item") source, S Z),
-        eqNat(record_test_count (str_codes "Address_city item") source, S Z))
-  end;
+        eqNat(record_test_count (str_codes "Address_city item") source, S Z)));
 
 def record_test_block_passthrough : Bool :=
   let source : List Nat := str_codes
     "def value : Nat := let -- trivia\n{ let count : Nat := Z; count };" in
-  let (MkPair _ result) := record_test_preprocess record_test_registry source in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk output => source_bytes_equal source output
-  end;
+  record_test_output record_test_registry source (source_bytes_equal source);
 
 def record_test_trailing_lambda_body : Bool :=
-  let (MkPair _ result) :=
-    record_test_preprocess record_test_registry (str_codes
-      "def result : Nat := run(Z) { item -> let box : Point := { x := item, flag := True } in let changed : Point := { box with x := S item } in changed.x };") in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk output =>
+  record_test_output record_test_registry (str_codes
+    "def result : Nat := run(Z) { item -> let box : Point := { x := item, flag := True } in let changed : Point := { box with x := S item } in changed.x };")
+    (fun (output : List Nat) =>
       andb(eqNat(record_test_count (str_codes "MkPoint") output, 2),
         andb(eqNat(record_test_count (str_codes "Point_flag __ouro_update") output, 1),
-          eqNat(record_test_count (str_codes "Point_x changed") output, 1)))
-  end;
+          eqNat(record_test_count (str_codes "Point_x changed") output, 1))));
 
 def record_test_block_nested_text : Bool :=
   let source : List Nat := str_codes
     "def value : String := let -- opener\n{ let part : String := \"a}b\"; -- }\n part };" in
-  let (MkPair _ result) := record_test_preprocess record_test_registry source in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk output => source_bytes_equal source output
-  end;
+  record_test_output record_test_registry source (source_bytes_equal source);
 
 def record_test_update_lowering : Bool :=
-  let (MkPair _ result) :=
-    record_test_preprocess record_test_registry (str_codes
-      "def result : Point := { make_point Z with flag := rhs_flag, x := rhs_x };") in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk source =>
+  record_test_output record_test_registry (str_codes
+    "def result : Point := { make_point Z with flag := rhs_flag, x := rhs_x };")
+    (fun (source : List Nat) =>
       andb(eqNat(record_test_count (str_codes "make_point Z") source, S Z),
         andb(eqNat(record_test_count (str_codes "rhs_flag") source, S Z),
           andb(eqNat(record_test_count (str_codes "rhs_x") source, S Z),
-            record_test_before (str_codes "rhs_flag") (str_codes "rhs_x") source)))
-  end;
+            record_test_before (str_codes "rhs_flag") (str_codes "rhs_x") source))));
 
 def record_test_literal_match_value : Bool :=
-  let (MkPair _ result) := record_test_preprocess record_test_registry (str_codes
-    "def result : Point := { x := match True with | True => S Z | False => Z end, flag := True };") in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk output => source_bytes_equal output (str_codes
-      "def result : Point := MkPoint ( match True with | True => S Z | False => Z end) ( True );")
-  end;
+  record_test_output record_test_registry (str_codes
+    "def result : Point := { x := match True with | True => S Z | False => Z end, flag := True };")
+    (fun (output : List Nat) =>
+      source_bytes_equal output (str_codes
+        "def result : Point := MkPoint ( match True with | True => S Z | False => Z end) ( True );"));
 
 def record_test_grouped_match_update : Bool :=
-  let (MkPair _ result) := record_test_preprocess record_test_registry (str_codes
-    "def result (point : Point) : Point := { (match True with | True => point | False => point end) with x := S Z };") in
-  match result with
-  | PrepErr _ _ => False
-  | PrepOk output =>
+  record_test_output record_test_registry (str_codes
+    "def result (point : Point) : Point := { (match True with | True => point | False => point end) with x := S Z };")
+    (fun (output : List Nat) =>
       andb (eqNat (record_test_count (str_codes "(match True with | True => point | False => point end)") output) 1)
-        (eqNat (record_test_count (str_codes "MkPoint") output) 1)
-  end;
+        (eqNat (record_test_count (str_codes "MkPoint") output) 1));
 
 def record_test_has_type_grant (marker : List Nat) (owner : List Nat)
     (atom : List Nat) : List ImpRule -> Bool :=
@@ -336,51 +289,22 @@ def record_test_owner_nominal_binding : Bool :=
     [ImpPlain right, ImpPlain wrong] in
   let hidden_imports : ImpReg := MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat))) [] [])
     [ImpSelected right []] in
-  let qualified : RecInfo := MkRecInfo owner (str_codes "Outer")
-    (str_codes "MkOuter") []
-    (MkRecOwnerScope qualified_imports (Nil (List Nat))) in
-  let selected : RecInfo := MkRecInfo owner (str_codes "Outer")
-    (str_codes "MkOuter") []
-    (MkRecOwnerScope selected_imports (Nil (List Nat))) in
-  let plain : RecInfo := MkRecInfo owner (str_codes "Outer")
-    (str_codes "MkOuter") []
-    (MkRecOwnerScope plain_imports (Nil (List Nat))) in
-  let ambiguous : RecInfo := MkRecInfo owner (str_codes "Outer")
-    (str_codes "MkOuter") []
-    (MkRecOwnerScope ambiguous_imports (Nil (List Nat))) in
-  let hidden : RecInfo := MkRecInfo owner (str_codes "Outer")
-    (str_codes "MkOuter") []
-    (MkRecOwnerScope hidden_imports (Nil (List Nat))) in
-  let shadowed : RecInfo := MkRecInfo owner (str_codes "Outer")
-    (str_codes "MkOuter") []
-    (MkRecOwnerScope plain_imports [inner]) in
+  let outer (imports : ImpReg) (locals : List (List Nat)) : RecInfo :=
+    MkRecInfo owner (str_codes "Outer") (str_codes "MkOuter") [] (MkRecOwnerScope imports locals) in
   let imported : RecReg := MkRecReg 0
     [ record_test_info right inner (str_codes "MkRight") []
     , record_test_info wrong inner (str_codes "MkWrong") []
     ] [] [] in
-  andb (match record_field_type_to_rec registry qualified
-      (str_codes "C@Inner") with
-    | Just index => eqNat index 0
-    | Nothing => False end)
-    (andb (match record_field_type_to_rec imported selected
-        (str_codes "Small") with
-      | Just index => eqNat index 0
-      | Nothing => False end)
-      (andb (match record_field_type_to_rec imported plain inner with
-        | Just index => eqNat index 0
-        | Nothing => False end)
-        (andb (match record_field_type_to_rec registry plain inner with
-          | Just index => eqNat index 2
-          | Nothing => False end)
-          (andb (match record_field_type_to_rec imported ambiguous inner with
-            | Nothing => True
-            | Just _ => False end)
-            (andb (match record_field_type_to_rec imported hidden inner with
-              | Nothing => True
-              | Just _ => False end)
-              (match record_field_type_to_rec imported shadowed inner with
-                | Nothing => True
-                | Just _ => False end))))));
+  let resolved (reg : RecReg) (imports : ImpReg) (atom : List Nat) (expected : Nat) : Bool :=
+    if let Just index := record_field_type_to_rec reg (outer imports []) atom then eqNat index expected else False in
+  let unresolved (imports : ImpReg) (locals : List (List Nat)) : Bool :=
+    if let Nothing := record_field_type_to_rec imported (outer imports locals) inner then True else False in
+  andb (resolved registry qualified_imports (str_codes "C@Inner") 0)
+    (andb (resolved imported selected_imports (str_codes "Small") 0)
+      (andb (resolved imported plain_imports inner 0)
+        (andb (resolved registry plain_imports inner 2)
+          (andb (unresolved ambiguous_imports [])
+            (andb (unresolved hidden_imports []) (unresolved plain_imports [inner]))))));
 
 def record_test_field_type_grant : Bool :=
   let owner : List Nat := str_codes "a.ouro" in
@@ -792,6 +716,10 @@ def record_test_scanners : List Test :=
         (notb (name_in (str_codes "Point_x")
           (record_bare_atoms
             (str_codes "A@Point_x -- Point_x\n\"Point_x\""))))
+    , assert_eq "bare atom scan preserves a trailing marker and skips a numeric member"
+        (str_join "," (map (List Nat) String str_of_codes
+          (record_bare_atoms (str_codes "a A@3 record@x constructor Item A@"))))
+        "A@,Item,constructor,a"
     , assert_true "raw accessor and constructor spellings are not bare binders"
         (andb (notb (name_in (str_codes "Point_x")
             (record_bare_atoms (str_codes "r#\"Point_x MkPoint\"#"))))

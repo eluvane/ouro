@@ -23,7 +23,7 @@ private def mir_reached_index (ids : List Nat) : EntryIndex :=
     foldl Nat EntryIndex (fun (tree : EntryIndex) (id : Nat) => entry_index_insert id EntryIndexReserved tree)
       EntryIndexEmpty ids;
 
-private def mir_reached_id (ids : List Nat) : Nat -> Bool :=
+def mir_id_membership (ids : List Nat) : Nat -> Bool :=
     match ids with | Nil => fun (_ : Nat) => False
     | Cons first rest => match rest with | Nil => eqNat first
       | Cons _ _ => let index : EntryIndex := mir_reached_index ids in
@@ -34,7 +34,7 @@ private def mir_reached_id (ids : List Nat) : Nat -> Bool :=
 -- exact frontier. The same foldr, frozen seen set and fuel step stay here.
 private def mir_reachable_ids_with (run_ids : (Unit -> List Nat) -> List Nat)
     (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError (List Nat) :=
-    (fix go (remaining : Nat) (seen : List Nat) : Either MirError (List Nat) :=
+    (fix go (remaining : Nat) (seen : List Nat) (seen_count : Nat) : Either MirError (List Nat) :=
       match remaining with | Z => Left MirError (List Nat) MirResourceExhausted | S next =>
         let reached : List Nat := run_ids (fun (_ : Unit) =>
           let seen_index : EntryIndex := mir_reached_index seen in
@@ -48,8 +48,9 @@ private def mir_reachable_ids_with (run_ids : (Unit -> List Nat) -> List Nat)
           foldr Nat (List Nat) (fun (id : Nat) (ids : List Nat) => Cons Nat id ids) seen added) in
         -- A monotone frontier converges when its length stays the same.
         -- Use list lengths because a callback can return repeated IDs.
-        match eq_nat(length Nat reached, length Nat seen) with | False => go next reached
-        | True => Right MirError (List Nat) reached end end) fuel ([entry] : List Nat);
+        let reached_count : Nat := length Nat reached in
+        match eq_nat reached_count seen_count with | False => go next reached reached_count
+        | True => Right MirError (List Nat) reached end end) fuel ([entry] : List Nat) 1;
 
 private def mir_require_reached (contains : Nat -> Bool) (blocks : List MirBlock) : Either MirError Unit :=
     mir_each MirBlock (fun (block : MirBlock) =>
@@ -61,7 +62,7 @@ def mir_reachable_with (run_ids : (Unit -> List Nat) -> List Nat)
     match mir_reachable_ids_with run_ids fuel entry blocks with | Left error => Left MirError Unit error
     | Right reached =>
         -- Equal lengths do not imply equal IDs after the host callback.
-        mir_require_reached (mir_reached_id reached) blocks end;
+        mir_require_reached (mir_id_membership reached) blocks end;
 
 def mir_reachable (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
     mir_reachable_with (fun (work : Unit -> List Nat) => work MkUnit) fuel entry blocks;
@@ -76,7 +77,7 @@ private def mir_successor_index (blocks : List MirBlock) : NatIndex (List Nat) :
         | Nothing => targets | Just prior => append Nat targets prior end in
       nat_index_set (List Nat) id edges index) (NatIndexEmpty (List Nat)) blocks;
 
-private def mir_discover_target (state : Pair EntryIndex (List Nat)) (target : Nat)
+def mir_discover_target (state : Pair EntryIndex (List Nat)) (target : Nat)
     : Pair EntryIndex (List Nat) :=
     match state with | MkPair seen pending =>
       match entry_index_try_reserve target seen with | Nothing => state
@@ -106,7 +107,7 @@ private def mir_declared_reachable (fuel : Nat) (entry : Nat) (blocks : List Mir
 def mir_reachable_blocks (fuel : Nat) (entry : Nat) (blocks : List MirBlock)
     : Either MirError (List MirBlock) :=
     mapRight MirError (List Nat) (List MirBlock) (fun (reached : List Nat) =>
-      let contains : Nat -> Bool := mir_reached_id reached in
+      let contains : Nat -> Bool := mir_id_membership reached in
       filter MirBlock (fun (block : MirBlock) => contains (mir_block_id block)) blocks)
       (mir_reachable_ids_with (fun (work : Unit -> List Nat) => work MkUnit) fuel entry blocks);
 

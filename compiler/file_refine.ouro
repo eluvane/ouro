@@ -47,17 +47,21 @@ def refine_product (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckR
         check_map CoreTerm CoreTerm (fun (cod : CoreTerm) => CPi dom cod)
           (refine(refine_scope_assume ctx dom, Nothing CoreTerm, codomain)));
 
+private def refine_argument (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
+    (fuel : Nat) (sig : CheckEnvironment) (ctx : RefineScope)
+    (fn : CoreTerm) (argument : CoreTerm) (fn_type : CoreTerm) : CheckResult CoreTerm :=
+    check_bind PiParts CoreTerm (refine_scope_pi_indexed fuel sig ctx fn_type)
+      (fun (parts : PiParts) =>
+        let (MkPi domain _) := parts in
+        check_map CoreTerm CoreTerm (fun (arg : CoreTerm) => CApp fn arg)
+          (refine ctx (Just CoreTerm domain) argument));
+
 def refine_apply (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (ctx : RefineScope)
     (function : CoreTerm) (argument : CoreTerm) : CheckResult CoreTerm :=
     check_bind CoreTerm CoreTerm (refine ctx (Nothing CoreTerm) function) (fun (fn : CoreTerm) =>
-        check_bind CoreTerm CoreTerm (refine_scope_infer_indexed fuel sig ctx fn) (fun (fn_type : CoreTerm) =>
-            check_bind PiParts CoreTerm (refine_scope_pi_indexed fuel sig ctx fn_type)
-              (fun (parts : PiParts) => match parts with
-                | MkPi domain _ =>
-                    check_map CoreTerm CoreTerm (fun (arg : CoreTerm) => CApp fn arg)
-                      (refine ctx (Just CoreTerm domain) argument)
-                end)));
+        check_bind CoreTerm CoreTerm (refine_scope_infer_indexed fuel sig ctx fn)
+          (refine_argument refine fuel sig ctx fn argument));
 
 -- An immediately applied unannotated lambda gets its domain from the argument.
 def refine_application (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
@@ -115,14 +119,34 @@ def refine_fix (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResul
           (fun (refined : CoreTerm) => CFix name rec_arg arity typ refined)
           (refine(refine_scope_assume ctx typ, Just(CoreTerm, lift 1 typ), body)));
 
-def refine_term_scoped_indexed
-    : Nat -> CheckEnvironment -> RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm :=
-  fix refine_term_scoped_indexed (fuel : Nat) (sig : CheckEnvironment) (ctx : RefineScope)
+private def refine_leaf (term : CoreTerm) : Bool := match term with
+    | CRel _ => True | CSort _ => True | CConst _ => True | CInd _ => True
+    | CConstruct _ _ _ => True | CStrBytes _ _ => True | CStrLit _ _ => True
+    | CPi _ _ => False | CLam _ _ => False | CApp _ _ => False | CLetIn _ _ _ => False
+    | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False end;
+
+-- Refinement leaves these terms unchanged. A local definition could
+-- expand a variable into a different application during inference.
+private def refine_leaf_spine (fuel : Nat) (ctx : RefineScope) (function : CoreTerm) : Bool :=
+    if let CApp _ _ := function then
+      let (MkRefineScope _ definitions) := ctx in
+      if let Cons _ _ := (definitions : List (Maybe CoreTerm)) then False
+      else (fix scan (remaining : Nat) (term : CoreTerm) : Bool :=
+          if let S next := remaining then
+            if let CApp fn arg := term then
+              if refine_leaf arg then scan next fn else False
+            else refine_leaf term
+          else False) fuel function
+    else False;
+
+private def refine_scoped_worker
+    : Nat -> Bool -> CheckEnvironment -> RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm :=
+  fix refine_scoped_worker (fuel : Nat) (probe : Bool) (sig : CheckEnvironment) (ctx : RefineScope)
       (expected : Maybe CoreTerm) (term : CoreTerm) : CheckResult CoreTerm :=
     match fuel with | Z => CheckErr CoreTerm CheckResourceLimit
     | S fuel' =>
         let refine (scope : RefineScope) (typ : Maybe CoreTerm) (value : CoreTerm) : CheckResult CoreTerm :=
-            refine_term_scoped_indexed fuel' sig scope typ value in
+            refine_scoped_worker fuel' probe sig scope typ value in
         match term with
         | CRel _ => CheckOk CoreTerm term | CSort _ => CheckOk CoreTerm term
         | CConst _ => CheckOk CoreTerm term | CInd _ => CheckOk CoreTerm term
@@ -130,13 +154,29 @@ def refine_term_scoped_indexed
         | CStrLit _ _ => CheckOk CoreTerm term
         | CPi domain codomain => refine_product refine ctx domain codomain
         | CLam annotation body => refine_lambda refine fuel' sig ctx expected annotation body
-        | CApp function argument => refine_application refine fuel' sig ctx function argument
+        | CApp function argument =>
+            -- Inference spends two fuel units per application and refinement
+            -- spends one. The longest prefix checks each earlier argument
+            -- with the least fuel. On failure, restore the original error order.
+            let ready : Bool := if probe then refine_leaf_spine fuel' ctx function else False in
+            if ready then
+              match refine_scope_infer_indexed fuel' sig ctx function with
+              | CheckOk fn_type => refine_argument refine fuel' sig ctx function argument fn_type
+              | CheckErr failure => check_bind CoreTerm CoreTerm
+                  (refine_scoped_worker fuel' False sig ctx (Nothing CoreTerm) function)
+                  (fun (_prefix : CoreTerm) => CheckErr CoreTerm failure)
+              end
+            else refine_application refine fuel' sig ctx function argument
         | CLetIn value annotation body => refine_let refine fuel' sig ctx expected value annotation body
         | CFix name rec_arg arity annotation body => refine_fix refine ctx name rec_arg arity annotation body
         | CCase info _predicate scrutinee bodies =>
             refine_case refine fuel' sig ctx expected info scrutinee bodies
         end
     end;
+
+def refine_term_scoped_indexed
+    : Nat -> CheckEnvironment -> RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm :=
+    fun (fuel : Nat) => refine_scoped_worker fuel True;
 
 -- Public callers provide assumptions; local definitions arise only from lets.
 def refine_term_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (ctx : List CoreTerm)

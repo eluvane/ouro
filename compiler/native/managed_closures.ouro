@@ -23,14 +23,13 @@ def managed_compile_closure (compiler : ManagedCompiler) (step : ManagedStep) (s
         lower_bind (Pair ManagedScope ManagedState) ManagedResult
           (managed_capture_scope scope 0 (managed_with_flow(reserved, lower_empty_state 2)))
           (fun (captured : Pair ManagedScope ManagedState) => match captured with | MkPair environment entered =>
-            lower_bind ManagedResult ManagedResult
-              (step (Cons(Maybe MirValue, Just(MirValue, MirUse 1), environment)) body entered)
-              (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf value after =>
+            managed_then (step (Cons(Maybe MirValue, Just(MirValue, MirUse 1), environment)) body entered)
+              (fun value after =>
                 let function : MirFunction := managed_finish_function symbol
                   ([111,117,114,111,95,109,97,110,97,103,101,100,95,108,97,109,98,100,97] : List Nat)
                   ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
                 managed_emit_callable compiler 3 symbol recursive (managed_values scope)
-                  (managed_with_flow(managed_add_function function after, caller)) end) end) end);
+                  (managed_with_flow(managed_add_function function after, caller))) end) end);
 
 def managed_fix (compiler : ManagedCompiler) (step : ManagedStep)
     : Nat -> ManagedScope -> CoreTerm -> ManagedState -> Either NativeLowerError ManagedResult :=
@@ -49,11 +48,9 @@ def managed_call (compiler : ManagedCompiler) (closure : MirValue) (argument : M
 
 def managed_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (function : CoreTerm) (argument : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (step scope function state)
-      (fun (called : ManagedResult) => match called with | ManagedResultOf closure next =>
-        lower_bind ManagedResult ManagedResult (step scope argument next)
-          (fun (supplied : ManagedResult) => match supplied with | ManagedResultOf value after =>
-            managed_call compiler closure value after end) end);
+    managed_then (step scope function state) (fun closure next =>
+      managed_then (step scope argument next) (fun value after =>
+        managed_call compiler closure value after));
 
 def managed_arguments (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     : List CoreTerm -> ManagedState -> Either NativeLowerError ManagedFields :=
@@ -84,7 +81,7 @@ private def managed_noescape_closed : Nat -> List (Pair Nat CoreTerm) -> Bool :=
         | CLam _ _ => False | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False | CStrLit _ _ => False
         end end end;
 
-private def managed_noescape_body (compiler : ManagedCompiler) (scope : ManagedScope)
+def managed_noescape_body (compiler : ManagedCompiler) (scope : ManagedScope)
     (fuel : Nat) (head : CoreTerm) (arguments : List CoreTerm) : Maybe CoreTerm :=
     (fix saturated (remaining : Nat) (depth : Nat) (function : CoreTerm) (args : List CoreTerm)
         (annotations : List (Pair Nat CoreTerm)) : Maybe CoreTerm :=
@@ -99,19 +96,25 @@ private def managed_noescape_body (compiler : ManagedCompiler) (scope : ManagedS
               (Cons (Pair Nat CoreTerm) (MkPair Nat CoreTerm depth annotation) annotations)
           else Nothing CoreTerm end end) (minNat fuel 64) 0 head arguments [];
 
+-- The noescape probe excluded erased arguments. Evaluate in caller order
+-- and prepend each value so the last parameter has de Bruijn index zero.
+def managed_apply_body (step : ManagedStep) (scope : ManagedScope)
+    (body : CoreTerm) (arguments : List CoreTerm) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    (fix bind_args (terms : List CoreTerm) (bindings : ManagedScope) (current : ManagedState)
+        : Either NativeLowerError ManagedResult := match terms with
+      | Nil => step bindings body current
+      | Cons term rest => lower_bind ManagedResult ManagedResult (step scope term current)
+          (fun (evaluated : ManagedResult) => let (ManagedResultOf value next) := evaluated in
+            bind_args rest (Cons (Maybe MirValue) (Just MirValue value) bindings) next)
+      end) arguments (Nil (Maybe MirValue)) state;
+
 def managed_noescape_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (fuel : Nat) (head : CoreTerm) (arguments : List CoreTerm)
     (ordinary : Unit -> Either NativeLowerError ManagedResult) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     match managed_noescape_body compiler scope fuel head arguments with | Nothing => ordinary MkUnit
-    | Just body => lower_bind ManagedFields ManagedResult (managed_arguments compiler step scope arguments state)
-        (fun (evaluated : ManagedFields) => let (ManagedFieldsOf values after) := evaluated in
-          -- The operands were evaluated in the caller. Their MIR locals remain
-          -- visible to ordinary liveness at each intervening safepoint.
-          let bindings : ManagedScope := foldl MirValue ManagedScope
-            (fun (current : ManagedScope) (value : MirValue) => Cons (Maybe MirValue) (Just MirValue value) current)
-            ([] : List (Maybe MirValue)) values in
-          step bindings body after) end;
+    | Just body => managed_apply_body step scope body arguments state end;
 
 def managed_constructor_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (fuel : Nat) (family : Nat) (index : Nat) (parameters : Nat) (arguments : List CoreTerm) (state : ManagedState)

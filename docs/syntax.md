@@ -588,6 +588,24 @@ remains an identifier under the existing identifier grammar. These literals do
 not select a machine integer type or perform a narrowing conversion. Typed
 numeric suffixes are not supported.
 
+For native code, import [numeric types](../runtime/numeric_types.ouro).
+Use a checked conversion for a natural number and a ratio for a fraction.
+For example, a file in the repository root can define
+
+```ouro
+import "runtime/numeric_types.ouro";
+
+def small_count : Maybe U16 := u16_from_nat 500;
+def difference (a b : I64) : I64 := i64_sub a b;
+def fraction (numerator denominator : I32) : F64 :=
+    f64_ratio numerator denominator;
+```
+
+`u16_from_nat` returns `Nothing` above 65535. `i64_sub` wraps on overflow.
+Use `i64_sub_checked` for a `Maybe I64` result. Decimal fractions have no
+literal syntax. See [machine words](architecture.md#machine-words) for
+the supported operations and calling conventions.
+
 With the nominal `Nat`, `NatRangeBound`, and `NatRange` representations from
 `std/range.ouro`, `0..10` constructs an exclusive range and `0..=10` an
 inclusive range. The two endpoints must be `Nat` literals in this syntax;

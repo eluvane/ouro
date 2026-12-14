@@ -220,19 +220,23 @@ private def native_origin_unknown_owner (symbol : Nat) (rows : List NativeFuncti
       if let NativeFunctionUnknown := owner then True else False
     else False;
 
+private def native_origin_map_lowered (checked : CheckedProgram) (ids : List Nat) : NativeLoweredProgram :=
+    let functions : List MirFunction := map Nat MirFunction (fun (id : Nat) =>
+      MirFunctionDef id [102] ([] : List MirLocal) ([] : List MirLocal) (Nothing MirType) 0
+        [MirBlockDef 0 ([] : List MirInstruction) MirTrap]) ids in
+    NativeLoweredOf checked ([] : List LowerContract) (MirProgramDef functions [] [] 800);
+
 def native_origin_map_pe_only : Bool :=
     let checked : CheckedProgram := CheckedProgramOf empty_intern ([] : List Entry) ([] : List (Pair Nat CoreTerm)) in
-    let mir : MirProgram := MirProgramDef
-      [MirFunctionDef 800 [102] ([] : List MirLocal) ([] : List MirLocal) (Nothing MirType) 0
-        [MirBlockDef 0 ([] : List MirInstruction) MirTrap]]
-      ([] : List MirData) ([] : List MirLibrary) 800 in
-    let lowered : NativeLoweredProgram := NativeLoweredOf checked ([] : List LowerContract) mir in
-    let rows : List NativeFunctionOrigin := native_debug_image_origins lowered native_origin_map_image
+    let lowered : NativeLoweredProgram := native_origin_map_lowered checked [800] in
+    let (NativeImageOf pe _) := native_origin_map_image in
+    let image : NativeImage := NativeImageOf pe [NativeFrameAt 800 0 [] []] in
+    let rows : List NativeFunctionOrigin := native_debug_image_origins lowered image
       [NativeFunctionOriginOf 800 (NativeFunctionSource 7 True)] in
     andb (eqNat (length NativeFunctionOrigin rows) 3)
       (andb (native_origin_unknown_owner 801 rows)
         (andb (native_origin_unknown_owner 900 rows)
-          (match native_debug_origin 800 (native_debug_image_origins lowered native_origin_map_image []) with
+          (match native_debug_origin 800 (native_debug_image_origins lowered image []) with
             | Left error => if let NativeDebugMissingFunction id := (error : NativeDebugError) then eqNat id 800 else False
             | Right _ => False end)));
 
@@ -363,6 +367,47 @@ def native_origin_map_order (mapping : NativeSourceMap) (expected : List Nat) : 
         | Cons _ _, Nil => False
         end) rows expected
     end;
+
+private def native_origin_map_pruned : Bool := native_origin_map_probe
+    (fun (packet : CheckedSourcePacket) (state : InternState) (metadata : SourceOriginMetadata) (source : Nat) =>
+      let lowered : NativeLoweredProgram := native_origin_map_lowered (checked_source_packet_program packet) [800, 801, 900] in
+      let input : Pair NativeLoweredProgram (List NativeFunctionOrigin) :=
+        MkPair NativeLoweredProgram (List NativeFunctionOrigin) lowered (native_origin_map_rows source) in
+      match native_debug_emit mir_default_limits input with
+      | Left _ => False
+      | Right result => let (MkPair image origins) := result in
+        match native_debug_build_map packet state metadata image origins [] with
+        | Left _ => False
+        | Right mapping => andb (native_origin_map_order mapping [801, 800])
+            (andb (native_origin_unknown_owner 801 origins)
+              (if let Right owner := native_debug_origin 800 origins then
+                 if let NativeFunctionSource id generated := owner then andb (eqNat id source) (notb generated)
+                 else False
+               else False))
+        end
+      end);
+
+private def native_origin_map_retained_errors : Bool := native_origin_map_probe
+    (fun (packet : CheckedSourcePacket) (state : InternState) (metadata : SourceOriginMetadata) (source : Nat) =>
+      let lowered : NativeLoweredProgram := native_origin_map_lowered (checked_source_packet_program packet) [800, 802] in
+      let (NativeImageOf pe _) := native_origin_map_image in
+      let image : NativeImage := NativeImageOf pe [NativeFrameAt 800 0 [] []] in
+      let validate (ids : List Nat) : Either NativeDebugError NativeSourceMap :=
+        let rows : List NativeFunctionOrigin := map Nat NativeFunctionOrigin
+          (fun (id : Nat) => NativeFunctionOriginOf id (NativeFunctionSource source False)) ids in
+        native_debug_build_map packet state metadata image (native_debug_image_origins lowered image rows) [] in
+      andb (if let Left error := validate [802] then
+          if let NativeDebugMissingFunction id := error then eqNat id 800 else False
+        else False)
+        (andb (if let Left error := validate [800, 802, 800] then
+            if let NativeDebugDuplicateFunction id := error then eqNat id 800 else False
+          else False)
+          (andb (if let Left error := validate [800, 802, 999] then
+              if let NativeDebugUnexpectedFunction id := error then eqNat id 999 else False
+            else False)
+            (if let Left error := validate [800, 802, 801] then
+               if let NativeDebugDuplicateFunction id := error then eqNat id 801 else False
+             else False))));
 
 def native_origin_map_indexed_order : Bool := native_origin_map_probe
     (fun (packet : CheckedSourcePacket) (state : InternState) (metadata : SourceOriginMetadata) (source : Nat) =>
@@ -616,6 +661,8 @@ def native_source_debug_tests : List StartupTest :=
      startup_test_assert "resolved colliding names retain distinct source-unit envelopes" native_origin_map_collision,
      startup_test_assert "record-generated functions inherit the original record envelope" native_origin_map_record,
      startup_test_assert "PE-only functions stay unknown without hiding missing MIR origins" native_origin_map_pe_only,
+     startup_test_assert "a probe reusing a pruned function ID has no source owner" native_origin_map_pruned,
+     startup_test_assert "origin filtering rejects missing, duplicate and foreign records" native_origin_map_retained_errors,
      startup_test_assert "source metadata refusal preserves successful image" native_origin_map_metadata_failure,
      startup_test_assert "source maps and path mapping preserve complete unsigned image bytes" native_origin_map_unsigned_image,
      startup_test_assert "invalid imported body preserves compiler refusal" native_origin_map_bad_import,

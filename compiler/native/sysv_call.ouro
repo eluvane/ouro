@@ -30,21 +30,25 @@ def sysv_stack_offset (index : Nat) (base : Nat) : Either SysvCallError X64Displ
       | False => Left SysvCallError X64Displacement (SysvOffsetOutOfRange offset)
       | True => Right SysvCallError X64Displacement (codegen_disp offset) end end;
 
-def sysv_frame (function : MirFunction) : Either SysvCallError CodegenFrame :=
+-- The collector requires root offsets of at least 32 bytes and a trailing 24-byte shadow header.
+def sysv_frame_layout (function : MirFunction) (rooted : Bool) : Either SysvCallError CodegenFrame :=
     match function with | MirFunctionDef _ _ args locals _ _ blocks =>
       let count : Nat := foldr MirBlock Nat (fun (block : MirBlock) (other : Nat) =>
         match block with | MirBlockDef _ instructions _ =>
           maxNat other (foldr MirInstruction Nat (fun (instruction : MirInstruction) (n : Nat) =>
             maxNat n (codegen_call_arity instruction)) 0 instructions) end) 0 blocks in
       let outgoing : Nat := mul (sub count 6) 8 in
-      let all_locals : List MirLocal := append MirLocal args locals in
-      let occupied : Nat := add outgoing (mul 8 (length MirLocal all_locals)) in
-      -- CALL enters at 8 mod 16; the allocation aligns RSP before nested calls.
+      let start : Nat := if rooted then maxNat 32 outgoing else outgoing in
+      let (CodegenFrameOf slots_end slots) := codegen_slot_layout (append MirLocal args locals) start in
+      let occupied : Nat := if rooted then add slots_end 24 else slots_end in
+      -- CALL enters at 8 mod 16. The allocation aligns RSP before nested calls.
       let allocation : Nat := sub (pe_align 16 (add occupied 8)) 8 in
       match ltb_nat allocation sysv_frame_allocation_limit with
       | False => Left SysvCallError CodegenFrame (SysvFrameTooLarge allocation)
-      | True => Right SysvCallError CodegenFrame
-          (CodegenFrameOf allocation (codegen_slots all_locals outgoing)) end end;
+      | True => Right SysvCallError CodegenFrame (CodegenFrameOf allocation slots) end end;
+
+def sysv_frame (function : MirFunction) : Either SysvCallError CodegenFrame :=
+    sysv_frame_layout function False;
 
 def sysv_argument_place (index : Nat) : Either SysvCallError X64Instruction :=
     match ltb_nat index 6 with | True => match sysv_argument_register index with

@@ -39,7 +39,11 @@ private def immutable_view_error (stride : Nat) (source : String) (byte_start : 
         if leb_nat byte_start size then
           match count with | Z => Nothing ImmutableViewError | S _ =>
               -- Bound the extent before multiplying or adding to the start.
-              if leb_nat count (div_nat (sub size byte_start) stride) then
+              let remaining : Nat := sub size byte_start in
+              if eq_nat stride immutable_u8_stride then
+                if leb_nat count remaining then Nothing ImmutableViewError
+                else Just ImmutableViewError ImmutableViewOutOfBounds
+              else if leb_nat count (div_nat remaining stride) then
                 if eq_nat (mod_nat byte_start stride) Z then Nothing ImmutableViewError
                 else Just ImmutableViewError ImmutableViewMisaligned
               else Just ImmutableViewError ImmutableViewOutOfBounds
@@ -95,13 +99,22 @@ def immutable_u8_view_read (view : ImmutableU8View) (index : Nat) : Maybe U8 :=
     end;
 
 -- Assemble a little-endian value without taking an aligned pointer.
-private def immutable_u32_read_at (source : String) (byte_start : Nat) (index : Nat) : Maybe U32 :=
-    let offset : Nat := add byte_start (mul index immutable_u32_stride) in
+private def immutable_u32_read_le (source : String) (offset : Nat) : Maybe U32 :=
     let byte0 : Nat := prim_string_byte_at source offset in
     let byte1 : Nat := prim_string_byte_at source (add offset 1) in
     let byte2 : Nat := prim_string_byte_at source (add offset 2) in
     let byte3 : Nat := prim_string_byte_at source (add offset 3) in
     u32_from_nat (add byte0 (mul 256 (add byte1 (mul 256 (add byte2 (mul 256 byte3))))));
+
+def immutable_u8_view_read_u32_le (view : ImmutableU8View) (offset : Nat) : Maybe U32 :=
+    match view with | ImmutableViewEmpty => Nothing U32 | ImmutableViewAt source byte_start count =>
+      if leb_nat immutable_u32_stride (sub count offset) then
+        immutable_u32_read_le source (add byte_start offset)
+      else Nothing U32
+    end;
+
+private def immutable_u32_read_at (source : String) (byte_start : Nat) (index : Nat) : Maybe U32 :=
+    immutable_u32_read_le source (add byte_start (mul index immutable_u32_stride));
 
 def immutable_u32_view_read (view : ImmutableU32View) (index : Nat) : Maybe U32 :=
     match view with | ImmutableViewEmpty => Nothing U32 | ImmutableViewAt source byte_start count =>

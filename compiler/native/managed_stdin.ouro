@@ -34,17 +34,9 @@ def managed_stdin_line_action (compiler : ManagedCompiler) (state : ManagedState
 
 def managed_stdin_bytes_partial (compiler : ManagedCompiler) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    let caller : LowerState := managed_flow state in
-    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
-      (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
-        lower_bind ManagedResult ManagedResult
-          (managed_stdin_bytes_action(compiler, MirUse 1, managed_with_flow(reserved, lower_empty_state 2)))
-          (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf action after =>
-            let function : MirFunction := managed_finish_function symbol
-              ([111,117,114,111,95,115,116,100,105,110,95,112,97,114,116,105,97,108] : List Nat)
-              ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) action after in
-            managed_emit_callable compiler 3 symbol False ([] : List MirValue)
-              (managed_with_flow(managed_add_function function after, caller)) end) end);
+    managed_unary compiler
+      ([111,117,114,111,95,115,116,100,105,110,95,112,97,114,116,105,97,108] : List Nat)
+      (managed_stdin_bytes_action compiler) state;
 
 def managed_stdin_value (compiler : ManagedCompiler) (bytes : Bool) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -57,5 +49,5 @@ def managed_stdin_primitive (compiler : ManagedCompiler) (step : ManagedStep) (s
     | False => lower_bind Unit ManagedResult (lower_require(nullb CoreTerm arguments, LowerInvalidCall 0))
         (fun (_ : Unit) => managed_stdin_line_action compiler state)
     | True => lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
-        lower_bind ManagedResult ManagedResult (step scope term state) (fun (value : ManagedResult) => match value with
-          | ManagedResultOf count next => managed_stdin_bytes_action compiler count next end)) end;
+        managed_then (step scope term state)
+          (fun count next => managed_stdin_bytes_action compiler count next)) end;

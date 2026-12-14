@@ -150,68 +150,36 @@ def driver_test_coalesce_case : Bool :=
   if let SCase info _ input branches := (lower_expr_env2 driver_test_coalesce_env
       (Just Surface (SInd 30)) (ECoalesce (EVar 9001) (EVar 9002)) : Surface) then
     let (MkCaseInfo family params arities) := info in
-    match driver_test_coalesce_const_id input with
-    | Nothing => False
-    | Just operand =>
-        match arities with
-        | Nil => False
-        | Cons missing_arity arity_rest =>
-            match arity_rest with
-            | Nil => False
-            | Cons present_arity arity_tail =>
-                match arity_tail with
-                | Cons _ _ => False
-                | Nil =>
-                    match branches with
-                    | Nil => False
-                    | Cons missing rest =>
-                        match driver_test_coalesce_const_id missing with
-                        | Nothing => False
-                        | Just fallback =>
-                            match rest with
-                            | Nil => False
-                            | Cons present branch_rest =>
-                                match branch_rest with
-                                | Cons _ _ => False
-                                | Nil =>
-                                    match driver_test_coalesce_lambda present with
-                                    | Nothing => False
-                                    | Just branch =>
-                                        let (MkPair binder body) := branch in
-                                        if let SVar used := (body : Surface) then
-                                            andb(eqNat family 20,
-                                              andb(eqNat params 1,
-                                                andb(eqNat missing_arity 0,
-                                                  andb(eqNat present_arity 1,
-                                                    andb(eqNat operand 9001,
-                                                      andb(eqNat fallback 9002,
-                                                        eqNat binder used))))))
-                                        else False
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
+    let present_branch (term : Surface) : Bool :=
+      if let Just branch := driver_test_coalesce_lambda term then
+        let (MkPair binder body) := branch in
+        if let SVar used := (body : Surface) then eqNat binder used else False
+      else False in
+    let check_branches (items : List Surface) : Bool :=
+      if let Cons missing rest := items then
+        if let Just fallback := driver_test_coalesce_const_id missing then
+          if let Cons present tail := (rest : List Surface) then
+            andb (nullb Surface tail) (andb (eqNat fallback 9002) (present_branch present))
+          else False
+        else False
+      else False in
+    if let Just operand := driver_test_coalesce_const_id input then
+      andb (eqNat family 20) (andb (eqNat params 1)
+        (andb (list_eq Nat eqNat arities [0, 1]) (andb (eqNat operand 9001) (check_branches branches))))
+    else False
   else False;
 
 def driver_test_coalesce_fresh_motive : Bool :=
-  match driver_test_coalesce_lambda (coalesce_motive 20 (SVar Z)) with
-  | Nothing => False
-  | Just outer => let (MkPair param body) := outer in
-    match driver_test_coalesce_lambda body with
-    | Nothing => False
-    | Just inner => let (MkPair scrutinee output_ty) := inner in
+  if let Just outer := driver_test_coalesce_lambda (coalesce_motive 20 (SVar Z)) then
+    let (MkPair param body) := outer in
+    if let Just inner := driver_test_coalesce_lambda body then
+      let (MkPair scrutinee output_ty) := inner in
       if let SVar output := (output_ty : Surface) then
-          andb(eqNat output Z,
-            andb(notb(eqNat param Z),
-              andb(notb(eqNat scrutinee Z), notb(eqNat param scrutinee))))
+        andb(eqNat output Z, andb(notb(eqNat param Z),
+          andb(notb(eqNat scrutinee Z), notb(eqNat param scrutinee))))
       else False
-    end
-  end;
+    else False
+  else False;
 
 def driver_test_coalesce_requires_role : Bool :=
   if let SHole name := (lower_expr_env2 empty_env (Just Surface (SInd 30))
@@ -232,27 +200,17 @@ def driver_test_spread_outer (term : Surface)
     else Nothing (Pair Nat Surface);
 
 def driver_test_spread_fresh : Bool :=
-    match driver_test_spread_outer
-        (lower_expr_env2 driver_test_spread_env driver_test_spread_expected
-          (EListSpread [EVar 31] (EVar 33))) with
-    | Nothing => False
-    | Just outer =>
-        let (MkPair binder _) := outer in
-        match compareNat 33 binder with
-        | LT => True
-        | EQ => False
-        | GT => False
-        end
-    end;
+  if let Just outer := driver_test_spread_outer
+      (lower_expr_env2 driver_test_spread_env driver_test_spread_expected (EListSpread [EVar 31] (EVar 33))) then
+    let (MkPair binder _) := outer in
+    ltb_nat 33 binder
+  else False;
 
 def driver_test_spread_invalid_value (body : Expr) : Bool :=
-    match driver_test_spread_outer
-        (lower_expr_env2 driver_test_spread_env driver_test_spread_expected body) with
-    | Nothing => False
-    | Just outer =>
-        let (MkPair _ value) := outer in
-        surface_hint_has_placeholder (Nil (Pair Nat Surface)) 100 value
-    end;
+  if let Just outer := driver_test_spread_outer
+      (lower_expr_env2 driver_test_spread_env driver_test_spread_expected body) then
+    let (MkPair _ value) := outer in surface_hint_has_placeholder (Nil (Pair Nat Surface)) 100 value
+  else False;
 
 def driver_test_spread_invalid_head : Bool :=
     driver_test_spread_invalid_value
@@ -702,27 +660,20 @@ def driver_test_qualified_record_projection : DriverLaw :=
        , compiler_test_unit "b.ouro"
            "inductive Other : Type := | Marker : Other; record OtherPoint : Type where y : Other; end;"
        ] : List (Pair(List Nat, List Nat))) in
-  MkDriverLaw "qualified record projection keeps its imported base and owner"
-    (match result with
-     | CErr _ => False
-     | COk program =>
-         andb (driver_test_core_equal program True "projected" "explicit")
-           (andb (driver_test_core_equal program True "localProjected" "localExplicit")
-             (andb (driver_test_core_equal program True "made" "madeExplicit")
-               (driver_test_core_equal program True "madeBare" "madeExplicit")))
-     end)
-    (driver_test_status CheckedProgram result);
+  driver_test_check CheckedProgram "qualified record projection keeps its imported base and owner"
+    (fun (program : CheckedProgram) =>
+      andb (driver_test_core_equal program True "projected" "explicit")
+        (andb (driver_test_core_equal program True "localProjected" "localExplicit")
+          (andb (driver_test_core_equal program True "made" "madeExplicit")
+            (driver_test_core_equal program True "madeBare" "madeExplicit")))) result;
 
 def driver_test_local_record_equivalence : DriverLaw :=
   let result : CompResult CheckedProgram := compile_checked_source
     driver_test_fuel (driver_test_source
       "record Point : Type where x : Nat; end; def point : Point := MkPoint Z; def explicit : Nat := Point_x point; def projected : Nat := point.x;") in
-  MkDriverLaw "internal self-owner alias preserves the canonical accessor"
-    (match result with
-     | CErr _ => False
-     | COk program =>
-         driver_test_core_equal program True "explicit" "projected"
-     end) (driver_test_status CheckedProgram result);
+  driver_test_check CheckedProgram "internal self-owner alias preserves the canonical accessor"
+    (fun (program : CheckedProgram) =>
+      driver_test_core_equal program True "explicit" "projected") result;
 
 def driver_test_unaliased_record_shadow : DriverLaw :=
   driver_test_check CheckedProgram "internal imported-owner alias bypasses a local forged accessor"
@@ -821,46 +772,12 @@ def driver_test_scoped_open : DriverLaw :=
      , compiler_test_unit "b.ouro" "axiom Shared : Type;"
      ] : List (Pair(List Nat, List Nat))));
 
-def driver_test_guarded_open_shape : Expr -> Nat -> Nat -> Bool -> Bool :=
-  fix driver_test_guarded_open_shape (term : Expr) (alias : Nat)
-      (marker : Nat) (expect_open : Bool) : Bool :=
-    match term with
-    | EVar member => andb(notb expect_open, eqNat member marker)
-    | EOpen selected opened =>
-        andb(expect_open,
-          andb(eqNat selected alias,
-            driver_test_guarded_open_shape opened alias marker False))
-    | EHole _ => False
-    | ESort _ => False
-    | ENat _ => False
-    | EApp _ _ => False
-    | ELam _ _ _ => False
-    | EPi _ _ _ => False
-    | ELet _ _ _ _ => False
-    | EAscribe _ _ => False
-    | EMatch _ _ => False
-    | EFix _ _ _ _ => False
-    | EEffectRow _ _ => False
-    | EPerform _ _ => False
-    | EDo _ => False
-    | EHandle _ _ => False
-    | EBranch _ _ _ => False
-    | ENoBranch => False
-    | EBinder _ _ _ => False
-    | ENoBinder => False
-    | EMultiMatch _ _ => False
-    | EStr _ => False
-    | EDoBind _ _ => False
-    | EList _ => False
-    | ESpan _ _ _ => False
-    | EFallible _ _ _ _ => False
-    | EListSpread _ _ => False
-    | ENamedCall _ _ => False
-    | ERange _ _ _ => False
-    | EIf _ _ _ => False
-    | EIfLet _ _ _ _ => False
-    | ECoalesce _ _ => False
-    end;
+def driver_test_guarded_open_shape (term : Expr) (alias : Nat) (marker : Nat) (expect_open : Bool) : Bool :=
+  let has_marker (subject : Expr) : Bool :=
+    if let EVar member := subject then eqNat member marker else False in
+  if expect_open then
+    if let EOpen selected opened := term then andb (eqNat selected alias) (has_marker opened) else False
+  else has_marker term;
 
 def driver_test_source_guard_open : DriverLaw :=
   let (MkPair marker st1) :=

@@ -67,12 +67,10 @@ def managed_http_cleanup (compiler : ManagedCompiler) (scope : ManagedHttpScope)
     : Either NativeLowerError ManagedResult :=
     match scope with | ManagedHttpScopeOf buffers context => match context with
       | Nothing => managed_startup_release_all compiler buffers (managed_bits MirU8 1) state
-      | Just ctx => lower_bind ManagedResult ManagedResult
-          (managed_http_call compiler ManagedHttpClose ([ctx] : List MirValue) state)
-          (fun (closed : ManagedResult) => match closed with | ManagedResultOf status next =>
-            lower_bind ManagedResult ManagedResult (managed_startup_zero status next)
-              (fun (tested : ManagedResult) => match tested with | ManagedResultOf okay after =>
-                managed_startup_release_all compiler buffers okay after end) end) end end;
+      | Just ctx => managed_then (managed_http_call compiler ManagedHttpClose ([ctx] : List MirValue) state)
+        (fun status next =>
+            managed_then (managed_startup_zero status next) (fun okay after =>
+              managed_startup_release_all compiler buffers okay after)) end end;
 
 def managed_http_require (compiler : ManagedCompiler) (scope : ManagedHttpScope) (condition : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedState :=
@@ -97,18 +95,13 @@ def managed_http_status (compiler : ManagedCompiler) (scope : ManagedHttpScope) 
 def managed_http_buffer (compiler : ManagedCompiler) (scope : ManagedHttpScope) (bytes : MirValue)
     (body : MirValue -> ManagedHttpScope -> ManagedState -> Either NativeLowerError ManagedResult)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_file_call compiler ManagedFileAllocate ([bytes, managed_bits MirUSize 8] : List MirValue) state)
-      (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf buffer next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next)
-          (fun (tested : ManagedResult) => match tested with | ManagedResultOf valid after =>
-            lower_bind ManagedState ManagedResult (managed_http_require compiler scope valid after)
-              (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult
-                (body buffer (match scope with | ManagedHttpScopeOf buffers ctx =>
-                  ManagedHttpScopeOf(Cons MirValue buffer buffers, ctx) end) checked)
-                (fun (finished : ManagedResult) => match finished with | ManagedResultOf value returned =>
-                  lower_bind ManagedResult ManagedResult
-                    (managed_file_call compiler ManagedFileRelease ([buffer] : List MirValue) returned)
-                    (fun (released : ManagedResult) => match released with | ManagedResultOf success final =>
-                      lower_map ManagedState ManagedResult (fun (done : ManagedState) => ManagedResultOf value done)
-                        (managed_http_require compiler scope success final) end) end)) end) end);
+    managed_then (managed_file_call compiler ManagedFileAllocate ([bytes, managed_bits MirUSize 8] : List MirValue) state)
+      (fun buffer next =>
+        managed_then (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next) (fun valid after =>
+          lower_bind ManagedState ManagedResult (managed_http_require compiler scope valid after)
+            (fun (checked : ManagedState) => managed_then (body buffer (match scope with | ManagedHttpScopeOf buffers ctx =>
+                ManagedHttpScopeOf(Cons MirValue buffer buffers, ctx) end) checked) (fun value returned =>
+                managed_then (managed_file_call compiler ManagedFileRelease ([buffer] : List MirValue) returned)
+                  (fun success final =>
+                    lower_map ManagedState ManagedResult (fun (done : ManagedState) => ManagedResultOf value done)
+                      (managed_http_require compiler scope success final))))));

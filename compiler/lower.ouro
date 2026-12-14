@@ -70,33 +70,26 @@ def lower_xvnat
   (n : Nat) : LowerVal :=
 VSurf (lower_nat_literal fuel env fixSelf locals n);
 
+private def lower_role_shape (ctors : List CtorInfo) (family : Nat) (arities : List Nat) : Bool :=
+    if eqNat family Z then False
+    else if eqNat (nparams_of_ind family ctors) Z then arities_match_ind family arities ctors
+    else False;
+
 def lower_xvrange (env : LowerEnv) (start : Nat) (stop : Nat)
     (inclusive : Bool) : LowerVal :=
     let nat_id : Nat := env_natRoleId env in
     let bound_id : Nat := env_rangeBoundId env in
     let range_id : Nat := env_rangeId env in
-    let identified : Bool :=
-      andb (notb (eqNat nat_id 0))
-        (andb (notb (eqNat bound_id 0))
-          (andb (notb (eqNat range_id 0))
-            (andb (notb (eqNat nat_id bound_id))
-              (andb (notb (eqNat nat_id range_id))
-                (notb (eqNat bound_id range_id)))))) in
-    let nat_shape : Bool :=
-      andb (eqNat (count_ctors_ind nat_id (env_ctors env)) 2)
-        (andb (eqNat (arity_at nat_id 0 (env_ctors env)) 0)
-          (andb (eqNat (arity_at nat_id 1 (env_ctors env)) 1)
-            (eqNat (nparams_of_ind nat_id (env_ctors env)) 0))) in
-    let bound_shape : Bool :=
-      andb (eqNat (count_ctors_ind bound_id (env_ctors env)) 2)
-        (andb (eqNat (arity_at bound_id 0 (env_ctors env)) 0)
-          (andb (eqNat (arity_at bound_id 1 (env_ctors env)) 0)
-            (eqNat (nparams_of_ind bound_id (env_ctors env)) 0))) in
-    let range_shape : Bool :=
-      andb (eqNat (count_ctors_ind range_id (env_ctors env)) 1)
-        (andb (eqNat (arity_at range_id 0 (env_ctors env)) 4)
-          (eqNat (nparams_of_ind range_id (env_ctors env)) 0)) in
-    let valid : Bool := andb identified (andb nat_shape (andb bound_shape range_shape)) in
+    let ctors : List CtorInfo := env_ctors env in
+    let valid : Bool :=
+      if eqNat nat_id bound_id then False
+      else if eqNat nat_id range_id then False
+      else if eqNat bound_id range_id then False
+      else if lower_role_shape ctors nat_id ([0, 1] : List Nat) then
+        if lower_role_shape ctors bound_id ([0, 0] : List Nat) then
+          lower_role_shape ctors range_id ([4] : List Nat)
+        else False
+      else False in
     match valid with
     | False => VSurf (SConst Z)
     | True =>
@@ -177,7 +170,7 @@ def lower_xvapp
       let function : Surface :=
         vsurf_or_hole (lower_run fuel' env function_expected fixSelf locals (LExpr f)) in
       let argument : Surface := vsurf_or_hole
-          (lower_run fuel' env (surface_argument_expected env locals function) fixSelf locals (LExpr a)) in
+          (lower_run fuel' env (lower_argument_expected env locals function a) fixSelf locals (LExpr a)) in
       VSurf (SApp function argument) in
     match implicit_app_head_with_arg fuel' f a with
     | Nothing => ordinary_app (match er with
@@ -288,11 +281,8 @@ def lower_xvif
   (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
   (condition : Expr) (yes : Expr) (no : Expr) : LowerVal :=
     let bool_id : Nat := env_boolRoleId env in
-    let valid : Bool := andb (notb (eqNat bool_id 0))
-        (andb (eqNat (count_ctors_ind bool_id (env_ctors env)) 2)
-          (andb (eqNat (nparams_of_ind bool_id (env_ctors env)) 0)
-            (andb (eqNat (arity_at bool_id 0 (env_ctors env)) 0)
-              (eqNat (arity_at bool_id 1 (env_ctors env)) 0)))) in
+    let arities : List Nat := [0, 0] in
+    let valid : Bool := lower_role_shape (env_ctors env) bool_id arities in
     match valid with
     | False => VSurf (SConst Z)
     | True =>
@@ -305,7 +295,7 @@ def lower_xvif
         | Just resultTy =>
             let noS : Surface := vsurf_or_hole
               (lower_run fuel' env (Just Surface resultTy) fixSelf locals (LExpr no)) in
-            VSurf (SCase (MkCaseInfo bool_id 0 ([0, 0] : List Nat))
+            VSurf (SCase (MkCaseInfo bool_id 0 arities)
               (mk_match_motive bool_id 0 (Nil Surface) resultTy) conditionS ([yesS, noS] : List Surface))
         end
     end;

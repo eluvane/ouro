@@ -1,0 +1,25 @@
+import "../tools/test/native_pe_section.ouro", "../tools/test/native_pe_inspect.ouro";
+
+intrinsic native_pe_section_word : U32 -> Nat := "ouro.u32.to_nat.bits";
+
+private def native_pe_view_section (view : ImmutableU8View) (offset : Nat)
+    : Either NativePeInspectError NativePeInspectSection :=
+    match native_pe_decode_section view offset with
+    | Left _ => Left NativePeInspectError NativePeInspectSection (NativePeSectionError offset)
+    | Right header => let (NativePeSectionHeaderOf virtual_size rva raw_size raw_start) := header in
+        Right NativePeInspectError NativePeInspectSection (native_pe_inspect_section
+          (native_pe_section_word virtual_size) (native_pe_section_word rva)
+          (native_pe_section_word raw_size) (native_pe_section_word raw_start))
+    end;
+
+private def native_pe_view_sections (image : String) (headers_size : Nat) (count : Nat) (table : Nat)
+    : Either NativePeInspectError (List NativePeInspectSection) :=
+    let size : Nat := str_len image in
+    match immutable_u8_view image 0 size with
+    | Left _ => Left NativePeInspectError (List NativePeInspectSection) (NativePeSectionError table)
+    | Right view => native_pe_inspect_sections_with (native_pe_view_section view) size headers_size count table
+    end;
+
+def native_pe_view_imports (image : String) : Either NativePeInspectError (List NativePeImportLibrary) :=
+    native_pe_inspect_imports_from_headers image (native_pe_inspect_headers_with image
+      (native_pe_inspect_optional_with image (native_pe_view_sections image)));

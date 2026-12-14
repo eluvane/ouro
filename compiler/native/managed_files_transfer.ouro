@@ -26,25 +26,22 @@ def managed_file_progress (compiler : ManagedCompiler) (scope : ManagedFileScope
 def managed_file_transfer_step (compiler : ManagedCompiler) (scope : ManagedFileScope) (writing : Bool)
     (stream_handle : MirValue) (value : MirValue) (buffer : MirValue) (count : MirValue) (bytes : MirValue)
     (offset : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirSub bytes offset state)
-      (fun (remaining : ManagedResult) => match remaining with | ManagedResultOf available next =>
-        lower_bind ManagedResult ManagedResult (managed_stdio_chunk available next)
-          (fun (chunk : ManagedResult) => match chunk with | ManagedResultOf requested after_chunk =>
-            lower_bind ManagedState ManagedResult (match writing with
-              | False => Right NativeLowerError ManagedState after_chunk
-              | True => managed_file_copy True value buffer offset requested after_chunk end)
-              (fun (copied : ManagedState) => lower_bind ManagedResult ManagedResult
-                (managed_file_call compiler (match writing with | False => ManagedFileRead | True => ManagedFileWrite end)
-                  ([stream_handle, buffer, requested, count] : List MirValue) copied)
-                (fun (transferred : ManagedResult) => match transferred with | ManagedResultOf status after_call =>
-                  lower_bind ManagedState ManagedResult (managed_file_status compiler scope status after_call)
-                    (fun (success : ManagedState) => lower_bind ManagedResult ManagedResult (managed_startup_count count success)
-                      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf actual after_count =>
-                        lower_bind ManagedState ManagedResult (managed_file_progress compiler scope requested actual after_count)
-                          (fun (valid : ManagedState) => lower_map ManagedState ManagedResult
-                            (fun (finished : ManagedState) => ManagedResultOf actual finished)
-                            (match writing with | True => Right NativeLowerError ManagedState valid
-                              | False => managed_file_copy False value buffer offset actual valid end)) end)) end)) end) end);
+    managed_then (managed_binary MirUSize MirSub bytes offset state) (fun available next =>
+      managed_then (managed_stdio_chunk available next) (fun requested after_chunk =>
+        lower_bind ManagedState ManagedResult (match writing with
+          | False => Right NativeLowerError ManagedState after_chunk
+          | True => managed_file_copy True value buffer offset requested after_chunk end)
+          (fun (copied : ManagedState) =>
+            managed_then (managed_file_call compiler (match writing with | False => ManagedFileRead | True => ManagedFileWrite end)
+              ([stream_handle, buffer, requested, count] : List MirValue) copied) (fun status after_call =>
+              lower_bind ManagedState ManagedResult (managed_file_status compiler scope status after_call)
+                (fun (success : ManagedState) => managed_then (managed_startup_count count success)
+                  (fun actual after_count =>
+                    lower_bind ManagedState ManagedResult (managed_file_progress compiler scope requested actual after_count)
+                      (fun (valid : ManagedState) => lower_map ManagedState ManagedResult
+                        (fun (finished : ManagedState) => ManagedResultOf actual finished)
+                        (match writing with | True => Right NativeLowerError ManagedState valid
+                          | False => managed_file_copy False value buffer offset actual valid end))))))));
 
 def managed_file_transfer_loop (compiler : ManagedCompiler) (scope : ManagedFileScope) (writing : Bool)
     (stream_handle : MirValue) (value : MirValue) (buffer : MirValue) (count : MirValue) (bytes : MirValue)
@@ -69,9 +66,8 @@ def managed_file_transfer_buffer (compiler : ManagedCompiler) (writing : Bool) (
     lower_bind ManagedState ManagedResult (managed_file_transfer_loop compiler scope writing stream_handle value buffer count bytes state)
       (fun (transferred : ManagedState) => match writing with
         | False => managed_file_complete compiler scope value transferred
-        | True => lower_bind ManagedResult ManagedResult (managed_unit_value compiler transferred)
-            (fun (unit : ManagedResult) => match unit with | ManagedResultOf result after =>
-              managed_file_complete compiler scope result after end) end);
+        | True => managed_then (managed_unit_value compiler transferred) (fun result after =>
+              managed_file_complete compiler scope result after) end);
 
 def managed_file_transfer (compiler : ManagedCompiler) (scope : ManagedFileScope) (writing : Bool)
     (stream_handle : MirValue) (value : MirValue) (bytes : MirValue) (count : MirValue) (state : ManagedState)
@@ -81,32 +77,27 @@ def managed_file_transfer (compiler : ManagedCompiler) (scope : ManagedFileScope
 
 def managed_file_read_sized (compiler : ManagedCompiler) (scope : ManagedFileScope) (stream_handle : MirValue)
     (size : MirValue) (count : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_load MirUSize size 0 state)
-      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf bytes next =>
-        lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirAdd bytes (managed_bits MirUSize 47) next)
-          (fun (added : ManagedResult) => match added with | ManagedResultOf total after_size =>
-            lower_bind ManagedResult ManagedResult (managed_compare MirGreaterEqual total bytes after_size)
-              (fun (bounded : ManagedResult) => match bounded with | ManagedResultOf fits after =>
-                lower_bind ManagedState ManagedResult (managed_file_require compiler scope fits after)
-                  (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_string_allocate compiler bytes checked)
-                    (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf value final =>
-                      managed_file_transfer compiler scope False stream_handle value bytes count final end)) end) end) end);
+    managed_then (managed_load MirUSize size 0 state) (fun bytes next =>
+      managed_then (managed_binary MirUSize MirAdd bytes (managed_bits MirUSize 47) next)
+        (fun total after_size =>
+          managed_then (managed_compare MirGreaterEqual total bytes after_size) (fun fits after =>
+            lower_bind ManagedState ManagedResult (managed_file_require compiler scope fits after)
+              (fun (checked : ManagedState) => managed_then (managed_string_allocate compiler bytes checked)
+                (fun value final =>
+                  managed_file_transfer compiler scope False stream_handle value bytes count final)))));
 
 def managed_file_opened (compiler : ManagedCompiler) (scope : ManagedFileScope) (content : Maybe MirValue)
     (stream_handle : MirValue) (size : MirValue) (count : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult := match content with
-    | Nothing => lower_bind ManagedResult ManagedResult
-        (managed_file_call compiler ManagedFileLength ([stream_handle, size] : List MirValue) state)
-        (fun (queried : ManagedResult) => match queried with | ManagedResultOf status next =>
+    | Nothing => managed_then (managed_file_call compiler ManagedFileLength ([stream_handle, size] : List MirValue) state)
+      (fun status next =>
           lower_bind ManagedState ManagedResult (managed_file_status compiler scope status next)
-            (managed_file_read_sized compiler scope stream_handle size count) end)
-    | Just value => lower_bind ManagedResult ManagedResult (managed_string_size compiler value state)
-        (fun (sized : ManagedResult) => match sized with | ManagedResultOf bytes next =>
-          lower_bind ManagedResult ManagedResult
-            (managed_file_call compiler ManagedFilePrepare ([stream_handle, size] : List MirValue) next)
-            (fun (prepared : ManagedResult) => match prepared with | ManagedResultOf status after =>
+            (managed_file_read_sized compiler scope stream_handle size count))
+    | Just value => managed_then (managed_string_size compiler value state) (fun bytes next =>
+          managed_then (managed_file_call compiler ManagedFilePrepare ([stream_handle, size] : List MirValue) next)
+            (fun status after =>
               lower_bind ManagedState ManagedResult (managed_file_status compiler scope status after)
-                (managed_file_transfer compiler scope True stream_handle value bytes count) end) end) end;
+                (managed_file_transfer compiler scope True stream_handle value bytes count))) end;
 
 def managed_file_open (compiler : ManagedCompiler) (content : Maybe MirValue) (storage : MirValue)
     (wide : MirValue) (units : MirValue) (scope : ManagedFileScope) (state : ManagedState)
@@ -115,17 +106,13 @@ def managed_file_open (compiler : ManagedCompiler) (content : Maybe MirValue) (s
       | Nothing => ([wide, units, MirBits(MirU32, X64Words64(X64Bytes32 0 0 0 128, codegen_zero)),
           managed_bits MirU32 3, managed_bits MirU32 3, managed_bits MirU8 0, storage] : List MirValue)
       | Just _ => ([wide, units, storage] : List MirValue) end in
-    lower_bind ManagedResult ManagedResult
-      (managed_file_call compiler (match content with | Nothing => ManagedFileOpenRead | Just _ => ManagedFileOpenWrite end)
-        arguments state)
-      (fun (opened : ManagedResult) => match opened with | ManagedResultOf status next =>
+    managed_then (managed_file_call compiler (match content with | Nothing => ManagedFileOpenRead | Just _ => ManagedFileOpenWrite end)
+        arguments state) (fun status next =>
         lower_bind ManagedState ManagedResult (managed_file_status compiler scope status next)
-          (fun (success : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize storage 0 success)
-            (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf bits after =>
-              lower_bind ManagedResult ManagedResult (managed_convert MirRawPtr MirRawFromBits bits after)
-                (fun (converted : ManagedResult) => match converted with | ManagedResultOf stream_handle after_handle =>
-                  lower_bind ManagedResult ManagedResult (managed_startup_pointer storage 8 after_handle)
-                    (fun (sized : ManagedResult) => match sized with | ManagedResultOf size after_size =>
-                      lower_bind ManagedResult ManagedResult (managed_startup_pointer storage 16 after_size)
-                        (fun (counted : ManagedResult) => match counted with | ManagedResultOf count finished =>
-                          managed_file_opened compiler (managed_file_handle stream_handle scope) content stream_handle size count finished end) end) end) end)) end);
+          (fun (success : ManagedState) => managed_then (managed_load MirUSize storage 0 success)
+            (fun bits after =>
+              managed_then (managed_convert MirRawPtr MirRawFromBits bits after)
+                (fun stream_handle after_handle =>
+                  managed_then (managed_startup_pointer storage 8 after_handle) (fun size after_size =>
+                    managed_then (managed_startup_pointer storage 16 after_size) (fun count finished =>
+                      managed_file_opened compiler (managed_file_handle stream_handle scope) content stream_handle size count finished))))));

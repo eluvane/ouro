@@ -30,6 +30,66 @@ private def file_status_binary_order (body : String) : Bool :=
         (andb (file_status_byte_order_pair upper high False)
           (file_status_byte_order_pair high (prim_string_of_char_codes [97, 0, 255]) True)));
 
+private def file_status_slice_case (input : String) (start count : Nat) (pattern : String) (expected : Bool) : Bool :=
+    let direct : Bool := prim_string_eq (prim_string_slice input start count) pattern in
+    let wrapped : Bool := str_eq (str_slice input start count) pattern in
+    if expected then andb direct wrapped else andb (notb direct) (notb wrapped);
+
+private def file_status_reordered_slice (input : String) (count start : Nat) : String :=
+    prim_string_slice input start count;
+
+private def file_status_binary_slices (body : String) : Bool :=
+    let input : String := prim_string_concat body "abc" in
+    let beyond_usize : Nat := S 18446744073709551615 in
+    let bytes : String := prim_string_of_char_codes [0, 255, 128, 10, 13, 90] in
+    let pattern : String := prim_string_concat bytes "abc" in
+    all Bool (fun (valid : Bool) => valid)
+      [file_status_slice_case input 1 6 bytes True,
+       file_status_slice_case input 1 9 pattern True,
+       file_status_slice_case input 1 8 pattern False,
+       file_status_slice_case input 1 9 (prim_string_concat bytes "abd") False,
+       file_status_slice_case input 1 0 "" True,
+       file_status_slice_case input 7 4 "abc" True,
+       file_status_slice_case input beyond_usize 1 "" True,
+       file_status_slice_case input 1 beyond_usize pattern True,
+       prim_string_eq (file_status_reordered_slice input 6 1) bytes,
+       eq_nat (str_count "aaaa" "aa") 3];
+
+private def file_status_binary_join (body : String) : Bool :=
+    let separator : String := prim_string_of_char_codes [0, 255] in
+    let suffix : String := prim_string_of_char_codes [128, 10, 13, 90] in
+    let wide : String := prim_string_concat body "BC" in
+    all Bool (fun (valid : Bool) => valid)
+      [prim_string_eq (str_join "," (Nil String)) "",
+       prim_string_eq (str_join "" ["", ""]) "",
+       prim_string_eq (str_join "," [body]) body,
+       prim_string_eq (str_join ":" ["", "a", "", "b", ""]) ":a::b:",
+       prim_string_eq (str_join "" ["A", separator, "", suffix]) body,
+       prim_string_eq (str_join separator ["A", suffix]) body,
+       prim_string_eq (str_join "12345678" ["x", wide])
+         (prim_string_of_char_codes [120,49,50,51,52,53,54,55,56,65,0,255,128,10,13,90,66,67]),
+       prim_string_eq (str_join "|" [body, "", body]) (prim_string_concat body (prim_string_concat "||" body))];
+
+private def file_status_word_branches (size expected : U32) : Bool :=
+    let zero : U32 := u32_sub size expected in
+    let high : U32 := u32_sub zero size in
+    if u32_equal size expected then
+      if u32_less high zero then False
+      else if i32_less (u32_to_i32 high) (u32_to_i32 zero) then u32_less zero high else False
+    else False;
+
+private def file_status_comparison_branches (body : String) : Bool :=
+    if str_eq (str_slice body 1 2) (prim_string_of_char_codes [0, 255]) then
+      match prim_string_eq body "" with
+      | True => False
+      | False =>
+          match u32_from_nat (prim_string_length body), u32_from_nat 7 with
+          | Just size, Just expected => file_status_word_branches size expected
+          | Nothing, Just _ => False | Just _, Nothing => False | Nothing, Nothing => False
+          end
+      end
+    else False;
+
 def file_status_path (command : String) (path : String) : String :=
     match prim_string_eq command "--read-status-nul-path" with
     | True => prim_string_concat path (prim_string_of_char_codes [0,120])
@@ -58,7 +118,10 @@ def file_status_run (command : String) (supplied : String) : IO Unit :=
                           file_expect (eq_nat (prim_string_length noise) 64);
                           let! second := saved;
                           let (MkPair status body) := second in
-                          do (if eq_nat status 0 then file_expect (file_status_binary_order body) else io_unit);
+                          do (if eq_nat status 0 then file_expect
+                                (andb (file_status_binary_order body) (andb (file_status_binary_slices body)
+                                  (andb (file_status_binary_join body) (file_status_comparison_branches body))))
+                              else io_unit);
                              file_status_finish second
              | False => do let! reply := saved; file_status_finish reply end end end;
 

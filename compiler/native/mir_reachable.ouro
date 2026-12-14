@@ -1,0 +1,58 @@
+import "mir_flow.ouro", "mir_model.ouro", "nat_index.ouro", "../file_check_environment.ouro";
+
+-- A local indirect target enters the program through MirAddress. Allocations
+-- also call two runtime functions without an explicit MirCall.
+private def mir_follow_symbol (state : Pair EntryIndex (List Nat)) (instruction : MirInstruction)
+    : Pair EntryIndex (List Nat) :=
+    match instruction with
+    | MirAddress _ symbol => mir_discover_target state symbol
+    | MirCall _ _ target _ => match target with
+      | MirDirect id => mir_discover_target state id
+      | MirIndirect _ _ => state end
+    | MirManagedAlloc _ allocator collector _ _ =>
+        mir_discover_target (mir_discover_target state allocator) collector
+    | MirMove _ _ => state | MirBinaryOp _ _ _ _ => state | MirCompare _ _ _ _ => state
+    | MirConvert _ _ _ => state | MirLoad _ _ _ => state | MirStore _ _ _ => state
+    | MirLoadAt _ _ _ => state | MirStoreAt _ _ _ => state | MirPointerAdd _ _ _ => state
+    | MirManagedContext _ => state end;
+
+-- Reserve each ID before queueing it. Validation charges at least one node
+-- per function, data object and import, so the node budget covers the walk.
+private def mir_reachable_symbols (nodes entry : Nat) (functions : List MirFunction) : Either MirError EntryIndex :=
+    let lookup : Nat -> Maybe MirFunction := nat_index_lookup_from MirFunction mir_function_id functions in
+    (fix visit (fuel : Nat) (seen : EntryIndex) (pending : List Nat) : Either MirError EntryIndex :=
+      match pending with | Nil => Right MirError EntryIndex seen
+      | Cons id rest => match fuel with | Z => Left MirError EntryIndex MirResourceExhausted
+        | S next => match lookup id with
+          | Nothing => visit next seen rest
+          | Just function =>
+            let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+            let (MkPair reached work) := foldl MirBlock (Pair EntryIndex (List Nat))
+              (fun (state : Pair EntryIndex (List Nat)) (block : MirBlock) =>
+                let (MirBlockDef _ instructions _) := block in
+                foldl MirInstruction (Pair EntryIndex (List Nat)) mir_follow_symbol state instructions)
+              (MkPair EntryIndex (List Nat) seen rest) blocks in
+            visit next reached work end end end)
+      nodes (entry_index_reserve entry EntryIndexEmpty) [entry];
+
+private def mir_keep_imports (live : Nat -> Bool) (library : MirLibrary) : List MirLibrary :=
+    let (MirLibraryDef name externs) := library in
+    let kept : List MirExtern := filter MirExtern (fun (item : MirExtern) => live (mir_extern_id item)) externs in
+    if nullb MirExtern kept then [] else [MirLibraryDef name kept];
+
+-- Keep data in its original order. Raw code can use offsets from a base symbol.
+def mir_reachable_program (limits : MirLimits) (checked : MirCheckedProgram) : Either MirError (Maybe MirProgram) :=
+    let (MirLimitsWith nodes _ _) := limits in
+    let (MirChecked program) := checked in
+    let (MirProgramDef functions objects libraries entry) := program in
+    match mir_reachable_symbols nodes entry functions with
+    | Left error => Left MirError (Maybe MirProgram) error
+    | Right seen =>
+      let live (id : Nat) : Bool := match entry_index_lookup id seen with | Nothing => False | Just _ => True end in
+      let keep (function : MirFunction) : Bool := live (mir_function_id function) in
+      if andb (all MirFunction keep functions) (all MirLibrary (fun (library : MirLibrary) =>
+          let (MirLibraryDef _ externs) := library in all MirExtern (fun (item : MirExtern) => live (mir_extern_id item)) externs) libraries)
+      then Right MirError (Maybe MirProgram) (Nothing MirProgram)
+      else Right MirError (Maybe MirProgram) (Just MirProgram
+        (MirProgramDef (filter MirFunction keep functions) objects
+          (concat_map MirLibrary MirLibrary (mir_keep_imports live) libraries) entry)) end;

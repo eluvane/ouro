@@ -119,7 +119,8 @@ def primitive_arrow (args : List CoreTerm) (result : CoreTerm) : CoreTerm :=
 
 def primitive_word_expected (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (word : PrimitiveWord) (op : PrimitiveWordOp) : Either PrimitiveError CoreTerm :=
-    primitive_bind CoreTerm CoreTerm (primitive_type_ref(primitive_word_type word, bindings))
+    if notb (primitive_word_op_valid word op) then Left PrimitiveError CoreTerm PrimitiveUnknownKey
+    else primitive_bind CoreTerm CoreTerm (primitive_type_ref(primitive_word_type word, bindings))
       (fun (ty : CoreTerm) => primitive_bind CoreTerm CoreTerm
           (match primitive_word_shift op with | True => primitive_type_ref PrimitiveU32Type bindings
            | False => Right PrimitiveError CoreTerm ty end)
@@ -143,166 +144,68 @@ def primitive_conversion_expected (bindings : List PrimitiveResolved) (roles : L
              | PrimitiveNarrowWrap => Right PrimitiveError CoreTerm to
              | PrimitiveZeroExtend => Right PrimitiveError CoreTerm to
              | PrimitiveSignExtend => Right PrimitiveError CoreTerm to
+             | PrimitiveIntToFloat => Right PrimitiveError CoreTerm to
              | PrimitiveReinterpret => Right PrimitiveError CoreTerm to end))));
 
 def primitive_nat_conversion_expected (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (word : PrimitiveWord) (from_nat : Bool) : Either PrimitiveError CoreTerm :=
-    primitive_bind CoreTerm CoreTerm (primitive_type_ref(primitive_word_type word, bindings))
+    if primitive_word_float word then Left PrimitiveError CoreTerm PrimitiveUnknownKey
+    else primitive_bind CoreTerm CoreTerm (primitive_type_ref(primitive_word_type word, bindings))
       (fun (ty : CoreTerm) => primitive_bind CoreTerm CoreTerm (primitive_role_ref PrimitiveNatRole roles)
         (fun (nat : CoreTerm) => match from_nat with
           | False => Right PrimitiveError CoreTerm (CPi ty nat)
           | True => primitive_map CoreTerm CoreTerm (fun (maybe_type : CoreTerm) => CPi(nat, CApp maybe_type ty))
               (primitive_role_ref PrimitiveMaybeRole roles) end));
 
-def primitive_runtime_expected (bindings : List PrimitiveResolved) (id : PrimitiveId)
-    : Either PrimitiveError CoreTerm :=
-    primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings)
-      (fun (runtime : CoreTerm) => match id with
-        | PrimitiveRuntimePure => Right PrimitiveError CoreTerm
-            (CPi(CSort 0, CPi(CRel 0, CApp(runtime, CRel 1))))
-        | PrimitiveRuntimeBind => Right PrimitiveError CoreTerm
-            (CPi (CSort 0) (CPi (CSort 0) (CPi (CApp(runtime, CRel 1))
-              (CPi(CPi(CRel 2, CApp(runtime, CRel 2)), CApp(runtime, CRel 2))))))
-        | PrimitiveRuntimeLoop => primitive_map CoreTerm CoreTerm
-            (fun (byte : CoreTerm) => CPi (CSort 0) (CPi (CRel 0)
-              (CPi (CPi(CRel 1, CApp runtime byte))
-                (CPi(CPi(CRel 2, CApp(runtime, CRel 3)), CApp(runtime, CRel 3))))))
-            (primitive_type_ref PrimitiveU8Type bindings)
-        | PrimitiveU8Type => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveU32Type => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveU64Type => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveI32Type => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveUSizeType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawPtrType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRuntimeType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawFnType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStringType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveWordOperation _ _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveWordConversion _ _ _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveWordFromNat _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveWordToNat _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStringOperation _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStringSumU32 => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveErasedApply => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveErasedFunction => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveParallelU32Start => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawNull => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawLoad => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawStore => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawAddWrap => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawCast => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawToBits => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawFromBits => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFnCall => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStdoutWrite => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStderrWrite => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStdoutFlush => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessExit => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveArgv => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveEnvGet => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveTimeNow => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileKind => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileExists => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileIsDirectory => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveDirectoryCreate => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitivePathRemove => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileCopy => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileRename => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileReplace => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileRealpath => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileTemp => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileTempIn => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessInherit => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessBounded => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessBoundedAt => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveManagedAllocatedRequestedBytes => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessCapture => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveHttpPost => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStdinReadLine => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStdinReadBytes => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileRead => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileReadStatus => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileWrite => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveDirectoryList => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveDirectoryListable => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveLoopbackServe => Left PrimitiveError CoreTerm PrimitiveUnknownKey end);
+def primitive_runtime_pure_expected (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=
+    primitive_map CoreTerm CoreTerm
+      (fun (runtime : CoreTerm) => CPi(CSort 0, CPi(CRel 0, CApp(runtime, CRel 1))))
+      (primitive_type_ref PrimitiveRuntimeType bindings);
 
-def primitive_raw_expected (bindings : List PrimitiveResolved) (_roles : List PrimitiveRoleBinding)
-    (id : PrimitiveId) : Either PrimitiveError CoreTerm :=
+def primitive_runtime_bind_expected (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=
+    primitive_map CoreTerm CoreTerm
+      (fun (runtime : CoreTerm) => CPi (CSort 0) (CPi (CSort 0) (CPi (CApp(runtime, CRel 1))
+        (CPi(CPi(CRel 2, CApp(runtime, CRel 2)), CApp(runtime, CRel 2))))))
+      (primitive_type_ref PrimitiveRuntimeType bindings);
+
+def primitive_runtime_loop_expected (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=
+    primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings)
+      (fun (runtime : CoreTerm) => primitive_map CoreTerm CoreTerm
+        (fun (byte : CoreTerm) => CPi (CSort 0) (CPi (CRel 0)
+          (CPi (CPi(CRel 1, CApp runtime byte))
+            (CPi(CPi(CRel 2, CApp(runtime, CRel 3)), CApp(runtime, CRel 3))))))
+        (primitive_type_ref PrimitiveU8Type bindings));
+
+def primitive_raw_null_expected (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=
+    primitive_map CoreTerm CoreTerm
+      (fun (pointer : CoreTerm) => CPi(CSort 0, CApp(pointer, CRel 0)))
+      (primitive_type_ref PrimitiveRawPtrType bindings);
+
+private def primitive_raw_size_expected (bindings : List PrimitiveResolved)
+    (make : CoreTerm -> CoreTerm -> CoreTerm -> CoreTerm) : Either PrimitiveError CoreTerm :=
     primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRawPtrType bindings)
-      (fun (pointer : CoreTerm) => match id with
-        | PrimitiveRawNull => Right PrimitiveError CoreTerm (CPi(CSort 0, CApp(pointer, CRel 0)))
-        | PrimitiveRawLoad => Left PrimitiveError CoreTerm PrimitiveSpecializationRequired
-        | PrimitiveRawStore => Left PrimitiveError CoreTerm PrimitiveSpecializationRequired
-        | PrimitiveRawAddWrap => primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings)
-            (fun (runtime : CoreTerm) => primitive_map CoreTerm CoreTerm
-              (fun (size : CoreTerm) => CPi (CSort 0) (CPi (CApp(pointer, CRel 0))
-                (CPi(size, CApp(runtime, CApp(pointer, CRel 2)))))) (primitive_type_ref PrimitiveUSizeType bindings))
-        | PrimitiveRawCast => primitive_map CoreTerm CoreTerm
-            (fun (runtime : CoreTerm) => CPi (CSort 0) (CPi (CSort 0) (CPi (CApp(pointer, CRel 1))
-              (CApp(runtime, CApp(pointer, CRel 1)))))) (primitive_type_ref PrimitiveRuntimeType bindings)
-        | PrimitiveRawToBits => primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings)
-            (fun (runtime : CoreTerm) => primitive_map CoreTerm CoreTerm
-              (fun (size : CoreTerm) => CPi(CSort 0, CPi(CApp(pointer, CRel 0), CApp runtime size)))
-              (primitive_type_ref PrimitiveUSizeType bindings))
-        | PrimitiveRawFromBits => primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings)
-            (fun (runtime : CoreTerm) => primitive_map CoreTerm CoreTerm
-              (fun (size : CoreTerm) => CPi(CSort 0, CPi(size, CApp(runtime, CApp(pointer, CRel 1)))))
-              (primitive_type_ref PrimitiveUSizeType bindings))
-        | PrimitiveU8Type => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveU32Type => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveU64Type => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveI32Type => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveUSizeType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawPtrType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRuntimeType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRawFnType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStringType => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveWordOperation _ _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveWordConversion _ _ _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveWordFromNat _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveWordToNat _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStringOperation _ => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStringSumU32 => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveErasedApply => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveErasedFunction => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveParallelU32Start => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRuntimePure => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRuntimeBind => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveRuntimeLoop => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFnCall => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStdoutWrite => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStderrWrite => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStdoutFlush => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessExit => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveArgv => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveEnvGet => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveTimeNow => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileKind => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileExists => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileIsDirectory => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveDirectoryCreate => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitivePathRemove => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileCopy => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileRename => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileReplace => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileRealpath => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileTemp => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileTempIn => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessInherit => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessBounded => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessBoundedAt => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveManagedAllocatedRequestedBytes => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveProcessCapture => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveHttpPost => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStdinReadLine => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveStdinReadBytes => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileRead => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileReadStatus => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveFileWrite => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveDirectoryList => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveDirectoryListable => Left PrimitiveError CoreTerm PrimitiveUnknownKey
-        | PrimitiveLoopbackServe => Left PrimitiveError CoreTerm PrimitiveUnknownKey end);
+      (fun (pointer : CoreTerm) => primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings)
+        (fun (runtime : CoreTerm) => primitive_map CoreTerm CoreTerm (make pointer runtime)
+          (primitive_type_ref PrimitiveUSizeType bindings)));
+
+def primitive_raw_add_wrap_expected (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=
+    primitive_raw_size_expected bindings (fun (pointer : CoreTerm) (runtime : CoreTerm) (size : CoreTerm) =>
+      CPi (CSort 0) (CPi (CApp(pointer, CRel 0)) (CPi(size, CApp(runtime, CApp(pointer, CRel 2))))));
+
+def primitive_raw_cast_expected (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=
+    primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRawPtrType bindings)
+      (fun (pointer : CoreTerm) => primitive_map CoreTerm CoreTerm
+        (fun (runtime : CoreTerm) => CPi (CSort 0) (CPi (CSort 0) (CPi (CApp(pointer, CRel 1))
+          (CApp(runtime, CApp(pointer, CRel 1))))))
+        (primitive_type_ref PrimitiveRuntimeType bindings));
+
+def primitive_raw_to_bits_expected (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=
+    primitive_raw_size_expected bindings (fun (pointer : CoreTerm) (runtime : CoreTerm) (size : CoreTerm) =>
+      CPi(CSort 0, CPi(CApp(pointer, CRel 0), CApp runtime size)));
+
+def primitive_raw_from_bits_expected (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=
+    primitive_raw_size_expected bindings (fun (pointer : CoreTerm) (runtime : CoreTerm) (size : CoreTerm) =>
+      CPi(CSort 0, CPi(size, CApp(runtime, CApp(pointer, CRel 1)))));
 
 def primitive_string_expected (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (op : PrimitiveStringOp) : Either PrimitiveError CoreTerm :=

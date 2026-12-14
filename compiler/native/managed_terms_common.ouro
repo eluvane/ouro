@@ -1,12 +1,33 @@
 -- Path/file/eta helpers shared by the full and stdio term lowerers.
--- Host dispatch and saturated primitive application stay in each owner so the
--- stdio driver can keep a smaller process/http/temp cone.
 import "managed_word.ouro", "../file_elab_lookup.ouro", "../string_nf_eval.ouro",
   "managed_closures.ouro", "managed_files.ouro", "managed_files_status.ouro", "managed_directories.ouro",
   "managed_fs_copy.ouro", "managed_realpath.ouro", "managed_fs_mutations.ouro", "managed_model.ouro",
   "../primitive_model.ouro", "lower_model.ouro", "../primitive_contracts.ouro",
   "managed_fs_kind.ouro", "managed_fs_predicates.ouro", "lower_boundary.ouro", "../file_elab_infer.ouro",
-  "../erasure_checked.ouro", "mir_model.ouro", "../file_check_model.ouro", "../constructor_closures.ouro";
+  "../erasure_checked.ouro", "mir_model.ouro", "../file_check_model.ouro", "../constructor_closures.ouro",
+  "../file_check_environment.ouro", "managed_string_access.ouro", "managed_strings.ouro", "lower_ops.ouro";
+
+def managed_core_globals : Nat -> CoreTerm -> Either NativeLowerError (List Nat) :=
+  fix references (fuel : Nat) (term : CoreTerm) : Either NativeLowerError (List Nat) :=
+    match fuel with | Z => Left NativeLowerError (List Nat) LowerResourceExhausted
+    | S next => let both (a : CoreTerm) (b : CoreTerm) : Either NativeLowerError (List Nat) :=
+        lower_bind (List Nat) (List Nat) (references next a)
+          (fun (left : List Nat) => lower_map(List Nat, List Nat, append Nat left, references next b)) in
+      match term with | CConst id => Right(NativeLowerError, List Nat, [id] : List Nat)
+      | CLam _ body => references next body
+      | CApp function argument => both function argument | CLetIn value _ body => both value body
+      | CFix _ _ _ _ body => references next body
+      | CCase _ _ scrutinee branches => lower_bind (List Nat) (List Nat) (references next scrutinee)
+          (fun (head : List Nat) => lower_map (List Nat) (List Nat) (append Nat head)
+            ((fix arms (pending : List CoreTerm) : Either NativeLowerError (List Nat) :=
+              match pending with | Nil => Right(NativeLowerError, List Nat, [] : List Nat)
+              | Cons branch rest => lower_bind (List Nat) (List Nat) (references next branch)
+                  (fun (ids : List Nat) => lower_map(List Nat, List Nat, append Nat ids, arms rest)) end) branches))
+      | CRel _ => Right(NativeLowerError, List Nat, [] : List Nat) | CSort _ => Right(NativeLowerError, List Nat, [] : List Nat)
+      | CPi _ _ => Right(NativeLowerError, List Nat, [] : List Nat) | CInd _ => Right(NativeLowerError, List Nat, [] : List Nat)
+      | CConstruct _ _ _ => Right(NativeLowerError, List Nat, [] : List Nat)
+      | CStrLit _ _ => Right(NativeLowerError, List Nat, [] : List Nat)
+      | CStrBytes _ _ => Right(NativeLowerError, List Nat, [] : List Nat) end end;
 
 def managed_path_intrinsic_value (compiler : ManagedCompiler) (primitive : PrimitiveId)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -66,3 +87,144 @@ def managed_global_body (compiler : ManagedCompiler) (fuel : Nat) (id : Nat) : E
     | Nothing, Just _ => Left NativeLowerError CoreTerm (LowerUnknownGlobal id)
     | Just _, Nothing => Left NativeLowerError CoreTerm (LowerUnknownGlobal id)
     | Nothing, Nothing => Left NativeLowerError CoreTerm (LowerUnknownGlobal id) end;
+
+private inductive ManagedCallTarget : Type :=
+  | ManagedOrdinaryCall : ManagedCallTarget
+  | ManagedLeafBody : CoreTerm -> ManagedCallTarget
+  | ManagedStringCall : PrimitiveId -> ManagedCallTarget;
+
+private def managed_string_leaf (primitive : PrimitiveId) (arity : Nat) : ManagedCallTarget :=
+    match string_nf_operation primitive with | Nothing => ManagedOrdinaryCall
+    | Just operation =>
+      let eligible : Bool := if let PrimitiveStringEqual := (operation : PrimitiveStringOp) then True
+        else if let PrimitiveStringSlice := (operation : PrimitiveStringOp) then True
+        else if let PrimitiveStringLength := (operation : PrimitiveStringOp) then True else False in
+      if andb eligible (eqNat arity (length Nat (string_nf_input_kinds operation)))
+      then ManagedStringCall primitive else ManagedOrdinaryCall end;
+
+private def managed_string_target (entry : Entry) (arity : Nat) : ManagedCallTarget :=
+    if let Just binding := lower_entry_primitive entry then
+      if let PrimitiveIntrinsicBinding primitive execution gc specialization := (binding : PrimitiveBinding) then
+        match specialization with | Just _ => ManagedOrdinaryCall
+        | Nothing => if andb (lower_execution_equal execution PrimitivePureValue) (lower_gc_equal gc PrimitiveMayGc)
+            then managed_string_leaf primitive arity else ManagedOrdinaryCall end
+      else ManagedOrdinaryCall
+    else ManagedOrdinaryCall;
+
+-- Forwarding must preserve argument order and multiplicity. The last binder has index zero.
+private def managed_forwarded_arguments : List CoreTerm -> Nat -> Bool :=
+  fix forwarded (args : List CoreTerm) (arity : Nat) : Bool :=
+    match args with | Nil => eqNat arity Z
+    | Cons arg rest => match arity with | Z => False | S index =>
+      if let CRel actual := (arg : CoreTerm) then
+        if eqNat actual index then forwarded rest index else False
+      else False end end;
+
+private def managed_leaf_target (compiler : ManagedCompiler) (arity : Nat) (body : CoreTerm) : ManagedCallTarget :=
+    if let Normalized spine := (app_spine_checked 5 body : NormalizeResult Spine) then
+      let (MkSpine head args) := spine in
+      if let CConst id := (head : CoreTerm) then
+        if managed_forwarded_arguments args arity then
+          match check_environment_lookup id (managed_compiler_environment compiler) with
+          | Nothing => ManagedOrdinaryCall | Just entry => managed_string_target entry arity end
+        else ManagedOrdinaryCall
+      else if let CConstruct _ _ _ := (head : CoreTerm) then
+        if all CoreTerm (fun (arg : CoreTerm) => if let CRel _ := arg then True else False) args
+        then ManagedLeafBody body else ManagedOrdinaryCall
+      else if let CRel _ := body then ManagedLeafBody body else ManagedOrdinaryCall
+    else ManagedOrdinaryCall;
+
+private def managed_named_target (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
+    (entry : Entry) (arguments : List CoreTerm) : ManagedCallTarget :=
+    let arity : Nat := length CoreTerm arguments in
+    if let MkEntry id _ definition := entry then
+      match definition with | Nothing => ManagedOrdinaryCall
+      | Just head => if andb (ltb_nat Z arity) (leb_nat arity 4) then
+        match managed_noescape_body compiler scope fuel head arguments with
+        | Nothing => ManagedOrdinaryCall
+        | Just body => let target : ManagedCallTarget := managed_leaf_target compiler arity body in
+          if let ManagedOrdinaryCall := target then ManagedOrdinaryCall
+          -- If preparation changes the body, use the normal global path with its own budget.
+          else match managed_global_body compiler fuel id with
+            | Left _ => ManagedOrdinaryCall
+            | Right prepared => match lower_core_equal fuel id head prepared with
+              | Left _ => ManagedOrdinaryCall | Right _ => target end end end
+        else ManagedOrdinaryCall end
+    else managed_string_target entry arity;
+
+def managed_named_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (fuel : Nat) (entry : Entry) (arguments : List CoreTerm)
+    (forward : PrimitiveId -> Either NativeLowerError ManagedResult)
+    (ordinary : Unit -> Either NativeLowerError ManagedResult) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    match managed_named_target compiler scope fuel entry arguments with
+    | ManagedOrdinaryCall => ordinary MkUnit
+    | ManagedLeafBody body => managed_apply_body step scope body arguments state
+    | ManagedStringCall primitive => forward primitive end;
+
+private def managed_known_call (compiler : ManagedCompiler) (fuel arity : Nat) (term : CoreTerm)
+    : Maybe (Pair Entry (List CoreTerm)) :=
+    let absent : Maybe (Pair Entry (List CoreTerm)) := Nothing (Pair Entry (List CoreTerm)) in
+    if let Normalized spine := (app_spine_checked (minNat fuel (S arity)) term : NormalizeResult Spine) then
+      let (MkSpine head args) := spine in
+      if let CConst id := (head : CoreTerm) then
+        if eqNat (length CoreTerm args) arity then
+          mapMaybe Entry (Pair Entry (List CoreTerm))
+            (fun (entry : Entry) => MkPair Entry (List CoreTerm) entry args)
+            (check_environment_lookup id (managed_compiler_environment compiler))
+        else absent
+      else absent
+    else absent;
+
+private def managed_string_call_is (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
+    (entry : Entry) (args : List CoreTerm) (operation : PrimitiveStringOp) : Bool :=
+    if let ManagedStringCall primitive := managed_named_target compiler scope fuel entry args then
+      primitive_id_equal primitive (PrimitiveStringOperation operation)
+    else False;
+
+private def managed_string_equality_condition (compiler : ManagedCompiler) (step : ManagedStep)
+    (scope : ManagedScope) (fuel : Nat)
+    (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm arguments)
+      (fun (pair : Pair CoreTerm CoreTerm) => let (MkPair left right) := pair in
+        let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
+          managed_string_operands step scope (managed_string_equal_condition compiler) left right state in
+        match managed_known_call compiler (sub fuel 1) 3 left with
+        | Nothing => ordinary MkUnit
+        | Just call => let (MkPair entry args) := call in
+            if managed_string_call_is compiler scope fuel entry args PrimitiveStringSlice then
+              managed_string_ternary step scope (managed_string_slice_condition compiler step scope right) args state
+            else ordinary MkUnit end);
+
+def managed_string_equality (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
+    (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedResult ManagedResult (managed_string_equality_condition compiler step scope fuel arguments state)
+      (fun (result : ManagedResult) => let (ManagedResultOf value after) := result in
+        managed_boolean compiler value after);
+
+private def managed_word_predicate (entry : Entry) : Maybe (Pair PrimitiveWord PrimitiveWordOp) :=
+    let absent : Maybe (Pair PrimitiveWord PrimitiveWordOp) := Nothing (Pair PrimitiveWord PrimitiveWordOp) in
+    if let Just binding := lower_entry_primitive entry then
+      if let PrimitiveIntrinsicBinding primitive execution gc specialization := (binding : PrimitiveBinding) then
+        if let PrimitiveWordOperation word operation := (primitive : PrimitiveId) then
+          match specialization with | Just _ => absent
+          | Nothing => if andb (primitive_word_comparison operation)
+              (andb (lower_execution_equal execution PrimitivePureValue) (lower_gc_equal gc PrimitiveNoGc))
+            then Just (Pair PrimitiveWord PrimitiveWordOp) (MkPair PrimitiveWord PrimitiveWordOp word operation)
+            else absent end
+        else absent
+      else absent
+    else absent;
+
+def managed_condition (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (fuel : Nat) (term : CoreTerm) (state : ManagedState) : Maybe (Either NativeLowerError ManagedResult) :=
+    match managed_known_call compiler fuel 2 term with
+    | Nothing => Nothing (Either NativeLowerError ManagedResult)
+    | Just call => let (MkPair entry args) := call in
+      match managed_word_predicate entry with
+      | Just comparison => let (MkPair word operation) := comparison in
+          Just (Either NativeLowerError ManagedResult) (managed_word_condition compiler step scope word operation args state)
+      | Nothing => if managed_string_call_is compiler scope fuel entry args PrimitiveStringEqual
+          then Just (Either NativeLowerError ManagedResult)
+            (managed_string_equality_condition compiler step scope fuel args state)
+          else Nothing (Either NativeLowerError ManagedResult) end end;

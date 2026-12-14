@@ -9,18 +9,17 @@
 -- only execution runs them. The loop tests a U8 condition (zero stops) before
 -- each step; it has no structural termination claim. CFix is unchanged.
 --
--- Word widths are 8,32,64,32,64 for U8,U32,U64,I32,USize on Windows x64.
--- I32 alone is signed. Wrapping add/sub/mul keep low bits; right shift is
--- arithmetic for I32 and logical otherwise. Shift counts are U32 and masked
--- by width-1. Checked add/sub/mul reject mathematical range overflow. Checked
--- div/rem reject zero and the I32 MIN/-1 pair; otherwise division truncates
--- toward zero and a nonzero remainder has the dividend's sign. They return
--- Maybe word, never a trapping pure value. Native unchecked divide is not a
--- registered pure operation. Nat conversions preserve mathematical Nat:
--- from_nat is checked, to_nat interprets I32 as its unsigned bit pattern.
--- Narrow.wrap truncates, zext extends unsigned bits, sext extends I32's sign,
--- reinterpret preserves equal-width bits, checked conversion checks the
--- numeric destination range (including negative I32 to unsigned rejection).
+-- Integer words use their declared width. USize is 64 bits on x86-64.
+-- Signed words use two's complement. Wrapping arithmetic keeps the low bits.
+-- Right shift uses the sign bit for signed words. Shift counts are U32 and
+-- masked by width minus one. Checked arithmetic returns Nothing on overflow
+-- or zero division. Signed division truncates toward zero. Checked remainder
+-- also rejects the minimum signed value with divisor -1. Conversions from
+-- Nat check the positive range. Conversion to Nat preserves unsigned bits.
+--
+-- F32 and F64 carry IEEE binary32 and binary64 values. Their arithmetic and
+-- comparisons are opaque to conversion. Equal-width unsigned bit carriers
+-- preserve every bit. Numerical conversion from I32 rounds to the float width.
 --
 -- Raw operations are explicit unsafe runtime actions, except typed null.
 -- add.wrap adds a byte offset modulo 2^64; casts preserve address bits. None
@@ -51,7 +50,10 @@ import "core.ouro";
 inductive PrimitiveWord : Type :=
   | PrimitiveWordU8 : PrimitiveWord | PrimitiveWordU32 : PrimitiveWord
   | PrimitiveWordU64 : PrimitiveWord | PrimitiveWordI32 : PrimitiveWord
-  | PrimitiveWordUSize : PrimitiveWord;
+  | PrimitiveWordUSize : PrimitiveWord
+  | PrimitiveWordI8 : PrimitiveWord | PrimitiveWordI16 : PrimitiveWord
+  | PrimitiveWordU16 : PrimitiveWord | PrimitiveWordI64 : PrimitiveWord
+  | PrimitiveWordF32 : PrimitiveWord | PrimitiveWordF64 : PrimitiveWord;
 
 inductive PrimitiveWordOp : Type :=
   | PrimitiveAddWrap : PrimitiveWordOp | PrimitiveSubWrap : PrimitiveWordOp
@@ -61,12 +63,12 @@ inductive PrimitiveWordOp : Type :=
   | PrimitiveWordEqual : PrimitiveWordOp | PrimitiveWordLess : PrimitiveWordOp
   | PrimitiveAddChecked : PrimitiveWordOp | PrimitiveSubChecked : PrimitiveWordOp
   | PrimitiveMulChecked : PrimitiveWordOp | PrimitiveDivChecked : PrimitiveWordOp
-  | PrimitiveRemChecked : PrimitiveWordOp;
+  | PrimitiveRemChecked : PrimitiveWordOp | PrimitiveFloatDiv : PrimitiveWordOp;
 
 inductive PrimitiveConversion : Type :=
   | PrimitiveNarrowWrap : PrimitiveConversion | PrimitiveZeroExtend : PrimitiveConversion
   | PrimitiveSignExtend : PrimitiveConversion | PrimitiveReinterpret : PrimitiveConversion
-  | PrimitiveConvertChecked : PrimitiveConversion;
+  | PrimitiveConvertChecked : PrimitiveConversion | PrimitiveIntToFloat : PrimitiveConversion;
 
 inductive PrimitiveStringOp : Type :=
   | PrimitiveStringConcat : PrimitiveStringOp | PrimitiveStringLength : PrimitiveStringOp
@@ -120,7 +122,9 @@ inductive PrimitiveId : Type :=
   | PrimitiveErasedApply : PrimitiveId
   | PrimitiveErasedFunction : PrimitiveId
   | PrimitiveParallelU32Start : PrimitiveId
-  | PrimitiveLoopbackServe : PrimitiveId;
+  | PrimitiveLoopbackServe : PrimitiveId
+  | PrimitiveI8Type : PrimitiveId | PrimitiveI16Type : PrimitiveId | PrimitiveU16Type : PrimitiveId
+  | PrimitiveI64Type : PrimitiveId | PrimitiveF32Type : PrimitiveId | PrimitiveF64Type : PrimitiveId;
 
 -- The third field is the previously checked declaration type, not a body.
 -- A checker supplies canonical type identity bindings; transparent aliases

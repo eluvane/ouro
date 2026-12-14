@@ -14,7 +14,6 @@ inductive CapIssue : Type :=
 
 def cap_icons (i : CapIssue) (is : List CapIssue) : List CapIssue := Cons CapIssue i is;
 def cap_inil : List CapIssue := [];
-def cap_append_issues (xs : List CapIssue) (ys : List CapIssue) : List CapIssue := append CapIssue xs ys;
 
 def call_issue (ly : Layer) (ids : CapIds) (n : Nat) : List CapIssue :=
     if mem_id(n, cap_proc ids) then
@@ -25,43 +24,14 @@ def call_issue (ly : Layer) (ids : CapIds) (n : Nat) : List CapIssue :=
       if layer_allows_fs ly then cap_inil else cap_icons(IPrimFs n, cap_inil)
     else cap_inil;
 
-def cap_walk_list (go : Ast -> List CapIssue) : List Ast -> List CapIssue := concat_map Ast CapIssue go;
-
-def analyze_cap_go (ly : Layer) (ids : CapIds) : Ast -> List CapIssue := fun (root : Ast) =>
-    (fix analyze_cap_go (fuel : Nat) (a : Ast) : List CapIssue := match fuel with
-      | Z => cap_inil
-      | S remaining => let descend (child : Ast) : List CapIssue := analyze_cap_go remaining child in
-          match a with
-          | AVar n => call_issue ly ids n
-          | AApp f x => let headIss : List CapIssue :=
-                match head_id f with | Nothing => cap_inil | Just n => call_issue ly ids n end in
-              cap_append_issues headIss (cap_append_issues(descend f, descend x))
-          | AFix n binders ret body => let peano : List CapIssue :=
-                if mem_id(n, cap_fast ids) then cap_icons(IHostFastPeano n, cap_inil) else cap_inil in
-              cap_append_issues peano
-                (cap_append_issues (descend binders) (cap_append_issues(descend ret, descend body)))
-          | ALam _ ann body => cap_append_issues(descend ann, descend body)
-          | APi _ dom cod => cap_append_issues(descend dom, descend cod)
-          | ALet _ ann v body => cap_append_issues (descend ann) (cap_append_issues(descend v, descend body))
-          | AAscribe e t => cap_append_issues(descend e, descend t)
-          | ABinder _ ty rest => cap_append_issues(descend ty, descend rest)
-          | ABranch _ _ body rest => cap_append_issues(descend body, descend rest)
-          | AMatch s b => cap_append_issues(descend s, descend b)
-          | AIf condition yes no =>
-              cap_append_issues (descend condition) (cap_append_issues (descend yes) (descend no))
-          | AIfLet _ _ subject yes no =>
-              cap_append_issues (descend subject) (cap_append_issues (descend yes) (descend no))
-          | ACoalesce operand fallback => cap_append_issues(descend operand, descend fallback)
-          | AHandle inner cls => cap_append_issues(descend inner, descend cls)
-          | AClause _ _ body rest => cap_append_issues(descend body, descend rest)
-          | APerform n args => cap_append_issues(call_issue ly ids n, cap_walk_list descend args)
-          | ADo xs => cap_walk_list descend xs | AList xs => cap_walk_list descend xs
-          | AListSpread _ _ => cap_walk_list descend (ast_children a)
-          | ANamedCall _ _ => cap_walk_list descend (ast_children a)
-          | AStr _ => cap_inil | AHole _ => cap_inil | ASort _ => cap_inil
-          | ANatLit _ => cap_inil | ARange _ _ _ => cap_inil | ANoBinder => cap_inil
-          | ANoBranch => cap_inil | ANoClause => cap_inil
-          end
-      end) (ast_size root) root;
+def analyze_cap_go (ly : Layer) (ids : CapIds) : Ast -> List CapIssue :=
+    ast_collect CapIssue (fun (a : Ast) =>
+      let tag : Nat := ast_tag a in
+      if eq_nat tag tag_fix then
+        let name : Nat := ast_payload a in
+        if mem_id name (cap_fast ids) then cap_icons(IHostFastPeano name, cap_inil) else cap_inil
+      else if orb (eq_nat tag tag_var) (orb (eq_nat tag tag_app) (eq_nat tag tag_perform)) then
+        match head_id a with | Nothing => cap_inil | Just n => call_issue ly ids n end
+      else cap_inil);
 
 def analyze_capability (a : Ast) (ly : Layer) (ids : CapIds) : List CapIssue := analyze_cap_go ly ids a;

@@ -1,9 +1,10 @@
--- Core CaseInfo is retained here. A selected arm checks its exact family,
--- constructor ordinal and runtime field count before binding any payload.
+-- Boxed cases check the family, constructor ordinal and field count before
+-- binding any payload.
 import "managed_closures.ouro", "../../std/types.ouro", "managed_model.ouro",
   "mir_model.ouro", "x64.ouro", "pe_model.ouro", "lower_model.ouro", "codegen_model.ouro",
   "../file_check_environment.ouro", "../file_check_model.ouro", "../primitive_model.ouro", "../erasure.ouro",
-  "managed_nat.ouro", "lower_loop.ouro", "managed_nat_arithmetic.ouro", "lower_ops.ouro", "lower_types.ouro";
+  "managed_nat.ouro", "lower_loop.ouro", "managed_nat_arithmetic.ouro", "lower_ops.ouro", "lower_types.ouro",
+  "lower_case.ouro", "managed_string_ops.ouro";
 
 inductive ManagedArm : Type :=
   | ManagedArmOf : ManagedScope -> CoreTerm -> Nat -> ManagedState -> ManagedArm;
@@ -71,21 +72,20 @@ def managed_case_body (compiler : ManagedCompiler) (step : ManagedStep) (fuel : 
     (info : CaseInfo) (scrutinee : MirValue) (branches : List CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult := match info with | MkCaseInfo family _ arities =>
       lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler 1 scrutinee state)
-        (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize scrutinee 32 checked)
-          (fun (loaded_family : ManagedResult) => match loaded_family with | ManagedResultOf actual next =>
+        (fun (checked : ManagedState) => managed_then (managed_load MirUSize scrutinee 32 checked)
+          (fun actual next =>
             lower_bind ManagedState ManagedResult (managed_require_equal actual (managed_bits MirUSize family) next)
-              (fun (family_checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize scrutinee 40 family_checked)
-                (fun (loaded_tag : ManagedResult) => match loaded_tag with | ManagedResultOf tag after_tag =>
-                  lower_bind ManagedResult ManagedResult (managed_load MirUSize scrutinee 48 after_tag)
-                    (fun (loaded_count : ManagedResult) => match loaded_count with | ManagedResultOf count after_count =>
-                      lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr after_count)
-                        (fun (cell : Pair Nat ManagedState) => match cell with | MkPair result after_cell =>
-                          lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_block after_cell)
-                            (fun (join : Pair Nat ManagedState) => match join with | MkPair finish after_join =>
-                              lower_map ManagedState ManagedResult (fun (complete : ManagedState) =>
-                                ManagedResultOf(MirUse result, complete))
-                                (managed_case_branches step scope scrutinee tag count result finish fuel arities branches 0 after_join)
-                              end) end) end) end)) end)) end;
+              (fun (family_checked : ManagedState) => managed_then (managed_load MirUSize scrutinee 40 family_checked)
+                (fun tag after_tag =>
+                  managed_then (managed_load MirUSize scrutinee 48 after_tag) (fun count after_count =>
+                    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr after_count)
+                      (fun (cell : Pair Nat ManagedState) => match cell with | MkPair result after_cell =>
+                        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_block after_cell)
+                          (fun (join : Pair Nat ManagedState) => match join with | MkPair finish after_join =>
+                            lower_map ManagedState ManagedResult (fun (complete : ManagedState) =>
+                              ManagedResultOf(MirUse result, complete))
+                              (managed_case_branches step scope scrutinee tag count result finish fuel arities branches 0 after_join)
+                            end) end)))))) end;
 
 def managed_nat_selected (step : ManagedStep) (scope : ManagedScope) (branch : CoreTerm)
     (predecessor : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -97,26 +97,24 @@ def managed_nat_selected (step : ManagedStep) (scope : ManagedScope) (branch : C
 def managed_nat_case_arms (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (scrutinee : MirValue) (zero_branch : CoreTerm) (successor_branch : CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_nat_count compiler scrutinee state)
-      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf count next =>
-        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr next)
-          (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair result after_cell =>
-            lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow after_cell))
-              (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt zero successor finish flow =>
-                lower_bind ManagedResult ManagedResult (managed_compare MirEqual count (managed_bits MirUSize 0)
-                  (managed_with_flow after_cell flow))
-                  (fun (tested : ManagedResult) => match tested with | ManagedResultOf empty after_test =>
-                    lower_bind ManagedResult ManagedResult (step scope zero_branch
-                      (managed_switch_block zero (MirBranch empty zero successor) after_test))
-                      (fun (zero_result : ManagedResult) => match zero_result with | ManagedResultOf value after_zero =>
-                        lower_bind ManagedResult ManagedResult (managed_nat_predecessor compiler scrutinee
-                          (managed_switch_block(successor, MirJump finish, managed_emit(MirMove result value, after_zero))))
-                          (fun (prior : ManagedResult) => match prior with | ManagedResultOf predecessor after_prior =>
-                            lower_map ManagedResult ManagedResult (fun (selected : ManagedResult) => match selected with
-                              | ManagedResultOf answer after_successor => ManagedResultOf (MirUse result)
-                                  (managed_switch_block finish (MirJump finish)
-                                    (managed_emit(MirMove result answer, after_successor))) end)
-                              (managed_nat_selected step scope successor_branch predecessor after_prior) end) end) end) end) end) end);
+    managed_then (managed_nat_count compiler scrutinee state) (fun count next =>
+      lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr next)
+        (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair result after_cell =>
+          lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow after_cell))
+            (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt zero successor finish flow =>
+              managed_then (managed_compare MirEqual count (managed_bits MirUSize 0)
+                (managed_with_flow after_cell flow)) (fun empty after_test =>
+                  managed_then (step scope zero_branch
+                    (managed_switch_block zero (MirBranch empty zero successor) after_test))
+                    (fun value after_zero =>
+                      managed_then (managed_nat_predecessor compiler scrutinee
+                        (managed_switch_block(successor, MirJump finish, managed_emit(MirMove result value, after_zero))))
+                        (fun predecessor after_prior =>
+                          lower_map ManagedResult ManagedResult (fun (selected : ManagedResult) => match selected with
+                            | ManagedResultOf answer after_successor => ManagedResultOf (MirUse result)
+                                (managed_switch_block finish (MirJump finish)
+                                  (managed_emit(MirMove result answer, after_successor))) end)
+                            (managed_nat_selected step scope successor_branch predecessor after_prior)))) end) end));
 
 def managed_nat_case_body (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (info : CaseInfo) (scrutinee : MirValue) (branches : List CoreTerm) (state : ManagedState)
@@ -129,12 +127,37 @@ def managed_nat_case_body (compiler : ManagedCompiler) (step : ManagedStep) (sco
               (fun (bodies : Pair CoreTerm CoreTerm) => match bodies with | MkPair zero_branch successor_branch =>
                 managed_nat_case_arms compiler step scope scrutinee zero_branch successor_branch state end)) end) end;
 
+private def managed_boolean_arms (compiler : ManagedCompiler) (fuel : Nat) (info : CaseInfo)
+    (scrutinee : CoreTerm) (branches : List CoreTerm)
+    : Maybe (Pair CoreTerm CoreTerm) :=
+    let absent : Maybe (Pair CoreTerm CoreTerm) := Nothing (Pair CoreTerm CoreTerm) in
+    let applied : Bool := if let CApp _ _ := scrutinee then True else False in
+    -- The ordinary case walker spends one unit of fuel per arm.
+    if andb applied (leb_nat 2 fuel) then
+      match lower_case_shape info 0 0 0 with
+      | Left _ => absent
+      | Right _ => let (MkCaseInfo family _ _) := info in
+          if lower_is_role (managed_compiler_entries compiler) (CInd family) PrimitiveBoolRole then
+            match lower_pair CoreTerm branches with
+            | Left _ => absent | Right arms => Just (Pair CoreTerm CoreTerm) arms end
+          else absent end
+    else absent;
+
 def managed_case_expression (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (scope : ManagedScope)
     (info : CaseInfo) (scrutinee : CoreTerm) (branches : List CoreTerm) (state : ManagedState)
-    : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (step scope scrutinee state)
-      (fun (result : ManagedResult) => match result with | ManagedResultOf value next =>
+    (condition : Unit -> Maybe (Either NativeLowerError ManagedResult)) : Either NativeLowerError ManagedResult :=
+    let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
+      managed_then (step scope scrutinee state) (fun value next =>
         match info with | MkCaseInfo family _ _ =>
           match lower_is_role(managed_compiler_entries compiler, CInd family, PrimitiveNatRole) with
           | True => managed_nat_case_body compiler step scope info value branches next
-          | False => managed_case_body compiler step fuel scope info value branches next end end end);
+          | False => managed_case_body compiler step fuel scope info value branches next end end) in
+    match managed_boolean_arms compiler fuel info scrutinee branches with
+    | Nothing => ordinary MkUnit
+    | Just arms => match condition MkUnit with
+      | Nothing => ordinary MkUnit
+      | Just tested => let (MkPair yes no) := arms in
+          lower_bind ManagedResult ManagedResult tested (fun (result : ManagedResult) =>
+            let (ManagedResultOf flag after) := result in
+            managed_string_choose MirManagedPtr flag (step scope yes) (step scope no) after)
+      end end;

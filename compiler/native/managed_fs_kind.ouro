@@ -11,20 +11,17 @@ def managed_fs_reparse_attribute : Nat := 1024;
 
 def managed_fs_kind_attributes (compiler : ManagedCompiler) (buffer : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_load MirU32 buffer 0 state)
-      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf attributes next =>
-        lower_bind ManagedResult ManagedResult (managed_binary MirU32 MirAnd attributes (managed_bits MirU32 managed_fs_reparse_attribute) next)
-          (fun (masked : ManagedResult) => match masked with | ManagedResultOf reparse after =>
-            lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual reparse (managed_bits MirU32 0) after)
-              (fun (tested : ManagedResult) => match tested with | ManagedResultOf link final =>
-                managed_string_choose MirManagedPtr link (managed_nat_literal_value compiler 3)
-                  (fun (ordinary : ManagedState) => lower_bind ManagedResult ManagedResult
-                    (managed_binary MirU32 MirAnd attributes (managed_bits MirU32 16) ordinary)
-                    (fun (marked : ManagedResult) => match marked with | ManagedResultOf directory after_mask =>
-                      lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual directory (managed_bits MirU32 0) after_mask)
-                        (fun (checked : ManagedResult) => match checked with | ManagedResultOf is_directory after_check =>
-                          managed_string_choose MirManagedPtr is_directory (managed_nat_literal_value compiler 2)
-                            (managed_nat_literal_value compiler 1) after_check end) end)) final end) end) end);
+    managed_then (managed_load MirU32 buffer 0 state) (fun attributes next =>
+      managed_then (managed_binary MirU32 MirAnd attributes (managed_bits MirU32 managed_fs_reparse_attribute) next)
+        (fun reparse after =>
+          managed_then (managed_compare MirNotEqual reparse (managed_bits MirU32 0) after) (fun link final =>
+            managed_string_choose MirManagedPtr link (managed_nat_literal_value compiler 3)
+              (fun (ordinary : ManagedState) => managed_then (managed_binary MirU32 MirAnd attributes (managed_bits MirU32 16) ordinary)
+                (fun directory after_mask =>
+                  managed_then (managed_compare MirNotEqual directory (managed_bits MirU32 0) after_mask)
+                    (fun is_directory after_check =>
+                      managed_string_choose MirManagedPtr is_directory (managed_nat_literal_value compiler 2)
+                        (managed_nat_literal_value compiler 1) after_check))) final)));
 
 -- Metadata is unspecified on query failure. Only a zero status permits the
 -- attribute load; the established unknown kind is returned for other OS errors.
@@ -36,18 +33,16 @@ def managed_fs_metadata_read (compiler : ManagedCompiler)
     lower_bind CoreTerm ManagedResult (managed_fs_kind_query_expected compiler) (fun (expected : CoreTerm) =>
       lower_bind LowerContract ManagedResult
         (managed_runtime_contract compiler primitive_default_fuel managed_fs_kind_query_name expected)
-        (fun (contract : LowerContract) => lower_bind ManagedResult ManagedResult
-          (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
+        (fun (contract : LowerContract) => managed_then (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
             (MirDirect (lower_contract_id contract)) ([wide, units, buffer] : List MirValue)) state)
-          (fun (queried : ManagedResult) => match queried with | ManagedResultOf status next =>
-            lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual status (managed_bits MirU32 87) next)
-              (fun (valid : ManagedResult) => match valid with | ManagedResultOf parameter after =>
+          (fun status next =>
+            managed_then (managed_compare MirNotEqual status (managed_bits MirU32 87) next)
+              (fun parameter after =>
                 managed_startup_check compiler scope parameter
-                  (fun (entered : ManagedState) => lower_bind ManagedResult ManagedResult
-                    (managed_startup_zero status entered)
-                    (fun (checked : ManagedResult) => match checked with | ManagedResultOf success final =>
+                  (fun (entered : ManagedState) => managed_then (managed_startup_zero status entered)
+                    (fun success final =>
                       managed_string_choose MirManagedPtr success (present buffer)
-                        missing final end)) after end) end)));
+                        missing final)) after))));
 
 def managed_fs_kind_read (compiler : ManagedCompiler) (wide : MirValue) (units : MirValue) (buffer : MirValue)
     (scope : ManagedStartupScope) (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -69,17 +64,14 @@ def managed_fs_path_body (compiler : ManagedCompiler)
     (storage : MirValue -> MirValue -> MirValue -> ManagedStartupScope -> ManagedState -> Either NativeLowerError ManagedResult) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     let scope : ManagedStartupScope := ManagedStartupScopeOf([] : List MirValue, Nothing MirValue) in
-    lower_bind ManagedResult ManagedResult (managed_string_size compiler value state)
-      (fun (sized : ManagedResult) => match sized with | ManagedResultOf bytes next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirEqual bytes (managed_bits MirUSize 0) next)
-          (fun (checked : ManagedResult) => match checked with | ManagedResultOf empty after =>
-            managed_string_choose MirManagedPtr empty missing
-              (fun (nonempty : ManagedState) => lower_bind ManagedResult ManagedResult
-                (managed_compare MirLessEqual bytes managed_startup_int_max nonempty)
-                (fun (bounded : ManagedResult) => match bounded with | ManagedResultOf fits final =>
-                  managed_startup_check compiler scope fits
-                    (managed_startup_buffer compiler scope (managed_bits MirUSize 8)
-                      (storage value bytes)) final end)) after end) end);
+    managed_then (managed_string_size compiler value state) (fun bytes next =>
+      managed_then (managed_compare MirEqual bytes (managed_bits MirUSize 0) next) (fun empty after =>
+        managed_string_choose MirManagedPtr empty missing
+          (fun (nonempty : ManagedState) => managed_then (managed_compare MirLessEqual bytes managed_startup_int_max nonempty)
+            (fun fits final =>
+              managed_startup_check compiler scope fits
+                (managed_startup_buffer compiler scope (managed_bits MirUSize 8)
+                  (storage value bytes)) final)) after));
 
 def managed_fs_kind_body (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -94,21 +86,12 @@ def managed_fs_kind_action (compiler : ManagedCompiler) (path : MirValue) (state
 
 def managed_fs_kind_value (compiler : ManagedCompiler) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    let caller : LowerState := managed_flow state in
-    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
-      (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol reserved =>
-        lower_bind ManagedResult ManagedResult
-          (managed_fs_kind_action(compiler, MirUse 1, managed_with_flow(reserved, lower_empty_state 2)))
-          (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf action after =>
-            let function : MirFunction := managed_finish_function symbol
-              ([111,117,114,111,95,102,115,95,107,105,110,100] : List Nat)
-              ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) action after in
-            managed_emit_callable compiler 3 symbol False ([] : List MirValue)
-              (managed_with_flow(managed_add_function function after, caller)) end) end);
+    managed_unary compiler
+      ([111,117,114,111,95,102,115,95,107,105,110,100] : List Nat)
+      (managed_fs_kind_action compiler) state;
 
 def managed_fs_kind_primitive (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
-      lower_bind ManagedResult ManagedResult (step scope term state)
-        (fun (value : ManagedResult) => match value with | ManagedResultOf path next =>
-          managed_fs_kind_action compiler path next end));
+      managed_then (step scope term state) (fun path next =>
+        managed_fs_kind_action compiler path next));

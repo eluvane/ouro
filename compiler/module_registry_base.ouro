@@ -32,26 +32,14 @@ def module_path_id : InternState -> List Nat -> Maybe Nat := lexer_intern_litera
 
 def module_alias_bindings (st : InternState) (base : List Nat)
     (bindings : List (Pair (List Nat) (List Nat))) : ResolveResult (List (Pair (List Nat) Nat)) :=
-  (fix go (xs : List (Pair (List Nat) (List Nat))) : ResolveResult (List (Pair (List Nat) Nat)) :=
-    match xs with
-    | Nil => ROk (List (Pair (List Nat) Nat)) (Nil (Pair(List Nat, Nat)))
-    | Cons item rest => let (MkPair alias spelling) := item in
+  module_result_list (Pair (List Nat) (List Nat)) (Pair (List Nat) Nat)
+    (fun (item : Pair (List Nat) (List Nat)) => let (MkPair alias spelling) := item in
       match module_path_id st (canon_path base spelling) with
-      | Nothing => RErr (List (Pair (List Nat) Nat)) 8 Z
-      | Just target => match go rest with
-        | RErr code detail => RErr (List (Pair (List Nat) Nat)) code detail
-        | ROk tail => ROk (List (Pair (List Nat) Nat))
-            (Cons (Pair(List Nat, Nat)) (MkPair(List Nat, Nat, alias, target)) tail)
-        end
-      end
-    end) bindings;
+      | Nothing => RErr (Pair (List Nat) Nat) 8 Z
+      | Just target => ROk (Pair (List Nat) Nat) (MkPair (List Nat) Nat alias target) end) bindings;
 
 def module_find_alias_target (alias : List Nat) : List (Pair (List Nat) Nat) -> Maybe Nat :=
-  fix go (bindings : List (Pair (List Nat) Nat)) : Maybe Nat := match bindings with
-    | Nil => Nothing Nat
-    | Cons item rest => let (MkPair name target) := item in
-      if source_bytes_equal name alias then Just Nat target else go rest
-    end;
+  lookup (List Nat) Nat source_bytes_equal alias;
 
 def module_split_alias_marker (name : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   (fix go (bytes : List Nat) (prefix : List Nat) : Maybe (Pair (List Nat) (List Nat)) := match bytes with
@@ -78,11 +66,9 @@ def module_selectors_equal : List ImportSelector -> List ImportSelector -> Bool 
     end;
 
 def module_same_edge (left : ModuleRule) (right : ModuleRule) : Bool := match left with
-  | ModulePlain _ => match right with | ModulePlain _ => True
-    | ModuleSelected _ _ => False | ModuleGrant _ _ _ => False | ModuleFieldGrant _ _ _ => False end
-  | ModuleSelected _ selectors => match right with
-    | ModulePlain _ => False | ModuleSelected _ others => module_selectors_equal selectors others
-    | ModuleGrant _ _ _ => False | ModuleFieldGrant _ _ _ => False end
+  | ModulePlain _ => if let ModulePlain _ := right then True else False
+  | ModuleSelected _ selectors =>
+      if let ModuleSelected _ others := right then module_selectors_equal selectors others else False
   | ModuleGrant _ _ _ => False | ModuleFieldGrant _ _ _ => False end;
 
 def module_edge_target (rule : ModuleRule) : Maybe Nat := match rule with
@@ -106,19 +92,15 @@ def module_add_rule (rule : ModuleRule) (existing : List ModuleRule) : ResolveRe
   end;
 
 def module_resolve_rule (st : InternState) (base : List Nat) (rule : ImpRule) : ResolveResult ModuleRule :=
+  let resolve (relative_to spelling : List Nat) (make : Nat -> ModuleRule) : ResolveResult ModuleRule :=
+    if let Just target := module_path_id st (canon_path relative_to spelling) then
+      ROk ModuleRule (make target)
+    else RErr ModuleRule 8 0 in
   match rule with
-  | ImpPlain spelling => match module_path_id st (canon_path base spelling) with
-    | Nothing => RErr ModuleRule 8 0
-    | Just target => ROk ModuleRule (ModulePlain target) end
-  | ImpSelected spelling selectors => match module_path_id st (canon_path base spelling) with
-    | Nothing => RErr ModuleRule 8 0
-    | Just target => ROk ModuleRule (ModuleSelected target selectors) end
-  | ImpRecordGrant marker owner member => match module_path_id st (canon_path (Nil Nat) owner) with
-    | Nothing => RErr ModuleRule 8 0
-    | Just target => ROk ModuleRule (ModuleGrant marker target member) end
-  | ImpFieldTypeGrant marker owner atom => match module_path_id st (canon_path (Nil Nat) owner) with
-    | Nothing => RErr ModuleRule 8 0
-    | Just target => ROk ModuleRule (ModuleFieldGrant marker target atom) end
+  | ImpPlain spelling => resolve base spelling ModulePlain
+  | ImpSelected spelling selectors => resolve base spelling (fun (target : Nat) => ModuleSelected target selectors)
+  | ImpRecordGrant marker owner member => resolve [] owner (fun (target : Nat) => ModuleGrant marker target member)
+  | ImpFieldTypeGrant marker owner atom => resolve [] owner (fun (target : Nat) => ModuleFieldGrant marker target atom)
   end;
 
 def module_resolve_rules (st : InternState) (base : List Nat)
@@ -135,60 +117,59 @@ def module_resolve_rules (st : InternState) (base : List Nat)
 
 def module_alias_units (st : InternState) (files : List (Pair (List Nat) ImpReg))
     : ResolveResult (List ModuleAliasUnit) :=
-  (fix go (xs : List (Pair (List Nat) ImpReg)) : ResolveResult (List ModuleAliasUnit) := match xs with
-    | Nil => ROk (List ModuleAliasUnit) (Nil ModuleAliasUnit)
-    | Cons item rest => let (MkPair path reg) := item in
-      let canonical : List Nat := canon_path (Nil Nat) path in
-      match module_path_id st canonical with | Nothing => RErr (List ModuleAliasUnit) 8 Z
-      | Just owner => let (MkImpReg _ rules) := reg in
-        let bindings : List (Pair (List Nat) (List Nat)) := imp_reg_bindings reg in
-        match module_alias_bindings st canonical bindings with
-        | RErr code detail => RErr (List ModuleAliasUnit) code detail
-        | ROk aliases => match module_resolve_rules st canonical rules with
-          | RErr code detail => RErr (List ModuleAliasUnit) code detail
-          | ROk resolved => match go rest with | RErr code detail => RErr (List ModuleAliasUnit) code detail
-            | ROk tail => ROk (List ModuleAliasUnit)
-                (Cons ModuleAliasUnit (MkModuleAliasUnit owner aliases resolved) tail)
-            end
-          end
-        end
-      end
+  module_result_list (Pair (List Nat) ImpReg) ModuleAliasUnit (fun (item : Pair (List Nat) ImpReg) =>
+    let (MkPair path reg) := item in
+    let canonical : List Nat := canon_path (Nil Nat) path in
+    match module_path_id st canonical with | Nothing => RErr ModuleAliasUnit 8 Z
+    | Just owner => let (MkImpReg _ rules) := reg in
+      module_result_bind (List (Pair (List Nat) Nat)) ModuleAliasUnit
+        (module_alias_bindings st canonical (imp_reg_bindings reg))
+        (fun (aliases : List (Pair (List Nat) Nat)) => module_result_map (List ModuleRule) ModuleAliasUnit
+          (MkModuleAliasUnit owner aliases) (module_resolve_rules st canonical rules))
     end) files;
+
+private def module_prepend_field_names (fields : List (Pair Nat Expr)) (tail : List Nat) : List Nat :=
+  foldr (Pair Nat Expr) (List Nat)
+    (fun (field : Pair Nat Expr) (names : List Nat) => let (MkPair name _) := field in Cons Nat name names)
+    tail fields;
 
 def module_decl_names : List Decl -> List Nat :=
   fix go (decls : List Decl) : List Nat := match decls with | Nil => Nil Nat
     | Cons decl rest => let tail : List Nat := go rest in
       match decl with
       | DDef name _ _ _ _ => Cons Nat name tail | DAxiom name _ => Cons Nat name tail
-      | DInductive name _ _ constructors _ => Cons Nat name (append Nat (rec_field_names constructors) tail)
-      | DEffect name _ operations => Cons Nat name (append Nat (rec_field_names operations) tail)
+      | DInductive name _ _ constructors _ => Cons Nat name (module_prepend_field_names constructors tail)
+      | DEffect name _ operations => Cons Nat name (module_prepend_field_names operations tail)
       | DIntrinsic name _ _ _ => Cons Nat name tail | DExtern name _ _ => Cons Nat name tail
       | DImport _ => tail | DRepresentation _ _ => tail end
     end;
 
 def module_ctor_names : List Decl -> List Nat :=
   fix go (decls : List Decl) : List Nat := match decls with | Nil => Nil Nat
-    | Cons decl rest => match decl with
-      | DInductive _ _ _ constructors _ => append Nat (rec_field_names constructors) (go rest)
-      | DDef _ _ _ _ _ => go rest | DAxiom _ _ => go rest | DEffect _ _ _ => go rest
-      | DImport _ => go rest | DIntrinsic _ _ _ _ => go rest | DExtern _ _ _ => go rest
-      | DRepresentation _ _ => go rest end
+    | Cons decl rest =>
+        if let DInductive _ _ _ constructors _ := (decl : Decl) then
+          module_prepend_field_names constructors (go rest)
+        else go rest
+    end;
+
+def module_collect_unique_names : List Nat -> List Nat -> SourceNameIndex
+    -> Pair (List Nat) SourceNameIndex :=
+  fix go (remaining : List Nat) (names : List Nat)
+      (index : SourceNameIndex) : Pair (List Nat) SourceNameIndex :=
+    match remaining with | Nil => MkPair (List Nat) SourceNameIndex names index
+    | Cons name rest => let key : List Nat := [name] in
+      match source_name_index_lookup key index with | Just _ => go rest names index
+      | Nothing => go rest (Cons Nat name names) (source_name_index_insert key Z index) end
     end;
 
 def module_visible_ctors (units : List SrcUnit) (paths : List Nat) : List Nat :=
-  (fix go (remaining : List Nat) (seen : List Nat) : List Nat := match remaining with
-    | Nil => seen
-    | Cons owner rest => match findUnit owner units with | None => go rest seen
-      | Some decls => let names : List Nat := module_ctor_names decls in
-        let updated : List Nat :=
-          (fix add_names (xs : List Nat) (acc : List Nat) : List Nat := match xs with
-            | Nil => acc
-            | Cons name tail =>
-                if memNat name acc then add_names tail acc else add_names tail (Cons Nat name acc)
-            end) names seen in
-        go rest updated
+  (fix go (remaining : List Nat) (names : List Nat) (index : SourceNameIndex) : List Nat := match remaining with
+    | Nil => names
+    | Cons owner rest => match findUnit owner units with | None => go rest names index
+      | Some decls => let (MkPair updated seen) := module_collect_unique_names (module_ctor_names decls) names index in
+          go rest updated seen
       end
-    end) paths (Nil Nat);
+    end) paths (Nil Nat) SourceNameIndexEmpty;
 
 def module_seed_names (owner : Nat) (names : List Nat)
     (initial : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
@@ -215,26 +196,15 @@ def module_is_private (owner : Nat) (name : Nat) : List SrcUnit -> Bool :=
     end;
 
 def module_has_private (reached : List Nat) : List SrcUnit -> Bool :=
-  fix go (units : List SrcUnit) : Bool := match units with | Nil => False
-    | Cons unit rest => let (MkSrcUnit owner _) := unit in
-      if andb(memNat owner reached,
-          match src_unit_private_names unit with | Nil => False | Cons _ _ => True end) then True
-      else go rest
-    end;
+  any SrcUnit (fun (unit : SrcUnit) => let (MkSrcUnit owner _) := unit in
+    if memNat owner reached then notb (nullb Nat (src_unit_private_names unit)) else False);
 
 def module_has_alias_bindings (reached : List Nat) : List ModuleAliasUnit -> Bool :=
-  fix go (items : List ModuleAliasUnit) : Bool := match items with | Nil => False
-    | Cons item rest => let (MkModuleAliasUnit owner bindings _) := item in
-      if andb(memNat owner reached,
-          match bindings with | Nil => False | Cons _ _ => True end) then True
-      else go rest
-    end;
+  any ModuleAliasUnit (fun (item : ModuleAliasUnit) => let (MkModuleAliasUnit owner bindings _) := item in
+    if memNat owner reached then notb (nullb (Pair (List Nat) Nat) bindings) else False);
 
 def module_has_any_private : List SrcUnit -> Bool :=
-  fix go (units : List SrcUnit) : Bool := match units with | Nil => False
-    | Cons unit rest => let (MkSrcUnit _ _) := unit in
-      match src_unit_private_names unit with | Nil => go rest | Cons _ _ => True end
-    end;
+  any SrcUnit (fun (unit : SrcUnit) => notb (nullb Nat (src_unit_private_names unit)));
 
 def module_validate_private : List SrcUnit -> ResolveResult Unit :=
   fix go (units : List SrcUnit) : ResolveResult Unit := match units with
@@ -242,21 +212,14 @@ def module_validate_private : List SrcUnit -> ResolveResult Unit :=
     | Cons unit rest => let private_names : List Nat := src_unit_private_names unit in
       match private_names with | Nil => go rest
       | Cons _ _ => let declared : List Nat := module_decl_names (src_unit_decls unit) in
-        match (fix check (names : List Nat) : ResolveResult Unit :=
-          match names with | Nil => ROk Unit MkUnit
-          | Cons name tail => match memNat name declared with | False => RErr Unit 8 name
-            | True => check tail end
-          end) private_names with
-        | RErr code detail => RErr Unit code detail
-        | ROk _ => go rest end
+        match find Nat (fun (name : Nat) => notb (memNat name declared)) private_names with
+        | Just missing => RErr Unit 8 missing | Nothing => go rest end
       end
     end;
 
 def module_name_conflicts (owner : Nat) (name : Nat) : List (Pair Nat Nat) -> Bool :=
-  fix go (items : List (Pair Nat Nat)) : Bool := match items with | Nil => False
-    | Cons item rest => let (MkPair p n) := item in
-      if andb(eqNat n name, notb(eqNat p owner)) then True else go rest
-    end;
+  any (Pair Nat Nat) (fun (item : Pair Nat Nat) => let (MkPair path short) := item in
+    andb(eqNat short name, notb(eqNat path owner)));
 
 inductive ModuleConflictValue : Type :=
   | ModuleConflictOwner : Nat -> ModuleConflictValue
@@ -395,33 +358,21 @@ def module_legacy_special_collision (st : InternState) (conflicts : List Nat) : 
     ([lexer_legacy_io_name, lexer_legacy_io_bind_name, lexer_legacy_pure_name] : List (List Nat));
 
 def module_has_imp_scopes : List ImpRule -> Bool :=
-  fix go (rules : List ImpRule) : Bool := match rules with | Nil => False
-    | Cons rule rest => match rule with | ImpPlain _ => go rest
-      | ImpSelected _ _ => True | ImpRecordGrant _ _ _ => True | ImpFieldTypeGrant _ _ _ => True end
-    end;
+  any ImpRule (fun (rule : ImpRule) => if let ImpPlain _ := rule then False else True);
 
 def module_has_rules : List ModuleRule -> Bool :=
-  fix go (rules : List ModuleRule) : Bool := match rules with | Nil => False
-    | Cons rule rest => match rule with | ModulePlain _ => go rest
-      | ModuleSelected _ _ => True | ModuleGrant _ _ _ => True | ModuleFieldGrant _ _ _ => True end
-    end;
+  any ModuleRule (fun (rule : ModuleRule) => if let ModulePlain _ := rule then False else True);
 
 def module_has_aliases : List (Pair (List Nat) ImpReg) -> Bool :=
-  fix go (files : List (Pair (List Nat) ImpReg)) : Bool := match files with | Nil => False
-    | Cons item rest => let (MkPair _ reg) := item in
-      let (MkImpReg _ rules) := reg in
-      let names : List (List Nat) := imp_reg_names reg in
-      match names with | Nil => orb(module_has_imp_scopes rules, go rest) | Cons _ _ => True end
-    end;
+  any (Pair (List Nat) ImpReg) (fun (item : Pair (List Nat) ImpReg) =>
+    let (MkPair _ reg) := item in let (MkImpReg _ rules) := reg in
+    if nullb (List Nat) (imp_reg_names reg) then module_has_imp_scopes rules else True);
 
 def module_has_reached_aliases (reached : List Nat) : List ModuleAliasUnit -> Bool :=
-  fix go (items : List ModuleAliasUnit) : Bool := match items with | Nil => False
-    | Cons item rest => let (MkModuleAliasUnit owner bindings rules) := item in
-      if andb(memNat owner reached,
-          orb(match bindings with | Nil => False | Cons _ _ => True end,
-            module_has_rules rules)) then True
-      else go rest
-    end;
+  any ModuleAliasUnit (fun (item : ModuleAliasUnit) => let (MkModuleAliasUnit owner bindings rules) := item in
+    if memNat owner reached then
+      if nullb (Pair (List Nat) Nat) bindings then module_has_rules rules else True
+    else False);
 
 -- Every supplied source unit must have one canonical owner. Otherwise
 -- findUnit's first-match behavior could silently select one of two bodies.
@@ -435,9 +386,7 @@ def module_duplicate_units (units : List SrcUnit) : Maybe Nat :=
     end) units SourceNameIndexEmpty;
 
 def module_ordinal (owner : Nat) : List Nat -> Maybe Nat :=
-  fix go (paths : List Nat) : Maybe Nat := match paths with | Nil => Nothing Nat
-    | Cons path rest => if eqNat path owner then Just Nat Z else mapMaybe Nat Nat S (go rest)
-    end;
+  index_of Nat eqNat owner;
 
 def module_symbol_bytes (ordinal : Nat) (spelling : List Nat) : List Nat :=
   append Nat ([95, 111, 117, 114, 111, 95, 109, 95] : List Nat)
@@ -605,10 +554,8 @@ def module_ident_id (st : InternState) (spelling : List Nat) : Maybe Nat :=
   let (MkIntern identifiers _ _ _) := st in source_lookup_id identifiers spelling;
 
 def module_selector_has (member : List Nat) : List ImportSelector -> Bool :=
-  fix go (selectors : List ImportSelector) : Bool := match selectors with | Nil => False
-    | Cons selector rest => let (MkImportSelector original _) := selector in
-      if source_bytes_equal original member then True else go rest
-    end;
+  any ImportSelector (fun (selector : ImportSelector) =>
+    let (MkImportSelector original _) := selector in source_bytes_equal original member);
 
 def module_edge_allows (target : Nat) (member : List Nat) : List ModuleRule -> Bool :=
   fix go (rules : List ModuleRule) : Bool := match rules with | Nil => False
@@ -645,20 +592,15 @@ def module_validate_selected (st : InternState)
     (members : List ModuleMember) (rules : List ModuleRule) : ResolveResult Unit :=
   (fix go (remaining : List ModuleRule) : ResolveResult Unit := match remaining with
     | Nil => ROk Unit MkUnit
-    | Cons rule rest => match rule with
-      | ModulePlain _ => go rest | ModuleGrant _ _ _ => go rest | ModuleFieldGrant _ _ _ => go rest
-      | ModuleSelected owner selectors =>
-          match (fix check (items : List ImportSelector) : ResolveResult Unit :=
-            match items with | Nil => ROk Unit MkUnit
-            | Cons selector tail => let (MkImportSelector original _) := selector in
-              match module_public_member_bytes st owner original members with
-              | Nothing => RErr Unit 5
-                  (match module_ident_id st original with | Nothing => 0 | Just name => name end)
-              | Just _ => check tail end
-            end) selectors with
-          | RErr code detail => RErr Unit code detail
-          | ROk _ => go rest end
-      end
+    | Cons rule rest =>
+        if let ModuleSelected owner selectors := (rule : ModuleRule) then
+          let missing (selector : ImportSelector) : Bool := let (MkImportSelector original _) := selector in
+            if let Nothing := module_public_member_bytes st owner original members then True else False in
+          match find ImportSelector missing selectors with
+          | Just selector => let (MkImportSelector original _) := selector in
+            RErr Unit 5 (fromMaybe Nat 0 (module_ident_id st original))
+          | Nothing => go rest end
+        else go rest
     end) rules;
 
 def module_alias_unit_for (owner : Nat) : List ModuleAliasUnit -> ModuleAliasUnit :=
@@ -669,18 +611,12 @@ def module_alias_unit_for (owner : Nat) : List ModuleAliasUnit -> ModuleAliasUni
     end;
 
 def module_aliases_for (owner : Nat) : List ModuleAliasUnit -> List (Pair (List Nat) Nat) :=
-  fix go (units : List ModuleAliasUnit) : List (Pair (List Nat) Nat) := match units with
-    | Nil => Nil (Pair(List Nat, Nat))
-    | Cons unit rest => let (MkModuleAliasUnit path bindings _) := unit in
-      if eqNat path owner then bindings else go rest
-    end;
+  fun (units : List ModuleAliasUnit) =>
+    let (MkModuleAliasUnit _ bindings _) := module_alias_unit_for owner units in bindings;
 
 def module_rules_for (owner : Nat) : List ModuleAliasUnit -> List ModuleRule :=
-  fix go (units : List ModuleAliasUnit) : List ModuleRule := match units with
-    | Nil => Nil ModuleRule
-    | Cons unit rest => let (MkModuleAliasUnit path _ rules) := unit in
-      if eqNat path owner then rules else go rest
-    end;
+  fun (units : List ModuleAliasUnit) =>
+    let (MkModuleAliasUnit _ _ rules) := module_alias_unit_for owner units in rules;
 
 def module_qualified_decision (all_aliases : List ModuleAliasUnit)
     (st : InternState) (owner : Nat) (parts : Pair (List Nat) (List Nat))
@@ -735,8 +671,8 @@ def module_import_exports (st : InternState) (members : List ModuleMember) (rule
     (cache : List ModuleExports) : List Decl -> ResolveResult (List (Pair Nat Nat)) :=
   fix go (decls : List Decl) : ResolveResult (List (Pair Nat Nat)) := match decls with
     | Nil => ROk (List (Pair Nat Nat)) (Nil (Pair Nat Nat))
-    | Cons decl rest => match decl with
-      | DImport target =>
+    | Cons decl rest =>
+        if let DImport target := (decl : Decl) then
           -- The rightmost missing import determines the error.
           let exports : ResolveResult (List (Pair Nat Nat)) := go rest in
           match exports with | RErr _ _ => exports
@@ -748,9 +684,7 @@ def module_import_exports (st : InternState) (members : List ModuleMember) (rule
               | Just inherited => ROk (List (Pair Nat Nat)) (append (Pair Nat Nat) inherited tail) end
             end
           end
-      | DDef _ _ _ _ _ => go rest | DAxiom _ _ => go rest | DInductive _ _ _ _ _ => go rest
-      | DEffect _ _ _ => go rest | DIntrinsic _ _ _ _ => go rest | DExtern _ _ _ => go rest
-      | DRepresentation _ _ => go rest end
+        else go rest
     end;
 
 def module_shadow_exports (owned : List (Pair Nat Nat))

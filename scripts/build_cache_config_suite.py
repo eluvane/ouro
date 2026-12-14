@@ -1689,6 +1689,11 @@ def test_frontend_native_fs_create_protocol(tmp: Path) -> None:
     binary = tmp / "directory-import-wire.exe"
     binary.write_bytes(image)
     require_symbols = {"kernel32.dll": symbols}
+    assert native.inspect_entry(binary, native.API)["imports"] == ["kernel32.dll"]
+    rejected(lambda: native.inspect_entry(binary, native.PROBE))
+    with patch.object(native, "inspect_image") as inspect:
+        native.inspect_entry(binary, native.PROBE)
+        inspect.assert_called_once_with(binary, ("kernel32.dll", "shell32.dll"), require_symbols)
     assert "import_symbols" not in native.inspect_image(binary, ["kernel32.dll"])
     inspected = native.inspect_image(binary, ["kernel32.dll"], require_symbols)
     assert inspected["import_symbols"] == {"kernel32.dll": list(symbols)}
@@ -2586,9 +2591,12 @@ def test_frontend_raw_fn_protocol(tmp: Path) -> None:
     calls, input_checks = [], []
 
     def image(path, imports, required_symbols=None):
-        assert tuple(imports) == host.RAW_FN_IMPORTS and required_symbols
-        assert {"GetModuleHandleA", "GetProcAddress", "VirtualAlloc", "VirtualFree",
-                "HeapCreate", "HeapAlloc", "HeapFree", "HeapDestroy", "ExitProcess"} <= set(required_symbols["kernel32.dll"])
+        assert tuple(imports) == ("kernel32.dll",) and required_symbols
+        case_symbols = {"deferred": {"TlsAlloc", "TlsSetValue", "TlsGetValue", "TlsFree"},
+                        "stdio": {"GetStdHandle", "WriteFile"}}
+        expected = {"GetModuleHandleA", "GetProcAddress", "VirtualAlloc", "VirtualFree",
+                    "HeapCreate", "HeapAlloc", "HeapFree", "HeapDestroy", "ExitProcess", *case_symbols[path.stem]}
+        assert set(required_symbols) == {"kernel32.dll"} and set(required_symbols["kernel32.dll"]) == expected
         return {"sha256": host.sha256_file(path), "bytes": path.stat().st_size,
                 "machine": "x86_64", "imports": list(imports),
                 "import_symbols": {name: list(symbols) for name, symbols in required_symbols.items()}}
@@ -2845,7 +2853,14 @@ def test_frontend_file_status_fault_protocol(tmp: Path) -> None:
         return work, producer, built
 
     def image(path, imports, required_symbols):
-        assert tuple(imports) == host.FILE_STATUS_FAULT_IMPORTS and required_symbols == host.FILE_STATUS_FAULT_SYMBOLS
+        mode = int(path.stem.removeprefix("mode-"))
+        assert tuple(imports) == ("kernel32.dll", "shell32.dll")
+        assert required_symbols == host.file_status_fault_symbols(mode)
+        kernel = set(required_symbols["kernel32.dll"])
+        assert ("CreateFileW" in kernel) == (mode != 8)
+        assert ("GetFileSizeEx" in kernel) == (mode not in (9, 18))
+        assert ("ReadFile" in kernel) == ("WriteFile" in kernel) == (mode not in (10, 11, 12, 17))
+        assert "GetStdHandle" not in kernel and set(required_symbols["shell32.dll"]) == {"CommandLineToArgvW"}
         return {"sha256": host.sha256_file(path), "bytes": path.stat().st_size, "machine": "x86_64",
                 "imports": list(imports), "import_symbols": {name: list(symbols) for name, symbols in required_symbols.items()}}
 
@@ -2903,6 +2918,12 @@ def test_frontend_file_status_fault_protocol(tmp: Path) -> None:
                                       ("emission", "stdout", ""), ("runtime", "argv", ["foreign.exe", "0"])):
             changed = copy.deepcopy(report)
             changed["cases"][-1][section][field] = value
+            rejected(lambda candidate=changed: host.verify_file_status_fault_report(candidate, lineage))
+        for mutate in (lambda names: names.remove("ReadFile"), lambda names: names.append("ReadFile"),
+                       lambda names: names.append("CreateFileW")):
+            changed = copy.deepcopy(report)
+            fault_row = next(row for row in changed["cases"] if row["mode"] == 8)
+            mutate(fault_row["image"]["import_symbols"]["kernel32.dll"])
             rejected(lambda candidate=changed: host.verify_file_status_fault_report(candidate, lineage))
         changed = copy.deepcopy(report)
         changed["lineage"]["fault_inputs"]["sources"][host.FILE_STATUS_FAULT_ENTRY] = "d" * 64
@@ -3197,12 +3218,13 @@ def test_frontend_native_process_protocol(tmp: Path) -> None:
         return data
 
     with patch.object(Path, "read_bytes", autospec=True, side_effect=read_then_change):
-        inspected = direct.inspect_image(binary, ["kernel32.dll"])
+        inspected = direct.inspect_image(binary, direct.IMPORTS[direct.API])
     assert inspected == {"sha256": hashlib.sha256(image).hexdigest(), "bytes": len(image),
                          "machine": "x86_64", "imports": ["kernel32.dll"]}
-    assert direct.inspect_image(binary, ["kernel32.dll"]) == {
+    assert direct.inspect_image(binary, direct.IMPORTS[direct.DENIED]) == {
         **inspected, "sha256": hashlib.sha256(changed_image).hexdigest(),
     }
+    assert direct.IMPORTS[direct.CAPTURE] == ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll")
     for offset, fmt, value in ((0x3C, "<I", 4096), (132, "<H", 0x14C), (152, "<H", 0x10B),
                                (168, "<I", 0x2000), (272, "<I", 0), (428, "<I", 0)):
         changed = bytearray(image)
@@ -3319,8 +3341,15 @@ def test_frontend_native_toolchain_protocol(tmp: Path) -> None:
         output.write_text("".join(f'MkPair String Bool "{label}"\n' for label in labels), encoding="utf-8")
     calls, input_checks = [], []
 
+    expected_imports = {
+        "native_toolchain_model_tests": ("kernel32.dll",),
+        "native_toolchain_reader_tests": ("kernel32.dll",),
+        "native_toolchain_io_tests": ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"),
+        "toolchain_protocol_child": ("kernel32.dll", "shell32.dll"),
+    }
+
     def image(path, imports):
-        assert tuple(imports) == direct.IMPORTS[direct.API]
+        assert tuple(imports) == expected_imports[path.stem]
         return {"sha256": direct.sha256_file(path), "bytes": path.stat().st_size,
                 "machine": "x86_64", "imports": list(imports)}
 
@@ -3473,8 +3502,10 @@ def test_frontend_native_release_protocol(tmp: Path) -> None:
         output.write_text("".join(f'MkPair String Bool "{label}"\n' for label in labels), encoding="utf-8")
     calls, input_checks = [], []
 
+    expected_imports = {"native_release_tests": ("kernel32.dll",), "release_stage": ("kernel32.dll", "shell32.dll")}
+
     def image(path, imports, symbols):
-        assert tuple(imports) == direct.IMPORTS[direct.API] and symbols == direct.RELEASE_SYMBOLS
+        assert tuple(imports) == expected_imports[path.stem] and symbols == direct.RELEASE_SYMBOLS
         return {"sha256": direct.sha256_file(path), "bytes": path.stat().st_size,
                 "machine": "x86_64", "imports": list(imports)}
 
@@ -3705,7 +3736,7 @@ def test_frontend_native_release_stream_protocol(tmp: Path) -> None:
         return copy.deepcopy(lineage)
 
     def image(path, imports, symbols):
-        assert tuple(imports) == direct.IMPORTS[direct.API] and symbols == direct.RELEASE_STREAM_SYMBOLS
+        assert tuple(imports) == ("kernel32.dll", "shell32.dll") and symbols == direct.RELEASE_STREAM_SYMBOLS
         assert all(symbol in symbols["kernel32.dll"] for symbol in
                    ("CreateFileW", "ReadFile", "WriteFile", "FlushFileBuffers", "GetFileSizeEx",
                     "GetFileInformationByHandleEx", "CloseHandle"))
@@ -4034,6 +4065,11 @@ def test_frontend_public_cli_protocol(tmp: Path) -> None:
     spec = {"kind": direct.KIND + ".cli-spec", "directory": str(directory), "lineage": lineage,
             "cases": direct.cli_cases(), "law_names": [f"synthetic-law-{index}" for index in range(127)], "images": {}}
     assert len(spec["cases"]) == 33 and len({case["case"] for case in spec["cases"]}) == 33
+
+    def image(path, imports):
+        return {"sha256": direct.sha256_file(path), "bytes": path.stat().st_size,
+                "machine": "x86_64", "imports": list(imports)}
+
     for entry, name in zip(direct.CLI_ENTRIES, direct.CLI_NAMES, strict=True):
         output = directory / "images" / name
         output.write_bytes(("synthetic PE protocol bytes " + entry).encode())
@@ -4043,7 +4079,8 @@ def test_frontend_public_cli_protocol(tmp: Path) -> None:
                  "n1-host: BUILD_OK live=1\nn1-host: mir functions=1 live=1\nn1-host: mir-check live=1\n"
                  "n1-host: gc-infer live=1\nn1-host: annotate live=1\nn1-host: codegen live=1\n"
                  f"n1-host: LOWER_OK live=1\nn1-host: WROTE {logical} live=1\n")
-        spec["images"][entry] = {"path": logical, "image": {"sha256": direct.sha256_file(output), "bytes": output.stat().st_size},
+        imports = ("kernel32.dll",) if name == "native_cli_args_tests.exe" else ("kernel32.dll", "shell32.dll")
+        spec["images"][entry] = {"path": logical, "image": image(output, imports),
                                  "emission": {"status": "ok", "returncode": 0, "stdout": logical + "\n", "stderr": phase,
                                               "argv": [lineage["producer"], entry, logical, entry]}}
 
@@ -4051,7 +4088,7 @@ def test_frontend_public_cli_protocol(tmp: Path) -> None:
               "native_bootstrap": False, "transport_only": True, "inputs_unchanged": True, "rows": []}
     with patch.object(direct, "ROOT", tmp), patch.object(direct, "cli_lineage", return_value=lineage), \
          patch.object(direct, "cli_law_names", return_value=spec["law_names"]), \
-         patch.object(direct, "inspect_image", side_effect=lambda path, _imports: {"sha256": direct.sha256_file(path), "bytes": path.stat().st_size}):
+         patch.object(direct, "inspect_image", side_effect=image):
         direct.verify_cli_spec(spec, directory)
         direct.write_json_atomic(directory / "spec.json", spec)
         report["spec_sha256"] = direct.sha256_file(directory / "spec.json")
@@ -4245,9 +4282,10 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
             position += len(encoded)
         return image
 
-    image = pe(native.IMPORTS)
+    coil_image = pe(("kernel32.dll", "shell32.dll"))
+    tool_image = pe(("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"))
     for name in {name for names in native.TOOLS.values() for name in names}:
-        (candidates / name).write_bytes(image)
+        (candidates / name).write_bytes(coil_image if name == "coil.exe" else tool_image)
     receipt = work / "observed.json"
 
     def rejected(action):
@@ -4262,22 +4300,27 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
         assert observed["source_bound"] is False and observed["native_bootstrap"] is False
         assert tuple(observed["images"]) == ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe", "ouro-native-build.exe")
         assert native.observe(candidates, "lsp", receipt, True) == observed
+        assert tuple(native.snapshot(candidates, "test")["images"]) == ("coil.exe", "ouro-test.exe")
         worker = candidates / "ouro-native-build.exe"
-        worker.write_bytes(image + b"changed")
+        worker.write_bytes(tool_image + b"changed")
         rejected(lambda: native.observe(candidates, "lsp", receipt, True))
         worker.unlink()
         rejected(lambda: native.snapshot(candidates, "lsp"))
-        worker.write_bytes(image)
+        worker.write_bytes(coil_image)
+        rejected(lambda: native.snapshot(candidates, "lsp"))
+        worker.write_bytes(tool_image)
         rejected(lambda: native.observe(candidates, "lsp", receipt, False))
         rejected(lambda: native.observe(candidates, "pkg", receipt, True))
         rejected(lambda: native.snapshot(work / "absent", "pkg"))
-        (candidates / "coil.exe").write_bytes(image + b"changed")
+        (candidates / "coil.exe").write_bytes(coil_image + b"changed")
         rejected(lambda: native.observe(candidates, "lsp", receipt, True))
-        (candidates / "coil.exe").write_bytes(pe(["ucrtbase.dll", *native.IMPORTS[1:]]))
+        (candidates / "coil.exe").write_bytes(tool_image)
+        rejected(lambda: native.snapshot(candidates, "pkg"))
+        (candidates / "coil.exe").write_bytes(pe(["kernel32.dll", "ucrtbase.dll"]))
         rejected(lambda: native.snapshot(candidates, "pkg"))
         (candidates / "coil.exe").write_bytes(b"not a native image")
         rejected(lambda: native.snapshot(candidates, "pkg"))
-        (candidates / "coil.exe").write_bytes(image)
+        (candidates / "coil.exe").write_bytes(coil_image)
         receipt.write_text("not-json", encoding="utf-8")
         rejected(lambda: native.observe(candidates, "lsp", receipt, True))
         (candidates / "ouro-fmt.exe").unlink()
@@ -5777,9 +5820,12 @@ def test_frontend_native_async_protocol(tmp: Path) -> None:
         producer.write_bytes(b"synthetic common producer; never executed")
         producer_hash = native.sha256_file(producer)
 
-        def fake_image(path, _variant):
-            return {"sha256": native.sha256_file(path), "bytes": path.stat().st_size,
-                    "machine": "x86_64", "imports": list(native.IMPORTS)}
+        def fake_image(path, imports, required_symbols):
+            image = {"sha256": native.sha256_file(path), "bytes": path.stat().st_size,
+                     "machine": "x86_64", "imports": list(imports)}
+            if required_symbols is not None:
+                image["import_symbols"] = {name: sorted(symbols) for name, symbols in required_symbols.items()}
+            return image
 
         receipts = {}
         for variant in native.VARIANTS:
@@ -5787,16 +5833,17 @@ def test_frontend_native_async_protocol(tmp: Path) -> None:
             inputs = native.read_json(inputs_path)
             output = builds / variant / "probe.exe"
             output.write_bytes(("synthetic image " + variant).encode())
+            required = {"kernel32.dll": {"Sleep"}} if variant == "original" else None
             receipt = {"kind": native.KIND + ".build", "status": "passed", "variant": variant,
                 "producer": str(producer), "producer_sha256": producer_hash,
                 "argv": [str(producer), native.ENTRY, output.as_posix(), *units], "cwd": inputs["source_root"],
                 "inputs": str(inputs_path), "inputs_sha256": native.sha256_file(inputs_path),
-                "output": str(output), "image": fake_image(output, variant), "result_status": "ok",
+                "output": str(output), "image": fake_image(output, ("kernel32.dll", "shell32.dll"), required), "result_status": "ok",
                 "returncode": 0, "stdout": output.as_posix() + "\n", "inputs_unchanged": True, "producer_unchanged": True}
             path = builds / variant / "receipt.json"
             native.write_json_atomic(path, receipt)
             receipts[variant] = native.sha256_file(path)
-        with patch.object(native, "image_info", side_effect=fake_image):
+        with patch.object(native, "inspect_image", side_effect=fake_image):
             images = native.verify_builds(builds, before, producer, producer_hash, receipts, parse_bytes=parse_bytes)
             assert set(images) == set(native.VARIANTS)
             rejected(lambda: native.verify_builds(builds, before, producer, producer_hash, {}))
@@ -6663,8 +6710,16 @@ def test_frontend_heap_observer_protocol(tmp: Path) -> None:
         host.write_json_atomic(work / "build.json", built)
         return work, built
 
-    def image(path, _imports, _symbols):
-        return {"sha256": host.sha256_file(path), "bytes": path.stat().st_size, "machine": "x86_64"}
+    def image(path, imports, symbols):
+        assert tuple(imports) == ("kernel32.dll",) and set(symbols) == {"kernel32.dll"}
+        expected = {"HeapCreate", "HeapAlloc", "HeapFree", "HeapDestroy", "VirtualAlloc", "VirtualFree", "ExitProcess"}
+        if path.stem == "allocated-freed":
+            expected.update(("HeapWalk", "HeapLock", "HeapUnlock", "VirtualQuery", "GetLastError"))
+        elif path.stem == "deferred-reused":
+            expected.update(("GetStdHandle", "WriteFile"))
+        assert set(symbols["kernel32.dll"]) == expected
+        return {"sha256": host.sha256_file(path), "bytes": path.stat().st_size, "machine": "x86_64",
+                "imports": list(imports), "import_symbols": {name: list(names) for name, names in symbols.items()}}
 
     def run(label, command, _timeout, *, capture_bytes=False):
         if label.endswith("-emit"):

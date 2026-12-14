@@ -12,13 +12,23 @@ def lower_from_primitive (A : Type) (typ : CoreTerm) (value : Either PrimitiveEr
     | CheckErr err => match lower_failure_resource err with | True => Left NativeLowerError A LowerResourceExhausted
       | False => Left NativeLowerError A (LowerUnsupportedType typ) end end;
 
+-- Lookup returns the first matching role. Membership also checks the ID.
+def lower_find_role (entries : List Entry) (kind : PrimitiveRole) (expected : Maybe Nat) : Maybe Nat :=
+    (fix scan (rest : List Entry) : Maybe Nat := match rest with
+      | Nil => Nothing Nat
+      | Cons entry tail => if let MkRoleEntry binding := (entry : Entry) then
+          if primitive_role_equal (primitive_role_kind binding) kind then
+            let id : Nat := primitive_role_id binding in
+            match expected with | Nothing => Just Nat id
+            | Just wanted => if eqNat id wanted then Just Nat id else scan tail end
+          else scan tail
+        else scan tail
+      end) entries;
+
 def lower_is_role (entries : List Entry) (typ : CoreTerm) (kind : PrimitiveRole) : Bool :=
-    match primitive_shape typ with
-    | PrimitiveShapeAtom tag id => andb (eqNat tag 3)
-        (any PrimitiveRoleBinding (fun (role : PrimitiveRoleBinding) =>
-          andb (primitive_role_equal(primitive_role_kind role, kind))
-            (eqNat(id, primitive_role_id role))) (primitive_roles_environment entries))
-    | PrimitiveShapePair _ _ _ => False | PrimitiveShapeOther => False end;
+    if let CInd id := typ then
+      if let Just _ := lower_find_role entries kind (Just Nat id) then True else False
+    else False;
 
 def lower_is_unit (entries : List Entry) (typ : CoreTerm) : Bool :=
     lower_is_role entries typ PrimitiveUnitRole;
@@ -156,27 +166,25 @@ def lower_argument_types : List LowerType -> Either NativeLowerError (List MirTy
       | Just mir => lower_map (List MirType) (List MirType)
           (fun (more : List MirType) => Cons MirType mir more) (types rest) end end;
 
+-- Foreign and indirect calls use the integer-register ABI.
 def lower_mir_signature (contract : LowerContract) : Either NativeLowerError MirSignature :=
-    match contract with | LowerContractOf _ _ args result _ => lower_map (List MirType) MirSignature
-      (fun (types : List MirType) => MirSignatureOf(types, lower_type_mir result)) (lower_argument_types args) end;
+    match contract with | LowerContractOf id _ args result _ => lower_bind (List MirType) MirSignature
+      (lower_argument_types args) (fun (types : List MirType) =>
+        let signature : MirSignature := MirSignatureOf types (lower_type_mir result) in
+        if mir_signature_uses_float signature then Left NativeLowerError MirSignature (LowerInvalidCall id)
+        else Right NativeLowerError MirSignature signature) end;
 
 def lower_spine : Nat -> CoreTerm -> List CoreTerm -> Either NativeLowerError (Pair CoreTerm (List CoreTerm)) :=
   fix spine (fuel : Nat) (term : CoreTerm) (args : List CoreTerm) : Either NativeLowerError (Pair CoreTerm (List CoreTerm)) :=
     match fuel with | Z => Left NativeLowerError (Pair(CoreTerm, List CoreTerm)) LowerResourceExhausted
-    | S next => let ready : Either NativeLowerError (Pair CoreTerm (List CoreTerm)) :=
-        Right(NativeLowerError, Pair(CoreTerm, List CoreTerm), MkPair CoreTerm (List CoreTerm) term args) in
-      if let LowerApplyTerm head arg := (lower_term_view term : LowerTermView) then
+    | S next => if let CApp head arg := term then
         spine next head (Cons CoreTerm arg args)
-      else ready end;
+      else Right(NativeLowerError, Pair(CoreTerm, List CoreTerm), MkPair CoreTerm (List CoreTerm) term args) end;
 
 def lower_role_identity (entries : List Entry) (role : PrimitiveRole) : Either NativeLowerError Nat :=
-    lower_bind CoreTerm Nat
-      (lower_from_primitive(CoreTerm, CSort 0, primitive_role_ref(role, primitive_roles_environment entries)))
-      (fun (typ : CoreTerm) => match primitive_shape typ with
-        | PrimitiveShapeAtom tag id => lower_map Unit Nat (fun (_ : Unit) => id)
-            (lower_require(eqNat tag 3, LowerUnsupportedType typ))
-        | PrimitiveShapePair _ _ _ => Left NativeLowerError Nat (LowerUnsupportedType typ)
-        | PrimitiveShapeOther => Left NativeLowerError Nat (LowerUnsupportedType typ) end);
+    match lower_find_role entries role (Nothing Nat) with
+    | Just id => Right NativeLowerError Nat id
+    | Nothing => Left NativeLowerError Nat (LowerUnsupportedType (CSort 0)) end;
 
 -- Alias for keep-importers that cannot harvest file_elab_core. The body
 -- resolves when this file is selected because file_elab_core is a keep-import.

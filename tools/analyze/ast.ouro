@@ -180,6 +180,19 @@ def ast_size : Ast -> Nat :=
             end) rows))
     end;
 
+-- The tail holds later siblings' results. Each node prepends its own findings once.
+def ast_collect_with_fuel (A : Type) (inspect : Ast -> List A) (fuel : Nat) (root : Ast) : List A :=
+    (fix visit (steps : Nat) (node : Ast) (tail : List A) : List A := match steps with
+      | Z => tail
+      | S remaining =>
+          let here : List A := inspect node in
+          append A here (foldr Ast (List A)
+            (fun (child : Ast) (rest : List A) => visit remaining child rest) tail (ast_children node))
+      end) fuel root (Nil A);
+
+def ast_collect (A : Type) (inspect : Ast -> List A) (root : Ast) : List A :=
+    ast_collect_with_fuel A inspect (ast_size root) root;
+
 def ast_exists_with_fuel (pred : Ast -> Bool) : Nat -> Ast -> Bool :=
   fix visit (fuel : Nat) (a : Ast) : Bool := match fuel with
     | Z => False
@@ -238,6 +251,62 @@ def ast_var_in (ids : List Nat) (a : Ast) : Bool :=
 def ast_binder_ids : Ast -> List Nat := fix ast_binder_ids (b : Ast) : List Nat :=
     if let ABinder id _ rest := b then Cons Nat id (ast_binder_ids rest)
     else if let AFix _ binders _ _ := b then ast_binder_ids binders else Nil Nat;
+
+private def ast_pattern_scope (ctor_like : List Nat) (names : List Nat) (bound : List Nat) : List Nat :=
+    let locals : List Nat := match ctor_like with
+      | Nil => names
+      | Cons _ _ => filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id ctor_like)) names
+      end in
+    append Nat locals bound;
+
+-- Scoped rules inspect range bounds on ARange itself. Visiting synthetic
+-- literals here would report the same bounds twice.
+def ast_collect_scoped (A : Type) (include_types : Bool) (ctor_like : List Nat)
+    (inspect : List Nat -> List Nat -> Ast -> List A) (fuel : Nat)
+    (initial_bound : List Nat) (initial_recs : List Nat) (root : Ast) : List A :=
+    (fix visit (steps : Nat) (bound : List Nat) (recs : List Nat) (node : Ast) : List A := match steps with
+      | Z => Nil A
+      | S remaining =>
+          let descend (names : List Nat) (child : Ast) : List A := visit remaining names recs child in
+          let plain (child : Ast) : List A := descend bound child in
+          let annotation (ty : Ast) : List A := if include_types then plain ty else Nil A in
+          let here : List A := inspect bound recs node in
+          let children : List A := match node with
+            | AVar _ => Nil A | AHole _ => Nil A | ASort _ => Nil A
+            | ANatLit _ => Nil A | ARange _ _ _ => Nil A | AStr _ => Nil A
+            | ANoBinder => Nil A | ANoBranch => Nil A | ANoClause => Nil A
+            | AApp f x => append A (plain f) (plain x)
+            | ALam id ann body => append A (annotation ann) (descend (Cons Nat id bound) body)
+            | APi id dom cod =>
+                if include_types then append A (plain dom) (descend (Cons Nat id bound) cod) else Nil A
+            | ALet id ann value body =>
+                append A (annotation ann) (append A (plain value) (descend (Cons Nat id bound) body))
+            | AAscribe value ty => if include_types then append A (plain value) (plain ty) else plain value
+            | ABinder id ty rest =>
+                if include_types then append A (plain ty) (descend (Cons Nat id bound) rest) else Nil A
+            | AFix id binders ret body =>
+                let recursive : List Nat := Cons Nat id bound in
+                let inner : List Nat := append Nat (ast_binder_ids binders) recursive in
+                let nested : List Nat := Cons Nat id recs in
+                if include_types then append A (visit remaining recursive nested binders)
+                  (append A (visit remaining inner nested ret) (visit remaining inner nested body))
+                else visit remaining inner nested body
+            | ABranch _ names body rest =>
+                append A (descend (ast_pattern_scope ctor_like names bound) body) (plain rest)
+            | AMatch scrut branches => append A (plain scrut) (plain branches)
+            | AIf condition yes no => append A (plain condition) (append A (plain yes) (plain no))
+            | AIfLet _ names subject yes no => append A (plain subject)
+                  (append A (descend (ast_pattern_scope ctor_like names bound) yes) (plain no))
+            | ACoalesce value fallback => append A (plain value) (plain fallback)
+            | APerform _ args => concat_map Ast A plain args
+            | AHandle value clauses => append A (plain value) (plain clauses)
+            | AClause _ names body rest => append A (descend (append Nat names bound) body) (plain rest)
+            | ADo xs => concat_map Ast A plain xs | AList xs => concat_map Ast A plain xs
+            | AListSpread _ _ => concat_map Ast A plain (ast_children node)
+            | ANamedCall _ _ => concat_map Ast A plain (ast_children node)
+            end in
+          append A here children
+      end) fuel initial_bound initial_recs root;
 
 -- Constructor of every arm of a branch chain, in order.
 def ast_arm_ctors : Ast -> List Nat := fix ast_arm_ctors (b : Ast) : List Nat :=

@@ -9,36 +9,30 @@ def managed_runtime_pure (compiler : ManagedCompiler) (step : ManagedStep) (scop
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm arguments)
       (fun (pair : Pair CoreTerm CoreTerm) => match pair with | MkPair _ term =>
-        lower_bind ManagedResult ManagedResult (step scope term state)
-          (fun (value : ManagedResult) => match value with | ManagedResultOf captured after =>
-            managed_action_pure compiler captured after end) end);
+        managed_then (step scope term state) (fun captured after =>
+          managed_action_pure compiler captured after) end);
 
 def managed_bind_body (compiler : ManagedCompiler) (captures : List MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     lower_bind (Pair MirValue MirValue) ManagedResult (lower_pair MirValue captures)
       (fun (pair : Pair MirValue MirValue) => match pair with | MkPair action continuation =>
-        lower_bind ManagedResult ManagedResult (managed_invoke compiler 5 action (MirUse 1) state)
-          (fun (ran : ManagedResult) => match ran with | ManagedResultOf value next =>
-            lower_bind ManagedResult ManagedResult (managed_call compiler continuation value next)
-              (fun (continued : ManagedResult) => match continued with | ManagedResultOf following after =>
-                managed_invoke compiler 5 following (MirUse 1) after end) end) end);
+        managed_then (managed_invoke compiler 5 action (MirUse 1) state) (fun value next =>
+          managed_then (managed_call compiler continuation value next) (fun following after =>
+            managed_invoke compiler 5 following (MirUse 1) after)) end);
 
 def managed_runtime_bind (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_four ManagedResult arguments (fun (_ : CoreTerm) (_ : CoreTerm) (action : CoreTerm) (continuation : CoreTerm) =>
-      lower_bind ManagedResult ManagedResult (step scope action state)
-        (fun (first : ManagedResult) => match first with | ManagedResultOf saved next =>
-          lower_bind ManagedResult ManagedResult (step scope continuation next)
-            (fun (second : ManagedResult) => match second with | ManagedResultOf following after =>
-              managed_action(compiler, [saved, following] : List MirValue, managed_bind_body compiler, after) end) end));
+      managed_then (step scope action state) (fun saved next =>
+        managed_then (step scope continuation next) (fun following after =>
+          managed_action(compiler, [saved, following] : List MirValue, managed_bind_body compiler, after))));
 
 -- Loop callbacks produce deferred actions. Invoke each returned action once
 -- with the current entry token; construction alone performs no iteration.
 def managed_loop_callback (compiler : ManagedCompiler) (callback : MirValue) (value : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_call compiler callback value state)
-      (fun (called : ManagedResult) => match called with | ManagedResultOf action next =>
-        managed_invoke compiler 5 action (MirUse 1) next end);
+    managed_then (managed_call compiler callback value state) (fun action next =>
+      managed_invoke compiler 5 action (MirUse 1) next);
 
 def managed_loop_values (compiler : ManagedCompiler) (initial : MirValue) (condition : MirValue)
     (advance : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -47,16 +41,16 @@ def managed_loop_values (compiler : ManagedCompiler) (initial : MirValue) (condi
         let initialized : ManagedState := managed_emit(MirMove cursor initial, next) in
         lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
           (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish flow =>
-            lower_bind ManagedResult ManagedResult (managed_loop_callback compiler condition (MirUse cursor)
+            managed_then (managed_loop_callback compiler condition (MirUse cursor)
                 (managed_with_flow(initialized, lower_switch_block header (MirJump header) flow)))
-              (fun (tested : ManagedResult) => match tested with | ManagedResultOf boxed after_test =>
-                lower_bind ManagedResult ManagedResult (managed_unbox_word compiler PrimitiveWordU8 boxed after_test)
-                  (fun (unboxed : ManagedResult) => match unboxed with | ManagedResultOf running after_condition =>
+              (fun boxed after_test =>
+                managed_then (managed_unbox_word compiler PrimitiveWordU8 boxed after_test)
+                  (fun running after_condition =>
                     lower_map ManagedResult ManagedResult (fun (advanced : ManagedResult) => match advanced with
                       | ManagedResultOf value after_step => ManagedResultOf (MirUse cursor)
                           (managed_switch_block(finish, MirJump header, managed_emit(MirMove cursor value, after_step))) end)
                       (managed_loop_callback compiler advance (MirUse cursor)
-                        (managed_switch_block body (MirBranch running body finish) after_condition)) end) end) end) end);
+                        (managed_switch_block body (MirBranch running body finish) after_condition)))) end) end);
 
 def managed_loop_body (compiler : ManagedCompiler) (captures : List MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -70,14 +64,11 @@ def managed_loop_body (compiler : ManagedCompiler) (captures : List MirValue) (s
 def managed_runtime_loop (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_four ManagedResult arguments (fun (_ : CoreTerm) (initial : CoreTerm) (condition : CoreTerm) (advance : CoreTerm) =>
-      lower_bind ManagedResult ManagedResult (step scope initial state)
-        (fun (first : ManagedResult) => match first with | ManagedResultOf value next =>
-          lower_bind ManagedResult ManagedResult (step scope condition next)
-            (fun (second : ManagedResult) => match second with | ManagedResultOf predicate after =>
-              lower_bind ManagedResult ManagedResult (step scope advance after)
-                (fun (third : ManagedResult) => match third with | ManagedResultOf following finished =>
-                  managed_action compiler ([value, predicate, following] : List MirValue)
-                    (managed_loop_body compiler) finished end) end) end));
+      managed_then (step scope initial state) (fun value next =>
+        managed_then (step scope condition next) (fun predicate after =>
+          managed_then (step scope advance after) (fun following finished =>
+            managed_action compiler ([value, predicate, following] : List MirValue)
+              (managed_loop_body compiler) finished))));
 
 -- Raw pointer bits remain an untraced payload. Boxing owns only the wrapper;
 -- it neither validates nor transfers ownership of the referenced raw storage.
@@ -100,21 +91,19 @@ def managed_raw_null (compiler : ManagedCompiler) (arguments : List CoreTerm) (s
 def managed_raw_bits_body (compiler : ManagedCompiler) (from_bits : Bool) (captures : List MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind MirValue ManagedResult (lower_single MirValue captures) (fun (boxed : MirValue) =>
-      lower_bind ManagedResult ManagedResult (match from_bits with
+      managed_then (match from_bits with
         | True => managed_unbox_word compiler PrimitiveWordUSize boxed state
-        | False => managed_unbox_pointer compiler boxed state end)
-        (fun (unboxed : ManagedResult) => match unboxed with | ManagedResultOf value next =>
-          lower_bind ManagedResult ManagedResult (managed_convert
+        | False => managed_unbox_pointer compiler boxed state end) (fun value next =>
+          managed_then (managed_convert
             (match from_bits with | True => MirRawPtr | False => MirUSize end)
             (match from_bits with | True => MirRawFromBits | False => MirRawToBits end) value next)
-            (fun (converted : ManagedResult) => match converted with | ManagedResultOf pointer after =>
+            (fun pointer after =>
               match from_bits with | True => managed_box_pointer compiler pointer after
-              | False => managed_box_word compiler PrimitiveWordUSize pointer after end end) end));
+              | False => managed_box_word compiler PrimitiveWordUSize pointer after end)));
 
 def managed_raw_bits (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (from_bits : Bool) (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm arguments)
       (fun (pair : Pair CoreTerm CoreTerm) => match pair with | MkPair _ term =>
-        lower_bind ManagedResult ManagedResult (step scope term state)
-          (fun (argument : ManagedResult) => match argument with | ManagedResultOf value after =>
-            managed_action(compiler, [value] : List MirValue, managed_raw_bits_body compiler from_bits, after) end) end);
+        managed_then (step scope term state) (fun value after =>
+          managed_action(compiler, [value] : List MirValue, managed_raw_bits_body compiler from_bits, after)) end);

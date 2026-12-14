@@ -758,20 +758,13 @@ def ss_lowfuel_numeric : Bool :=
       if let LexMalformed _ :=
         (lex_spanned_result (lex_spanned 6 malformed empty_intern) : LexResult) then
         if let LexOk tokens _ := (lex_all 6 accepted : LexResult) then
-          match tokens with
-          | Nil => False
-          | Cons first rest =>
-              match tokenIsNat first with
-              | Nothing => False
-              | Just value =>
-                  match rest with
-                  | Nil => False
-                  | Cons last tail =>
-                      andb (eqNat value 255)
-                        (andb (nullb Token tail) (is_eof last))
-                  end
-              end
-          end
+          if let Cons first rest := (tokens : List Token) then
+            if let Just value := tokenIsNat first then
+              if let Cons last tail := (rest : List Token) then
+                andb (eqNat value 255) (andb (nullb Token tail) (is_eof last))
+              else False
+            else False
+          else False
         else False
       else False
     else False;
@@ -809,6 +802,11 @@ private def ss_keyword_buckets_agree : Bool :=
         (andb (agrees (Cons Nat 256 name))
           (andb (agrees (append Nat name [39])) (agrees (append Nat name [64, 97]))))) kw_table;
 
+private def ss_lexed_span_is (lexed : LexSpanned) (expected_first expected_past : Nat) : Bool :=
+  if let Just offsets := token_span_bytes (lex_spanned_tokens lexed) 0 1 then
+    let (MkPair first past) := offsets in andb (eqNat first expected_first) (eqNat past expected_past)
+  else False;
+
 def ss_word_budget (lex : Nat -> List Nat -> LexResult)
     (spanned : Nat -> List Nat -> InternState -> LexSpanned)
     (text : String) (name : String) (expected : Token) (short_fuels : List Nat) : Bool :=
@@ -827,12 +825,7 @@ def ss_word_budget (lex : Nat -> List Nat -> LexResult)
       (exhausted (lex_spanned_result (spanned fuel codes empty_intern)))) short_fuels)
     (andb (complete (lex exact_fuel codes))
       (andb (complete (lex_spanned_result lexed))
-        (match token_span_bytes (lex_spanned_tokens lexed) 0 1 with
-        | Nothing => False
-        | Just offsets =>
-            let (MkPair first past) := offsets in
-            andb (eqNat first 0) (eqNat past (length Nat codes))
-        end)));
+        (ss_lexed_span_is lexed 0 (length Nat codes))));
 
 def ss_word_error_state : Bool :=
   let prefix : List (Pair (List Nat) Nat) := [MkPair (List Nat) Nat [97] 1] in
@@ -850,12 +843,7 @@ def ss_character_token (codes : List Nat) (expected : Nat) : Bool :=
     andb (ss_character_state st)
       (andb (source_bytes_equal (ss_tokens tokens (Nil Nat))
         (ss_tokens ([TNat expected, TEof] : List Token) (Nil Nat)))
-        (match token_span_bytes (lex_spanned_tokens lexed) 0 1 with
-         | Nothing => False
-         | Just offsets =>
-             let (MkPair first past) := offsets in
-             andb(eqNat first 2, eqNat past (add 2 (length Nat codes)))
-         end))
+        (ss_lexed_span_is lexed 2 (add 2 (length Nat codes))))
   else False;
 
 def ss_character_valid : List (Pair (List Nat) Nat) -> Bool :=
@@ -1188,15 +1176,16 @@ def ss_laws_if : List (Pair String Bool) :=
           (["if let Just value := item then value"] : List String))
     ];
 
-def ss_trailing_lambda_reparse_controls : Bool :=
-    let tokens : List Token :=
-      [TBraceL, TIdent 7, TArrow, TIdent 7, TBraceR, TIdent 8, TEof] in
+private def ss_check_lambda_reparse (tokens : List Token) : Bool :=
     let expected : Expr := ELam 7 (Nothing Expr) (EVar 7) in
     andb (ss_reparses 100 tokens 0 5 expected)
       (andb (notb (ss_reparses 100 tokens 0 5 (ELam 8 (Nothing Expr) (EVar 7))))
         (andb (notb (ss_reparses 100 tokens 0 5 (ELam 7 (Nothing Expr) (EVar 8))))
           (andb (notb (ss_reparses 100 tokens 0 4 expected))
             (notb (ss_reparses 100 tokens 0 6 expected)))));
+
+def ss_trailing_lambda_reparse_controls : Bool :=
+  ss_check_lambda_reparse [TBraceL, TIdent 7, TArrow, TIdent 7, TBraceR, TIdent 8, TEof];
 
 def ss_laws_trailing_lambda : List (Pair String Bool) :=
     [ MkPair String Bool "spans/trailing-lambda-call-and-body"
@@ -1265,42 +1254,35 @@ def ss_token_index_tail_agrees (tree : SsTokenIndex) (tokens : List Token) (posi
           (ss_tokens (drop Token position tokens) (Nil Nat))
     end;
 
+private def ss_check_token_index (text : String)
+    (check : SsTokenIndex -> List Token -> TokenSpans -> List Nat -> Bool) : Bool :=
+  let (MkPair _ lexed) := ss_lex_spans (prim_string_to_char_codes text) in
+  if let LexOk tokens _ := (lex_spanned_result lexed : LexResult) then
+    let spans : TokenSpans := lex_spanned_tokens lexed in
+    let (MkTokenSpans _ marks) := spans in
+    if let Just tree := ss_token_index_make tokens marks then
+      check tree tokens spans (ss_token_index_positions (add (length Token tokens) 2))
+    else False
+  else False;
+
 def ss_token_index_tails_agree (text : String) : Bool :=
-    let codes : List Nat := prim_string_to_char_codes text in
-    let lexed : LexSpanned := lex_spanned_import (ss_fuel codes) codes empty_intern in
-    if let LexOk tokens _ := (lex_spanned_result lexed : LexResult) then
-      let (MkTokenSpans _ marks) := lex_spanned_tokens lexed in
-      match ss_token_index_make tokens marks with
-      | Nothing => False
-      | Just tree => all Nat (ss_token_index_tail_agrees tree tokens)
-          (ss_token_index_positions (add (length Token tokens) 2))
-      end
-    else False;
+  ss_check_token_index text (fun (tree : SsTokenIndex) (tokens : List Token) (_ : TokenSpans) (positions : List Nat) =>
+    all Nat (ss_token_index_tail_agrees tree tokens) positions);
 
 def ss_token_index_bytes_equal (left : Maybe (Pair Nat Nat)) (right : Maybe (Pair Nat Nat)) : Bool :=
-    match left with
-    | Nothing => match right with | Nothing => True | Just _ => False end
-    | Just actual => match right with
-      | Nothing => False
-      | Just expected => andb (eqNat (fst Nat Nat actual) (fst Nat Nat expected))
-          (eqNat (snd Nat Nat actual) (snd Nat Nat expected))
-      end
-    end;
+  match left, right with
+  | Nothing, Nothing => True
+  | Just a, Just b => andb (eqNat (fst Nat Nat a) (fst Nat Nat b)) (eqNat (snd Nat Nat a) (snd Nat Nat b))
+  | Nothing, Just _ => False
+  | Just _, Nothing => False
+  end;
 
 def ss_token_index_bytes_agree (text : String) : Bool :=
-    let codes : List Nat := prim_string_to_char_codes text in
-    let lexed : LexSpanned := lex_spanned_import (ss_fuel codes) codes empty_intern in
-    if let LexOk tokens _ := (lex_spanned_result lexed : LexResult) then
-      let (MkTokenSpans total marks) := lex_spanned_tokens lexed in
-      match ss_token_index_make tokens marks with
-      | Nothing => False
-      | Just tree =>
-          let positions : List Nat := ss_token_index_positions (add (length Token tokens) 2) in
-          all Nat (fun (first : Nat) => all Nat (fun (past : Nat) =>
-            ss_token_index_bytes_equal (ss_token_index_span_bytes total tree first past)
-              (token_span_bytes (lex_spanned_tokens lexed) first past)) positions) positions
-      end
-    else False;
+  ss_check_token_index text (fun (tree : SsTokenIndex) (_ : List Token) (spans : TokenSpans) (positions : List Nat) =>
+    let (MkTokenSpans total _) := spans in
+    all Nat (fun (first : Nat) => all Nat (fun (past : Nat) =>
+      ss_token_index_bytes_equal (ss_token_index_span_bytes total tree first past)
+        (token_span_bytes spans first past)) positions) positions);
 
 def ss_token_index_rejects_mismatch : Bool :=
     let mark : Pair (List Nat) (List Nat) := MkPair (List Nat) (List Nat) (Nil Nat) (Nil Nat) in
@@ -1320,22 +1302,14 @@ def ss_token_index_reparse_controls : Bool :=
     let tokens : List Token :=
       [TIdent 8, TIdent 9, TBraceL, TIdent 7, TArrow, TIdent 7, TBraceR, TIdent 8, TEof] in
     let mark : Pair (List Nat) (List Nat) := MkPair (List Nat) (List Nat) (Nil Nat) (Nil Nat) in
-    match ss_token_index_make tokens
-      (map Token (Pair (List Nat) (List Nat)) (fun (_ : Token) => mark) tokens) with
-    | Nothing => False
-    | Just tree => match ss_token_index_lookup 2 tree with
-      | Nothing => False
-      | Just point =>
-          let (MkSsTokenPoint suffix _) := point in
-          let expected : Expr := ELam 7 (Nothing Expr) (EVar 7) in
-          andb (ss_reparses 100 suffix 0 5 expected)
-            (andb (notb (ss_reparses 100 suffix 0 5 (ELam 8 (Nothing Expr) (EVar 7))))
-              (andb (notb (ss_reparses 100 suffix 0 5 (ELam 7 (Nothing Expr) (EVar 8))))
-                (andb (notb (ss_reparses 100 suffix 0 4 expected))
-                  (andb (notb (ss_reparses 100 suffix 0 6 expected))
-                    (notb (ss_reparses 0 suffix 0 5 expected))))))
-      end
-    end;
+    if let Just tree := ss_token_index_make tokens
+        (map Token (Pair (List Nat) (List Nat)) (fun (_ : Token) => mark) tokens) then
+      if let Just point := ss_token_index_lookup 2 tree then
+        let (MkSsTokenPoint suffix _) := point in
+        andb (ss_check_lambda_reparse suffix)
+          (notb (ss_reparses 0 suffix 0 5 (ELam 7 (Nothing Expr) (EVar 7))))
+      else False
+    else False;
 
 private def ss_slice_window_controls : Bool :=
     let tokens : List Token := [TIdent 3, TNat 7] in

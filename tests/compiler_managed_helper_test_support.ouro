@@ -7,7 +7,8 @@ import "../compiler/driver.ouro",
   "../compiler/checked_program.ouro",
   "../compiler/primitive_contracts.ouro",
   "../compiler/primitive_model.ouro",
-  "../std/string_prims.ouro";
+  "../std/string_prims.ouro",
+  "compiler_startup_test_support.ouro";
 
 def managed_helper_test_compiler (program : CheckedProgram) (contracts : List LowerContract)
     : ManagedCompiler :=
@@ -24,10 +25,9 @@ def managed_helper_test_contracts (primitive : PrimitiveId) (mode : Nat)
             | True => Just(PrimitiveBinding, PrimitiveIntrinsicBinding primitive PrimitiveRuntimeAction PrimitiveMayGc (Nothing CoreTerm))
             | False => binding end)] : List LowerContract) end end;
 
-def managed_helper_test_resolve (mode : Nat) (name : List Nat)
+def managed_helper_test_resolve (primitive : PrimitiveId) (name : List Nat)
     (expected_type : ManagedCompiler -> Either NativeLowerError CoreTerm)
-    (contracts : LowerContract -> List LowerContract) (program : CheckedProgram)
-    : Either NativeLowerError Nat :=
+    (mode : Nat) (program : CheckedProgram) : Either NativeLowerError Nat :=
     let compiler : ManagedCompiler := managed_helper_test_compiler program [] in
     let entries : List Entry := checked_program_entries program in
     lower_bind Nat Nat (managed_source_symbol program name) (fun (id : Nat) =>
@@ -38,7 +38,7 @@ def managed_helper_test_resolve (mode : Nat) (name : List Nat)
           (fun (contract : LowerContract) => lower_bind CoreTerm Nat
             (expected_type compiler) (fun (expected : CoreTerm) =>
               lower_bind LowerContract Nat
-                (managed_runtime_contract (managed_helper_test_compiler program (contracts contract))
+                (managed_runtime_contract (managed_helper_test_compiler program (managed_helper_test_contracts primitive mode contract))
                   (match eqNat mode 8 with | True => 0 | False => primitive_default_fuel end) name expected)
                 (fun (selected : LowerContract) => lower_map Unit Nat (fun (_ : Unit) => id)
                   (lower_require(eqNat(lower_contract_id selected, id), LowerInvalidCall id))))) end);
@@ -53,9 +53,26 @@ def managed_helper_test_status (result : Either NativeLowerError Nat) : String :
         | LowerUnknownGlobal _ => "global" | LowerUnboundLocal _ => "local" | LowerEffectMismatch => "effect"
         | LowerInvalidEntry _ => "entry" | LowerMirFailure _ => "mir" | LowerBackendFailure _ => "backend" end end;
 
-def managed_helper_test_probe (source : String)
-    (resolve : CheckedProgram -> Either NativeLowerError Nat) : String :=
-    match compile_checked_source(mul 100 50, prim_string_to_char_codes source) with
+def managed_helper_test_probe (source : Nat -> String)
+    (resolve : Nat -> CheckedProgram -> Either NativeLowerError Nat) (mode : Nat) : String :=
+    match compile_checked_source(mul 100 50, prim_string_to_char_codes (source mode)) with
     | CErr _ => "source-rejected"
-    | COk program => managed_helper_test_status (resolve program)
+    | COk program => managed_helper_test_status (resolve mode program)
     end;
+
+def managed_helper_test_cases (label : String) (probe : Nat -> String)
+    (signature_cases : List (Pair Nat String)) : List StartupTest :=
+    let test (name : String) (mode : Nat) (expected : String) : StartupTest := startup_test_eq name (probe mode) expected in
+    append StartupTest
+      [test (prim_string_concat "checked " (prim_string_concat label " body links the same raw definition")) 0 "linked",
+       test (prim_string_concat label " helper accepts normalized pointer, word and Runtime aliases") 1 "linked",
+       test "checked body without compiled raw contract is rejected" 2 "call",
+       test "another raw contract ID cannot authorize the helper" 3 "call",
+       test "same raw ID with different Core contract is rejected" 4 "metadata",
+       test "primitive binding cannot replace a compiled helper body" 5 "body"]
+      (append StartupTest
+        (map (Pair Nat String) StartupTest (fun (row : Pair Nat String) =>
+          let (MkPair mode name) := row in test name mode "metadata") signature_cases)
+        [test "a helper axiom cannot supply an implementation" 7 "body",
+         test "helper normalization preserves fuel failure" 8 "resource",
+         test "a foreign declaration cannot masquerade as a checked helper body" 9 "body"]);

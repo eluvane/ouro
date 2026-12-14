@@ -1,0 +1,84 @@
+import "../compiler/native/managed_join_shape.ouro",
+  "../compiler/native/managed_terms.ouro",
+  "native_word_checked_fixtures.ouro",
+  "compiler_test_list_equal.ouro",
+  "compiler_startup_test_support.ouro";
+
+private def join_fixture_source : String :=
+    r#"inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
+       representation Nat := "ouro.nat";
+       inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;
+       representation List := "ouro.list";
+       intrinsic String : Type := "ouro.string";
+       intrinsic prim_string_to_char_codes : String -> List Nat := "ouro.string.to_char_codes";
+       intrinsic prim_string_of_char_codes : List Nat -> String := "ouro.string.of_char_codes";
+       def map (A : Type) (B : Type) (f : A -> B) : List A -> List B :=
+         fix map (xs : List A) : List B := match xs with
+           | Nil => Nil B | Cons x xs' => Cons(B, f x, map xs') end;
+       def append (A : Type) : List A -> List A -> List A :=
+         fix append (xs : List A) : List A -> List A := match xs with
+           | Nil => fun (ys : List A) => ys
+           | Cons x xs' => fun (ys : List A) => Cons A x (append xs' ys) end;
+       def concat_map (A : Type) (B : Type) (f : A -> List B) : List A -> List B :=
+         fix concat_map (xs : List A) : List B := match xs with
+           | Nil => Nil B | Cons x xs2 => append(B, f x, concat_map xs2) end;
+       def flatten (A : Type) : List (List A) -> List A := concat_map(List A, A, fun (ys : List A) => ys);
+       def intersperse (A : Type) (sep : A) : List A -> List A :=
+         fix intersperse (xs : List A) : List A := match xs with
+           | Nil => Nil A
+           | Cons x xs2 => if let Nil := xs2 then ([x] : List A) else Cons A x (Cons A sep (intersperse xs2))
+           end;
+       def str_codes (s : String) : List Nat := prim_string_to_char_codes s;
+       def str_of_codes (cs : List Nat) : String := prim_string_of_char_codes cs;
+       def str_join (sep : String) : List String -> String := fun (xs : List String) =>
+         str_of_codes (flatten Nat
+           (intersperse (List Nat) (str_codes sep) (map String (List Nat) str_codes xs)));"#;
+
+private def join_fixture_allocations (function : MirFunction) : List Nat :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    concat_map MirBlock Nat (fun (block : MirBlock) =>
+      let (MirBlockDef _ instructions _) := block in
+      foldr MirInstruction (List Nat) (fun (instruction : MirInstruction) (rest : List Nat) =>
+        if let MirManagedAlloc _ _ _ descriptor _ := instruction then Cons Nat descriptor rest
+        else rest) [] instructions) blocks;
+
+private def join_fixture_layout (compiler : ManagedCompiler) (fuel : Nat) (id : Nat) : Bool :=
+    match managed_global_function compiler fuel id (checked_word_state 0) with
+    | Left _ => False
+    | Right state =>
+        let (ManagedStateOf _ functions _ _ _ _ _) := state in
+        let closure : List Nat := map Nat Nat (managed_descriptor compiler) [2, 3] in
+        compiler_test_list_equal (List Nat) pe_bytes_equal
+          (map MirFunction (List Nat) join_fixture_allocations functions)
+          ([closure, closure, [managed_descriptor compiler 6]] : List (List Nat))
+    end;
+
+private def join_fixture_checked (source : String) (canonical : Bool) : Bool :=
+    let fuel : Nat := 3000 in
+    match compile_checked_source fuel (prim_string_to_char_codes source) with
+    | CErr _ => False
+    | COk program => match lower_recheck_program fuel program with
+      | Left _ => False
+      | Right checked =>
+          let compiler : ManagedCompiler := checked_word_compiler checked in
+          if let Just id := compiler_test_name checked "str_join" then
+            if let Just annotation := check_environment_type id (managed_compiler_environment compiler) then
+              match managed_global_body compiler fuel id with
+              | Left _ => False
+              | Right body =>
+                  if managed_join_recognize compiler fuel annotation body then
+                    if canonical then join_fixture_layout compiler fuel id else False
+                  else notb canonical
+              end
+            else False
+          else False
+      end
+    end;
+
+def native_join_tests (_ : Unit) : List StartupTest :=
+    let changed : String := prim_string_replace join_fixture_source
+      "| Nil => fun (ys : List A) => ys" "| Nil => fun (ys : List A) => Nil A" in
+    [startup_test_assert "checked str_join keeps two closure stages and allocates one string"
+       (join_fixture_checked join_fixture_source True),
+     startup_test_assert "str_join specialization rejects a checked append that drops its second list"
+       (join_fixture_checked changed False)];

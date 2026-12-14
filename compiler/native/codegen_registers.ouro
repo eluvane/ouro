@@ -1,6 +1,6 @@
 import "codegen_model.ouro", "mir_model.ouro", "x64.ouro";
 
--- A binding holds the current scalar value in the canonical slot format.
+-- Narrow values stay zero-extended while live in a register.
 inductive CodegenRegisterBinding : Type :=
   | CodegenRegisterAt : CodegenSlot -> X64Register -> CodegenRegisterBinding;
 
@@ -62,7 +62,7 @@ def codegen_register_starts_with (lookup_slot : CodegenSlotLookup) (terminal : M
         | Nothing => False
         | Just dest => match lookup_slot dest with | Left _ => False
           | Right slot => match slot with | CodegenSlotAt _ ty _ =>
-            match mir_integer ty with | False => False | True =>
+            match orb (mir_integer ty) (mir_type_float ty) with | False => False | True =>
               match codegen_register_access dest terminal tail with
               | CodegenRegisterRead => True | CodegenRegisterWrite => False | CodegenRegisterAbsent => False end
             end end end end end end;
@@ -85,10 +85,6 @@ def codegen_register_load_with (lookup_slot : CodegenSlotLookup) (bindings : Lis
     | Nothing => codegen_load_value_with lookup_slot target value
     | Just source => codegen_ready (match codegen_register_same target source with
       | True => ([] : List CodegenAtom) | False => codegen_raw [X64Mov X64Bits64 target source] end) end;
-
-def codegen_register_spill (slot : CodegenSlot) (reg : X64Register) : List CodegenAtom :=
-    match slot with | CodegenSlotAt _ _ offset =>
-      codegen_raw [X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp offset)) reg] end;
 
 private def codegen_register_exits (terminal : Maybe MirTerminator) : Bool :=
     match terminal with | Nothing => False | Just term => match term with
@@ -120,10 +116,10 @@ def codegen_register_step (read_once : Nat -> Bool) (terminal : Maybe MirTermina
                   | True => rest
                   | False => match rest with | MkPair kept stores =>
                     MkPair (List CodegenRegisterBinding) (List CodegenAtom) kept
-                      (append CodegenAtom (codegen_register_spill old reg) stores) end end end end end end)
+                      (append CodegenAtom (codegen_save_slot old reg) stores) end end end end end end)
           (MkPair (List CodegenRegisterBinding) (List CodegenAtom) [] []) bindings in
       match retired with | MkPair kept stores =>
-        let target : Maybe X64Register := match mir_integer ty with | False => Nothing X64Register | True =>
+        let target : Maybe X64Register := match orb (mir_integer ty) (mir_type_float ty) with | False => Nothing X64Register | True =>
           match codegen_register_access dest terminal following with
           | CodegenRegisterRead => codegen_register_available kept
           | CodegenRegisterWrite => Nothing X64Register | CodegenRegisterAbsent => Nothing X64Register end end in
@@ -137,4 +133,4 @@ def codegen_register_flush (read_once : Nat -> Bool) (terminal : Maybe MirTermin
       concat_map CodegenRegisterBinding CodegenAtom (fun (binding : CodegenRegisterBinding) =>
         match binding with | CodegenRegisterAt slot reg => match slot with | CodegenSlotAt id _ _ =>
           match read_once id with | True => ([] : List CodegenAtom)
-          | False => codegen_register_spill slot reg end end end) bindings end;
+          | False => codegen_save_slot slot reg end end end) bindings end;

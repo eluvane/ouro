@@ -97,19 +97,15 @@ private def managed_parallel_u32_call (compiler : ManagedCompiler) (worker : Nat
     (captures : List MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind (Pair MirValue MirValue) ManagedResult (lower_pair MirValue captures)
       (fun (pair : Pair MirValue MirValue) => match pair with | MkPair boxed_descriptor boxed_id =>
-        lower_bind ManagedResult ManagedResult (managed_unbox_pointer compiler boxed_descriptor state)
-          (fun (descriptor : ManagedResult) => match descriptor with | ManagedResultOf data next =>
-            lower_bind ManagedResult ManagedResult (managed_unbox_pointer compiler boxed_id next)
-              (fun (id : ManagedResult) => match id with | ManagedResultOf output after =>
-                lower_bind ManagedResult ManagedResult (managed_address worker after)
-                  (fun (address : ManagedResult) => match address with | ManagedResultOf code ready =>
-                    let arguments : List MirValue := [managed_bits MirRawPtr 0, managed_bits MirUSize 0,
-                      code, data, managed_bits MirU32 0, output] in
-                    lower_bind ManagedResult ManagedResult (managed_fresh MirRawPtr (fun (local : Nat) =>
-                        MirCall MirNoGc (Just Nat local) (MirDirect create) arguments) ready)
-                      (fun (spawned : ManagedResult) => match spawned with
-                        | ManagedResultOf thread finished => managed_box_pointer compiler thread finished end)
-                    end) end) end) end);
+        managed_then (managed_unbox_pointer compiler boxed_descriptor state) (fun data next =>
+          managed_then (managed_unbox_pointer compiler boxed_id next) (fun output after =>
+            managed_then (managed_address worker after) (fun code ready =>
+              let arguments : List MirValue := [managed_bits MirRawPtr 0, managed_bits MirUSize 0,
+                code, data, managed_bits MirU32 0, output] in
+              managed_then (managed_fresh MirRawPtr (fun (local : Nat) =>
+                  MirCall MirNoGc (Just Nat local) (MirDirect create) arguments) ready)
+                (fun thread finished => managed_box_pointer compiler thread finished)
+               ))) end);
 
 def managed_parallel_u32_primitive (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
