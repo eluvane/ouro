@@ -1310,6 +1310,7 @@ int main(int argc, char **argv)
 			      (strcmp(nm, "add") == 0 || strcmp(nm, "mul") == 0 ||
 			       strcmp(nm, "sub") == 0 ||
 			       strcmp(nm, "compareNat") == 0 || strcmp(nm, "eqNat") == 0 ||
+			       strcmp(nm, "memNat") == 0 ||
 			       strcmp(nm, "length") == 0 || strcmp(nm, "append") == 0)) &&
 			    !(g_ntype > 0 && is_fast_shape_mismatch(nm))) {
 				unsigned long gid = as_nat(ids[i]);

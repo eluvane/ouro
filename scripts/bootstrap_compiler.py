@@ -1322,10 +1322,10 @@ def worker(args) -> None:
         deferred = os.environ.get(FRONTEND_ABI_SLOT_ENV) == "1"
         if deferred and (args.phase != "p2" or workers < 2):
             fail("deferred frontend slot requires parallel P2")
-        # Only the pinned historical bridge uses its archived arithmetic bindings.
         frontend.regenerate(ouro1=args.producer, fuel=FUEL, out_c=out / "driver_u.c", work=out / "fe",
             cache_root=out / "k", cache_enabled=False, report_path=out / "frontend.json", jobs=workers,
-            historical_bridge=args.phase == "bridge", wait_for_abi_slot=read_abi_slot if deferred else None,
+            historical_bridge=args.phase == "bridge", bridge2=args.phase == "bridge2",
+            wait_for_abi_slot=read_abi_slot if deferred else None,
             parse_bytes=parse_bytes, checked_pipeline=checked_pipeline)
     elif args.action == "link":
         if args.phase in {"p1", "p2"}:

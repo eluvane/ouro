@@ -813,6 +813,12 @@ change checker acceptance or establish native toolchain independence.
 The separately pinned historical bootstrap bridge retains its archived
 arithmetic bindings. Its regeneration mode has distinct cache keys and is not
 exposed by the current tool or frontend CLI.
+When that bridge builds `bridge2`, it emits the bound Nat and List getters
+directly. The driver disables frontend caching and requires that neither
+the output C file nor the regeneration manifest exists. It checks the
+source owners and exact bound getters, including `memNat`, and
+rejects leftover helpers. Current frontend emission still requires the raw
+`memNat` body and its seven helpers.
 
 ### Runtime calls and filesystem operations
 

@@ -1008,6 +1008,41 @@ class CanonicalNatEqualityControls(unittest.TestCase):
             packer.NAT_EQUALITY_OWNER: "-- eqNat trivia\n" + EQUALITY_SOURCES[packer.NAT_EQUALITY_OWNER]}),
             fast)
 
+    def check_bridge2_arithmetic(self, options):
+        module = options["mod"]
+        bound = arithmetic_source(module, qualified=False, equality=True, fast=True)
+        output = options["work"] / "bridge2.c"
+        uncached = {**options, "file_name": output.name, "cache_enabled": False, "close_exports": True}
+
+        def emit_mock(_command, **kwargs):
+            kwargs["stdout"].write(emission.encode())
+            return SimpleNamespace(returncode=0)
+
+        with (patch.dict(os.environ, {"OURO_EMIT_SCOPED_ARITHMETIC": "inherited"}),
+              patch.object(regen.subprocess, "run", side_effect=emit_mock) as calls):
+            emission = bound
+            with self.assertRaisesRegex(RuntimeError, "requires uncached emission"):
+                regen.emit_one(**options, bridge2=True)
+            calls.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "membership fast getter in raw emission"):
+                regen.emit_one(**uncached)
+            self.assertFalse(output.exists())
+            archived = regen.emit_one(**uncached, bridge2=True)
+            self.assertNotIn("OURO_EMIT_SCOPED_ARITHMETIC", calls.call_args.kwargs["env"])
+            self.assertEqual(output.read_text(encoding="utf-8"), bound)
+            for emission in (
+                bound.replace('ouro_fast("memNat")', 'ouro_fast("eqNat")', 1),
+                arithmetic_source(module, qualified=False, equality=True, fast=True, raw_mem_nat=True),
+                bound + mem_nat_helpers(92, 91),
+            ):
+                with self.assertRaises(RuntimeError):
+                    regen.emit_one(**uncached, bridge2=True)
+                self.assertEqual(output.read_text(encoding="utf-8"), bound)
+            emission = arithmetic_source(module, qualified=False, equality=True)
+            current = regen.emit_one(**uncached)
+            self.assertNotEqual(archived.key, current.key)
+            self.assertEqual(output.read_text(encoding="utf-8"), bound)
+
     def test_equality_source_bound_cache_and_exact_readback(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary).resolve()
@@ -1037,9 +1072,11 @@ class CanonicalNatEqualityControls(unittest.TestCase):
                 _graph, inputs, signature = regen.all_frontend_inputs(seed, "16000")
                 binding = regen.prelude_arithmetic_binding(root, units, inputs)
                 self.assertIn(packer.NAT_EQUALITY_OWNER, [item["path"] for item in binding["inputs"]])
+                self.assertNotEqual(signature, regen.all_frontend_inputs(seed, "16000", bridge2=True)[2])
                 options = dict(ouro1=seed, fuel="16000", work=work, cache_enabled=True,
                                tu_cache=repo / "cache", tag="pa", mod=module, root=root,
                                file_name="pa.c", units=units, digests=inputs)
+                self.check_bridge2_arithmetic(options)
                 calls = stack.enter_context(patch.object(regen.subprocess, "run", side_effect=emit_mock))
                 cold, warm = regen.emit_one(**options), regen.emit_one(**options)
                 self.assertEqual((cold.cache, warm.cache, calls.call_count), ("miss", "hit", 1))

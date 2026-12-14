@@ -362,6 +362,7 @@ def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_
             reject(replace(emission, path=tmp / "absent"), "checked pipeline C is not a regular file")
             reject(emission, "requires a fresh cache-disabled current frontend", cache_enabled=True)
             reject(emission, "requires a fresh cache-disabled current frontend", historical_bridge=True)
+            reject(emission, "requires a fresh cache-disabled current frontend", bridge2=True)
             assert not output.exists()
 
             bad = tmp / "no-pipeline-export.c"
