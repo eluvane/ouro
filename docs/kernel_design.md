@@ -5,6 +5,8 @@ list of Core declarations. It returns a complete environment or the first
 failure. The frontend, program builds, evaluation, compiler builds and
 language server share this checker. The independent OCaml and Python
 [replay tools](kernel_core_artifact.md#archived-json-format) are retired.
+The [trust map](tcb.md#assurance-limits) lists the evidence available for
+each route and the errors shared checking cannot detect.
 
 For a new caller, choose an [entry point](#entry-points-and-results) and
 supply the complete import closure. For a failing check, start with
@@ -184,10 +186,12 @@ the first matching global. A reserved constructor name blocks reuse without
 providing a global constant type. Rebuilding an index does not check the
 supplied declarations.
 
-For histories with parameterized inductives, the positivity walk also
-indexes the declarations preceding each inductive. Callers can request
-this indexed state explicitly. The checker rebuilds positivity certificates
-from the declaration list with the same proof fuel and failure checks.
+Within an ordered declaration check, the checker proves the variance of each
+accepted parameterized family against its earlier environment. Later declarations
+can reuse that result for the same prefix. The proof uses a lower bound on the
+fuel available to every later replay. If that fuel is insufficient, the checker
+replays the entries with the current declaration's budget. Raw Core inputs and
+resumed edit prefixes rebuild their certificates from the ordered entries.
 
 ### Resource limits
 

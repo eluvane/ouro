@@ -9,33 +9,6 @@ import "lower_env.ouro", "ast.ouro";
 def lower_unspan : Expr -> Expr :=
   fix go (term : Expr) : Expr := if let ESpan _ _ inner := term then go inner else term;
 
-def map_bodies : List (Pair Nat Surface) -> List Surface :=
-  fix map_bodies (xs : List (Pair Nat Surface)) : List Surface :=
-    if let Cons p xs' := xs then
-      let (MkPair _ b) := p in Cons Surface b (map_bodies xs')
-    else Nil Surface;
-
-def peel_branch_pack (env : LowerEnv) (vs : List Nat) : Pair (Maybe CtorInfo) (List Nat) := match vs with
-    | Nil => MkPair (Maybe CtorInfo) (List Nat) (Nothing CtorInfo) vs
-    | Cons h t => let found : Maybe CtorInfo := lookup_ctor h (env_ctors env) in
-        MkPair (Maybe CtorInfo) (List Nat) found (if let Just _ := found then t else vs)
-    end;
-
-def map_arities_env (env : LowerEnv) : List (Pair Nat Surface) -> List Nat :=
-    fix go (xs : List (Pair Nat Surface)) : List Nat := match xs with | Nil => Nil Nat
-      | Cons p xs' => let (MkPair cid _) := p in
-          if let Just c := lookup_ctor(cid, env_ctors env) then Cons(Nat, ctor_arity c, go xs')
-          else Cons Nat cid (go xs')
-      end;
-
-def ind_from_branch_pairs (env : LowerEnv) (xs : List (Pair Nat Surface)) : Maybe (Pair Nat Nat) :=
-    if let Cons p _ := xs then
-      let (MkPair cid _) := p in
-      if let Just c := lookup_ctor(cid, env_ctors env) then
-        Just (Pair Nat Nat) (MkPair Nat Nat (ctor_indId c) (ctor_nparams c))
-      else Nothing (Pair Nat Nat)
-    else Nothing (Pair Nat Nat);
-
 def from_maybe_expr (m : Maybe Expr) : Expr := m ?? ESort Z;
 
 def hole_of_maybe (m : Maybe Nat) : Surface := if let Just n := m then SHole n else hole0;
@@ -59,7 +32,7 @@ def nparams_of_ind (indId : Nat) : List CtorInfo -> Nat :=
       | Cons c cs' => if eqNat(ctor_indId c, indId) then ctor_nparams c else go cs' end;
 
 private def ordered_match_bodies (ctors : List CtorInfo) (indId : Nat) (count : Nat)
-    (pairs : List (Pair Nat Surface)) : List Surface :=
+    (pairs : List (Pair Nat Surface)) : Maybe (List Surface) :=
     -- A constructor in another family can shadow the same name.
     let indexed : List (Pair Nat Surface) := foldr (Pair Nat Surface) (List (Pair Nat Surface))
         (fun (row : Pair Nat Surface) (rest : List (Pair Nat Surface)) =>
@@ -69,14 +42,16 @@ private def ordered_match_bodies (ctors : List CtorInfo) (indId : Nat) (count : 
               Cons (Pair Nat Surface) (MkPair Nat Surface (ctor_idx info) body) rest
             else rest
           else rest) [] pairs in
-    (fix go (remaining : Nat) (index : Nat) : List Surface := match remaining with
-      | Z => Nil Surface
-      | S rest => Cons Surface (fromMaybe Surface hole0 (lookup_local index indexed)) (go rest (S index))
+    (fix go (remaining : Nat) (index : Nat) : Maybe (List Surface) := match remaining with
+      | Z => Just (List Surface) []
+      | S rest => match lookup_local index indexed with | Nothing => Nothing (List Surface)
+        | Just body => match go rest (S index) with | Nothing => Nothing (List Surface)
+          | Just tail => Just (List Surface) (Cons Surface body tail) end end
       end) count Z;
 
 def bodies_in_ctor_order (env : LowerEnv) (indId : Nat) (pairs : List (Pair Nat Surface)) : List Surface :=
     let ctors : List CtorInfo := env_ctors env in
-    ordered_match_bodies ctors indId (count_ctors_ind indId ctors) pairs;
+    fromMaybe (List Surface) [] (ordered_match_bodies ctors indId (count_ctors_ind indId ctors) pairs);
 
 def arities_in_ctor_order (env : LowerEnv) (indId : Nat) : List Nat :=
     let same_family : Nat -> Bool := eqNat indId in
@@ -128,18 +103,71 @@ def find_matching_ind (brArs : List Nat) (ctors : List CtorInfo) : Maybe (Pair N
             else go cs' (Just Nat iid)
         end) ctors (Nothing Nat);
 
+private def literal_recursive_nat (env : LowerEnv) (allow_legacy : Bool) (zero : CtorInfo) : Bool :=
+    let family : Nat := ctor_indId zero in
+    let parameters : Nat := ctor_nparams zero in
+    let is_family (typ : Surface) : Bool :=
+      match peel_ind_apps typ with
+      | Just applied => let (MkPair owner args) := applied in
+          andb (eqNat owner family) (if let Nil := (args : List Surface) then True else allow_legacy)
+      | Nothing => False end in
+    let signature (check : Surface -> Bool) (typ : Surface) : Bool :=
+      (fix drop (remaining : Nat) (value : Surface) : Bool := match remaining with
+        | Z => check value
+        | S rest => if let SPi _ _ body := (value : Surface) then drop rest body else False
+        end) parameters typ in
+    if orb allow_legacy (eqNat parameters Z) then
+      if let Just base := lookup_decl_type env (ctor_nameId zero) then
+        if signature is_family base then
+          if let Just step := lookup_ctor_type env family (S Z) then
+            signature (fun (typ : Surface) => if let SPi _ domain result := typ then
+              if is_family domain then is_family result else False else False) step
+          else allow_legacy
+        else False
+      else allow_legacy
+    else False;
+
+private def unique_nat_owner (env : LowerEnv) (eligible : CtorInfo -> Bool) : Maybe (Pair Nat Nat) :=
+    let ctors : List CtorInfo := env_ctors env in
+    let arities : List Nat := [Z, S Z] in
+    (fix scan (rows : List CtorInfo) (found : Maybe (Pair Nat Nat)) : Maybe (Pair Nat Nat) :=
+      match rows with | Nil => found
+      | Cons ctor rest =>
+          let family : Nat := ctor_indId ctor in
+          let matches : Bool := if andb (eqNat (ctor_idx ctor) Z) (eqNat (ctor_arity ctor) Z) then
+              if eligible ctor then arities_match_ind family arities ctors else False
+            else False in
+          if matches then
+            match found with
+            | Nothing => scan rest (Just (Pair Nat Nat) (MkPair Nat Nat family (ctor_nparams ctor)))
+            | Just _ => Nothing (Pair Nat Nat) end
+          else scan rest found
+      end) ctors (Nothing (Pair Nat Nat));
+
+def literal_nat_owner (env : LowerEnv) : Maybe (Pair Nat Nat) :=
+    match env_natRoleId env with
+    | S role => Just (Pair Nat Nat) (MkPair Nat Nat (S role) Z)
+    | Z => match env_ctors env with
+      | Nil => Just (Pair Nat Nat) (MkPair Nat Nat Z Z)
+      -- A sole indexed family can still use unary lowering. Competing
+      -- candidates require a known, unapplied recursive family.
+      | Cons _ _ => match unique_nat_owner env (literal_recursive_nat env True) with
+        | Just owner => Just (Pair Nat Nat) owner
+        | Nothing => unique_nat_owner env (literal_recursive_nat env False) end
+      end
+    end;
+
 def nat_constructs_env (env : LowerEnv) : Pair Surface Surface :=
-    let natArs : List Nat := ([Z, S Z] : List Nat) in
-    if let Just p := find_matching_ind(natArs, env_ctors env) then
-      let (MkPair iid np) := p in MkPair Surface Surface (SConstruct iid Z np) (SConstruct iid (S Z) np)
-    else MkPair Surface Surface nat_Z nat_S;
+    match literal_nat_owner env with
+    | Just owner => let (MkPair family parameters) := owner in
+        MkPair Surface Surface (SConstruct family Z parameters) (SConstruct family (S Z) parameters)
+    | Nothing => MkPair Surface Surface (SConst Z) (SConst Z) end;
 
 def lower_nat_env (env : LowerEnv) (n0 : Nat) : Surface :=
     let (MkPair zSurf sSurf) := nat_constructs_env env in
-    (fix go (n : Nat) : Surface := if let S n' := n then SApp(sSurf, go n') else zSurf) n0;
+    if let SConst _ := (zSurf : Surface) then zSurf else
+      (fix go (n : Nat) : Surface := if let S n' := n then SApp(sSurf, go n') else zSurf) n0;
 
-def case_ind_nparams (env : LowerEnv) (brArs : List Nat) : Pair Nat Nat :=
-    find_matching_ind(brArs, env_ctors env) ?? MkPair Nat Nat Z Z;
 
 inductive LowerMode : Type :=
   | LExpr : Expr -> LowerMode
@@ -151,9 +179,12 @@ inductive LowerVal : Type :=
   | VSurf : Surface -> LowerVal
   | VBranchPairs : List (Pair Nat Surface) -> LowerVal
   | VBinderPairs : List (Pair Nat Surface) -> LowerVal
-  | VSurfList : List Surface -> LowerVal;
+  | VSurfList : List Surface -> LowerVal
+  | VSynthesized : Surface -> (Surface -> Bool) -> LowerVal;
 
-def vsurf_or_hole (v : LowerVal) : Surface := if let VSurf s := (v : LowerVal) then s else hole0;
+def vsurf_or_hole (v : LowerVal) : Surface := match v with
+  | VSurf term => term | VSynthesized term _ => term
+  | VBranchPairs _ => hole0 | VBinderPairs _ => hole0 | VSurfList _ => hole0 end;
 
 inductive LowerTraceVal : Type :=
   | LowerTraceValOf : LowerVal -> Maybe LowerRootCause -> LowerTraceVal;
@@ -165,6 +196,7 @@ def lower_without_cause (value : LowerVal) : LowerTraceVal := LowerTraceValOf va
 
 def lower_trace_surface (traced : LowerTraceVal) : LoweredSurface := match traced with
   | LowerTraceValOf value cause => match value with | VSurf surface => LoweredSurfaceOf surface cause
+    | VSynthesized surface _ => LoweredSurfaceOf surface cause
     | VBranchPairs _ => LoweredSurfaceOf hole0 (Nothing LowerRootCause)
     | VBinderPairs _ => LoweredSurfaceOf hole0 (Nothing LowerRootCause)
     | VSurfList _ => LoweredSurfaceOf hole0 (Nothing LowerRootCause) end
@@ -393,42 +425,11 @@ def empty_lower (mode : LowerMode) : LowerVal := match mode with
     | LBinders _ => VBinderPairs (Nil (Pair Nat Surface))
     | LArgs _ => VSurfList (Nil Surface) end;
 
--- Keys only (no body lower — avoids exponential nested-case walk).
-def scan_branch_keys (env : LowerEnv) : Expr -> List (Pair Nat Surface) :=
-    fix scan_branch_keys (branches : Expr) : List (Pair Nat Surface) := match branches with
-      | EBranch packed _body rest => match peel_branch_pack env packed with | MkPair ctorOpt pvars =>
-              let key : Nat := match ctorOpt with
-                | Just ctor => ctor_nameId ctor | Nothing => length Nat pvars
-                end in
-              Cons (Pair Nat Surface) (MkPair Nat Surface key (SInd Z)) (scan_branch_keys rest)
-          end
-      | ENoBranch => Nil (Pair Nat Surface) | EVar _ => Nil (Pair Nat Surface)
-      | EHole _ => Nil (Pair Nat Surface) | ESort _ => Nil (Pair Nat Surface)
-      | ENat _ => Nil (Pair Nat Surface) | ERange _ _ _ => Nil (Pair Nat Surface)
-      | EStr _ => Nil (Pair Nat Surface) | EApp _ _ => Nil (Pair Nat Surface)
-      | ELam _ _ _ => Nil (Pair Nat Surface) | EPi _ _ _ => Nil (Pair Nat Surface)
-      | ELet _ _ _ _ => Nil (Pair Nat Surface) | EAscribe _ _ => Nil (Pair Nat Surface)
-      | EMatch _ _ => Nil (Pair Nat Surface) | EIf _ _ _ => Nil (Pair Nat Surface)
-      | EOperator _ _ => Nil (Pair Nat Surface)
-      | ENumeric _ _ _ => Nil (Pair Nat Surface) | EInterpolate _ _ _ => Nil (Pair Nat Surface)
-      | EIfLet _ _ _ _ => Nil (Pair Nat Surface) | ECoalesce _ _ => Nil (Pair Nat Surface)
-      | EFix _ _ _ _ => Nil (Pair Nat Surface) | EEffectRow _ _ => Nil (Pair Nat Surface)
-      | EPerform _ _ => Nil (Pair Nat Surface) | EDo _ => Nil (Pair Nat Surface)
-      | EDoBind _ _ => Nil (Pair Nat Surface) | EList _ => Nil (Pair Nat Surface)
-      | EListSpread _ _ => Nil (Pair Nat Surface) | EHandle _ _ => Nil (Pair Nat Surface)
-      | EBinder _ _ _ => Nil (Pair Nat Surface) | ENoBinder => Nil (Pair Nat Surface)
-      | EMultiMatch _ _ => Nil (Pair Nat Surface)
-      | ESpan _ _ inner => scan_branch_keys inner
-      | EFallible _ _ _ _ => Nil (Pair Nat Surface)
-      | EOpen _ inner => scan_branch_keys inner
-      | ENamedCall _ _ => Nil (Pair Nat Surface) end;
-
 inductive MatchSetup : Type :=
   | NoMatchSetup : MatchSetup
   | ReadyMatch : Nat -> Nat -> List Surface -> Surface -> MatchSetup;
 
-def prepare_match (env : LowerEnv) (scrut : Expr) (locals : List (Pair Nat Surface))
-    (keys : List (Pair Nat Surface)) : MatchSetup :=
+def prepare_match (env : LowerEnv) (scrut : Expr) (locals : List (Pair Nat Surface)) (branches : Expr) : MatchSetup :=
     let local : Maybe (Pair Nat (List Surface)) := match expr_as_var scrut with
       | Nothing => Nothing (Pair Nat (List Surface))
       | Just name => match lookup_local name locals with
@@ -437,40 +438,33 @@ def prepare_match (env : LowerEnv) (scrut : Expr) (locals : List (Pair Nat Surfa
       end in
     let ready (indId nparams : Nat) (params : List Surface) : MatchSetup :=
       ReadyMatch indId nparams params (apply_params indId params) in
-    -- Different families can share branch arities. Prefer an explicit constructor, then the local type.
-    match ind_from_branch_pairs env keys with
-    | Just branch =>
-        let (MkPair indId nparams) := branch in
-        let params : List Surface := match local with
-          | Nothing => Nil Surface
-          | Just app => let (MkPair actual args) := app in
-              if eqNat actual indId then args else Nil Surface end in
-        ready indId nparams params
-    | Nothing => match local with
-        | Just app => let (MkPair indId params) := app in
-            ready indId (nparams_of_ind indId (env_ctors env)) params
-        | Nothing => if let Nil := keys then NoMatchSetup
-            else let (MkPair indId nparams) := case_ind_nparams env (surface_names keys) in
-              ReadyMatch indId nparams (Nil Surface) (SInd indId)
+    match view_branch branches with
+    | BranchNode packed _ _ => match packed with | Nil => NoMatchSetup
+      | Cons name _ => match lookup_ctor name (env_ctors env) with | Nothing => NoMatchSetup
+        | Just ctor =>
+            let indId : Nat := ctor_indId ctor in
+            let params : List Surface := match local with | Nothing => []
+              | Just app => let (MkPair actual args) := app in if eqNat actual indId then args else [] end in
+            ready indId (ctor_nparams ctor) params
         end
+      end
+    | BranchEnd => match local with | Nothing => NoMatchSetup
+      | Just app => let (MkPair indId params) := app in ready indId (nparams_of_ind indId (env_ctors env)) params
+      end
     end;
 
 def finish_match (env : LowerEnv) (expected : Maybe Surface) (scrut : Surface) (setup : MatchSetup) (pairs : List (Pair Nat Surface)) : Surface :=
-    match setup with | NoMatchSetup => scrut
+    match setup with | NoMatchSetup => hole0
     | ReadyMatch indId nparams params _family =>
-        let packed : Bool :=
-          match ind_from_branch_pairs env pairs with | Just _ => True | Nothing => False end in
-        let arities : List Nat := match packed with
-          | True => arities_in_ctor_order env indId | False => map_arities_env env pairs
-          end in
-        let result : Surface := ret_or_ind expected indId in
-        let emit (bodies : List Surface) : Surface :=
-          SCase (MkCaseInfo indId nparams arities) (mk_match_motive indId nparams params result) scrut bodies in
-        if packed then
-          let count : Nat := length Nat arities in
-          if compiler_lt_nat count (length (Pair Nat Surface) pairs) then SConst Z
-          else emit (ordered_match_bodies (env_ctors env) indId count pairs)
-        else emit (map_bodies pairs)
+        let arities : List Nat := arities_in_ctor_order env indId in
+        let count : Nat := length Nat arities in
+        let known := match arities with | Nil => memNat indId (env_indIds env) | Cons _ _ => True end in
+        if andb known (eqNat count (length (Pair Nat Surface) pairs)) then
+          match ordered_match_bodies (env_ctors env) indId count pairs with | Nothing => hole0
+          | Just bodies =>
+            SCase (MkCaseInfo indId nparams arities) (mk_match_motive indId nparams params (ret_or_ind expected indId)) scrut bodies
+          end
+        else hole0
     end;
 
 def peel_do_bind : Expr -> Pair (Maybe Nat) Expr :=

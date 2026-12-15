@@ -134,7 +134,13 @@ def parse_seal_text(text: str, path: Path) -> Tuple[int, Dict[str, Dict[str, obj
                 _die(path, lineno, f"bad key {key!r}")
             if key in blocks[current]:
                 _die(path, lineno, f"duplicate key {current}.{key}")
-            blocks[current][key] = parse_scalar(raw, path, lineno)
+            value = parse_scalar(raw, path, lineno)
+            if current == "cache" and CACHE_KEY_MAP.get(key) == "cache_size_mb":
+                try:
+                    cache_size_mb(value)
+                except ValueError as error:
+                    _die(path, lineno, str(error))
+            blocks[current][key] = value
             continue
         if s.endswith("{"):
             name = s[:-1].strip()
@@ -263,11 +269,21 @@ def load_program_source(path: Path, name: str) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Resolve a named Ouro program to its source file.")
+    parser = argparse.ArgumentParser(description="Read a project setting from Ouro.seal.")
+    parser.add_argument("--c-build-dir", action="store_true")
     parser.add_argument("manifest", type=Path)
-    parser.add_argument("program")
+    parser.add_argument("program", nargs="?")
     args = parser.parse_args()
-    if not IDENT_RE.fullmatch(args.program):
+    if args.c_build_dir:
+        if args.program is not None:
+            parser.error("--c-build-dir takes a manifest only")
+        try:
+            value = str(load_build_keys(args.manifest).get("c_build_dir", "_build/c")) or "."
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"CONFIG: {args.manifest}: {error}\n")
+        sys.stdout.buffer.write(value.encode("utf-8") + b"\n")
+        return
+    if args.program is None or not IDENT_RE.fullmatch(args.program):
         parser.error(f"invalid program name: {args.program!r}")
     source = load_program_source(args.manifest, args.program)
     sys.stdout.buffer.write(source.as_posix().encode("utf-8") + b"\n")

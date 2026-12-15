@@ -67,6 +67,41 @@ test("the grammar matches fold headers, comparison operators and signed literals
 	]);
 });
 
+test("string and character escapes follow the compiler's Unicode scalar boundaries", async () => {
+	const { repository } = await ouroGrammar();
+	const compile = (rules) => rules.flatMap(({ include, match, name }) =>
+		include ? compile(repository[include.slice(1)].patterns) : [{ pattern: new RegExp(match, "uy"), name }]);
+	const scopes = (rules, source) => {
+		const result = [];
+		for (let pos = 0; pos < source.length;) {
+			const match = rules.find(({ pattern }) => {
+				pattern.lastIndex = pos;
+				return pattern.test(source);
+			});
+			if (match?.name) {
+				result.push([source.slice(pos, match.pattern.lastIndex), match.name]);
+			}
+			pos = match ? match.pattern.lastIndex : pos + 1;
+		}
+		return result;
+	};
+	const string = compile(repository.string.patterns);
+	const char = compile(repository.character.captures["1"].patterns);
+	const spelling = new RegExp(repository.character.match, "u");
+	for (const value of ["0", "000000", "d7ff", "00E000", "1F600", "10fFff", "0fffff"]) {
+		const input = `\\u{${value}}`;
+		assert.equal(spelling.exec(`'${input}'`)?.[1], input);
+		assert.deepEqual(scopes(string, input), [[input, "constant.character.escape.ouro"]]);
+		assert.deepEqual(scopes(char, input), scopes(string, input));
+	}
+	for (const input of ["\\u{}", "\\u{0000000}", "\\u{D800}", "\\u{00dfff}", "\\u{110000}", "\\u{x}", "\\u{1"]) {
+		assert.deepEqual(scopes(string, input), [[input, "invalid.illegal.unicode-escape.ouro"]]);
+		assert.deepEqual(scopes(char, input), scopes(string, input));
+	}
+	assert.deepEqual(scopes(string, "\\\\u{d800}\\q"), [["\\\\", "constant.character.escape.ouro"]]);
+	assert.deepEqual(scopes(compile(repository["byte-string"].patterns), "\\u{41}"), [["\\u", "invalid.illegal.unknown-escape.ouro"]]);
+});
+
 test("the grammar scopes source directives and macro calls at token boundaries", async () => {
 	const { repository } = await ouroGrammar();
 	const rules = repository["source-directives"].patterns;
@@ -94,11 +129,13 @@ test("comments and quoted literals keep directive text inside their scopes", asy
 	const { patterns, repository } = await ouroGrammar();
 	const includes = patterns.map((rule) => rule.include);
 	const directive = includes.indexOf("#source-directives");
-	for (const key of ["comment", "raw-string", "multiline-string", "string", "character"]) {
+	for (const key of ["comment", "raw-string", "multiline-string", "byte-string", "string", "character"]) {
 		const position = includes.indexOf(`#${key}`);
 		assert.ok(position >= 0 && position < directive, key);
 		for (const rule of repository[key].patterns ?? []) {
-			assert.ok(rule.match && !new RegExp(rule.match, "u").test("#macro #assert #eval(x) #f(x)"));
+			if (rule.match) {
+				assert.ok(!new RegExp(rule.match, "u").test("#macro #assert #eval(x) #f(x)"));
+			}
 		}
 	}
 	const raw = repository["raw-string"];

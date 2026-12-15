@@ -213,6 +213,7 @@ ouro_v *ouro_fe_last_intern(void);
 ouro_v *ouro_fe_checked_dump(ouro_v *fuel);
 ouro_v *ouro_fe_checked_type_globals(ouro_v *fuel);
 ouro_v *ouro_fe_checked_c_shims(void);
+int ouro_fe_checked_eval_is_nat(ouro_v *fuel);
 ouro_v *ouro_fe_checked_emission_cores(ouro_v *fuel);
 /* Return the type globals and keep the erasure closure in the current phase. */
 ouro_v *ouro_fe_checked_emission_plan(ouro_v *fuel, ouro_v **prepare_cores);

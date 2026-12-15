@@ -14,7 +14,6 @@
 #endif
 
 #define MAX_UNITS 512
-#define MAX_NAME 256
 #define BROWSER_ENTRY_MAX 64
 #define BROWSER_ENTRY_WRAPPER "ouro_browser_typed_entry"
 
@@ -101,120 +100,6 @@ static ouro_v *unit_list_from(char **paths, int n)
 	return list;
 }
 
-static int is_fast(const char *name)
-{
-	/* Same host bindings the committed blob uses. Type apps are
-	   dropped from JsIR before print_c, so these 2-arg forms match
-	   call sites. */
-	return strcmp(name, "add") == 0 || strcmp(name, "eqNat") == 0 ||
-	       strcmp(name, "sub") == 0 || strcmp(name, "compareNat") == 0 ||
-	       strcmp(name, "memNat") == 0 || strcmp(name, "append") == 0 ||
-	       strcmp(name, "length") == 0 || strcmp(name, "reverse") == 0 ||
-	       strcmp(name, "mul") == 0 || strcmp(name, "nth") == 0 ||
-	       strcmp(name, "xor32") == 0 || strcmp(name, "and32") == 0 ||
-	       strcmp(name, "or32") == 0 || strcmp(name, "not32") == 0 ||
-	       strcmp(name, "shl32") == 0 || strcmp(name, "shr32") == 0 ||
-	       strcmp(name, "rotr32") == 0 || strcmp(name, "add32") == 0;
-}
-
-/* Two of those host bindings do not have the shape the stdlib declares:
-   ouro_rt.c's nth takes (list, index) while std/listx.ouro's nth takes
-   (default, index, list), and memNat exists only inside selfhost, where the
-   copies disagree on argument order. Programs get the Ouro definition. */
-static int is_fast_shape_mismatch(const char *name)
-{
-	return strcmp(name, "nth") == 0 || strcmp(name, "memNat") == 0;
-}
-
-struct intern_name {
-	unsigned long id;
-	char s[MAX_NAME];
-};
-
-static void intern_push(struct intern_name **tab, int *n, int *cap,
-			unsigned long id, const char *s)
-{
-	if (*n == *cap) {
-		*cap = *cap == 0 ? 64 : *cap * 2;
-		*tab = (struct intern_name *)realloc(
-			*tab, (unsigned)(*cap) * sizeof(**tab));
-		if (*tab == 0) {
-			fputs("ouro1: out of memory\n", stderr);
-			exit(1);
-		}
-	}
-	(*tab)[*n].id = id;
-	snprintf((*tab)[*n].s, MAX_NAME, "%s", s);
-	(*n)++;
-}
-
-static int walk_ids(ouro_v *xs, struct intern_name **tab, int *n, int *cap)
-{
-	ouro_v *stack[256];
-	int sp = 0;
-	int descending = 1;
-	stack[sp++] = xs;
-	while (sp > 0) {
-		ouro_v *cur = stack[--sp];
-		char buf[MAX_NAME];
-		if (list_done(cur))
-			continue;
-		if (cur->tag == OURO_TAG_CAT && cur->n == 2) {
-			if (sp + 2 > 256)
-				continue;
-			stack[sp++] = OURO_F(cur, 1);
-			stack[sp++] = OURO_F(cur, 0);
-			continue;
-		}
-		if (cur->tag == 1 && cur->n == 2) {
-			ouro_v *p = OURO_F(cur, 0);
-			if (p != 0 && p->n >= 2) {
-				unsigned long id;
-				codes_to_buf(OURO_F(p, 0), buf, MAX_NAME);
-				id = as_nat(OURO_F(p, 1));
-				if (*n > 0 && (*tab)[*n - 1].id < id)
-					descending = 0;
-				intern_push(tab, n, cap, id, buf);
-			}
-			stack[sp++] = OURO_F(cur, 1);
-		}
-	}
-	return descending;
-}
-
-static int recover_names_from_intern(ouro_v *st, struct intern_name **tab,
-				    int *nn)
-{
-	int cap = 0;
-	*tab = 0;
-	*nn = 0;
-	if (st == 0 || st->n < 1)
-		return 1;
-	return walk_ids(OURO_F(st, 0), tab, nn, &cap);
-}
-
-static const char *lookup_name(const struct intern_name *tab, int n,
-			       unsigned long id, int descending)
-{
-	int first = 0;
-
-	/* Interning prepends increasing IDs. Find the first match for duplicate IDs. */
-	if (descending) {
-		int end = n;
-		while (first < end) {
-			int middle = first + (end - first) / 2;
-			if (tab[middle].id > id)
-				first = middle + 1;
-			else
-				end = middle;
-		}
-	} else {
-		while (first < n && tab[first].id != id)
-			first++;
-	}
-	return first < n && tab[first].id == id ? tab[first].s : 0;
-}
-
 /* An unset value keeps all exports. Invalid input returns -1. */
 static int parse_browser_entry_count(const char *text)
 {
@@ -239,7 +124,7 @@ static int select_browser_entries(const struct core_body *bodies, ouro_v *const 
 {
 	int slot;
 	for (slot = 0; slot < entry_count; slot++) {
-		char wrapper_name[MAX_NAME];
+		char wrapper_name[sizeof BROWSER_ENTRY_WRAPPER + 1 + sizeof slot * CHAR_BIT];
 		int body_index = -1;
 		int i;
 		if (slot == 0)
@@ -307,74 +192,77 @@ static ouro_v *export_pieces_chunk(ouro_v **ids, int start, int count,
 	return list;
 }
 
-/* Full-length copy of an interned byte list (codes_to_buf truncates at
-   MAX_NAME, which is fine for identifiers but not for string literals). */
-static char *codes_to_heap(ouro_v *xs, unsigned long *len_out)
+static void *intern_reserve(void *old, size_t *capacity, size_t needed, size_t stride)
 {
-	unsigned long cap = 64;
-	unsigned long n = 0;
-	char *buf = (char *)malloc(cap);
-	ouro_v *stack[64];
-	int sp = 0;
-	if (buf == 0) {
+	size_t max = SIZE_MAX / stride;
+	size_t count = *capacity ? *capacity : 64;
+	void *grown;
+	if (needed > max) {
+		fputs("ouro1: intern table exceeds host allocation range\n", stderr);
+		exit(1);
+	}
+	while (count < needed)
+		count = count > max / 2 ? needed : count * 2;
+	grown = realloc(old, count * stride);
+	if (grown == 0) {
 		fputs("ouro1: out of memory\n", stderr);
 		exit(1);
 	}
+	*capacity = count;
+	return grown;
+}
+
+static char *codes_to_heap(ouro_v *xs, unsigned long *len_out)
+{
+	char *buf = 0;
+	size_t cap = 0, n = 0;
+	ouro_v **stack = 0;
+	size_t depth = 0, stack_cap = 0;
 	for (;;) {
+		const char *bytes;
+		size_t length;
+		unsigned char byte;
 		if (list_done(xs)) {
-			if (sp == 0)
+			if (depth == 0)
 				break;
-			xs = stack[--sp];
+			xs = stack[--depth];
 			continue;
 		}
 		if (xs->tag == OURO_TAG_CAT && xs->n == 2) {
-			if (sp < 63)
-				stack[sp++] = OURO_F(xs, 1);
+			if (depth == stack_cap)
+				stack = intern_reserve(stack, &stack_cap, depth + 1, sizeof *stack);
+			stack[depth++] = OURO_F(xs, 1);
 			xs = OURO_F(xs, 0);
 			continue;
 		}
-		if (xs->tag == OURO_TAG_BYTES) {
-			unsigned long k = (unsigned long)xs->n;
-			while (n + k + 1 > cap)
-				cap *= 2;
-			buf = (char *)realloc(buf, cap);
-			if (buf == 0) {
-				fputs("ouro1: out of memory\n", stderr);
-				exit(1);
-			}
-			if (k > 0 && xs->u.s != 0)
-				memcpy(buf + n, xs->u.s, (size_t)k);
-			n += k;
-			if (sp == 0)
-				break;
-			xs = stack[--sp];
-			continue;
-		}
-		if (xs->tag == 1 && xs->n == 2) {
-			if (n + 2 > cap) {
-				cap *= 2;
-				buf = (char *)realloc(buf, cap);
-				if (buf == 0) {
-					fputs("ouro1: out of memory\n",
-					      stderr);
-					exit(1);
-				}
-			}
-			buf[n++] = (char)(as_nat(OURO_F(xs, 0)) & 0xFFUL);
+		if (xs->tag == OURO_TAG_BYTES && xs->n > 0 && xs->u.s) {
+			bytes = xs->u.s;
+			length = (size_t)xs->n;
+			xs = 0;
+		} else if (xs->tag == 1 && xs->n == 2) {
+			byte = (unsigned char)as_nat(OURO_F(xs, 0));
+			bytes = (const char *)&byte;
+			length = 1;
 			xs = OURO_F(xs, 1);
-			continue;
+		} else {
+			fputs("ouro1: malformed interned bytes\n", stderr);
+			exit(1);
 		}
-		break;
+		if (length > ULONG_MAX - n - 1 || length > SIZE_MAX - n - 1) {
+			fputs("ouro1: interned bytes exceed host allocation range\n", stderr);
+			exit(1);
+		}
+		if (n + length + 1 > cap)
+			buf = intern_reserve(buf, &cap, n + length + 1, sizeof *buf);
+		memcpy(buf + n, bytes, length);
+		n += length;
 	}
+	free(stack);
+	if (buf == 0)
+		buf = intern_reserve(0, &cap, 1, sizeof *buf);
 	buf[n] = 0;
-	*len_out = n;
+	*len_out = (unsigned long)n;
 	return buf;
-}
-
-static int shim_is_prim_name(const char *nm)
-{
-	return strcmp(nm, "io_pure") == 0 || strcmp(nm, "io_bind") == 0 ||
-	       strncmp(nm, "prim_", 5) == 0;
 }
 
 struct shim_entry {
@@ -387,43 +275,29 @@ struct shim_entry {
 static struct shim_entry *collect_alist(ouro_v *xs, int *n_out)
 {
 	struct shim_entry *out = 0;
+	size_t cap = 0;
 	int n = 0;
-	int cap = 0;
-	ouro_v *stack[256];
-	int sp = 0;
+	struct core_list_cursor cursor;
+	ouro_v *pair;
+	const char *error;
 	*n_out = 0;
 	if (xs == 0)
 		return 0;
-	stack[sp++] = xs;
-	while (sp > 0) {
-		ouro_v *cur = stack[--sp];
-		if (list_done(cur))
-			continue;
-		if (cur->tag == OURO_TAG_CAT && cur->n == 2) {
-			if (sp + 2 > 256)
-				continue;
-			stack[sp++] = OURO_F(cur, 1);
-			stack[sp++] = OURO_F(cur, 0);
-			continue;
+	start_core_list(&cursor, xs);
+	while ((error = next_core_pair(&cursor, &pair)) == 0 && pair != 0) {
+		if (n == INT_MAX) {
+			fputs("ouro1: too many interned names\n", stderr);
+			exit(1);
 		}
-		if (cur->tag == 1 && cur->n == 2) {
-			ouro_v *p = OURO_F(cur, 0);
-			stack[sp++] = OURO_F(cur, 1);
-			if (p == 0 || p->n < 2)
-				continue;
-			if (n == cap) {
-				cap = cap == 0 ? 64 : cap * 2;
-				out = (struct shim_entry *)realloc(
-					out, (unsigned)cap * sizeof(*out));
-				if (out == 0) {
-					fputs("ouro1: out of memory\n", stderr);
-					exit(1);
-				}
-			}
-			out[n].bytes = codes_to_heap(OURO_F(p, 0), &out[n].len);
-			out[n].id = as_nat(OURO_F(p, 1));
-			n++;
-		}
+		if ((size_t)n == cap)
+			out = intern_reserve(out, &cap, (size_t)n + 1, sizeof *out);
+		out[n].bytes = codes_to_heap(OURO_F(pair, 0), &out[n].len);
+		out[n].id = as_nat(OURO_F(pair, 1));
+		n++;
+	}
+	if (error != 0) {
+		fprintf(stderr, "ouro1: malformed intern table: %s\n", error);
+		exit(1);
 	}
 	*n_out = n;
 	return out;
@@ -437,13 +311,46 @@ static void free_alist(struct shim_entry *xs, int n)
 	free(xs);
 }
 
+static int recover_names_from_intern(ouro_v *st, struct shim_entry **tab, int *n)
+{
+	int i;
+	*tab = collect_alist(st && st->n >= 1 ? OURO_F(st, 0) : 0, n);
+	for (i = 1; i < *n; i++)
+		if ((*tab)[i - 1].id < (*tab)[i].id)
+			return 0;
+	return 1;
+}
+
+static const char *lookup_name(const struct shim_entry *tab, int n,
+			       unsigned long id, int descending)
+{
+	int first = 0;
+
+	/* Interning prepends increasing IDs. Find the first match for duplicate IDs. */
+	if (descending) {
+		int end = n;
+		while (first < end) {
+			int middle = first + (end - first) / 2;
+			if (tab[middle].id > id)
+				first = middle + 1;
+			else
+				end = middle;
+		}
+	} else {
+		while (first < n && tab[first].id != id)
+			first++;
+	}
+	return first < n && tab[first].id == id ? tab[first].bytes : 0;
+}
+
 static void shim_emit_c_string(const char *s, unsigned long len)
 {
 	unsigned long i;
 	putchar('"');
+	/* C99 expands trigraphs before it parses string escapes. */
 	for (i = 0; i < len; i++) {
 		unsigned char c = (unsigned char)s[i];
-		if (c == '"' || c == '\\') {
+		if (c == '"' || c == '\\' || c == '?') {
 			putchar('\\');
 			putchar((int)c);
 		} else if (c >= 32 && c < 127) {
@@ -458,8 +365,7 @@ static void shim_emit_c_string(const char *s, unsigned long len)
 /* Standalone-program mode (OURO_EMIT_IO_SHIMS=1). Two kinds of global the
    compiler-emission path never has to resolve:
 
-     - runtime axioms (io_pure / io_bind / prim_*), bound here to the C host
-       in ouro_io.c;
+     - globals with checked primitive bindings, supplied by ouro_io.c;
      - string literals, which print_c.ouro spells `ouro_gN` from the lexer's
        string table — an id space disjoint from name ids, so the two would
        otherwise collide. String ids are shifted by g_str_base and the IR is
@@ -671,8 +577,7 @@ static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 		key = checked_key != 0 ? checked_key : names[i].bytes;
 		if (checked_key == 0)
 			key_length = names[i].len;
-		maker = !is_type_id(names[i].id) &&
-			(checked_key != 0 || shim_is_prim_name(names[i].bytes)) ?
+		maker = checked_key != 0 && !is_type_id(names[i].id) ?
 			"ouro_io_prim_req" : "ouro_io_type_stub";
 		printf("static ouro_v *ouro_c%lu;\n", names[i].id);
 		printf("static ouro_v *ouro_g%lu(void){if(ouro_c%lu==0)"
@@ -891,6 +796,9 @@ static void report_checked_error(ouro_v *result)
 		fputs("ouro1: invalid compiler result\n", stderr);
 		return;
 	}
+	if (as_nat(OURO_F(error, 0)) == 50)
+		fprintf(stderr, "ouro1: type erasure changes runtime arity at argument %lu\n",
+			as_nat(OURO_F(error, 1)));
 	fprintf(stderr, "ouro1: CErr code=%lu det=%lu\n",
 		as_nat(OURO_F(error, 0)), as_nat(OURO_F(error, 1)));
 }
@@ -1169,7 +1077,7 @@ int main(int argc, char **argv)
 		ouro_v *val_open;
 		ouro_v *val_end;
 		ouro_v *fld[2];
-		struct intern_name *tab = 0;
+		struct shim_entry *tab = 0;
 		int backend_failed = 0;
 		int ntab = 0;
 		int names_descending;
@@ -1186,6 +1094,8 @@ int main(int argc, char **argv)
 			goto backend_done;
 		}
 		/* Retain checked metadata before dropping the frontend phase. */
+		if (getenv("OURO_EMIT_EVAL_TYPE") != 0)
+			printf("const int ouro_eval_is_nat = %d;\n", ouro_fe_checked_eval_is_nat(ouro_nat(fuel)));
 		metadata = ouro_fe_checked_emission_plan(ouro_nat(fuel), &prepare_cores);
 		if (metadata == 0 || metadata->tag != 1 || metadata->n != 1) {
 			fputs("ouro1: checked type-global classification failed\n", stderr);
@@ -1320,22 +1230,6 @@ int main(int argc, char **argv)
 			const char *nm = lookup_name(tab, ntab, as_nat(ids[i]),
 						     names_descending);
 			bodies[i].name = nm;
-			/* Scoped operations use source ownership. Browser operations use checked bindings. */
-			if (!emit_browser_u64 && nm != 0 && is_fast(nm) &&
-			    !(getenv("OURO_EMIT_SCOPED_ARITHMETIC") != 0 &&
-			      (strcmp(nm, "add") == 0 || strcmp(nm, "mul") == 0 ||
-			       strcmp(nm, "sub") == 0 ||
-			       strcmp(nm, "compareNat") == 0 || strcmp(nm, "eqNat") == 0 ||
-			       strcmp(nm, "memNat") == 0 ||
-			       strcmp(nm, "length") == 0 || strcmp(nm, "append") == 0)) &&
-			    !(g_ntype > 0 && is_fast_shape_mismatch(nm))) {
-				unsigned long gid = as_nat(ids[i]);
-				printf("static ouro_v *ouro_c%lu;\n", gid);
-				printf("static ouro_v *ouro_g%lu(void){if(ouro_c%lu==0)"
-				       "ouro_c%lu=ouro_fast(\"%s\");return ouro_c%lu;}\n",
-				       gid, gid, gid, nm, gid);
-				continue;
-			}
 			{
 				ouro_v *ir;
 				ouro_v *chunk;
@@ -1413,7 +1307,7 @@ int main(int argc, char **argv)
 	backend_done:
 		free(ids);
 		free(bodies);
-		free(tab);
+		free_alist(tab, ntab);
 		if (backend_failed)
 			return 1;
 		if (g_typearg_drops > 0)

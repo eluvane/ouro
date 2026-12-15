@@ -14,12 +14,15 @@ private def incremental_test_request (cache : SourceUnitCache) (root : String) (
 private def incremental_test_hits (cache : SourceUnitCache) (prepared parsed : Nat) : Bool :=
   source_slot_equal (source_unit_cache_hits cache) (MkPair Nat Nat prepared parsed);
 
-private def incremental_test_programs (first second : CheckedSourcePacket) : Bool :=
-  match checked_program_dump incremental_test_fuel (checked_source_packet_program first) with
+private def incremental_test_checked_programs (first second : CheckedProgram) : Bool :=
+  match checked_program_dump incremental_test_fuel first with
   | CErr _ => False
-  | COk bytes => match checked_program_dump incremental_test_fuel (checked_source_packet_program second) with
+  | COk bytes => match checked_program_dump incremental_test_fuel second with
     | CErr _ => False | COk expected => source_bytes_equal bytes expected end
   end;
+
+private def incremental_test_programs (first second : CheckedSourcePacket) : Bool :=
+  incremental_test_checked_programs (checked_source_packet_program first) (checked_source_packet_program second);
 
 private def incremental_test_errors (first second : SourceFailure) : Bool :=
   let (SourceFailureOf error _) := first in let (SourceFailureOf prior _) := second in
@@ -125,8 +128,14 @@ private def incremental_test_records : Bool :=
   let (MkPair baseline accepted) := run empty_source_unit_cache source in
   let (MkPair after rejected) := run baseline changed in
   let (MkPair prep_hits _) := source_unit_cache_hits after in
+  let collector_order := reverse_lin (Pair (List Nat) (List Nat)) source in
+  let edited_order := reverse_lin (Pair (List Nat) (List Nat)) changed in
+  let (MkPair moved reordered) := run baseline collector_order in
+  let (MkPair _ invalidated) := run moved edited_order in
   eqNat prep_hits 0 && incremental_test_agrees accepted True "main.ouro" incremental_test_fuel source &&
-    incremental_test_agrees rejected False "main.ouro" incremental_test_fuel changed;
+    incremental_test_agrees rejected False "main.ouro" incremental_test_fuel changed &&
+    incremental_test_agrees reordered True "main.ouro" incremental_test_fuel collector_order &&
+    incremental_test_agrees invalidated False "main.ouro" incremental_test_fuel edited_order;
 
 private def incremental_test_packets : List Test :=
   let path := b"main.ouro" in
@@ -213,6 +222,24 @@ private def incremental_test_session : List Test :=
       end
     end;
 
+private def incremental_test_io_edit : List Test :=
+  let dependency := "inductive Token : Type := | Hit : Token; axiom IO : Type -> Type; axiom io_bind : (A : Type) -> (B : Type) -> IO A -> (A -> IO B) -> IO B; axiom initial : IO Token; axiom keep : Token -> IO Token; def read_value : IO Token := initial;" in
+  let inputs (body : String) : List (Pair (List Nat) (List Nat)) :=
+    incremental_test_files (str_concat "import \"dep.ouro\"; def result : IO Token := " body) dependency in
+  let fuel := incremental_test_fuel in let path := b"main.ouro" in
+  match check_units_before_edit fuel path (inputs "read_value;") with
+  | CErr _ => [assert_true "the initial IO program must pass" False]
+  | COk saved =>
+      let accepted := inputs "do let! item := read_value; keep item;" in
+      let rejected := inputs "do let! item := read_value; keep Type;" in
+      [assert_true "an edited IO bind produces the same checked program as a cold check"
+         (match check_units_after_edit saved fuel path accepted, compile_checked_units fuel path accepted with
+          | COk actual, COk expected => incremental_test_checked_programs actual expected
+          | COk _, CErr _ => False | CErr _, COk _ => False | CErr _, CErr _ => False end),
+       assert_true "an invalid edited IO bind reports the cold failure and declaration"
+         (incremental_session_rejection saved fuel rejected)]
+  end;
+
 def main : IO Unit := test_run (flatten Test [incremental_test_reuse, incremental_test_failures,
-  incremental_test_packets, incremental_test_session,
+  incremental_test_packets, incremental_test_session, incremental_test_io_edit,
   [assert_true "a changed record owner invalidates the importer's preprocessing" incremental_test_records]]);

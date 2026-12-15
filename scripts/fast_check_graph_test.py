@@ -2,22 +2,19 @@
 import json
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 from fast_check_graph import affected_roots, declaration_fingerprints, plan_changes
-from repo_support import hash_json, sha256_bytes
+from repo_support import hash_json, sha256_bytes, write_source_fixture
 
 
 class FastCheckGraphTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.cache = self.root / "cache"
-
-    def write(self, name, source):
-        path = self.root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source, encoding="utf-8")
+        self.write = partial(write_source_fixture, self.root)
 
     def test_reverse_closure_through_unlisted_import_and_cycle(self):
         self.write("lib/base.ouro", "def count : Nat := 1;")

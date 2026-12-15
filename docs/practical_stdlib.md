@@ -17,6 +17,7 @@ Each module link opens its signatures. The task links explain how to use them.
 | Task | Modules |
 | --- | --- |
 | Shared types and [results](#fallible-values) | [`std/types.ouro`](api/std_types.md), [`std/prelude.ouro`](api/std_prelude.md), [`std/data.ouro`](api/std_data.md), [`std/result.ouro`](api/std_result.md) |
+| [Equality and accessibility](#equality-and-accessibility) | [`std/proofs.ouro`](../std/proofs.ouro), [`std/eq.ouro`](api/std_eq.md), [`std/wf.ouro`](api/std_wf.md) |
 | [Function composition](#function-composition) and [callbacks](#callback-sections) | [`std/logic.ouro`](api/std_logic.md) |
 | Lists and [iterators](#lazy-iterators) | [`std/collections.ouro`](api/std_collections.md), [`std/iter.ouro`](api/std_iter.md), [`std/range.ouro`](api/std_range.md) |
 | Text and [numbers](#numbers) | [`std/string.ouro`](api/std_string.md), [`std/text.ouro`](api/std_text.md), [`std/num.ouro`](api/std_num.md), [`std/format.ouro`](api/std_format.md), [`std/utf8_scalar.ouro`](api/std_utf8_scalar.md) |
@@ -47,6 +48,24 @@ conversion that rejects surrogates and out-of-range values. Its
 
 `std/natx.ouro` provides `eq_nat_list` for elementwise equality of `List Nat`.
 It stops at the first unequal element.
+
+## Equality and accessibility
+
+Import `std/proofs.ouro` to use `Eq`, `refl`, `J`, `Acc` and their eliminators
+with the `Nat` and `Unit` from `std/types.ouro`. A plain import exposes these
+names alongside the standard prelude. For a qualified reference, import the
+module that declares the name with an alias and select its public members.
+
+```ouro
+import "../std/prelude.ouro", "../std/proofs.ouro";
+
+def add_zero_left (x : Nat) : Eq Nat (add Z x) x := refl Nat x;
+```
+
+The standalone `std/eq.ouro`, `std/wf.ouro` and `std/vec_demo.ouro` examples
+each declare their own `Nat`. `std/wf.ouro` also declares its own `Unit` with
+constructor `tt`. Use a selective import when a program needs one of these
+example types alongside the standard types.
 
 ## Function composition
 
@@ -699,8 +718,14 @@ be predictable, and publication guarantees depend on the operation used.
 
 ## JSON, CSV, and tables
 
-`std/csv.ouro` parses one record per input line, skips blank lines, and
-handles commas and doubled quotes in quoted fields. A quoted field
+`json_string_parse` in `std/json.ouro` decodes a JSON string at a byte offset,
+including Unicode escapes. The older runtime entry `prim_json_string_parse`
+accepts single-byte escapes such as `\n` and reports the offset of the `u` in
+an unsupported `\u` escape.
+
+`std/csv.ouro` accepts LF and CRLF record boundaries. It preserves lone
+carriage returns in cells, skips blank lines, and handles commas and
+doubled quotes in quoted fields. A quoted field
 cannot span input lines. For a record with one field, `csv_print` quotes an
 empty or whitespace-only value so `csv_parse` keeps the record.
 `std/table.ouro` adds header-aware operations for selecting columns by name.
@@ -970,6 +995,26 @@ sh scripts/ouro1.sh test tests/workflow_stdlib_tests.ouro
 
 The [sample suite](ci.md#validation-matrix) also checks registered examples.
 [Anvil](ouro_smith.md) covers generated workflow and runtime compositions.
+
+## Selective import migrations
+
+The public API baseline at `d394c757` still listed the 26 entries below under
+paths that no longer exported them. A selective import needs the direct
+owner of a declaration. The generated `Point_x` and `Point_y` projections in
+`std/record_demo.ouro` remain available.
+
+| Former module | Former names | Current API for callers |
+| --- | --- | --- |
+| `std/csv.ouro` | `ch_comma` | Import `ch_comma` from `std/char.ouro`. |
+| `std/json.ouro` | `ch_at` | `json_ch_at` takes a `String` and a byte offset. The `ch_at` in `std/char.ouro` is the character constant for `@`. |
+| `std/fs.ouro` | `fs_walk_map`, `fs_walk_message`, `fs_walk_checked`, `fs_walk_ouro_checked` | Import the same names from `std/fs_walk.ouro`. |
+| `std/listx.ouro` | `break_list`, `sort_nat` | Use `span A (fun (x : A) => notb (p x))` and `sort_insert Nat leb_nat` respectively. |
+| `std/listx.ouro` | `partition`, `unzip`, `inits`, `tails`, `is_suffix`, `update_nth` | These names have no direct replacement under the old signatures. |
+| `std/string.ouro` | `is_ws_or` | Import `is_ws` from `std/char.ouro`. |
+| `std/http.ouro` | `curl_h`, `curl_args`, `http_paths`, `http_from_curl`, `http_post_run` | Call `http_post url headers body` to send a request using the current transport. |
+| `std/collections.ouro` | `map_indexed_go`, `chunks_of_go`, `adjacent_pairs_go`, `dedup_adjacent_go` | Call `map_indexed`, `chunks_of`, `adjacent_pairs`, or `dedup_adjacent` on the complete list. |
+| `std/num.ouro` | `nat_range_count_go` | Use `nat_range_count start count`. |
+| `std/text.ouro` | `text_split_ws_codes` | The byte-list helper has no direct replacement. |
 
 ## Current limits
 

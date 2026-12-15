@@ -114,7 +114,23 @@ private def quality_lsp_declaration_at (name : String) (line : Nat) (found : May
 private def quality_lsp_meta_definition (line column : Nat) (expected : String) (row : Nat) : Bool :=
     let text := quality_lsp_meta_text in
     quality_lsp_declaration_at expected row
-      (lsp_symbol_at text line column (word_at text line column) quality_lsp_meta_symbols);
+      (lsp_symbol_at "meta.ouro" text line column (word_at text line column) quality_lsp_meta_symbols);
+
+private def quality_lsp_scoped_names : Bool :=
+    let path := "scope.ouro" in
+    let text := str_join "\n" ["def choice : First := I;",
+      "def two (choice : Second) : Second := choice;",
+      "def label : String := \"\"\"", "def phantom : First := choice;", "\"\"\";",
+      "-- choice", "def selected : First := choice;"] in
+    let symbols := syms_of_module path text in
+    let missing (row column : Nat) : Bool :=
+      if let Just _ := lsp_symbol_at path text row column "choice" symbols then False else True in
+    let imported (owner : String) : Sym := MkSym owner (MkDecl "def" "choice" "" [] 1) in
+    let candidates := [imported "left.ouro", imported "right.ouro"] in
+    missing 1 40 && missing 3 25 && missing 5 4 &&
+      nullb Sym (filter Sym (fun (symbol : Sym) => str_eq (decl_name (sym_decl symbol)) "phantom") symbols) &&
+      (if let Just _ := lsp_symbol_at path text 6 25 "choice" candidates then False else True) &&
+      quality_lsp_declaration_at "choice" 1 (lsp_symbol_at path text 6 25 "choice" symbols);
 
 private def quality_lsp_imported_meta : Bool :=
     let entry := MkLspModuleIndex "meta.ouro" quality_lsp_meta_text quality_lsp_meta_symbols [] in
@@ -154,7 +170,7 @@ private def quality_lsp_macro_insert : Bool :=
 
 private def quality_lsp_meta_quoted_use : Bool :=
     let text := "def label : String := \"level_hash\";" in
-    if let Just _ := lsp_symbol_at text 0 25 "level_hash" quality_lsp_meta_symbols then False
+    if let Just _ := lsp_symbol_at "meta.ouro" text 0 25 "level_hash" quality_lsp_meta_symbols then False
     else if let Just _ := lsp_directive_at "-- #reflect" 0 7 then False
     else if let Just _ := lsp_directive_at "def label : String := \"#reflect\";" 0 25 then False
     else if let Just hash := lsp_directive_at "  #reflect" 0 2 then str_eq hash "reflect" else False;
@@ -362,6 +378,7 @@ def quality_lsp_regression_laws : List Test :=
     , assert_true "LSP rejects explicit null params in a notification"
         (notb (lsp_message_valid (rpc_notify "initialized" JNull)))
     , assert_true "symbol groups retain file order and duplicate declarations" quality_lsp_symbol_group_order
+    , assert_true "navigation excludes shadowed names, literal bodies and comments" quality_lsp_scoped_names
     , assert_true "macro use and declaration resolve to the file-local macro"
         (quality_lsp_meta_definition 5 19 "#twice" 2 && quality_lsp_meta_definition 1 8 "#twice" 2)
     , assert_true "a bare name beside its macro resolves to the ordinary definition"

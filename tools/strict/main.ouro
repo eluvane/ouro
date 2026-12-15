@@ -65,10 +65,12 @@ def st_set_scan (o : StOpts) (v : String) : StOpts :=
 
 inductive StParseError : Type :=
   | StParseMissingValue : String -> StParseError
+  | StParseUnknownProfile : String -> StParseError
   | StParseUnknownOption : String -> StParseError;
 
 def st_parse_error_message (error : StParseError) : String := match error with
     | StParseMissingValue word => prim_string_concat "missing value for " word
+    | StParseUnknownProfile value => prim_string_concat "unknown profile: " value
     | StParseUnknownOption word => prim_string_concat "unknown option " word
     end;
 
@@ -82,7 +84,9 @@ def st_parse : List String -> StOpts -> Either StParseError StOpts :=
         else match rest with
           | Nil => Left StParseError StOpts (StParseMissingValue w)
           | Cons v more =>
-              if prim_string_eq w "--profile" then go(more, st_set_profile acc v)
+              if prim_string_eq w "--profile" then
+                if elem String prim_string_eq v qr_expected_profiles then go(more, st_set_profile acc v)
+                else Left StParseError StOpts (StParseUnknownProfile v)
               else if prim_string_eq w "--scope" then go(more, st_add_scope acc v)
               else if prim_string_eq w "--report" then go(more, st_set_report acc v)
               else if prim_string_eq w "--sarif" then go(more, st_set_sarif acc v)
@@ -236,12 +240,12 @@ def st_emit (root : String) (cfg : QrConfig) (opts : StOpts)
       | Nil => match issues with | Nil => True | Cons _ _ => False end
       | Cons _ _ => False
       end in
-    do let! _w1 := qr_write_text migration_path
-         (prim_string_concat(st_join_nl (qr_migration_lines findings), "\n"));
-       let! _w2 := qr_write_json sarif_path (st_strict_sarif(qr_cfg_map cfg, findings));
-       let! _w3 := qr_write_json report_path body;
-       let! _p1 := st_print_findings findings;
-       let! _p2 := st_print_issues issues;
+    do st_print_findings findings;
+       st_print_issues issues;
+       qr_require_report (qr_write_text migration_path
+         (prim_string_concat(st_join_nl (qr_migration_lines findings), "\n")));
+       qr_require_report (qr_write_json sarif_path (st_strict_sarif(qr_cfg_map cfg, findings)));
+       qr_require_report (qr_write_json report_path body);
        let! _p3 := println (st_status_line root (st_opts_profile opts)
          file_count findings passed report_path);
        if passed then exit 0 else exit 1

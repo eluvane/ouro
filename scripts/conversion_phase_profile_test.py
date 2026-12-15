@@ -39,7 +39,7 @@ def declaration(ordinal, result="ok", *, name="example", microseconds=9, allocat
 
 def sidecar(*, reached=True, kind=phase.PHASE_PROFILE_V1):
     phases = {}
-    version_two = kind == phase.PHASE_PROFILE_V2
+    version_two = kind != phase.PHASE_PROFILE_V1
     for name, (_, arity) in phase.SIDECAR_HOOKS[kind].items():
         called = reached and (not version_two or name != "module_export_cache")
         counters = {"calls": int(called), "applications": arity if called else 0, "nested_applications": 0,
@@ -62,7 +62,7 @@ def receipt_hooks(kind):
     hooks = {}
     for index, (name, (owner, arity)) in enumerate(phase.SIDECAR_HOOKS[kind].items()):
         hook = {"owner": owner, "getter": f"ouro_g{index}", "wrapper": f"ouro_phase_wrap_{name}"}
-        if kind == phase.PHASE_PROFILE_V2:
+        if kind != phase.PHASE_PROFILE_V1:
             hook["arity"] = arity
         hooks[name] = hook
     return hooks
@@ -333,6 +333,34 @@ class ProfileTests(unittest.TestCase):
         data = json.dumps(payload).encode("ascii") + b"\n"
         self.assertEqual(phase.parse_phase_sidecar(data)["resolve_imports_with_sources"], calls)
 
+    def test_version_three_requires_the_variance_proof_counter(self):
+        payload = sidecar(kind=phase.PHASE_PROFILE_V3)
+        name = "positive_functor_checked_indexed"
+        data = json.dumps(payload).encode("ascii") + b"\n"
+        self.assertEqual(phase.parse_phase_sidecar(data)[name]["calls"], 1)
+        del payload["phases"][name]
+        with self.assertRaisesRegex(ValueError, "hooks differ"):
+            phase.parse_phase_sidecar(json.dumps(payload).encode("ascii") + b"\n")
+
+    def test_record_marker_arity_matches_the_profile_version(self):
+        name = "module_marker_maps"
+        for kind, arity in ((phase.PHASE_PROFILE_V2, 13), (phase.PHASE_PROFILE_V3, 13),
+                            (phase.PHASE_PROFILE_V4, 14)):
+            with self.subTest(kind=kind):
+                payload = sidecar(kind=kind)
+                data = json.dumps(payload).encode("ascii") + b"\n"
+                counters = phase.parse_phase_sidecar(data, expected_kind=kind)[name]
+                self.assertEqual(counters["arity"], arity)
+                hooks = receipt_hooks(kind)
+                receipt = json.dumps({"phase_profile": kind, "hooks": hooks}).encode("ascii")
+                self.receipt_path.write_bytes(receipt)
+                build = {"receipt": self.receipt_path, "receipt_sha256": sha256_bytes(receipt)}
+                self.assertEqual(phase.phase_bindings(build)[1][name]["arity"], arity)
+
+                payload["phases"][name]["arity"] = 14 if arity == 13 else 13
+                with self.assertRaisesRegex(ValueError, "inconsistent module_marker_maps"):
+                    phase.parse_phase_sidecar(json.dumps(payload).encode("ascii") + b"\n")
+
     def test_v2_sidecar_rejects_inconsistent_depth_arity_and_exclusive_counters(self):
         for field, value in (("arity", 2), ("max_depth", 1), ("exclusive_ns", 15),
                              ("exclusive_allocated_bytes", 24)):
@@ -385,7 +413,7 @@ class GetterBindingTests(unittest.TestCase):
         rows = list(zip(labels, range(1, 5), strict=True))
         arities = {}
         for gid, (name, implementation) in enumerate(zip(labels, implementations, strict=True), 5):
-            owner, arity = trace_build.PHASE_HOOKS_V2[name]
+            owner, arity = trace_build.PHASE_HOOKS_V4[name]
             rows.append((f"_ouro_m_{units.index(owner)}_{implementation}", gid))
             arities[gid] = arity
         rows.extend(zip(trace_build.LOOKUP, (9, 10), strict=True))

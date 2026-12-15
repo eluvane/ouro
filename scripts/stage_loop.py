@@ -13,6 +13,8 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
+import tempfile
 import time
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
@@ -149,6 +151,7 @@ def stage_signature(cfg: StageConfig, seed: Path) -> Tuple[str, dict]:
         "emit_frontend_sh": ROOT / "scripts/emit_frontend.sh",
         "pack_frontend_py": ROOT / "scripts/pack_frontend.py",
         "ouro_build_py": ROOT / "scripts/ouro_build.py",
+        "repo_support_py": ROOT / "scripts/repo_support.py",
         "generated_c_shards_py": ROOT / "scripts/generated_c_shards.py",
         "selfhost_module_cache_py": ROOT / "scripts/selfhost_module_cache.py",
         "stage0_driver": ROOT / "compiler/stage0/driver_u.c",
@@ -164,13 +167,15 @@ def stage_signature(cfg: StageConfig, seed: Path) -> Tuple[str, dict]:
                for name, path in sorted(files.items()) if name in captured or path.exists()}
     digests["seed_binary"] = file_digest(seed)
     meta = {
-        "kind": "ouro.stage-loop.v5",
+        "kind": "ouro.stage-loop.v6",
         "max_stages": cfg.max_stages,
         "fuel": cfg.fuel,
         "pack_strict": cfg.pack_strict,
         "cc": cfg.cc,
         "compiler_id": OB.compiler_id(cfg.cc),
         "cflags": OB.profile_cflags(cfg.build_cfg),
+        "link_flags": OB.host_link_flags(cfg.build_cfg),
+        "platform": sysconfig.get_platform(),
         "roots": graph,
         "digests": digests,
     }
@@ -263,24 +268,33 @@ def write_stage_stamp(stamp: Path, *, signature: str, stage: int, prev_sha: str,
     write_json_atomic(stamp, data)
 
 
-def maybe_fast_path(cfg: StageConfig, signature: str, started: float) -> bool:
-    if cfg.promote or os.environ.get("OURO_STAGE_FAST_PATH", "1") in {"0", "false", "no", "disabled"}:
+def maybe_fast_path(cfg: StageConfig, signature: str, seed_sha: str, started: float) -> bool:
+    if not cfg.cache_enabled or cfg.promote or os.environ.get("OURO_STAGE_FAST_PATH", "1") in {"0", "false", "no", "disabled"}:
         return False
     data = load_json(cfg.result)
-    if not isinstance(data, dict):
-        return False
-    if not (data.get("pass") is True and data.get("fixpoint") is True and data.get("input_signature") == signature):
+    if (not isinstance(data, dict) or data.get("gate") != "stage_loop" or data.get("input_signature") != signature
+            or any(data.get(key) is not True for key in ("pass", "fixpoint", "backend_eq", "frontend_eq"))):
         return False
     last = data.get("stages")
-    expected = data.get("artifacts")
-    if type(last) is not int or not 2 <= last <= cfg.max_stages or not isinstance(expected, dict):
+    reports = data.get("stage_reports")
+    if type(last) is not int or not 2 <= last <= cfg.max_stages or not isinstance(reports, list) or len(reports) != last:
         return False
-    stage_dir = cfg.work / f"stage{last}"
-    bin_path = cfg.work / f"ouro1_stage{last}"
-    arts = artifact_summary(stage_dir, bin_path)
-    for key in ("backend_sha256", "frontend_sha256", "binary_sha256"):
-        if not arts.get(key) or arts.get(key) != expected.get(key):
+    prev_sha = seed_sha
+    for stage, report in enumerate(reports, 1):
+        if not isinstance(report, dict) or type(report.get("stage")) is not int or report["stage"] != stage:
             return False
+        directory = cfg.work / f"stage{stage}"
+        arts = verified_stage_artifacts(directory / "stage.stamp.json", signature=signature, stage=stage,
+                                        prev_sha=prev_sha, stage_dir=directory, bin_path=cfg.work / f"ouro1_stage{stage}")
+        if arts is None or arts != report.get("artifacts"):
+            return False
+        prev_sha = arts["binary_sha256"]
+    previous, current = reports[-2]["artifacts"], reports[-1]["artifacts"]
+    eq = reports[-1].get("eq_prev")
+    if (not isinstance(eq, dict) or data.get("artifacts") != current or
+            any(eq.get(key) is not True or previous[key + "_sha256"] != current[key + "_sha256"]
+                for key in ("backend", "frontend"))):
+        return False
     out = dict(data)
     out["fast_path"] = True
     out["elapsed_s"] = round(now() - started, 6)
@@ -487,6 +501,7 @@ def build_stage_binary(frontend_c: Path, backend_c: Path, out: Path, stage: int,
         jobs=OB.jobs_value(cfg.build_cfg),
         report_path=report_path,
         generated_c_shards=shard_report,
+        reuse_stamps=cfg.cache_enabled,
         **({"object_reuse": object_reuse} if object_reuse else {}),
     )
     ss = shard_report.get("summary", {}) if isinstance(shard_report, dict) else {}
@@ -675,24 +690,71 @@ def c_compile_identity(cfg: StageConfig) -> str | None:
                       "environment": dict(os.environ)})
 
 
-def promote(cfg: StageConfig, last: int) -> None:
-    print(f"STAGE_LOOP: promote stage{last} -> compiler/stage0")
-    stage_dir = cfg.work / f"stage{last}"
-    # A Windows-native compiler writes CRLF through the C text stream, while
-    # .gitattributes commits stage0 as LF. Install text through the binary
-    # writer so the manifest hashes the bytes that a clean checkout retains.
-    for name in ("driver_u.c", "backend_u.c"):
-        src = stage_dir / name
-        dst = ROOT / "compiler/stage0" / name
-        GCS.write_text_if_changed(dst, GCS.read_text(src))
-    hash_path = ROOT / "docs/generated_artifact_hashes.sha256"
-    lines = []
-    for p in (ROOT / "compiler/stage0/backend_u.c", ROOT / "compiler/stage0/driver_u.c"):
-        lines.append(f"{sha256_file(p)}  {rel(p)}\n")
-    # sha256sum -c rejects CRLF path names; always write LF.
-    hash_path.write_bytes("".join(lines).encode("ascii"))
-    print("STAGE_LOOP: hashes updated")
-    subprocess.run(["sh", str(ROOT / "scripts/bootstrap.sh")], cwd=str(ROOT), env=cfg.env, check=True)
+def restore_promotion_file(backup: Path, destination: Path) -> None:
+    if not backup.exists():
+        destination.unlink(missing_ok=True)
+    elif not files_eq(backup, destination):
+        copy_atomic(backup, destination)
+
+
+def promote(cfg: StageConfig, last: int, artifacts: dict, seed_sha: str) -> None:
+    import bootstrap_compiler as bootstrap
+    import bootstrap_inputs as inputs
+
+    hash_list = "docs/generated_artifact_hashes.sha256"
+    installed = cfg.c_build_dir / "ouro1"
+    with (OB.cache_access(ROOT / "_build/stage0-promotion", exclusive=True),
+          OB.compiler_publication_lock(installed, exclusive=True), tempfile.TemporaryDirectory(dir=cfg.work) as tmp):
+        if sha256_file(installed) != seed_sha:
+            raise ValueError(f"{installed} changed before promotion")
+        candidate = Path(tmp)
+        digests = {}
+        for name, kind in (("driver_u.c", "frontend"), ("backend_u.c", "backend")):
+            relative = "compiler/stage0/" + name
+            text, row = GCS.read_source_text_digest(cfg.work / f"stage{last}" / name,
+                                                    expected_raw_sha256=artifacts[kind + "_sha256"])
+            GCS.write_text_if_changed(candidate / relative, text)
+            digests[relative] = row["sha256"]
+        inputs.verify_stage0(candidate, inputs.load_manifest(ROOT))
+        hashes = "".join(f"{digest}  {name}\n" for name, digest in sorted(digests.items()))
+        GCS.write_text_if_changed(candidate / hash_list, hashes)
+        old_hash_list = (ROOT / hash_list).read_bytes()
+        original = bootstrap.current_inputs(ROOT, cfg.build_cfg, OB)
+        files = {**original["sources"], inputs.ARCHIVE: original["archive_sha256"],
+                 inputs.MANIFEST: original["manifest_sha256"], **original.get("bridge2", {})}
+        for name, digest in files.items():
+            bootstrap.copy_input(ROOT / name, candidate / name, digest)
+
+        build_dir = candidate / "_build"
+        binary = build_dir / "c/ouro1"
+        values = {**cfg.build_cfg.values, "build_dir": str(build_dir), "c_build_dir": str(binary.parent),
+                  "cache_dir": str(candidate / "_cache"), "cache_enabled": False, "ccache": "disabled"}
+        private_config = OB.ResolvedConfig(values, cfg.build_cfg.sources)
+        compiler = bootstrap.ensure_current_compiler(private_config, OB, candidate)
+        successor = Path(compiler["work"]) / "out/p2"
+        for name, digest in digests.items():
+            if GCS.read_normalized_source_digest(successor / Path(name).name)["sha256"] != digest:
+                raise ValueError(f"rebuilt successor differs from candidate {name}")
+        bootstrap.verify_current_inputs(ROOT, original)
+        if (ROOT / hash_list).read_bytes() != old_hash_list:
+            raise ValueError(f"{hash_list} changed during promotion")
+        selected = {**original, "stage0": digests}
+        targets = [*(ROOT / name for name in (*digests, hash_list)), installed, installed.with_name("ouro1.bootstrap.json")]
+        with ExitStack() as rollback:
+            for i, target in enumerate(targets):
+                if target.resolve() != target.absolute():
+                    raise ValueError(f"promotion requires a regular path: {target}")
+                backup = candidate / f"backup-{i}"
+                if target.exists():
+                    shutil.copy2(target, backup)
+                rollback.callback(restore_promotion_file, backup, target)
+            for name in (*digests, hash_list):
+                GCS.write_bytes_if_changed(ROOT / name, (candidate / name).read_bytes())
+            copied = bootstrap.copy_verified_compiler(ROOT, selected, source=binary, source_build=build_dir,
+                                                       output=installed, output_build=cfg.build_dir)
+            if copied is None:
+                raise ValueError("candidate compiler evidence failed verification")
+            rollback.pop_all()
 
 
 def run_loop(cfg: StageConfig) -> int:
@@ -712,10 +774,10 @@ def _run_loop(cfg: StageConfig, *, reuse_static: bool) -> int:
     seed = ensure_seed(cfg)
     signature, sig_meta = stage_signature(cfg, seed)
     print(f"=== stage_loop max={cfg.max_stages} fuel={cfg.fuel} signature={signature[:16]} ===")
-    if maybe_fast_path(cfg, signature, started):
+    seed_sha = sig_meta["digests"]["seed_binary"]["sha256"]
+    if maybe_fast_path(cfg, signature, seed_sha, started):
         return 0
 
-    seed_sha = sig_meta["digests"]["seed_binary"]["sha256"]
     stage0 = cfg.work / "ouro1_stage0"
     copy_atomic(seed, stage0)
     for name in ("driver_u.c", "backend_u.c"):
@@ -753,8 +815,8 @@ def _run_loop(cfg: StageConfig, *, reuse_static: bool) -> int:
                 message=f"STAGE_LOOP: FAIL seed changed while staging {seed} -> {stage0}",
             )
         report: dict = {"stage": i, "reused": False}
-        arts = verified_stage_artifacts(stamp, signature=signature, stage=i, prev_sha=prev_sha,
-                                        stage_dir=sdir, bin_path=bin_path)
+        arts = (verified_stage_artifacts(stamp, signature=signature, stage=i, prev_sha=prev_sha,
+                                         stage_dir=sdir, bin_path=bin_path) if cfg.cache_enabled and not cfg.promote else None)
         if arts is not None:
             previous_c_identity = None
             report["reused"] = True
@@ -837,10 +899,6 @@ def _run_loop(cfg: StageConfig, *, reuse_static: bool) -> int:
         last = i
 
     pass_gate = bool(fixpoint)
-    if pass_gate:
-        print(f"STAGE_LOOP: PASS fixpoint at stage{last} (frontend == backend)")
-    else:
-        print(f"STAGE_LOOP: FAIL no fixpoint after {last} stages backend_eq={int(be_eq)} frontend_eq={int(fe_eq)}")
     last_dir = cfg.work / f"stage{last}"
     last_bin = cfg.work / f"ouro1_stage{last}"
     arts = artifact_summary(last_dir, last_bin) if last else {}
@@ -864,9 +922,28 @@ def _run_loop(cfg: StageConfig, *, reuse_static: bool) -> int:
         "module_cache_summary": summarize_module_caches(stage_reports),
         "signature_meta": {"kind": sig_meta.get("kind"), "digest_count": len(sig_meta.get("digests", {}))},
     }
-    write_status(cfg, data)
     if cfg.promote and fixpoint:
-        promote(cfg, last)
+        write_status(cfg, {**data, "pass": False, "pending": "promotion"})
+        try:
+            previous = stage_reports[-2]["artifacts"]
+            if (stage_reports[-1]["artifacts"] != arts
+                    or any(previous[key] != arts[key] for key in ("frontend_sha256", "backend_sha256"))):
+                raise ValueError("stage outputs changed during comparison")
+            if stage_signature(cfg, seed)[0] != signature:
+                raise ValueError("stage inputs changed before promotion")
+            promote(cfg, last, arts, seed_sha)
+        except (*STAGE_OP_ERRORS, SystemExit) as error:
+            data.update({"pass": False, "failed_at": "promotion", "elapsed_s": round(now() - started, 6)})
+            write_status(cfg, data)
+            print(f"STAGE_LOOP: FAIL promotion: {error}", file=sys.stderr)
+            return 1
+        data["promoted"] = True
+        data["elapsed_s"] = round(now() - started, 6)
+    if pass_gate:
+        print(f"STAGE_LOOP: PASS fixpoint at stage{last} (frontend and backend match the preceding stage)")
+    else:
+        print(f"STAGE_LOOP: FAIL no fixpoint after {last} stages backend_eq={int(be_eq)} frontend_eq={int(fe_eq)}")
+    write_status(cfg, data)
     return 0 if pass_gate else 1
 
 

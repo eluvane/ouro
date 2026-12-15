@@ -1,7 +1,7 @@
 -- Public source compilation uses the canonical declaration checker for roots
 -- and imported bodies, and returns the bodies that checker actually produced.
 
-import "../compiler/driver.ouro", "../compiler/edit_check.ouro",
+import "../compiler/driver.ouro", "../compiler/edit_check.ouro", "../compiler/erasure_checked.ouro",
   "../std/io.ouro",
   "../std/collections.ouro",
   "compiler_program_lookup.ouro",
@@ -122,7 +122,10 @@ private def driver_edit_record_change : Bool :=
     let changed := files "record Point : Type where y : Nat; end;" in
     match check_units_before_edit driver_test_fuel path original with
     | CErr _ => False
-    | COk saved => driver_edit_matches_cold saved False driver_test_fuel path changed
+    | COk saved =>
+      let collected := reverse_lin (Pair (List Nat) (List Nat)) original in
+      driver_edit_matches_cold saved False driver_test_fuel path changed &&
+        driver_edit_matches_cold saved True driver_test_fuel path collected
     end;
 
 private def driver_edit_cache_laws : List DriverLaw :=
@@ -514,6 +517,12 @@ def driver_test_diagnostic_laws : List DriverLaw :=
       , driver_test_good "record typed local shadows a nominal name"
           (prim_string_concat driver_test_nested_record
             "def city : Nat := let item : Address := home in let item : Other := { city := S Z } in item.city; ")
+      , driver_test_good "accessor parameter preserves names in the field type"
+          "inductive p : Type := | Yes : p; inductive _p : Type := | No : _p; record Box : Type where run : p -> _p; end; def use (b : Box) : p -> _p := b.run;"
+      , driver_test_bad "a record accepts only one constructor declaration" 71
+          "record Box : Type where constructor First; x : Nat; constructor Second; end;"
+      , driver_test_bad "a constructor cannot use its own accessor name" 76
+          "record Box : Type where constructor Box_x; x : Nat; end;"
       , driver_test_good "record field destructure accepts a selected subset"
           (prim_string_concat driver_test_record
             "def value : Nat := let { x, -- selected\n } : Point := { x := S Z, y := Z } in x; ")
@@ -667,6 +676,37 @@ def driver_test_checked_body : DriverLaw :=
            end
        end)
       (driver_test_status(List (Pair Nat CoreTerm), result));
+
+private def driver_type_application_preserved (entries : List Entry) (type_globals : List Nat)
+    (alias signature : CoreTerm) : Bool :=
+    let number : CoreTerm := CInd 100 in
+    let natural : Entry := MkIndEntry 100 (MkIndDecl 100 [] [] 0
+      [MkCtor 101 number, MkCtor 102 (CPi number number)]) in
+    let environment : CheckEnvironment := check_environment_from_entries (Cons Entry natural entries) in
+    match check_term_checked_indexed 128 environment [] alias signature with
+    | CheckErr _ => False
+    | CheckOk _ => match erasure_prepare_closed_indexed 128 environment type_globals alias with
+        | CheckErr _ => False | CheckOk prepared => eqTerm 128 alias prepared end
+    end;
+
+private def driver_indexed_type_keeps_limit : Bool :=
+    let number : CoreTerm := CInd 100 in
+    let domain : Param := MkParam 120 (CSort 0) in
+    let limit : Param := MkParam 121 number in
+    let alias : CoreTerm := CLam (CSort 0) (CLam number (CApp (CApp (CInd 110) (CRel 1)) (CRel 0))) in
+    let signature : CoreTerm := CPi (CSort 0) (CPi number (CSort 0)) in
+    let keeps_limit (parameters : List Param) (indices : List CoreTerm) : Bool :=
+      let family : Entry := MkIndEntry 110 (MkIndDecl 110 parameters indices 0 []) in
+      driver_type_application_preserved [family] [100, 110] alias signature in
+    andb (keeps_limit [domain, limit] []) (keeps_limit [domain] [number]);
+
+private def driver_inductive_accepts_type_family : Bool :=
+    let number : CoreTerm := CInd 100 in
+    let kind : CoreTerm := CPi number (CSort 0) in
+    let family : Entry := MkEntry 130 kind (Just CoreTerm (CLam number number)) in
+    let holder : Entry := MkIndEntry 110 (MkIndDecl 110 [MkParam 120 (CSort 1), MkParam 121 (CRel 0)] [] 0 []) in
+    driver_type_application_preserved [family, holder] [100, 110, 130]
+      (CApp (CApp (CInd 110) kind) (CConst 130)) (CSort 0);
 
 def driver_test_module_pair (root : String) (left : String) (right : String)
     : CompResult (List (Pair Nat CoreTerm)) :=
@@ -1020,14 +1060,60 @@ def driver_test_relocation_law : DriverLaw :=
         end
     end;
 
+private def driver_match_check (label : String) (expected : Nat) (body : String) : DriverLaw :=
+    let source := prim_string_concat "inductive Bool : Type := | True : Bool | False : Bool; inductive Box : Type := | Pack : Bool -> Box; " body in
+    let result := driver_test_checked_units [compiler_test_unit "main.ouro" source] in
+    if eqNat expected Z then driver_test_accept CheckedProgram label result
+    else driver_test_error CheckedProgram label expected result;
+
 def driver_test_surface_laws : List DriverLaw :=
     [ driver_test_good "accept a checked constructor value" "def value : Nat := Z;"
+    , driver_match_check "a closed inhabited subject needs branches" 2
+        "def f : Bool := match True with end;"
+    , driver_match_check "an empty match cannot skip an unknown second subject" 10
+        "def f : Bool := match True, unknown with end;"
+    , driver_match_check "a row cannot append a pattern beyond the last subject" 10
+        "def f (a : Box) : Bool := match a with | Pack z, True => z end;"
+    , driver_match_check "a grouped constructor retains each row's field arity" 10
+        "def f (a : Box) (b : Bool) : Bool := match a, b with | Pack z, False => z | Pack, True => True end;"
+    , driver_match_check "matching row widths still require the constructor's declared fields" 2
+        "def f (a : Box) (b : Bool) : Bool := match a, b with | Pack, False => True | Pack, True => False end;"
+    , driver_match_check "a short trailing row cannot hide an ill-typed body" 10
+        "def f (a : Box) (b : Bool) : Bool := match a, b with | Pack z, False => z | Pack y, True => True | Pack y => Type end;"
+    , driver_match_check "the field count of an unknown head cannot identify a constructor" 2
+        "def f (b : Bool) : Bool -> Bool -> Bool := match b with | a0 x => x | False => fun (a0 x : Bool) => False end;"
+    , driver_match_check "a constructor from another family cannot fill the last column" 2
+        "def f (a : Box) (b : Bool) : Bool := match a, b with | Pack x, True => x | Pack y, Pack z => z end;"
+    , driver_match_check "renaming fields cannot give a repeated matrix row a different constructor" 2
+        "def f (a : Box) (b : Bool) : Bool := match a, b with | Pack x, True => x | Pack y, True => y | Pack z, False => z end;"
+    , driver_match_check "complete matrix preserves each constructor's fields" 0
+        "def f (a : Box) (b : Bool) : Bool := match a, b with | Pack x, True => x | Pack y, False => y end;"
+    , driver_match_check "empty elimination remains valid for an empty family" 0
+        "inductive Empty : Type := ; def absurd (A : Type) (e : Empty) : A := match e with end;"
+    , driver_match_check "the result type of a call identifies an empty family" 0
+        "inductive Empty : Type := ; axiom witness : Bool -> Empty; def absurd (b : Bool) : Bool := match witness b with end;"
     , driver_test_good "accept an explicit assumption" "axiom value : Nat;"
     , driver_test_good "accept universe annotation" "def universe : Type1 := Type;"
     , driver_test_good "accept dependent identity"
         "def identity (A : Type) (x : A) : A := x;"
+    , driver_test_good "repeated callback type hints accept renamed binders"
+        "def choose {A : Type} (x y : A) : A := x; def left (a : Nat) : Nat := a; def right (b : Nat) : Nat := b; def inferred : Nat := let f := choose left right in f Z; inductive Eq (A : Type) (x : A) : A -> Type := | refl : Eq A x x; def agrees : Eq Nat inferred (choose (Nat -> Nat) left right Z) := refl Nat Z;"
+    , driver_test_bad "repeated callback type hints reject different domains" 41
+        "inductive Flag : Type := | On : Flag; def choose {A : Type} (x y : A) : A := x; def left (a : Nat) : Nat := a; def right (b : Flag) : Nat := Z; def bad : Nat := let f := choose left right in f Z;"
+    , driver_test_good "implicit calls and constructor tests use the field type"
+        "inductive Wrapper : Type := | Wrap : Nat -> Wrapper; def identity {A : Type} (x : A) : A := x; def value (w : Wrapper) : Nat := match w with | Wrap x => identity x end; def zero (w : Wrapper) : Nat := match w with | Wrap x => if let Z := x then Z else S Z end; inductive Eq (A : Type) (x : A) : A -> Type := | refl : Eq A x x; def agrees : Eq Nat (value (Wrap (S Z))) (S Z) := refl Nat (S Z);"
+    , driver_test_bad "a constructor field cannot inhabit its enclosing family" 41
+        "inductive Wrapper : Type := | Wrap : Nat -> Wrapper; def identity {A : Type} (x : A) : A := x; def bad (w : Wrapper) : Wrapper := match w with | Wrap x => identity x end;"
+    , driver_test_good "constructor parameters are substituted in the caller's scope"
+        "inductive Duo (A B : Type) : Type := | Both : B -> A -> Duo A B; def identity {A : Type} (x : A) : A := x; def first (B C : Type) (d : Duo B C) : B := match d with | Both _ x => identity x end;"
+    , driver_test_good "constructor tests keep outer type variables in their field types"
+        "inductive Duo (A B : Type) : Type := | Both : B -> A -> Duo A B; def identity {A : Type} (x : A) : A := x; def pick (B C : Type) (initial : B) (d : Duo B C) : B := if let Both first second := d then identity second else initial;"
     , driver_test_summary
     , driver_test_checked_body
+    , MkDriverLaw "inductive type applications retain numeric parameters and indices"
+        driver_indexed_type_keeps_limit "checked Core retains the limit variable"
+    , MkDriverLaw "an inductive type accepts a type family as its value argument"
+        driver_inductive_accepts_type_family "checked Core retains the family"
     , driver_test_bad "reject wrong definition body" 41 "def bad : Nat := Type;"
     , driver_test_bad "reject a declaration whose annotation is a value" 42
         "def bad : Z := Z;"
@@ -1380,6 +1466,21 @@ def driver_test_import_laws : List DriverLaw :=
     , driver_test_reject_pair "an open still checks an unused imported body" 41
         "import \"a.ouro\" as A; import \"b.ouro\" as B; def value : Nat := open A in Z;"
         driver_test_nat "axiom Other : Type; def hidden : Other := Type;"
+    , driver_test_reject_pair "an earlier sibling cannot supply a missing import" 95
+        "import \"a.ouro\"; import \"b.ouro\";" "axiom Owned : Type;" "def use : Type := Owned;"
+    , driver_test_reject_pair "a later sibling cannot supply a missing import" 95
+        "import \"b.ouro\"; import \"a.ouro\";" "axiom Owned : Type;" "def use : Type := Owned;"
+    , driver_test_reject_pair "an unrelated private declaration preserves sibling isolation" 95
+        "import \"a.ouro\"; import \"b.ouro\"; private axiom Local : Type;"
+        "axiom Owned : Type;" "def use : Type := Owned;"
+    , driver_test_reject_pair "aliases in the root cannot expose a name to its sibling" 95
+        "import \"a.ouro\" as A; import \"b.ouro\" as B;" "axiom Owned : Type;" "def use : Type := Owned;"
+    , driver_test_accept_pair "an explicit import supplies its declared name"
+        "import \"b.ouro\"; import \"a.ouro\";" "axiom Owned : Type;" "import \"a.ouro\"; def use : Type := Owned;"
+    , driver_test_accept_pair "plain imports inherit names on a transitive path"
+        "import \"b.ouro\"; def use : Type := Owned;" "axiom Owned : Type;" "import \"a.ouro\";"
+    , driver_test_accept_pair "a local binder can use the spelling of an unreachable sibling name"
+        "import \"a.ouro\"; import \"b.ouro\";" "axiom Owned : Type;" "def keep (Owned : Type) : Type := Owned;"
     , driver_test_reject_pair "plain colliding imports still reject duplicate declarations" 45
         "import \"a.ouro\"; import \"b.ouro\";"
         "axiom Shared : Type;" "axiom Shared : Type;"
@@ -1499,6 +1600,22 @@ def driver_test_import_laws : List DriverLaw :=
         "import \"a.ouro\" as A; def point : A.Point := A.MkPoint A.Z; def value : A.Nat := A.Point_x point;"
         "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
         "axiom Other : Type;"
+    , driver_test_accept_pair "qualified same-name records keep their own field types"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def a : A.State := { x := A.On }; def b : B.State := { x := B.Red }; def left : A.Bit := a.x; def right : B.Color := b.x;"
+        "inductive Bit : Type := | On : Bit; record State : Type where x : Bit; end;"
+        "inductive Color : Type := | Red : Color; record State : Type where x : Color; end;"
+    , driver_test_accept_pair "selected record types retain their constructor and projection owners"
+        "import \"a.ouro\" as A exposing (State as LeftState, State_x, MkState, Bit, On); import \"b.ouro\" as B exposing (State as RightState, State_x, MkState, Color, Red); def a : LeftState := { x := On }; def b : RightState := { x := Red }; def get_a : Bit := a.x; def get_b : Color := b.x;"
+        "inductive Bit : Type := | On : Bit; record State : Type where x : Bit; end;"
+        "inductive Color : Type := | Red : Color; record State : Type where x : Color; end;"
+    , driver_test_accept_pair "private records can share generated names across modules"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def left : A.Bit := A.get; def right : B.Color := B.get;"
+        "inductive Bit : Type := | On : Bit; private record State : Type where x : Bit; end; def get : Bit := State_x (MkState On);"
+        "inductive Color : Type := | Red : Color; private record State : Type where x : Color; end; def get : Color := State_x (MkState Red);"
+    , driver_test_reject_pair "an accessor requires a record from its own module" 41
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong (b : B.State) : A.Bit := A.State_x b;"
+        "inductive Bit : Type := | On : Bit; record State : Type where x : Bit; end;"
+        "inductive Color : Type := | Red : Color; record State : Type where x : Color; end;"
     , driver_test_accept_owner "foreign qualified field annotation uses the declaring alias"
         "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def updated : A.Box := { A.box with value := A.Box_value A.box };"
         driver_test_record_owner_qualified driver_test_record_owner_target
@@ -1665,12 +1782,44 @@ def driver_test_import_laws : List DriverLaw :=
     ];
 
 def driver_test_effect_laws : List DriverLaw :=
+    let ask (argument : String) : String := prim_string_concat
+      "effect Ask : Nat -> Nat; def handled : Nat := handle perform Ask("
+      (prim_string_concat argument ") with | Ask (ignored) k => k Z | pure x => x end;") in
+    let dependent (index : String) : String := prim_string_concat
+      "inductive SameAt (x : Nat) : Nat -> Type := | SameAtRefl : SameAt x x; effect Echo : (n : Nat) -> SameAt n n; def result : SameAt Z Z := handle perform Echo(Z) with | Echo (value) k => k (SameAtRefl "
+      (prim_string_concat index ") | pure x => x end;") in
     [ driver_test_good "effect roots still check ordinary valid definitions"
         "effect Console where | write : Nat -> Nat def value : Nat := Z;"
     , driver_test_bad "effect roots reject an invalid definition" 41
         "effect Console where | write : Nat -> Nat def bad : Nat := Type;"
     , driver_test_good "source pipeline applies the shared handler rewrite"
         "effect Console where | write : Nat -> Nat def handled : Nat := handle perform write(Z) with | write (n) k => k n | pure x => x end;"
+    , driver_test_good "a checked operation argument may be unused" (ask "Z")
+    , driver_test_good "a resume checks against its dependent result type" (dependent "value")
+    , driver_test_bad "a resume cannot change its result index" 41 (dependent "(S value)")
+    , driver_test_good "a repeated clause binder names the first argument"
+        "inductive SameAt (x : Nat) : Nat -> Type := | SameAtRefl : SameAt x x; effect Pick : Nat -> Nat -> Nat; def first : Nat := handle perform Pick(Z, S Z) with | Pick (x, x) k => k x | pure r => r end; def result : SameAt Z first := SameAtRefl Z;"
+    , driver_test_bad "an unused operation argument still needs its declared type" 41 (ask "Type")
+    , driver_test_bad "an unused operation argument still needs a definition" 2 (ask "missing")
+    , driver_test_bad "an unused operation argument cannot contain a hole" 61 (ask "?missing")
+    , driver_test_bad "a handler cannot introduce an undeclared operation" 2
+        "def handled : Nat := handle perform Ghost with | Ghost k => k Z | pure x => x end;"
+    , driver_test_bad "an unused clause still checks its resume value" 41
+        "effect Ask : Type; def handled : Nat := handle Z with | Ask k => k Z | pure x => x end;"
+    , driver_test_bad "a perform must supply each operation parameter" 2
+        "effect Ask : Nat -> Nat; def handled : Nat := handle perform Ask with | Ask (n) k => k Z | pure x => x end;"
+    , driver_test_bad "a resume cannot call the continuation a second time" 2
+        "effect Ask : Nat; def handled : Nat := handle perform Ask with | Ask k => k (k Z) | pure x => x end;"
+    , driver_test_good "an operation signature keeps its type when a local shadows its name"
+        "effect Ask : Nat -> Nat; def handled (Nat : Type) : Nat -> Nat := fun (x : Nat) => handle x with | Ask (n) k => k Z | pure y => y end;"
+    , driver_test_good "a handler preserves a shadowing parameter's public call label"
+        "effect Ask : Nat; def handled (Nat : Type) : Type := handle Nat with | Ask k => k Z | pure x => x end; def use : Type := handled(Nat := Nat);"
+    , driver_test_good "an annotated lambda carries its own dependent names into the handler result"
+        "def answer : (T : Type) -> T -> T := fun (A : Type) => fun (x : A) => handle x with | pure y => y end;"
+    , driver_test_accept (List (Pair Nat CoreTerm)) "a handler uses an imported operation signature"
+        (driver_test_units
+          "import \"dep.ouro\"; def handled : Nat := handle perform Ask(Z) with | Ask (n) k => k n | pure x => x end;"
+          (prim_string_concat driver_test_nat "effect Ask : Nat -> Nat;"))
     , driver_test_accept (List (Pair Nat CoreTerm)) "a pure handler preserves IO binds in an import"
         (driver_test_units
           "import \"dep.ouro\"; def handled : IO Nat := handle imported with | pure x => x end;"
@@ -1679,6 +1828,9 @@ def driver_test_effect_laws : List DriverLaw :=
     , driver_test_good "a resumed value stays between ordinary IO binds"
         (prim_string_concat driver_test_runtime_io
           "representation Nat := \"ouro.nat\"; effect Ask : Nat; def handled : IO Nat := handle do let! before := keep 1; let! answer := perform Ask; let! after := keep answer; keep after with | Ask k => k 2 | pure x => x end;")
+    , driver_test_good "an IO resume with a literal runs once and binds its payload"
+        (prim_string_concat driver_test_runtime_io
+          "representation Nat := \"ouro.nat\"; effect Ask : IO Nat; def handled : IO Nat := handle do let! result := perform Ask; keep result with | Ask k => k (keep 1) | pure x => x end;")
     , driver_test_bad "a pure handler still rejects an ordinary non-IO bind" 41
         (prim_string_concat driver_test_runtime_io
           "representation Nat := \"ouro.nat\"; def handled : IO Nat := handle do let! item := 1; keep item with | pure x => x end;")
@@ -2043,9 +2195,20 @@ def driver_trace_typed_result (items : List FileItem) : CheckedEmittedResult :=
 
 def driver_trace_typed_missing_and_byte_units : Bool :=
   let result : CheckedEmittedResult := driver_trace_typed_result [driver_trace_typed_item] in
-  andb(driver_trace_typed_unknown [] [driver_trace_typed_decl] result,
-    driver_trace_typed_unknown [SourceDeclOf (Nothing Nat) driver_trace_typed_decl]
-      [driver_trace_typed_decl] result);
+  driver_trace_typed_unknown [] [driver_trace_typed_decl] result &&
+    match checked_emitted_source_result [SourceDeclOf (Nothing Nat) driver_trace_typed_decl]
+        [driver_trace_typed_decl] result with
+    | SourceOk _ => False | SourceErr failure => let (SourceFailureOf error metadata) := failure in
+      let (ErrCode code detail) := error in let (MkPair owner cause) := metadata in
+      eqNat code 41 && eqNat detail 7 && eqNat (driver_trace_cause_tag cause) 0 &&
+        match owner with | Nothing => False | Just selected =>
+          let (SourceFailureOwnerOf declaration origin) := selected in
+          let (MkPair name phase) := declaration in let (MkPair unit span) := origin in
+          eqNat name 7 && eqNat (compiler_test_compile_phase_nat phase) 4 &&
+            (if let Nothing := (unit : Maybe Nat) then True else False) &&
+            (if let Nothing := (span : Maybe (Pair Nat Nat)) then True else False)
+        end
+    end;
 
 def driver_trace_typed_aligned : Bool :=
   match source_checked_definition_owner [driver_trace_typed_item] 7
@@ -2261,7 +2424,7 @@ def driver_branch_first_constructor : Bool :=
        else eqTerm 100 (elaborate 100 body []) (elaborate 100 term [])) in
   list_eq (Pair Nat Surface) same pairs
     [MkPair Nat Surface 31 (SSort 2), MkPair Nat Surface 31 (SHole 0),
-     MkPair Nat Surface 1 (SLam 77 (SInd 30) (SVar 77))];
+     MkPair Nat Surface 77 (SHole 0)];
 
 def driver_var_env : LowerEnv :=
   driver_var_env_with
@@ -2425,8 +2588,8 @@ def driver_trace_laws : List DriverLaw :=
         (driver_trace_files "import \"dep.ouro\"; def broken : Nat := Type;" driver_test_nat)
         (driver_test_units "import \"dep.ouro\"; def broken : Nat := Type;" driver_test_nat)
         "main.ouro" "broken") "code=41; unit=main.ouro; owner=broken; core"
-  , MkDriverLaw "typed absent and byte-only unit stays unknown"
-      driver_trace_typed_missing_and_byte_units "owner=None; original error"
+  , MkDriverLaw "typed byte-only slot retains its owner and missing slot stays unknown"
+      driver_trace_typed_missing_and_byte_units "code=41; byte-only owner=7; unit=None"
   , MkDriverLaw "typed ambiguous item or source cannot choose first unit"
       driver_trace_typed_ambiguous "owner=None; original error"
   , MkDriverLaw "typed changed source slot cannot supply a unit"
@@ -2448,8 +2611,8 @@ def driver_trace_laws : List DriverLaw :=
          SourceDeclOf (Just Nat 13) (DDef 9 (ESort 2) (ENat 92) 0 [])]
         (Nothing Nat) (Just Nat 13))
       "names=7,9; units=None,13; annotations=1,2; causes=71,92"
-  , MkDriverLaw "branch arity uses the first constructor and unknown heads stay bound"
-      driver_branch_first_constructor "sort, hole, identity"
+  , MkDriverLaw "branch arity uses the first constructor and rejects unknown heads"
+      driver_branch_first_constructor "sort, wrong field count, unresolved head"
   , MkDriverLaw "bare marked constructor keeps zero-head-fuel boundary"
       driver_var_constructor_fuel "fuel=1:bare; fuel=2:applied; cause=None"
   , MkDriverLaw "bare marked definition keeps zero-head-fuel boundary"

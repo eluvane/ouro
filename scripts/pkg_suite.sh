@@ -102,6 +102,14 @@ verify_invalid_lock() {
 	fi
 }
 
+pkg_check_source() {
+	if [ -n "$NATIVE_TOOLS" ]; then
+		"$NATIVE_TOOLS/coil.exe" check "$1"
+	else
+		sh "$ROOT/scripts/ouro1.sh" check "$1"
+	fi
+}
+
 PROJ="$OUT/proj"
 mkdir -p "$PROJ"
 cd "$PROJ"
@@ -131,6 +139,29 @@ else
 	bad help "expected zero"
 	cat "$OUT/last.err" >&2
 fi
+
+mkdir -p "$OUT/shared-seal"
+cd "$OUT/shared-seal"
+if status "$PKG" list || ! grep -Fxq 'no Ouro.seal' "$OUT/last.err"; then
+	bad seal-missing "expected missing manifest"
+else
+	ok seal-missing
+fi
+cp "$ROOT/tests/pkg_config.seal" Ouro.seal
+if status "$PKG" list && grep -Fq 'c_out' "$OUT/last.out"; then
+	ok seal-bare-size
+else
+	bad seal-bare-size "valid seal rejected"
+	cat "$OUT/last.err" >&2
+fi
+sed 's/2048mb/1.5mb/' "$ROOT/tests/pkg_config.seal" >Ouro.seal
+size_line=$(awk '/2048mb/{print NR}' "$ROOT/tests/pkg_config.seal")
+if status "$PKG" list || ! grep -Fxq "invalid Ouro.seal:$size_line" "$OUT/last.err"; then
+	bad seal-invalid-size "expected manifest and physical line"
+else
+	ok seal-invalid-size
+fi
+cd "$PROJ"
 
 "$PKG" add greet --range '^0.1.0' >"$OUT/add.log" 2>&1
 "$PKG" add greet --range='>=0.1.0' >>"$OUT/add.log" 2>&1
@@ -195,6 +226,28 @@ reject_add_option() {
 
 reject_add_option add-unknown-option 'add: unknown option: --rang' --rang '^0.1.0'
 reject_add_option add-unsupported-flag 'add: unsupported flag: r' -r '^0.1.0'
+reject_add_option add-duplicate-range 'add: duplicate option: --range' --range '*' --range='^1.0.0'
+reject_add_option add-empty-range 'add: missing option value: --range' --range ''
+reject_add_option add-surplus-positional 'add: unexpected argument: extra' -- extra
+
+reject_pkg_arguments() {
+	case_name=$1
+	shift
+	if status "$PKG" "$@"; then
+		bad "$case_name" "expected argument error"
+	elif [ "$?" -eq 2 ] && [ -s "$OUT/last.err" ] && [ ! -s "$OUT/last.out" ] &&
+		[ ! -e Ouro.lock ] && [ ! -e _ouro_pkgs ] && cmp -s "$PROJ/Ouro.seal" Ouro.seal; then
+		ok "$case_name"
+	else
+		bad "$case_name" "argument handling changed package state or returned unexpected status"
+		cat "$OUT/last.err" >&2
+	fi
+}
+reject_pkg_arguments install-valued-sha256 install --sha256=true
+reject_pkg_arguments verify-valued-sha256 verify --sha256=false
+reject_pkg_arguments verify-unknown verify --typo=true
+reject_pkg_arguments lock-duplicate-sha256 lock --sha256 --sha256
+reject_pkg_arguments list-surplus-positional list ignored
 
 cp "$PROJ/Ouro.seal" Ouro.seal
 if status "$PKG" add -- hello && grep -Fq 'hello = "*"' Ouro.seal; then
@@ -252,6 +305,73 @@ if grep -q 'greet' Ouro.seal; then
 else
 	ok remove
 fi
+
+for format in rolling sha256; do
+	retired="$OUT/proj-retired-$format"
+	fresh="$OUT/proj-retired-fresh-$format"
+	mkdir -p "$retired" "$fresh"
+	cp "$PROJ/Ouro.seal" "$retired/Ouro.seal"
+	cp "$PROJ/Ouro.seal" "$fresh/Ouro.seal"
+	cd "$retired"
+	"$PKG" add greet --range '^0.1.0' >"$OUT/retired-$format.log" 2>&1
+	if [ "$format" = sha256 ]; then
+		"$PKG" install --sha256 >>"$OUT/retired-$format.log" 2>&1
+		(cd "$fresh" && "$PKG" install --sha256) >>"$OUT/retired-$format.log" 2>&1
+		printf 'import "_ouro_pkgs/greet/src/lib.ouro"; def answer : Greeting := greet_msg;\n' >consumer.ouro
+		cp consumer.ouro "$fresh/consumer.ouro"
+		if status pkg_check_source "$retired/consumer.ouro" && grep -q CHECK_OK "$OUT/last.out"; then
+			ok retired-import-before
+		else
+			bad retired-import-before "expected the installed dependency to typecheck"
+		fi
+	else
+		"$PKG" install >>"$OUT/retired-$format.log" 2>&1
+		(cd "$fresh" && "$PKG" install) >>"$OUT/retired-$format.log" 2>&1
+	fi
+	"$PKG" remove greet >>"$OUT/retired-$format.log" 2>&1
+	cp Ouro.lock "$OUT/retired-$format.lock"
+	cp _ouro_pkgs/hello/src/lib.ouro "$OUT/retired-$format-lib.ouro"
+	printf '\n-- local edit\n' >>_ouro_pkgs/hello/src/lib.ouro
+	if status "$PKG" install; then
+		bad "retire-dirty-$format" "expected nonzero"
+	elif grep -Fq 'modified retired package: _ouro_pkgs/hello' "$OUT/last.err" &&
+		cmp -s Ouro.lock "$OUT/retired-$format.lock" && [ -f _ouro_pkgs/greet/src/lib.ouro ] &&
+		grep -Fq 'local edit' _ouro_pkgs/hello/src/lib.ouro && [ ! -e .ouro-pkg-update ]; then
+		ok "retire-dirty-$format"
+	else
+		bad "retire-dirty-$format" "wrong error or rollback changed files"
+	fi
+	cp "$OUT/retired-$format-lib.ouro" _ouro_pkgs/hello/src/lib.ouro
+	if status "$PKG" install && grep -Eq '^retiring greet[[:space:]]*$' "$OUT/last.out" &&
+		grep -Eq '^retiring hello[[:space:]]*$' "$OUT/last.out" && cmp -s Ouro.lock "$fresh/Ouro.lock" &&
+		[ ! -e _ouro_pkgs/greet ] && [ ! -e _ouro_pkgs/hello ] && status "$PKG" verify &&
+		(cd "$fresh" && status "$PKG" verify); then
+		ok "retire-direct-and-transitive-$format"
+	else
+		bad "retire-direct-and-transitive-$format" "expected clean and repeat installs to agree"
+	fi
+	if [ "$format" = sha256 ]; then
+		if ! status pkg_check_source "$retired/consumer.ouro" &&
+			grep -Fq 'greet/src/lib.ouro' "$OUT/last.out" "$OUT/last.err" &&
+			! status pkg_check_source "$fresh/consumer.ouro" &&
+			grep -Fq 'greet/src/lib.ouro' "$OUT/last.out" "$OUT/last.err"; then
+			ok retired-import-after
+		else
+			bad retired-import-after "expected the compiler to report the removed import in both projects"
+		fi
+	fi
+	mkdir -p _ouro_pkgs/orphan
+	printf 'keep\n' >_ouro_pkgs/orphan/body.txt
+	if status "$PKG" verify || ! grep -Fq 'unlisted vendor entry: _ouro_pkgs/orphan' "$OUT/last.err" ||
+		status "$PKG" install || ! grep -Fq 'unlisted vendor entry: _ouro_pkgs/orphan' "$OUT/last.err"; then
+		bad "retire-unlisted-$format" "expected install and verify to name the unlisted entry"
+	elif cmp -s Ouro.lock "$fresh/Ouro.lock" && grep -Fxq keep _ouro_pkgs/orphan/body.txt; then
+		ok "retire-unlisted-$format"
+	else
+		bad "retire-unlisted-$format" "lock or unlisted files changed"
+	fi
+done
+cd "$PROJ"
 "$PKG" add greet --range '^0.1.0' >>"$OUT/add.log" 2>&1
 
 "$PKG" update >"$OUT/update.log" 2>&1
@@ -481,14 +601,16 @@ case "$(uname -s)" in
 			>"$STAGED_REG/second/Ouro.seal"
 		printf 'changed second\n' >"$STAGED_REG/second/body.txt"
 		# Windows file opens from Python do not share deletion.
-		if status "$PYTHON" - "$PKG" <<'PY'
+		update_with_open_lock() {
+			status "$PYTHON" - "$PKG" <<'PY'
 import subprocess
 import sys
 
 with open("Ouro.lock", "rb"):
     sys.exit(subprocess.run([sys.argv[1], "update"], timeout=30).returncode)
 PY
-		then
+		}
+		if update_with_open_lock; then
 			bad update-lock-rename-rollback "expected nonzero"
 		elif grep -Eq '^filesystem rename status=[0-9]+ failed: Ouro.lock' "$OUT/last.err" &&
 			cmp -s Ouro.lock "$OUT/staged-before.lock" &&
@@ -498,6 +620,16 @@ PY
 		else
 			bad update-lock-rename-rollback "wrong rejection or publication was not restored"
 			cat "$OUT/last.err" >&2
+		fi
+		"$PKG" remove first >>"$OUT/staged.log" 2>&1
+		if update_with_open_lock; then
+			bad retire-lock-rename-rollback "expected nonzero"
+		elif grep -Eq '^filesystem rename status=[0-9]+ failed: Ouro.lock' "$OUT/last.err" &&
+			cmp -s Ouro.lock "$OUT/staged-before.lock" &&
+			diff -r "$OUT/staged-before-vendor" _ouro_pkgs && [ ! -e .ouro-pkg-update ]; then
+			ok retire-lock-rename-rollback
+		else
+			bad retire-lock-rename-rollback "lock or retired directories were not restored"
 		fi
 		;;
 esac
@@ -705,10 +837,10 @@ cd "$ROOT"
 # child process and reject CHECK_FAIL even if CHECK_OK was printed as well.
 sample_check() {
 	if [ -n "$NATIVE_TOOLS" ]; then
-		"$NATIVE_TOOLS/coil.exe" check "$1" >"$2" 2>&1 || return $?
+		pkg_check_source "$1" >"$2" 2>&1 || return $?
 		! grep -q CHECK_FAIL "$2" || return 1
 	else
-		sh "$ROOT/scripts/ouro1.sh" check "$1" >"$2" 2>&1 || true
+		pkg_check_source "$1" >"$2" 2>&1 || true
 	fi
 	grep -q CHECK_OK "$2"
 }

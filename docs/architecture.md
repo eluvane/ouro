@@ -56,6 +56,9 @@ The frontend preprocesses import aliases and selectors, expands
 [source directives](syntax.md#source-directives), then expands records
 before lexing. The [import preprocessor](../compiler/preprocess_import.ouro) leaves
 expression-level opens in place so the parser can delimit their scope.
+With collector output the record preprocessor walks from dependencies to the
+entry. It also accepts the reverse ordering used by in-memory drivers. The
+parser interns names in the supplied unit order in both cases.
 The [record preprocessor](../compiler/preprocess_record.ouro) records the
 owner and member of generated qualified references. The resolver checks
 these references against the file's imports. Raw code cannot supply the
@@ -123,9 +126,14 @@ declaration's canonical unit ID. The final reversal puts dependencies before
 their importers and restores source order within each unit.
 `resolve_import_paths` uses the same graph walk to return only paths.
 `resolve_imports_fuel` returns the ordered declarations without unit IDs.
-The default recursion budget is 256. Visiting a unit and traversing its
-imports spend fuel. Ordinary declarations do not. Cycles, missing units
-and exhaustion report the affected path and stop the traversal.
+The resolver uses one budget for the complete walk. A closed graph with
+`E` reachable import occurrences takes `2E + 2` steps. Repeated imports
+count toward this limit and each unit contributes its declarations once.
+The default budget allows 262,144 import occurrences. The C host accepts
+at most 512 `--unit` arguments. Callers can supply a smaller budget to
+`resolve_imports_fuel`. The public `resolve_imports_cap` constant remains
+256 for callers that use this explicit budget. Cycles, missing units and
+exhaustion report the affected path and stop the traversal.
 
 ### Lowering and elaboration
 
@@ -170,9 +178,14 @@ lowering failure retains code 2 and its original detail.
 
 `compile_checked_units_with_origin` returns the result and intern table.
 The span remains `Nothing`. After rejection, the CLI can parse the original
-bytes of the reported unit with token spans to underline a unique definition
-or two direct calls. Missing or ambiguous source data leaves the diagnostic
-without an excerpt. This step does not run the checker again. The single-input
+bytes of the reported unit with token spans. For a type mismatch between two
+parameterless inductive types, it can mark the argument of a direct call, a
+typed `let` value, or a match branch and print both type names. It also marks
+a nested named hole or an unknown name when the local scope establishes the
+cause. Dependent types, aliases and incomplete scope retain the declaration
+excerpt. Repeated-work errors can show both direct calls. Missing or ambiguous
+source data leaves the diagnostic without an excerpt. This step does not run
+the checker again. The single-input
 `compile_checked_source_with_origin` takes no path and reports `<input>`.
 The older diagnostic remapping APIs retain their own messages.
 
@@ -260,6 +273,11 @@ switches, fixpoints and strings. The [C printer](../compiler/print_c.ouro)
 emits definitions and export tables. The standalone
 [`pieces_to_c`](../compiler/backend.ouro) entry accepts only numbered
 Core bodies and emits an empty export table.
+
+For a checked machine-word literal, C extraction can load up to eight
+little-endian bytes through a local `let`. A full `Nat` use shares the
+packed value when it fits in 64 bits. For a wider value, extraction keeps
+the constructor form whenever a consumer needs the full `Nat`.
 
 For [`ouro1 eval`](tooling.md#check-and-evaluate), the shell wrapper copies
 the source to a temporary file beside the original and appends a typed
@@ -720,6 +738,12 @@ Each type has a lowercase `PrimitiveTypeOnly` key such as `ouro.i16` or
 type the [lowerer](../compiler/lower_numeric.ouro) checks integer bounds
 or computes the [rounded IEEE bits](../compiler/literal_float.ouro).
 
+The [natural literal lowerer](../compiler/lower_nat.ouro) uses successor
+chains through 255. For a known zero/successor family, larger literals use
+closed applications with size proportional to the digit count. Conversion
+can compare identical applications directly. A structural recursion that
+inspects every successor can spend more work unfolding those applications.
+
 [Infix operators](syntax.md#arithmetic-and-comparisons) enter the frontend
 as applications with an operator head. For `Nat` the module resolver maps
 the source operation to its visible global definition. For machine types
@@ -779,6 +803,11 @@ for its lowercase name. After MIR validation, x64 shifts with a literal
 count use a width-masked immediate count. A masked count of zero needs no shift instruction. Dynamic
 counts use the count register. Right shifts copy the sign bit for signed types.
 [x64 instruction selection](../compiler/native/codegen_ops.ouro)
+
+The C host implements the registered integer truncations, extensions,
+reinterpretations and checked conversions. A checked conversion returns
+`Nothing` when the mathematical value falls outside the destination range.
+[C host runtime](../runtime/ouro_io.c)
 
 | Registry key and checked signature | Result and failure | Lowering and MIR |
 | --- | --- | --- |

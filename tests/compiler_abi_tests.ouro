@@ -368,6 +368,34 @@ def abi_import_paths_case (units : List SrcUnit) (entry : Nat)
     andb (abi_import_paths_equivalent units entry)
       (abi_import_path_results_equal (resolve_import_paths units entry) expected);
 
+def abi_import_chain_and_star : Bool :=
+    let paths : List Nat := nat_range_count 1 129 in
+    let chain : List SrcUnit := map Nat SrcUnit (fun (path : Nat) =>
+        mk_src_unit path (if eqNat path 129 then Nil Decl else [DImport (S path)]) []) paths in
+    let children : List Nat := nat_range_count 2 128 in
+    let star : List SrcUnit := Cons SrcUnit (mk_src_unit 1 (map Nat Decl DImport children) [])
+      (map Nat SrcUnit (fun (path : Nat) => mk_src_unit path [] []) children) in
+    let check (units : List SrcUnit) (order : List Nat) : Bool :=
+      let expected : ResolveResult (List Nat) := ROk (List Nat) order in
+      andb (abi_import_path_results_equal (resolve_import_paths units 1) expected)
+        (andb (abi_import_path_results_equal (resolve_import_paths_fuel 258 units 1) expected)
+          (match resolve_import_paths_fuel 257 units 1 with
+           | RErr code path => andb (eqNat code errFuel) (eqNat path 129) | ROk _ => False end)) in
+    andb (check chain (reverse_lin Nat paths)) (check star (append Nat children [1]));
+
+def abi_import_repeated_edge_budget : Bool :=
+    let units : List SrcUnit :=
+        [mk_src_unit 1 [DImport 2, DImport 2, DImport 2, DImport 2] [],
+         mk_src_unit 2 [DAxiom 3 (ESort 0)] []] in
+    let wide : List SrcUnit := [mk_src_unit 1 (replicate Decl (DImport 2) 513) [], mk_src_unit 2 [] []] in
+    andb (abi_import_path_results_equal (resolve_import_paths_fuel 9 units 1)
+        (RErr (List Nat) errFuel 2))
+      (andb (abi_import_path_results_equal (resolve_import_paths_fuel 10 units 1)
+        (ROk (List Nat) [2, 1]))
+        (andb (match resolve_imports_fuel 10 units 1 with
+          | ROk decls => abi_resolver_names decls [3] | RErr _ _ => False end)
+          (abi_import_path_results_equal (resolve_import_paths wide 1) (ROk (List Nat) [2, 1]))));
+
 def abi_import_path_mode (fuel : Nat) (units : List SrcUnit)
     (previous : SourceRMode) (current : ImportPathMode)
     (expected : ResolveResult (List Nat)) : Bool :=
@@ -840,6 +868,9 @@ def abi_laws : List AbiLaw :=
     , MkAbiLaw("255 ordinary declarations retain the complete closure", abi_resolver_large_unit 255)
     , MkAbiLaw("256 ordinary declarations use only graph fuel", abi_resolver_large_unit 256)
     , MkAbiLaw "large root and imported unit use only graph fuel" abi_resolver_large_import
+    , MkAbiLaw "129-unit chain and star share the same import budget" abi_import_chain_and_star
+    , MkAbiLaw "each repeated edge spends fuel and its declarations appear once"
+        abi_import_repeated_edge_budget
     , MkAbiLaw "interleaved imports retain dependency order and diamond deduplication"
         abi_resolver_diamond_order
     , MkAbiLaw "zero graph fuel retains the entry path"
@@ -896,7 +927,9 @@ def abi_laws : List AbiLaw :=
     , MkAbiLaw "checked erase application rejects witness capture" erasure_apply_rejects_runtime_capture
     , MkAbiLaw "checked erase application rejects a match on the witness" erasure_apply_rejects_runtime_match
     , MkAbiLaw "checked erase application requires an inline continuation" erasure_apply_rejects_non_inline_body
-    , MkAbiLaw "checked erase application rejects a transitive proof axiom" erasure_apply_rejects_transitive_axiom
+    , MkAbiLaw "checked erase application rejects a transitive proof axiom"
+        (erasure_apply_rejects_transitive_axiom && erasure_rejects_unhandled_operation &&
+          erasure_accepts_handled_operation)
     , MkAbiLaw "checked erase application rejects an unused partial application" erasure_apply_rejects_unused_partial
     , MkAbiLaw "checked named erasure projects dependent parameters and saturated calls" erasure_telescope_projects_dependent_parameters
     , MkAbiLaw "checked named erasure rejects a runtime match" erasure_telescope_rejects_runtime_use

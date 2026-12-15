@@ -166,8 +166,9 @@ static def widths := Cons Nat row_size (Nil Nat);
 ```
 
 Static results can contain constructor data and checked string literals.
-The compiler rejects function results and dependencies on axioms, externs
-or runtime actions, including dependencies in unused bindings. Evaluation
+The compiler rejects function results. Before normalization it checks both
+the type and the body for dependencies on axioms, externs or runtime actions.
+This includes type aliases and unused bindings. Evaluation
 uses the [checker resource limits](kernel_design.md#resource-limits).
 Exhaustion is a compile error. Backends receive the computed value in the
 ordinary representation for its type.
@@ -400,7 +401,11 @@ def both (a b : Bool) : Bool :=
 
 See [`multimatch.ouro`](../samples/examples/multimatch.ouro) for a recursive
 case and a three-subject match. A field wildcard `_` ignores one field.
+A named field is in scope only in that row's result. Each subject uses the enclosing scope.
 Matches with several subjects do not support grouped alternatives or a catch-all row.
+Each row must cover every subject. Repeating the same sequence of constructors
+is an error, even when the fields have different names. A branchless match
+eliminates a single subject of a known empty inductive type.
 
 ### Destructuring and conditionals
 
@@ -676,6 +681,12 @@ point cannot require erased arguments from the host.
 ## Numbers and strings
 
 An unsigned integer literal defaults to `Nat` when no machine type is expected.
+The `ouro.nat` representation selects the family for integer and character
+literals, including the `Nat` input of a machine literal. A module without
+that role can use a single family with a nullary zero and unary successor.
+If several families have those arities, exactly one must have constructors
+of types `N` and `N -> N` for its own family `N`. Assign the representation
+explicitly when two families match or a type alias hides the successor domain.
 
 ```ouro
 def two : Nat := 2;
@@ -1019,7 +1030,11 @@ def originY : Nat := let { y } : Point := origin in y;
 ```
 
 The default constructor is `MkPoint`; generated accessor names use
-`Point_x`, `Point_y`, and so on. Record literals require a known record type,
+`Point_x`, `Point_y`, and so on. A record may declare its constructor once.
+Generated constructors and accessors belong to the declaring module. Two
+modules can each declare `State` with a field `x` and export `A.State_x`
+and `B.State_x` through their respective import aliases.
+Record literals require a known record type,
 and every field must appear exactly once. A bare field name such as `x` means
 `x := x`; the value resolves in the ordinary lexical scope. Punned and explicit
 fields may be mixed, with comments and a trailing comma. Field order in the
@@ -1046,6 +1061,12 @@ file. If `A` declares a value whose record type comes from another file, call
 the accessor from the file that declares the record. An unqualified local value
 or bare record type backed by an imported record also uses that record's alias
 when available.
+
+When a plain import re-exports `State` and another reachable module declares a
+second `State`, record sugar can report `OURO-REC-003` for the bare type even
+if a selector hides the second declaration. Import the declaring module
+directly with an alias and annotate the literal as `A.State`. Explicit
+constructor and accessor calls follow ordinary name resolution.
 
 Without an alias, record sugar retains the existing short
 name when unambiguous. If a local binder or explicit use has the same short

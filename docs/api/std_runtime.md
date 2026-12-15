@@ -4,13 +4,13 @@ Runtime surface: checked String identities and composable Runtime actions. Strea
 
 [Module index](README.md) · 34 declarations
 
-## axiom prim_json_string_parse
+## def prim_json_string_parse
 
 ```ouro
-axiom prim_json_string_parse : String -> Nat -> Pair (Maybe String) Nat
+def prim_json_string_parse : String -> Nat -> Pair (Maybe String) Nat
 ```
 
-Linear, non-recursive JSON string decode from an opening quote. The Nat is the first byte after the closing quote, or the failure position.
+Decode a quoted string with the single-byte JSON escapes. A Unicode escape fails at its u byte. Success returns the first offset after the closing quote.
 
 ## inductive ProcResult
 

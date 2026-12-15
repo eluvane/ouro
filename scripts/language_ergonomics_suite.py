@@ -8,11 +8,45 @@ import re
 import subprocess
 import sys
 import tempfile
+from itertools import product
 from pathlib import Path
 
 from ourosmith.ergonomics_inputs import (
     LINT_DIAGNOSTICS, ROOT, import_cases, load_cases, render, support_source,
 )
+
+
+def match_binding_proofs(directory, check):
+    directory.mkdir()
+    fixture = ROOT / "tests/language_ergonomics/multimatch_bindings.ouro"
+    path = os.path.relpath(fixture, directory).replace(os.sep, "/")
+    types = os.path.relpath(ROOT / "std/types.ouro", directory).replace(os.sep, "/")
+    imports = f'import "{types}";\nimport "{path}";\n'
+    flags = {False: "False", True: "True"}
+    positive = []
+    negative = []
+    for x, b, z in product(flags, repeat=3):
+        box = f"(BindingPack {flags[x]}) {flags[b]} {flags[z]}"
+        pair = f"(BindingTwo {flags[x]} {flags[z]}) {flags[b]}"
+        selected = z if b else x
+        for name, args, expected in (
+            ("binding_subject", box, b), ("binding_subject_renamed", box, b),
+            ("binding_row_scope", box, selected), ("binding_row_scope_renamed", box, selected),
+            ("binding_inner_let", box, x), ("binding_inner_let_renamed", box, x),
+            ("binding_fields", pair, selected), ("binding_fields_reverse_rows", pair, selected),
+            ("binding_fields_renamed", pair, selected), ("binding_fields_reverse_columns", pair, selected),
+        ):
+            number = len(positive)
+            for answer, cases in ((expected, positive), (not expected, negative)):
+                value = flags[answer]
+                cases.append(f"def proof_{number} : BindingEqual Bool ({name} {args}) {value} := BindingRefl Bool {value};\n")
+    accepted = directory / "accepted.ouro"
+    accepted.write_text(imports + "".join(positive), encoding="utf-8")
+    check(accepted, True)
+    for number, witness in enumerate(negative):
+        rejected = directory / f"opposite_{number}.ouro"
+        rejected.write_text(imports + witness, encoding="utf-8")
+        check(rejected, False)
 
 
 def assert_lint(result, path, expected):
@@ -79,6 +113,12 @@ def main() -> int:
         if "CHECK_OK" not in result.stdout + result.stderr:
             raise AssertionError("missing CHECK_OK: " + str(path))
 
+    def binding_proof(path, valid):
+        if valid:
+            checked(path)
+        else:
+            ouro("check", path, "60000", fail_marker="CErr code=41 ")
+
     def fixture(name, source, dependencies):
         directory = work / name
         directory.mkdir(parents=True)
@@ -92,6 +132,7 @@ def main() -> int:
 
     # Build the parser laws with the current compiler to test current syntax.
     run([sys.executable, "scripts/ouro_build.py", "build"])
+    match_binding_proofs(work / "multimatch-bindings", binding_proof)
     where_driver = work / "where-parser-laws"
     run(["sh", "scripts/build_tool.sh", "tests/language_ergonomics/where_parser_laws.ouro",
          str(where_driver), "60000"])

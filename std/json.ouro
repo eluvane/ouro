@@ -1,6 +1,9 @@
 -- Parse and print JSON. Prefixed helper names reduce collisions in plain imports.
 
 import "char.ouro", "listx.ouro", "string_prims.ouro", "json_types.ouro", "utf8_scalar.ouro";
+import "json_string_scan.ouro" as JsonScan exposing
+  (JsonByteProgress, JsonBytesMore, JsonBytesEnd, JsonBytesError, json_short_escape, json_byte_scan_depth,
+   json_byte_scan_tree, json_byte_scan_result, json_read_quoted_bytes);
 
 inductive ParseR : Type :=
   | POk : Json -> Nat -> ParseR
@@ -26,11 +29,7 @@ def json_lookup (value : Json) (key : String) : Maybe Json :=
 -- Each read of an offset built with S must walk its constructor chain.
 def json_ch_at (s : String) (i : Nat) : Nat := prim_string_byte_at s i;
 
-private def json_scan_depth (fuel : Nat) : Nat :=
-    (fix grow (left : Nat) (span : Nat) (depth : Nat) : Nat := match left with
-      | Z => depth
-      | S rest => if lebNat fuel span then depth else grow rest (add span span) (S depth)
-      end) fuel 1 Z;
+private def json_scan_depth (fuel : Nat) : Nat := JsonScan.json_byte_scan_depth fuel;
 
 private def json_scan_tree (step : Nat -> Nat) (stop : Nat) : Nat -> Nat -> Either Nat Nat :=
     fix scan (depth : Nat) (offset : Nat) : Either Nat Nat :=
@@ -149,20 +148,7 @@ def ten : Nat := 10;
 
 def json_print (j : Json) : String := json_print_fuel(mul(mul ten ten, ten), j);
 
-def json_unescape_char (c : Nat) : Maybe Nat :=
-    (fix go (xs : List (Pair Nat Nat)) : Maybe Nat := match xs with
-      | Nil => Nothing Nat
-      | Cons p rest => let (MkPair code decoded) := p in
-        if eqNat c code then Just Nat decoded else go rest
-      end)
-    ([ MkPair Nat Nat 110 10
-     , MkPair Nat Nat 116 9
-     , MkPair Nat Nat 114 13
-     , MkPair Nat Nat 34 34
-     , MkPair Nat Nat 92 92
-     , MkPair Nat Nat 47 47
-     , MkPair Nat Nat 98 8
-     , MkPair Nat Nat 102 12 ] : List (Pair Nat Nat));
+def json_unescape_char (c : Nat) : Maybe Nat := JsonScan.json_short_escape c;
 
 def decode_esc (s : String) (i : Nat) : Maybe (Pair Nat Nat) :=
     if let Just ch := json_unescape_char (json_ch_at s i) then Just(Pair Nat Nat, MkPair Nat Nat ch (S i))
@@ -219,56 +205,14 @@ inductive JsonStringProgress : Type :=
   | JsonStringEnd : Nat -> (List Nat -> List Nat) -> JsonStringProgress
   | JsonStringError : Nat -> JsonStringProgress;
 
-private def json_string_plain_run (s : String) (len : Nat) (fuel : Nat)
-    (start : Nat) (first : Nat) : JsonStringProgress :=
-    let next : Nat := add 1 start in
-    -- Fuel already excludes the first byte. Leave the next special byte to the decoder.
-    let limit : Nat := minNat 63 (minNat fuel (sub len next)) in
-    let after : Nat :=
-      (fix scan (left : Nat) (cursor : Nat) : Nat := match left with
-        | Z => cursor
-        | S rest => let byte : Nat := json_ch_at s cursor in
-            if lebNat byte 31 then cursor
-            else if eqNat byte ch_quote then cursor
-            else if eqNat byte ch_bslash then cursor else scan rest (add 1 cursor)
-        end) limit next in
-    if eqNat after next then JsonStringMore(fuel, next, fun (rest : List Nat) => Cons Nat first rest)
-    else
-      let bytes : List Nat := prim_string_to_char_codes (prim_string_slice s start (sub after start)) in
-      JsonStringMore (sub fuel (sub after next)) after (fun (rest : List Nat) => append Nat bytes rest);
-
-private def json_string_step_using (batch_plain_bytes : Bool)
-    (fuel : Nat) (input : Pair String Nat) (i : Nat) : JsonStringProgress :=
-    let (MkPair s len) := input in
-    match fuel with
-    | Z => JsonStringError (pred i)
-    | S fuel2 =>
-        if lebNat len i then JsonStringError (pred i)
-        else
-          let c : Nat := json_ch_at s i in
-          if eqNat c ch_quote then JsonStringEnd(add i 1, fun (rest : List Nat) => rest)
-          else if lebNat c (pred ch_space) then JsonStringError i
-          else if eqNat c ch_bslash then
-            let escaped : Nat := add i 1 in
-            if lebNat len escaped then JsonStringError i
-            else
-              let marker : Nat := json_ch_at s escaped in
-              if eqNat marker 117 then
-                let (MkPair decoded next) := json_unicode_escape s escaped in
-                match decoded with
-                | Nothing => JsonStringError next
-                | Just bytes => JsonStringMore fuel2 next (fun (rest : List Nat) => append Nat bytes rest)
-                end
-              else match json_unescape_char marker with
-                | Nothing => JsonStringError escaped
-                | Just byte => JsonStringMore fuel2 (S escaped) (fun (rest : List Nat) => Cons Nat byte rest)
-                end
-          else if batch_plain_bytes then json_string_plain_run s len fuel2 i c
-          else JsonStringMore(fuel2, add i 1, fun (rest : List Nat) => Cons Nat c rest)
+private def json_string_progress (scan : JsonByteProgress) : JsonStringProgress := match scan with
+    | JsonBytesError offset => JsonStringError offset
+    | JsonBytesMore fuel next bytes => JsonStringMore fuel next bytes
+    | JsonBytesEnd next bytes => JsonStringEnd next bytes
     end;
 
 def json_string_step (fuel : Nat) (input : Pair String Nat) (i : Nat) : JsonStringProgress :=
-    json_string_step_using False fuel input i;
+    json_string_progress (JsonScan.json_byte_scan_tree json_unicode_escape False 0 input fuel i);
 
 def json_string_join (prefix : List Nat -> List Nat) (result : JsonStringProgress) : JsonStringProgress :=
     match result with
@@ -277,41 +221,23 @@ def json_string_join (prefix : List Nat -> List Nat) (result : JsonStringProgres
     | JsonStringMore fuel next suffix => JsonStringMore fuel next (fun (rest : List Nat) => prefix (suffix rest))
     end;
 
-private def json_string_scan_tree_using (batch_plain_bytes : Bool)
-    : Nat -> Pair String Nat -> Nat -> Nat -> JsonStringProgress :=
-    fix scan (depth : Nat) (input : Pair String Nat) (fuel : Nat) (i : Nat) : JsonStringProgress :=
-      match depth with
-      | Z => json_string_step_using batch_plain_bytes fuel input i
-      | S rest => match scan rest input fuel i with
-        | JsonStringError offset => JsonStringError offset
-        | JsonStringEnd next bytes => JsonStringEnd next bytes
-        | JsonStringMore remaining next prefix => json_string_join(prefix, scan rest input remaining next)
-        end
-      end;
-
 def json_string_scan_tree : Nat -> Pair String Nat -> Nat -> Nat -> JsonStringProgress :=
-    json_string_scan_tree_using False;
+    fun (depth : Nat) => fun (input : Pair String Nat) => fun (fuel : Nat) => fun (i : Nat) =>
+      json_string_progress (JsonScan.json_byte_scan_tree json_unicode_escape False depth input fuel i);
 
 def json_string_scan_depth (fuel : Nat) : Nat := json_scan_depth fuel;
 
 def json_string_scan : Nat -> Pair String Nat -> Nat -> List Nat -> Pair (Maybe String) Nat :=
     fun (fuel : Nat) => fun (input : Pair String Nat) => fun (i : Nat) => fun (acc : List Nat) =>
-    match json_string_scan_tree_using True (json_string_scan_depth fuel) input fuel i with
-    | JsonStringError offset => MkPair(Maybe String, Nat, Nothing String, offset)
-    | JsonStringMore _ next _ => MkPair(Maybe String, Nat, Nothing String, pred next)
-    | JsonStringEnd next bytes => MkPair (Maybe String) Nat
-        (Just(String, prim_string_of_char_codes (rev_append Nat acc (bytes (Nil Nat))))) next
-    end;
+      JsonScan.json_byte_scan_result (rev_append Nat acc)
+        (JsonScan.json_byte_scan_tree json_unicode_escape True (json_string_scan_depth fuel) input fuel i);
 
 -- Start at the opening quote. Success returns the offset after the close.
 -- Failure reports a byte offset. A missing close reports the last byte read.
 -- Raw bytes of 32 or more retain their values. Unicode escapes must encode
 -- valid scalars and can produce NUL.
 def json_string_parse (s : String) (i : Nat) : Pair (Maybe String) Nat :=
-    let len : Nat := prim_string_length s in
-    if andb(ltb_nat i len, eqNat(json_ch_at s i, ch_quote)) then
-      json_string_scan(sub len i, MkPair String Nat s len, S i, Nil Nat)
-    else MkPair(Maybe String, Nat, Nothing String, i);
+    JsonScan.json_read_quoted_bytes json_unicode_escape s i;
 
 def parse_string_lit (fuel : Nat) (s : String) (i0 : Nat) : ParseR := match fuel with
     | Z => PErr i0

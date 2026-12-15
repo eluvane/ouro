@@ -657,6 +657,7 @@ def posix_wrapper_text() -> str:
         "else\n"
         '  export OURO1_COMPILER="$ROOT/bin/ouro1"\n'
         "fi\n"
+        'export OURO_BUILD_TOOL_COMPILER="$OURO1_COMPILER"\n'
         'if [ -f "$ROOT/scripts/ouro1.sh" ]; then\n'
         '  exec /bin/sh "$ROOT/scripts/ouro1.sh" "$@"\n'
         "fi\n"
@@ -670,6 +671,7 @@ def windows_wrapper_text() -> str:
         "setlocal DisableDelayedExpansion\r\n"
         'set "OURO_ROOT=%~dp0.."\r\n'
         'set "OURO1_COMPILER=%~dp0ouro1.exe"\r\n'
+        'set "OURO_BUILD_TOOL_COMPILER=%OURO1_COMPILER%"\r\n'
         'if not exist "%OURO_ROOT%\\scripts\\ouro1.sh" goto :compiler\r\n'
         "where bash >nul 2>&1 || goto :compiler\r\n"
         # An inherited ERRORLEVEL value would hide cmd.exe's exit status.

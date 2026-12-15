@@ -53,6 +53,8 @@ check_exit "$work/numeric-types.exe" 42
 check_exit "$work/typed-literals.exe" 42
 "$producer" tests/native_managed/source_operators.ouro "$work/operators.exe"
 check_exit "$work/operators.exe" 42
+"$producer" tests/language_ergonomics/multimatch_runtime.ouro "$work/multimatch.exe"
+check_exit "$work/multimatch.exe" 0
 "$producer" tests/native_managed/source_static_arrays.ouro "$work/static-arrays.exe"
 check_exit "$work/static-arrays.exe" 42
 "$PYTHON" -c '

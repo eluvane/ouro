@@ -7,9 +7,11 @@
 
 import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro";
 
--- span, source trusted, target trusted, reviewed allowance on the import.
+-- A declared boundary takes source, target and review flags. A checker
+-- dependency takes only the target's membership in the pure closure.
 inductive TrustEdge : Type :=
-  | MkTrustEdge : Nat -> Bool -> Bool -> Bool -> TrustEdge;
+  | MkTrustEdge : Nat -> Bool -> Bool -> Bool -> TrustEdge
+  | CheckerDependency : Nat -> Bool -> TrustEdge;
 
 -- span, definition lives in a trusted unit, effect ids it performs or calls,
 -- trusted checking entries it reaches, taint source ids it reads, reviewed
@@ -25,13 +27,17 @@ inductive TrustIssue : Type :=
   | ITrustTaintedProofPath : Nat -> Nat -> TrustIssue
   | ITrustPolicyViolation : Nat -> TrustIssue;
 
-def trust_edge_span (e : TrustEdge) : Nat := match e with | MkTrustEdge span _ _ _ => span end;
+def trust_edge_span (e : TrustEdge) : Nat := match e with
+    | MkTrustEdge span _ _ _ => span | CheckerDependency span _ => span end;
 
-def trust_edge_src_trusted (e : TrustEdge) : Bool := match e with | MkTrustEdge _ src _ _ => src end;
+def trust_edge_src_trusted (e : TrustEdge) : Bool := match e with
+    | MkTrustEdge _ src _ _ => src | CheckerDependency _ _ => True end;
 
-def trust_edge_dst_trusted (e : TrustEdge) : Bool := match e with | MkTrustEdge _ _ dst _ => dst end;
+def trust_edge_dst_trusted (e : TrustEdge) : Bool := match e with
+    | MkTrustEdge _ _ dst _ => dst | CheckerDependency _ dst => dst end;
 
-def trust_edge_allowed (e : TrustEdge) : Bool := match e with | MkTrustEdge _ _ _ allowed => allowed end;
+def trust_edge_allowed (e : TrustEdge) : Bool := match e with
+    | MkTrustEdge _ _ _ allowed => allowed | CheckerDependency _ _ => False end;
 
 def trust_def_span (d : TrustDef) : Nat := match d with | MkTrustDef span _ _ _ _ _ => span end;
 
@@ -54,18 +60,15 @@ def trust_issue_span (i : TrustIssue) : Nat := match i with
 def trust_flag (b : Bool) (i : TrustIssue) : List TrustIssue :=
     if b then ([i] : List TrustIssue) else Nil TrustIssue;
 
--- An untrusted module importing a trusted one influences the checking path;
--- a trusted module importing an undeclared one grows the TCB silently.
 def trust_edge_issues (e : TrustEdge) : List TrustIssue :=
     if trust_edge_allowed e then Nil TrustIssue
-    else append TrustIssue
-        (trust_flag (andb(notb (trust_edge_src_trusted e), trust_edge_dst_trusted e))
-          (ITrustInfluencesKernel (trust_edge_span e)))
-        (trust_flag (andb(trust_edge_src_trusted e, notb (trust_edge_dst_trusted e)))
-          (ITrustPolicyViolation (trust_edge_span e)));
+    else let dst : Bool := trust_edge_dst_trusted e in
+      let span : Nat := trust_edge_span e in
+      if trust_edge_src_trusted e then trust_flag (notb dst) (ITrustPolicyViolation span)
+      else trust_flag dst (ITrustInfluencesKernel span);
 
--- Trusted code must stay pure and must not read tainted input; untrusted
--- code must not reach the trusted checking entries.
+-- Definition facts cover effects and taint in trusted code and restricted
+-- primitives reached by untrusted code.
 def trust_def_issues (d : TrustDef) : List TrustIssue :=
     if trust_def_allowed d then Nil TrustIssue
     else let span : Nat := trust_def_span d in

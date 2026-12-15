@@ -163,8 +163,10 @@ storage separately before using this nonlinear path on large inputs.
 
 ### Pure dependency closure
 
-The [boundary policy](../tools/repo_gate/compiler_boundary.ouro) lists the
-modules allowed in the pure checker.
+The [checker module list](../tools/repo_gate/checker_boundary_paths.ouro) defines the
+pure dependency closure for the repository gate and analyzer. Clients may call
+the public checker. The [boundary gate](../tools/repo_gate/compiler_boundary.ouro)
+also checks which compiler modules may construct a checked result.
 
 | Responsibility | Modules |
 | --- | --- |
@@ -221,7 +223,9 @@ first matching entry. A missing or bodyless item returns `ErrCode 46` with
 the requested name.
 
 For a [static definition](../compiler/static_eval.ouro), the compiler first
-checks the original program. It normalizes the body in the environment of
+checks the original program. The declared type and body share a strict
+dependency traversal, visited set and work budget before either can discard
+an assumption by reduction. The compiler normalizes the body in the environment of
 accepted predecessors and checks the resulting value against the declared
 type. Only closed constructor data and string values can replace the body.
 An unsupported result or an exhausted evaluation budget rejects the definition.
@@ -256,8 +260,14 @@ that take a `CheckedProgram` run their own replay.
 
 ### Emission and proof dependencies
 
-`compiler/erasure_checked.ouro` derives emission bodies with normalized sort
-annotations and computed type arguments using the canonical checker operations.
+`compiler/erasure_checked.ouro` uses the same normalized telescope for global
+type families and local parameter annotations. A parameter whose type ends in
+a sort is erased, including constructor fields and case binders. For executable
+calls, emission checks the callee's original parameter before dropping an
+argument. An inductive type application retains its value indices and has
+no runtime calling convention.
+C emission rejects a type family supplied to a retained polymorphic slot
+with code 50 and the one-based argument position.
 This view never replaces checked declarations or diagnostic snapshots. Resource,
 reduction and unsupported residual type-computation failures stop emission.
 The C adapter isolates preparation temporaries per accepted body and retains
@@ -745,6 +755,9 @@ store covers one selected slot. A live slot or gap ends the run.
 The `codegen_instruction` wrapper covers managed allocation and managed
 context instructions. Unrecognized instruction shapes fall back to the
 generated closures. The MIR checker retains authority over acceptance.
+The Win64 emitter and the C adapter initialize the runtime descriptor table
+when the program uses a managed slot, allocation or `MirManagedContext`.
+A context-only program stores a zero count at offset 32 on entry.
 The diagnostic N1 executable enables progress messages explicitly.
 Ordinary generated programs leave them disabled. Failure diagnostics
 and exit status are independent of that setting.
@@ -785,7 +798,12 @@ explicit Word32 operations and byte conversion discard high bits. These remain
 runtime assumptions in the existing C host boundary, exercised by arithmetic,
 conversion and lifetime regressions and the bounded-process API laws.
 
-Transitional flat tools and split frontend units bind the existing C `add`,
+Ordinary C emission extracts the checked body of each definition. A local
+or imported function named `add32`, `reverse` or `eqNat` retains its source
+behavior, including under partial application. Standalone emission and
+`eval` use the same path.
+
+Transitional flat tools, split frontend units and the self-host backend bind the existing C `add`,
 `mul` and saturating `sub` fast paths to the canonical `std/prelude.ouro`
 declarations. The subtraction contract requires the complete typed recursive
 body and both value curry parameters. Runtime regressions must cover full Nat
@@ -830,6 +848,12 @@ self and tail arguments. This binding preserves user homonyms and introduces
 no new runtime operation. Concatenation nodes must preserve List element order
 and values when unfolded; their runtime laws require behavioral regressions.
 
+The canonical `std/data.ouro` list `reverse` uses that verified `append`
+getter. The installer checks the source rule and all four emitted helpers,
+including the recursive call on the tail and the singleton containing the
+head. The backend verifies prebound getters from the archived producer and
+checks the same bindings again when reading installed output.
+
 The installer checks exact source bodies and imports, ordered source owners,
 distinct getters, caches, the required value curry parameters, and complete generated helper
 families before publication. Imported private scopes retain the same Nat/List
@@ -857,7 +881,11 @@ When that bridge builds `bridge2`, it emits the bound Nat and List getters
 directly. The driver disables frontend caching and requires that neither
 the output C file nor the regeneration manifest exists. It checks the
 source owners and exact bound getters, including `memNat`, and
-rejects leftover helpers. Current frontend emission still requires the raw
+rejects leftover helpers. In this archive the C host also bound a two-argument
+`nth` returning `Maybe A` to the three-argument `std/listx.ouro` function
+returning `A`. For that getter only, the installer verifies the source owner,
+declaration, import and exact old getter, then restores the checked cases for
+the default, index and list. Current frontend emission still requires the raw
 `memNat` body and its seven helpers.
 
 ### Runtime calls and filesystem operations
@@ -1172,6 +1200,17 @@ and exact typed results. Crashes, timeouts, missing rows and stale receipts
 fail these contracts. See the [CI commands and required profiles](ci.md#local-profiles).
 
 ## Assurance limits
+
+| Route | Evidence to inspect | What still requires a separate check |
+| --- | --- | --- |
+| Source check | Resolved imports and the ordered declarations in the [checked dump](kernel_design.md#core-and-declarations) | A change of binder or a dropped branch during desugaring can leave a well-typed term. Compare source examples with their expected values and intentional rejections. |
+| Exact Core replay | The declaration list, primitive registrations, bodies and [replay result](#native-replay) | Replay uses the same typing and conversion rules. It cannot detect a defect shared with source checking. |
+| Strict proofs and static definitions | Dependency traversal over the original terms, including unused bindings and static types | A list of names records dependencies. It supplies no independent derivation of the typing judgment. |
+| Generated C and native code | Executed examples on each target, including constructor fields, numeric boundaries and effects | Type checking precedes erasure, calling conventions and runtime dispatch. Each can change an observable result. |
+
+The [historical kernel mirror](../compiler/kernel.ouro) has its own test
+inputs. Normal source checks do not invoke it. The checked dump records
+declarations, not a reduction trace or an independently verifiable proof.
 
 The checker applies its typing rules to the supplied declarations under
 explicit assumptions. An axiom's truth, the user's intended behavior,

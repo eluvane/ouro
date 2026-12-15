@@ -133,6 +133,21 @@ EOF
 	printf '%s\n' "$status" >"$log.st"
 }
 
+compiler_verdict() {
+	awk -v status="$2" -v expected="$3" '
+		{ sub(/\r$/, ""); sub(/[[:blank:]]+$/, "") }
+		$0 ~ expected { matches++; verdict = $0 }
+		/^CHECK_OK/ { accepted++ }
+		/^(CHECK_FAIL|ouro1: CErr|OURO-[A-Z]+-[0-9]+)/ { refused++ }
+		/^ouro1: CErr code=/ { codes++ }
+		END {
+			if (matches != 1 || (status == 0 ? accepted != 1 || refused : accepted || codes != 1))
+				exit 1
+			print verdict
+		}
+	' "$1"
+}
+
 smoke_case() {
 	fixture=$1
 	expected_status=$2
@@ -154,8 +169,8 @@ smoke_case() {
 		fail=$((fail + 1))
 		return
 	fi
-	if ! host_verdict=$(grep -E "$verdict_pattern" "$host_log") ||
-	   ! direct_verdict=$(grep -E "$verdict_pattern" "$direct_log") ||
+	if ! host_verdict=$(compiler_verdict "$host_log" "$expected_status" "$verdict_pattern") ||
+	   ! direct_verdict=$(compiler_verdict "$direct_log" "$expected_status" "$verdict_pattern") ||
 	   [ "$host_verdict" != "$direct_verdict" ]; then
 		printf 'PARITY_FAIL %s expected matching verdict %s in %s and %s\n' \
 			"$fixture" "$verdict_pattern" "$host_log" "$direct_log" >&2
@@ -199,10 +214,9 @@ cmp_pair() {
 		fail=$((fail + 1))
 		return
 	fi
-	ga=$(grep -E 'CHECK_OK|CHECK_FAIL|OURO-[A-Z]+-[0-9]+' "$a" | tail -n 1 || true)
-	gb=$(grep -E 'CHECK_OK|CHECK_FAIL|OURO-[A-Z]+-[0-9]+' "$b" | tail -n 1 || true)
-	if [ "$ga" != "$gb" ]; then
-		echo "PARITY_FAIL $id verdict host='$ga' direct='$gb'" >&2
+	if ! compiler_verdict "$a" 0 '^CHECK_OK$' >/dev/null ||
+	   ! compiler_verdict "$b" 0 '^CHECK_OK$' >/dev/null; then
+		echo "PARITY_FAIL $id expected one CHECK_OK and no rejection in $a and $b" >&2
 		fail=$((fail + 1))
 		return
 	fi

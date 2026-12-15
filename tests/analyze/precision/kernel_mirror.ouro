@@ -2,7 +2,7 @@
 -- Logical kernel acceptance is still checked by the independent kernel suites.
 -- @entry main
 
-import "../../../compiler/kernel_core.ouro",
+import "../../../compiler/kernel.ouro",
   "assertions.ouro";
 
 def mirror_case (ci : CaseInfo) (branches : List CoreTerm) : CoreTerm :=
@@ -85,6 +85,12 @@ def mirror_beta : CoreTerm := CApp(CLam(CSort 0, CRel 0), CConst 7);
 def mirror_fix (rec_arg : Nat) : CoreTerm :=
     CFix 4 rec_arg 1 (CPi(CInd 7, CInd 7)) (CLam(CInd 7, CRel 0));
 
+private def mirror_optional_term (actual expected : Option CoreTerm) : Bool :=
+    match actual with
+    | None => match expected with | None => True | Some _ => False end
+    | Some term => match expected with | None => False | Some value => eqTerm 4 term value end
+    end;
+
 def mirror_tests : List (Pair String Bool) :=
     [ MkPair String Bool "mirror/all-constructor-and-payload-pairs"
         (mirror_matrix mirror_terms Z)
@@ -146,6 +152,16 @@ def mirror_tests : List (Pair String Bool) :=
         (mirror_normal 8 ([] : List Entry)
           (mirror_case(mirror_info, [CRel 0] : List CoreTerm))
           (mirror_case(mirror_info, [CRel 0] : List CoreTerm)))
+    , MkPair String Bool "mirror/recursive-argument-partial-application"
+        (mirror_optional_term (app_rec_arg_view 3 0 [CRel 2, CRel 4]) (None CoreTerm))
+    , MkPair String Bool "mirror/recursive-argument-position"
+        (mirror_optional_term (app_rec_arg_view 3 1 [CRel 2, CRel 4, CRel 6]) (Some CoreTerm (CRel 4)))
+    , MkPair String Bool "mirror/infer-product-exhausted"
+        (mirror_optional_term (infer 2 [] [] (CPi(CSort 0, CSort 0))) (None CoreTerm))
+    , MkPair String Bool "mirror/infer-product-sufficient-fuel"
+        (mirror_optional_term (infer 3 [] [] (CPi(CSort 0, CSort 0))) (Some CoreTerm (CSort 1)))
+    , MkPair String Bool "mirror/infer-application-invalid-function"
+        (mirror_optional_term (infer 8 [] [] (CApp(CSort 0, CSort 0))) (None CoreTerm))
     ];
 
 def main : IO Unit := precision_run "kernel-mirror" mirror_tests;

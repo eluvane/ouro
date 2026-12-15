@@ -151,6 +151,18 @@ private def lsp_position_lines (text : String) (line : Nat) : List String := mat
 def word_at (text : String) (line : Nat) (col : Nat) : String :=
     lsp_word_at_line (lsp_line_at (lsp_position_lines text line) line) col;
 
+def lsp_qualifier_at (text : String) (line col : Nat) : Maybe String :=
+    let source := lsp_line_at (lsp_position_lines text line) line in
+    match lsp_byte_column source col with
+    | Nothing => Nothing String
+    | Just column => match word_start source column with
+      | Z => Nothing String
+      | S dot => if eq_nat (prim_string_byte_at source dot) ch_dot then
+          let start := word_start source dot in Just String (str_slice source start (dot - start))
+        else Nothing String
+      end
+    end;
+
 def lsp_directive_at (text : String) (line col : Nat) : Maybe String :=
     let source_line := lsp_line_at (lsp_position_lines text line) line in
     if str_contains source_line "#" then match lsp_byte_column source_line col with
@@ -269,24 +281,28 @@ private def lsp_macro_symbol (symbol : Sym) : Bool := str_eq (decl_kind (sym_dec
 private def lsp_generated_symbol (symbol : Sym) : Bool :=
     let kind := decl_kind (sym_decl symbol) in str_eq kind "derive" || str_eq kind "reflect";
 
-def lsp_symbol_at (text : String) (line col : Nat) (name : String) (symbols : List Sym) : Maybe Sym :=
-    let ordinary := sym_find name symbols in
-    let generated := if let Just symbol := ordinary then lsp_generated_symbol symbol else False in
-    if generated || str_contains text "#" then
-      let source_line := lsp_line_at (lsp_position_lines text line) line in
-      if generated || str_contains source_line "#" || str_contains text "#macro" then
-      match lsp_byte_column source_line col with | Nothing => Nothing Sym
-      | Just column => match lsp_meta_name_at text (S line) column with
-        | LspHashName local => sym_find (str_concat "#" local) symbols
-        | LspMacroDefinition local => sym_find (str_concat "#" local) symbols
-        | LspSourceName => if generated && str_contains text "private" then
-            if lsp_private_name name (fx_lex text) then Nothing Sym else ordinary
-          else ordinary
-        | LspNoName => Nothing Sym
-        end
+private def lsp_visible_symbol (owner name : String) (symbols : List Sym) : Maybe Sym :=
+    let matches := filter Sym (fun (symbol : Sym) => str_eq (decl_name (sym_decl symbol)) name) symbols in
+    match matches with | Cons only rest => match rest with
+      | Nil => Just Sym only
+      | Cons _ _ => find Sym (fun (symbol : Sym) => str_eq (sym_path symbol) owner) matches
       end
-      else ordinary
-    else ordinary;
+    | Nil => Nothing Sym end;
+
+def lsp_symbol_at (owner text : String) (line col : Nat) (name : String) (symbols : List Sym) : Maybe Sym :=
+    let source := lsp_line_at (lsp_position_lines text line) line in
+    match lsp_byte_column source col with | Nothing => Nothing Sym
+    | Just column => let tokens := fx_lex text in
+      match lsp_meta_token_name_at tokens (S line) column with
+      | LspHashName local => sym_find (str_concat "#" local) symbols
+      | LspMacroDefinition local => sym_find (str_concat "#" local) symbols
+      | LspSourceName => if lsp_reference_unshadowed name (S line) column tokens then
+          if str_contains text "private" && lsp_private_name name tokens then Nothing Sym
+          else lsp_visible_symbol owner name symbols
+        else Nothing Sym
+      | LspNoName => Nothing Sym
+      end
+    end;
 
 -- Prepend each group to the finished suffix so append copies only that group.
 def lsp_symbols_from_groups (newest_first : List (List Sym)) : List Sym := match newest_first with

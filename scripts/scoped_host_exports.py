@@ -358,10 +358,11 @@ def scoped_host_export_aliases(
 
 
 def scoped_host_export_original(text, units, canonical_units, entry, sources, routes, module="", *,
-                                export_index: ScopedExportIndex | None = None):
+                                export_index: ScopedExportIndex | None = None,
+                                optional: frozenset[str] = frozenset()):
     """Project original exports after checking the closed installed alias extension."""
     plan = _scoped_host_export_plan(text, units, canonical_units, entry, sources, routes, module,
-                                    export_index=export_index)
+                                    export_index=export_index, optional=optional)
     _apply_scoped_host_export_plan(text, plan, installed=True)
     planned, count_match, tables, labels, _values = plan
     aliases = {labels[alias] for alias, target in planned.items() if alias != target[2]}

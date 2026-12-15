@@ -1,4 +1,4 @@
-import "lower_spread.ouro", "desugar_match.ouro";
+import "lower_spread.ouro", "lower_uses.ouro", "desugar_match.ouro";
 
 private def handler_bind (rename : Nat -> Nat) (scope : List (Pair Nat Expr)) (name : Nat)
     : List (Pair Nat Expr) :=
@@ -106,14 +106,10 @@ def subst_do_statements (is_ctor : Nat -> Bool) (reserved fuel name : Nat) (repl
 def subst_expr_list : Nat -> Nat -> Expr -> List Expr -> List Expr :=
     subst_do_statements (fun (_ : Nat) => True) Z;
 
-def protect_handler_computation (is_ctor : Nat -> Bool) (reserved fuel : Nat)
-    (stack : List (List (Pair Nat (Pair (List Nat) Expr)))) (comp : Expr) : Expr :=
-    let clauses : List (Pair Nat (Pair (List Nat) Expr)) := flatten (Pair Nat (Pair (List Nat) Expr)) stack in
-    match clauses with | Nil => comp | Cons _ _ =>
-      let scan : Expr -> Maybe Nat := spread_max_expr fuel in
-      match spread_max_join (scan comp) (spread_max_clauses scan clauses) with
-      | Nothing => EHole (Nothing Nat)
-      | Just largest =>
-          let clashes (name : Nat) : Bool := expr_uses_var_handle (expr_uses_var_scoped is_ctor fuel name) name clauses in
-          handler_substitute is_ctor (handler_rename (maxNat reserved largest) clashes) fuel [] comp
-      end end;
+def handler_signature_name (is_ctor : Nat -> Bool) (start fuel : Nat)
+    (types : List Expr) : Nat -> Nat :=
+    let clashes (name : Nat) : Bool := expr_uses_var_list (expr_uses_var_scoped is_ctor fuel name) types in
+    handler_rename start clashes;
+
+def rename_handler_binders (is_ctor : Nat -> Bool) (rename : Nat -> Nat) (fuel : Nat) : Expr -> Expr :=
+    handler_substitute is_ctor rename fuel [];

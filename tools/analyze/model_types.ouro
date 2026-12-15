@@ -2,7 +2,7 @@
 -- inventory stay in model.ouro so harvest of this module stays small.
 
 import "../../std/string.ouro", "fixture_paths.ouro", "../../std/data.ouro", "../../std/listx.ouro",
-  "../quality/diagnostic.ouro";
+  "../quality/diagnostic.ouro", "../repo_gate/checker_boundary_paths.ouro";
 
 inductive AFile : Type :=
   | MkAFile : String -> Nat -> Bool -> Bool -> Bool -> AFile;
@@ -184,18 +184,19 @@ def is_fixture (p : String) : Bool := analyze_is_fixture p;
 
 inductive LayerRule : Type :=
   | LayerPrefix : String -> Nat -> LayerRule
-  | LayerExact : String -> Nat -> LayerRule;
+  | LayerExact : String -> Nat -> LayerRule
+  | LayerChecker : Nat -> LayerRule;
 
 def layer_rule_matches (p : String) (rule : LayerRule) : Bool :=
-  match rule with | LayerPrefix prefix _ => str_starts p prefix | LayerExact path _ => str_eq p path end;
+  match rule with | LayerPrefix prefix _ => str_starts p prefix | LayerExact path _ => str_eq p path
+    | LayerChecker _ => checker_boundary_member p end;
 
 def layer_rule_value (rule : LayerRule) : Nat :=
-  match rule with | LayerPrefix _ n => n | LayerExact _ n => n end;
+  match rule with | LayerPrefix _ n => n | LayerExact _ n => n | LayerChecker n => n end;
 
--- First match wins: std, then the kernel file, then the rest of compiler.
 def file_layer_rules : List LayerRule :=
   [ LayerPrefix "std/" Z
-  , LayerExact "compiler/kernel.ouro" Z
+  , LayerChecker Z
   , LayerPrefix("compiler/", S Z)
   , LayerPrefix "tools/analyze/" 2
   , LayerPrefix "tests/analyze/" 2
@@ -206,7 +207,7 @@ def file_layer_of (p : String) : Nat := match find LayerRule (layer_rule_matches
   end;
 
 def classify_file (p : String) : AFile :=
-  MkAFile p (file_layer_of p) (str_eq p "compiler/kernel.ouro")
+  MkAFile p (file_layer_of p) (checker_boundary_member p)
     (str_starts p "compiler/") (str_starts p "std/");
 
 def find_file_ix (path : String) (xs : List AFile) : Nat :=

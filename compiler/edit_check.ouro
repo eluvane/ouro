@@ -26,17 +26,22 @@ private def record_edit_plan (previous : Maybe EditDeclarationCheck) (selected :
       end
     end;
 
-private def prepare_edit_units (previous : Maybe EditDeclarationCheck) (prepared : List (Pair (List Nat) (List Nat)))
-    (selected : List Nat) (fuel : Nat) (state : InternState) (sources : List SourceDecl) : CompResult (Pair EditDeclarationCheck Nat) :=
-    remap_comp_files_for (Pair EditDeclarationCheck Nat) False prepared (source_result_comp (Pair EditDeclarationCheck Nat)
-      (prepare_source_check_plan (Pair EditDeclarationCheck Nat) (record_edit_plan previous selected fuel state) populate_io_payloads
+private def prepare_edit_plan (A : Type)
+    (finish : List SourceDecl -> List Decl -> List (Pair Nat CoreTerm) -> CheckPlan -> SourceResult A)
+    (fuel : Nat) (state : InternState) (sources : List SourceDecl) : SourceResult A :=
+      prepare_source_check_plan A finish populate_decl_types
         desugar_file rewrite_declarations
         (fun (env : LowerEnv) (expected : Maybe Surface) (expr : Expr) =>
           LoweredSurfaceOf (lower_expr_env2 env expected expr) (Nothing LowerRootCause))
         (fun (items : List (Pair Nat Surface)) =>
           MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
             (compile_program items) (Nothing CompileProgramLocation))
-        driver_elaborate_surfaces elaborate fuel state sources));
+        driver_elaborate_surfaces elaborate fuel state sources;
+
+private def prepare_edit_units (previous : Maybe EditDeclarationCheck) (prepared : List (Pair (List Nat) (List Nat)))
+    (selected : List Nat) (fuel : Nat) (state : InternState) (sources : List SourceDecl) : CompResult (Pair EditDeclarationCheck Nat) :=
+    remap_comp_files_for (Pair EditDeclarationCheck Nat) False prepared (source_result_comp (Pair EditDeclarationCheck Nat)
+      (prepare_edit_plan (Pair EditDeclarationCheck Nat) (record_edit_plan previous selected fuel state) fuel state sources));
 
 private def stitch_edit (A : Type) (cache : SourceUnitCache) (fuel : Nat) (root : List Nat)
     (files : List (Pair (List Nat) (List Nat)))
@@ -80,9 +85,11 @@ def check_units_after_edit (saved : EditUnitCheck) (fuel : Nat) (root : List Nat
     snd SourceUnitCache (CompResult CheckedProgram) (stitch_edit CheckedProgram history fuel root files
       (fun (expanded : List (Pair (List Nat) (List Nat))) (selected : List Nat)
           (budget : Nat) (state : InternState) (sources : List SourceDecl) =>
-        remap_comp_files_for CheckedProgram False expanded
-          (compile_checked_from_decls desugar_file rewrite_declarations lower_expr_env2
-            compile_program driver_elaborate_surfaces elaborate
-            (fun (limit : Nat) (required : List Nat) (items : List FileItem) =>
-              snd Nat DeclarationResult (recheck_declarations again limit required items))
-            selected budget state (source_decl_values sources))));
+        let recheck (limit : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
+          snd Nat DeclarationResult (recheck_declarations again limit required items) in
+        let finish (original : List SourceDecl) (rewritten : List Decl)
+            (cores : List (Pair Nat CoreTerm)) (plan : CheckPlan) : SourceResult CheckedProgram :=
+          checked_emitted_source_result original rewritten
+            (check_emitted_plan_result recheck selected (static_decl_names rewritten) budget state cores plan) in
+        remap_comp_files_for CheckedProgram False expanded (source_result_comp CheckedProgram
+          (prepare_edit_plan CheckedProgram finish budget state sources))));

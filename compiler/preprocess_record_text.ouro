@@ -129,33 +129,6 @@ def take_until_word (w : List Nat) (xs0 : List Nat) : Pair (List Nat) (List Nat)
 def take_until_char (stop : Nat) (xs0 : List Nat) : Pair (List Nat) (List Nat) :=
   record_take_until (fun (_ : Bool) (c : Nat) (_ : List Nat) => eqNat c stop) (length Nat xs0) xs0;
 
-def type_to_rec (reg : RecReg) (current : List Nat) (aliases : ImpReg) (ty : List Nat) : Maybe Nat :=
-  (fix go (fuel : Nat) (xs : List Nat) : Maybe Nat := match fuel with | Z => Nothing Nat
-    | S remaining => match skip_ws_p xs with | Nil => Nothing Nat
-      | Cons c rest => if eqNat c ch_lparen_p then
-          let (MkPair inner closing) := take_until_char ch_rparen_p rest in
-          match closing with | Nil => Nothing Nat
-          | Cons closer after => match eqNat closer ch_rparen_p with | False => Nothing Nat
-            | True => match skip_ws_p after with | Cons _ _ => Nothing Nat | Nil => go remaining inner end
-            end
-          end
-        else let (MkPair name after) := record_take_atom (Cons Nat c rest) in
-          match name with | Nil => Nothing Nat
-          | Cons _ _ => match skip_ws_p after with | Cons _ _ => Nothing Nat
-            | Nil => match record_marker_parts name with
-              | Nothing => let (MkRecReg _ recs _ _) := reg in
-                  match owned_rec_idx current name recs with
-                  | Just index => Just Nat index | Nothing => find_rec_idx name recs end
-              | Just parts => let (MkPair alias member) := parts in
-                  match record_alias_target current aliases alias with | Nothing => Nothing Nat
-                  | Just owner => let (MkRecReg _ recs _ _) := reg in owned_rec_idx owner member recs
-                  end
-              end
-            end
-          end
-      end
-    end) (S (length Nat ty)) ty;
-
 inductive RecordTypeChoice : Type :=
   | RecordTypeAbsent : RecordTypeChoice
   | RecordTypeFound : Nat -> RecordTypeChoice
@@ -199,6 +172,39 @@ def record_imported_choice (reg : RecReg) (owner : List Nat)
           end in
         record_merge_choice found (go rest)
     end) rules;
+
+def type_to_rec (reg : RecReg) (current : List Nat) (aliases : ImpReg) (ty : List Nat) : Maybe Nat :=
+  (fix go (fuel : Nat) (xs : List Nat) : Maybe Nat := match fuel with | Z => Nothing Nat
+    | S remaining => match skip_ws_p xs with | Nil => Nothing Nat
+      | Cons c rest => if eqNat c ch_lparen_p then
+          let (MkPair inner closing) := take_until_char ch_rparen_p rest in
+          match closing with | Nil => Nothing Nat
+          | Cons closer after => match eqNat closer ch_rparen_p with | False => Nothing Nat
+            | True => match skip_ws_p after with | Cons _ _ => Nothing Nat | Nil => go remaining inner end
+            end
+          end
+        else let (MkPair name after) := record_take_atom (Cons Nat c rest) in
+          match name with | Nil => Nothing Nat
+          | Cons _ _ => match skip_ws_p after with | Cons _ _ => Nothing Nat
+            | Nil => match record_marker_parts name with
+              | Nothing => let (MkRecReg _ recs _ _) := reg in
+                  match owned_rec_idx current name recs with
+                  | Just index => Just Nat index
+                  | Nothing => match record_imported_choice reg current aliases name with
+                    | RecordTypeFound index => Just Nat index
+                    | RecordTypeAmbiguous => Nothing Nat
+                    | RecordTypeAbsent => find_rec_idx name recs
+                    end
+                  end
+              | Just parts => let (MkPair alias member) := parts in
+                  match record_alias_target current aliases alias with | Nothing => Nothing Nat
+                  | Just owner => let (MkRecReg _ recs _ _) := reg in owned_rec_idx owner member recs
+                  end
+              end
+            end
+          end
+      end
+    end) (S (length Nat ty)) ty;
 
 def record_selector_has (member : List Nat) : List ImportSelector -> Bool :=
   fix go (selectors : List ImportSelector) : Bool := match selectors with | Nil => False
@@ -480,6 +486,24 @@ def emit_pat_fields (initial : List Nat) (fields : List RecField) : List Nat :=
         go(rest, source_emit_reversed(Cons Nat ch_space_p acc, n))
     end) fields initial;
 
+private def record_accessor_subject (ctor ty : List Nat) : List Nat :=
+  let used : List (List Nat) := Cons (List Nat) ctor (record_bare_atoms ty) in
+  (fix fresh (budget : List (List Nat)) (candidate : List Nat) : List Nat := match budget with
+    | Nil => candidate
+    | Cons _ remaining =>
+        if name_in candidate used then fresh remaining (Cons Nat 95 candidate) else candidate
+    end) used (n1p 112);
+
+private def record_emit_accessor_header (initial recN field ty subject : List Nat) : List Nat :=
+  let keyword := source_emit_reversed initial s_defsp in
+  let name := source_emit_reversed keyword (acc_name recN field) in
+  let binder := source_emit_reversed (source_emit_reversed name s_space_lparen) subject in
+  let record_type := source_emit_reversed (source_emit_reversed binder s_colonsp) recN in
+  source_emit_reversed (source_emit_reversed record_type s_rp_colon) ty;
+
+def record_accessor_header (recN ctor field ty : List Nat) : List Nat :=
+  reverse_lin Nat (record_emit_accessor_header (Nil Nat) recN field ty (record_accessor_subject ctor ty));
+
 def emit_accessors (recN : List Nat) (ctor : List Nat) (allfs : List RecField)
     (is_private : Bool) (initial : List Nat) (fields : List RecField) : List Nat :=
   (fix go (fs : List RecField) (acc : List Nat) : List Nat := match fs with | Nil => acc
@@ -487,14 +511,10 @@ def emit_accessors (recN : List Nat) (ctor : List Nat) (allfs : List RecField)
         let a0 : List Nat :=
           if is_private then source_emit_reversed (source_emit_reversed acc w_private_p) [ch_space_p]
           else acc in
-        let a1 : List Nat := source_emit_reversed a0 s_defsp in
-        let a2 : List Nat := source_emit_reversed(a1, acc_name recN n) in
-        let a3 : List Nat := source_emit_reversed a2 s_lp_p_colon in
-        let a4 : List Nat := source_emit_reversed a3 recN in
-        let a5 : List Nat := source_emit_reversed a4 s_rp_colon in
-        let a6 : List Nat := source_emit_reversed a5 ty in
+        let subject : List Nat := record_accessor_subject ctor ty in
+        let a6 := record_emit_accessor_header a0 recN n ty subject in
         let a7 : List Nat := source_emit_reversed a6 s_matchp in
-        let a8 : List Nat := source_emit_reversed a7 s_with_bar in
+        let a8 : List Nat := source_emit_reversed (source_emit_reversed a7 subject) s_with_spaces in
         let a9 : List Nat := source_emit_reversed a8 s_bar_sp in
         let a10 : List Nat := source_emit_reversed a9 ctor in
         let a11 : List Nat := emit_pat_fields a10 allfs in

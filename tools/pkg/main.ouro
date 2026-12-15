@@ -25,21 +25,21 @@ def pkg_fail (e : FsError) : IO Unit :=
 def pkg_write (path : String) (body : String) : IO Unit :=
     match! fs_write_checked path body with | Left e => pkg_fail e | Right _ => io_unit end
 
-def load_seal : IO (Maybe SealDoc) :=
+private def load_seal : IO (Either String SealDoc) :=
     match! read_opt pkg_manifest_name with
-    | Left e => do pkg_fail e; io_pure(Maybe SealDoc, Nothing SealDoc)
-    | Right m => io_pure (Maybe SealDoc) (maybe String (Maybe SealDoc) (Nothing SealDoc) seal_parse m)
+    | Left error => io_pure (Either String SealDoc) (Left String SealDoc (fs_error_message error))
+    | Right found => io_pure (Either String SealDoc) (match found with
+        | Nothing => Left String SealDoc (str_concat "no " pkg_manifest_name)
+        | Just source => match seal_parse_checked source with
+            | Left line => Left String SealDoc (str_cat4 "invalid " pkg_manifest_name ":" (str_of_nat line))
+            | Right doc => Right String SealDoc doc
+            end
+        end)
     end
 
 def seal_pkg_valid (d : SealDoc) : Maybe Pkg :=
     let p : Pkg := seal_to_pkg d in
     if pkg_manifest_ok p then Just Pkg p else Nothing Pkg;
-
-def load_manifest : IO (Maybe Pkg) :=
-    match! load_seal with
-    | Nothing => io_pure(Maybe Pkg, Nothing Pkg)
-    | Just d => io_pure(Maybe Pkg, seal_pkg_valid d)
-    end
 
 def init_present (a : Args) (name : String) (present : Bool) : IO Unit :=
     (if present then do eprintln (str_concat pkg_manifest_name " already exists"); exit 1
@@ -243,7 +243,7 @@ private def pkg_validate_update (expected : Maybe String) (locked : List Locked)
         else io_pure (Either String Unit) (Left String Unit "Ouro.lock changed during package resolution")
     end;
 
-private def pkg_install_stage (use_sha : Bool) (p : Pkg) (expected : Maybe String) (stage : String)
+private def pkg_install_stage (use_sha : Bool) (p : Pkg) (expected : Maybe String) (previous : List Locked) (stage : String)
     : IO PkgPublication :=
     do let! state := install_go (mul 64 64) stage use_sha (pkg_registry p)
          (MkInstall (Nil Locked) (Nil String)) (pkg_deps p);
@@ -255,7 +255,7 @@ private def pkg_install_stage (use_sha : Bool) (p : Pkg) (expected : Maybe Strin
            | Right body => match! pkg_stage_write_lock stage body with
                | Left error => io_pure PkgPublication (PkgPublishFailed (fs_error_message error))
                | Right _ =>
-                   do let! result := pkg_publish_staged stage (map Locked String locked_name locked)
+                   do let! result := pkg_publish_staged stage previous (map Locked String locked_name locked)
                         (fun (_ : Unit) => pkg_validate_update expected locked);
                       match result with
                       | PkgPublished =>
@@ -269,8 +269,8 @@ private def pkg_install_stage (use_sha : Bool) (p : Pkg) (expected : Maybe Strin
            end
        end;
 
-def install_with_format (use_sha : Bool) (p : Pkg) (expected : Maybe String) : IO Unit :=
-    match! pkg_with_install_stage (pkg_install_stage use_sha p expected) with
+def install_with_format (use_sha : Bool) (p : Pkg) (expected : Maybe String) (previous : List Locked) : IO Unit :=
+    match! pkg_with_install_stage (pkg_install_stage use_sha p expected previous) with
     | PkgPublished => println (str_concat "wrote " pkg_lock_name)
     | PkgPublishFailed message => do eprintln message; exit 1
     | PkgPublishRecovery message => do eprintln message; exit 1
@@ -281,11 +281,11 @@ def install_run (a : Args) (p : Pkg) : IO Unit :=
     match! read_opt pkg_lock_name with
     | Left error => pkg_fail error
     | Right found => match found with
-        | Nothing => install_with_format sha_requested p found
+        | Nothing => install_with_format sha_requested p found (Nil Locked)
         | Just text => match lock_parse_versioned text with
             | Nothing => do eprintln (str_concat "install: invalid " pkg_lock_name); exit 1
-            | Just lock => let (MkPair is_v2 _) := lock in
-              install_with_format (orb sha_requested is_v2) p found
+            | Just lock => let (MkPair is_v2 previous) := lock in
+              install_with_format (orb sha_requested is_v2) p found previous
             end
         end
     end;
@@ -369,11 +369,22 @@ private def pkg_readable (action : IO Unit) : IO Unit :=
     | Right _ => action
     end;
 
-private def pkg_verify_finish (expected : String) : IO Unit :=
-    match! fs_read_checked pkg_lock_name with
-    | Left error => pkg_fail error
-    | Right current => if str_eq current expected then pkg_readable (println "verify: ok")
-      else do eprintln "verify: Ouro.lock changed during verification"; exit 1
+private def pkg_verify_finish (expected : String) (names : List String) : IO Unit :=
+    match! pkg_verify_vendor_names names with
+    | Left message => do eprintln message; exit 1
+    | Right _ => match! fs_read_checked pkg_lock_name with
+        | Left error => pkg_fail error
+        | Right current => if str_eq current expected then pkg_readable (println "verify: ok")
+          else do eprintln "verify: Ouro.lock changed during verification"; exit 1
+        end
+    end;
+
+private def pkg_verify_locked (text : String) (entries : List Locked) : IO Unit :=
+    let names : List String := map Locked String locked_name entries in
+    match! pkg_verify_vendor_names names with
+    | Left message => do eprintln message; exit 1
+    | Right _ => do let! ok := io_fold Locked Bool verify_and_lock True entries;
+         if ok then pkg_verify_finish text names else do eprintln "verify: failed"; exit 1
     end;
 
 def verify_run (require_sha : Bool) : IO Unit :=
@@ -385,9 +396,7 @@ def verify_run (require_sha : Bool) : IO Unit :=
             | Nothing => do eprintln (str_concat "verify: invalid " pkg_lock_name); exit 1
             | Just lock => let (MkPair is_v2 entries) := lock in
               if andb require_sha (notb is_v2) then do eprintln "verify: expected Ouro.lock version 2"; exit 1
-              else
-                do let! ok := io_fold Locked Bool verify_and_lock True entries;
-                   if ok then pkg_verify_finish text else do eprintln "verify: failed"; exit 1
+              else pkg_verify_locked text entries
             end
         end
     end
@@ -416,57 +425,93 @@ def pkg_cmd_rows : List (Pair String PkgCmd) :=
 
 def pkg_cmd_of (name : String) : PkgCmd := lookup String PkgCmd str_eq name pkg_cmd_rows ?? PkgUnknown;
 
-def with_manifest (run : Pkg -> IO Unit) : IO Unit :=
-    match! load_manifest with
-    | Nothing => do eprintln (str_concat "no " pkg_manifest_name); exit 1
-    | Just p => run p
-    end
-
 def with_seal (run : SealDoc -> Pkg -> IO Unit) : IO Unit :=
     match! load_seal with
-    | Nothing => do eprintln (str_concat "no " pkg_manifest_name); exit 1
-    | Just d => match seal_pkg_valid d with
+    | Left message => do eprintln message; exit 1
+    | Right d => match seal_pkg_valid d with
         | Nothing => do eprintln (str_concat "invalid " pkg_manifest_name); exit 1
         | Just p => run d p
         end
     end
 
-private def pkg_add_argument_error (a : Args) : Maybe String :=
-    match find String (fun (option : String) => notb (str_eq option "range"))
+def with_manifest (run : Pkg -> IO Unit) : IO Unit :=
+    with_seal (fun (_doc : SealDoc) (p : Pkg) => run p);
+
+def pkg_switches : List String := [ "help", "sha256" ];
+
+private def pkg_raw_option_error : List String -> List String -> Maybe String :=
+    fix scan (words : List String) (seen : List String) : Maybe String := match words with
+    | Nil => Nothing String
+    | Cons word rest => if str_eq word "--" then Nothing String
+      else match long_name word with
+        | Nothing => match short_name word with
+            | Just flag => Just String (str_concat "unsupported flag: " flag)
+            | Nothing => scan rest seen
+            end
+        | Just raw => let parts : Maybe (Pair String String) := str_split_first raw "=" in
+            let name : String := match parts with | Nothing => raw | Just pair => fst String String pair end in
+            if str_set_mem name seen then Just String (str_concat "duplicate option: --" name)
+            else match parts with
+              | Just pair => if str_set_mem name pkg_switches then Just String (str_concat "flag takes no value: --" name)
+                else if str_null (snd String String pair) then Just String (str_concat "missing option value: --" name)
+                else scan rest (Cons String name seen)
+              | Nothing => if str_set_mem name pkg_switches then scan rest (Cons String name seen)
+                else match rest with
+                  | Cons value remaining => if str_null value then Just String (str_concat "missing option value: --" name)
+                    else scan remaining (Cons String name seen)
+                  | Nil => Just String (str_concat "missing option value: --" name)
+                  end
+              end
+        end
+    end;
+
+private def pkg_argument_error (a : Args) (command : PkgCmd) : Maybe String :=
+    let check (options : List String) (flags : List String) (positionals : Nat) : Maybe String :=
+      match find String (fun (option : String) => notb (str_set_mem option options))
         (map_keys String (args_opts a)) with
-    | Just option => Just String (str_concat "unknown option: --" option)
-    | Nothing => match args_flags a with
-        | Cons flag _ => Just String (str_concat "unsupported flag: " flag)
-        | Nil => match drop String 2 (args_positional a) with
+      | Just option => Just String (str_concat "unknown option: --" option)
+      | Nothing => match find String (fun (flag : String) => notb (str_set_mem flag flags)) (args_flags a) with
+        | Just flag => Just String (str_concat "unsupported flag: " flag)
+        | Nothing => match drop String positionals (args_positional a) with
             | Cons argument _ => Just String (str_concat "unexpected argument: " argument)
             | Nil => Nothing String
             end
         end
+      end in
+    let common : List String := ["help"] in
+    match command with
+    | PkgInit => check ["name", "registry"] common 1
+    | PkgAdd => check ["range"] common 2
+    | PkgRemove => check (Nil String) common 2
+    | PkgList | PkgUnknown => check (Nil String) common 1
+    | PkgInstall | PkgLock | PkgUpdate | PkgVerify => check (Nil String) pkg_switches 1
     end;
 
 def dispatch (a : Args) : IO Unit :=
     match pkg_cmd_of (args_cmd a) with
     | PkgInit => init_run a
     | PkgVerify => pkg_readable (verify_run (args_flag a "sha256"))
-    | PkgAdd => match pkg_add_argument_error a with
-        | Nothing => with_seal (add_run a)
-        | Just error => do eprintln (str_concat "add: " error); exit 2
-        end
+    | PkgAdd => with_seal (add_run a)
     | PkgRemove => with_seal (remove_run a)
     | PkgInstall | PkgLock | PkgUpdate => pkg_readable (with_manifest (install_run a))
     | PkgList => pkg_readable (with_manifest list_run)
     | PkgUnknown => do eprintln pkg_usage; exit 2
     end;
 
-def pkg_switches : List String := [ "help", "sha256" ];
-
 def pkg_wants_help (a : Args) : Bool := orb(args_flag a "help", str_eq(args_cmd a, "help"));
 
 def pkg_run (argv : List String) : IO Unit :=
     (if args_argv_options_complete pkg_switches argv then
       let a : Args := args_of_argv_bools pkg_switches argv in
-      if pkg_wants_help a then do println pkg_usage; exit 0
-      else dispatch a
+      let cmd : String := args_cmd a in
+      let error : Maybe String := match pkg_raw_option_error (tail String argv) (Nil String) with
+        | Just message => Just String message
+        | Nothing => pkg_argument_error a (pkg_cmd_of cmd)
+        end in
+      match error with
+      | Just message => do eprintln (str_cat3 (if str_null cmd then "pkg" else cmd) ": " message); exit 2
+      | Nothing => if pkg_wants_help a then do println pkg_usage; exit 0 else dispatch a
+      end
     else
       do eprintln "pkg: missing option value";
          eprintln pkg_usage; exit 2);

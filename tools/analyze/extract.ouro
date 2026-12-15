@@ -1,7 +1,7 @@
 -- Line-oriented extraction is deliberate: analyzer fixtures use source markers that the parser discards.
 
 import "../../std/pathx.ouro", "model.ouro", "extract_tokens.ouro", "../../std/fs.ouro",
-  "../quality/import_scan.ouro";
+  "../quality/import_scan.ouro", "../../compiler/preprocess_record_decls.ouro";
 
 inductive LineRule : Type :=
   | LineKw : Nat -> List Nat -> Nat -> LineRule
@@ -34,6 +34,7 @@ def line_kind (trimmed : List Nat) : Nat := match trimmed with
 
 inductive ExtractError : Type :=
   | ExtractImportError : ImportScanError -> ExtractError
+  | ExtractRecordError : Nat -> ExtractError
   | ExtractHeaderError : Nat -> ExtractError;
 
 inductive ApiHeaderStep : Type :=
@@ -204,8 +205,9 @@ def policy_flag (line : String) (yes : String) (no : String) (cur : Bool) : Bool
 
 def apply_policy (f : AFile) (line : String) : AFile :=
   if str_contains line "ouro-analyze:" then
-    let layer : Nat := policy_layer_of(line, AFile_layer f) in
-    let trusted : Bool := policy_flag line "trusted=true" "trusted=false" (AFile_trusted f) in
+    let checker : Bool := checker_boundary_member (AFile_path f) in
+    let layer : Nat := if checker then Z else policy_layer_of(line, AFile_layer f) in
+    let trusted : Bool := checker || policy_flag line "trusted=true" "trusted=false" (AFile_trusted f) in
     let ci : Bool :=
       policy_flag line "compiler-internal=true" "compiler-internal=false" (AFile_compiler_internal f) in
     let sr : Bool := policy_flag line "std-runtime=true" "std-runtime=false" (AFile_std_runtime f) in
@@ -405,14 +407,43 @@ def step_line (acc : FileAcc) (cs0 : List Nat) (source_cs : List Nat) (line_no :
     foldl ImportAt FileAcc step_import (step_decl acc0 cs source_cs line_no kind) sites
   else acc;
 
-def extract_go (acc : FileAcc) (ls : List (Pair (List Nat) (List Nat)))
+private def api_record_header (header : List Nat) : Maybe (List Nat) :=
+  let bytes := append Nat header [ch_lf, ch_colon, ch_eq] in
+  let lines := zip (List Nat) (List Nat) (split_on ch_lf (source_mask_literals bytes)) (split_on ch_lf bytes) in
+  match lines with
+  | Nil => Nothing (List Nat)
+  | Cons first rest => let (MkPair code raw) := first in api_header_collect code raw rest
+  end;
+
+private def api_record_fields (acc : FileAcc) (source code : List Nat) (line : Nat)
+    : Either ExtractError FileAcc :=
+  let marked := codes_contains pat_public_cs code in
+  let root := codes_contains pat_api_root_cs code in
+  if orb(marked, orb(root, path_is_std (AFile_path (FileAcc_file acc)))) then
+    match parse_record (source_skip_ws source) with
+    | RecPErr _ => Left ExtractError FileAcc (ExtractRecordError line)
+    | RecPOk info _ _ => let (MkRecInfo _ rec ctor fields _) := info in
+        (fix add_fields (pending : List RecField) (a : FileAcc) : Either ExtractError FileAcc := match pending with
+          | Nil => Right ExtractError FileAcc a
+          | Cons field rest => let (MkRecField label ty) := field in
+              match api_record_header (record_accessor_header rec ctor label ty) with
+              | Nothing => Left ExtractError FileAcc (ExtractRecordError line)
+              | Just header => add_fields rest
+                  (add_def a header line (str_of_codes (acc_name rec label)) 1 False marked root)
+              end
+          end) fields acc
+    end
+  else Right ExtractError FileAcc acc;
+
+def extract_go (acc : FileAcc) (ls : List (Pair (List Nat) (List Nat))) (source : List Nat)
     (sites : List ImportAt) (n : Nat) : Either ExtractError FileAcc :=
   (fix go (xs : List (Pair (List Nat) (List Nat))) (pending : List ImportAt)
-      (a : FileAcc) (k : Nat) : Either ExtractError FileAcc := match xs with
+      (a : FileAcc) (k : Nat) (raw : List Nat) : Either ExtractError FileAcc := match xs with
     | Nil => Right ExtractError FileAcc a
     | Cons row rest => let (MkPair ln source_ln) := row in
+        let kind := line_kind (skip_ws_line ln) in
         let header : Maybe (List Nat) :=
-          if eq_nat(line_kind (skip_ws_line ln), 2) then api_header_collect ln source_ln rest
+          if eq_nat kind 2 then api_header_collect ln source_ln rest
           else Just(List Nat, source_ln) in
         match header with
         | Nothing => Left ExtractError FileAcc (ExtractHeaderError k)
@@ -420,9 +451,15 @@ def extract_go (acc : FileAcc) (ls : List (Pair (List Nat) (List Nat)))
               (fun (site : ImportAt) => eq_nat(ImportAt_line site, k)) pending in
             let has_decl : Bool := any ImportAt (fun (site : ImportAt) => eq_nat(ImportAt_decl_line site, k))
                 pending in
-            go(rest, after, step_line a ln signature k on_line has_decl, S k)
+            let next := step_line a ln signature k on_line has_decl in
+            let with_fields : Either ExtractError FileAcc := if eq_nat kind 5 then
+                api_record_fields next raw ln k else Right ExtractError FileAcc next in
+            match with_fields with
+            | Left err => Left ExtractError FileAcc err
+            | Right result => go rest after result (S k) (drop Nat (S (length Nat source_ln)) raw)
+            end
         end
-    end) ls sites acc n;
+    end) ls sites acc n source;
 
 def extract_file (path : String) (src : String) : Either ExtractError FileAcc :=
   match scan_source_imports src with
@@ -433,5 +470,5 @@ def extract_file (path : String) (src : String) : Either ExtractError FileAcc :=
       let sites : List ImportAt := map ScannedImport ImportAt (import_at src) imports in
       extract_go (MkFileAcc (classify_file path) (Nil AEdge) (Nil ADecl) ""
             (Nil String) (Nil String) src lines (Nil (Pair(Nat, List Nat))))
-          (zip (List Nat) (List Nat) code_lines lines) sites (S Z)
+          (zip (List Nat) (List Nat) code_lines lines) source_codes sites (S Z)
   end;

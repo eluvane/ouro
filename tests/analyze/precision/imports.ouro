@@ -1,6 +1,6 @@
 -- Import facts preserve every operand, its source position, and per-edge markers.
 
-import "../../../tools/analyze/extract.ouro",
+import "../../../tools/analyze/policy.ouro",
   "assertions.ouro",
   "../../../compiler/base.ouro";
 
@@ -233,6 +233,7 @@ def precision_bad_group_rejected : Bool :=
     "import \"first.ouro\", \"second.ouro\" as Bad;" with
   | Left error => match error with
       | ExtractImportError _ => True
+      | ExtractRecordError _ => False
       | ExtractHeaderError _ => False
       end
   | Right _ => False
@@ -287,6 +288,7 @@ def precision_api_header_rejected (source : String) : Bool :=
   | Right _ => False
   | Left error => match error with
       | ExtractImportError _ => False
+      | ExtractRecordError _ => False
       | ExtractHeaderError line => eq_nat line (S Z)
       end
   end;
@@ -304,8 +306,44 @@ def precision_api_header_next_declaration : Bool :=
       "inductive Next : Type := | New : Next;",
       "private def next : Nat := Z;"] : List String);
 
+def precision_checker_import (source : AFile) (target : AFile) (dst : Nat) (reviewed : Bool) : List String :=
+  let files : List AFile := [source, target] in
+  let edges : List AEdge := [MkAEdge Z dst (AFile_path target) 1 1 False reviewed] in
+  map ADiag String ADiag_code (append ADiag (arch_diags files edges) (trust_diags files edges));
+
+def precision_public_checker_client : Bool :=
+  let target : AFile := classify_file "compiler/file_elab.ouro" in
+  match extract_file "tools/client.ouro"
+    "import \"../compiler/file_elab.ouro\";\ndef check : DeclarationResult := check_declarations CheckExactCore keep_checking 20 [];" with
+  | Left _ => False
+  | Right acc => match FileAcc_edges acc with
+      | Nil => False
+      | Cons edge rest =>
+          let caller : AFile := FileAcc_file acc in
+          let index : Nat := find_file_ix (AEdge_target edge) [caller, target] in
+          andb (nullb AEdge rest) (andb (eq_nat index 1)
+            (nullb String (precision_checker_import caller target index (AEdge_allow_trust edge))))
+      end
+  end;
+
 def precision_import_tests : List (Pair String Bool) :=
   [ MkPair String Bool "imports/grouped/ordered-edges-and-markers" precision_grouped_edges
+  , MkPair String Bool "trust/checker/classifies-all-pure-modules"
+      (all String (fun (p : String) => AFile_trusted (classify_file p)) compiler_boundary_modules)
+  , MkPair String Bool "trust/checker/excludes-mirror-and-path-lookalike"
+      (all String (fun (p : String) => notb (AFile_trusted (classify_file p)))
+        ["compiler/kernel.ouro", "examples/compiler/file_elab.ouro"])
+  , MkPair String Bool "trust/checker/client-can-call" precision_public_checker_client
+  , MkPair String Bool "trust/checker/pure-dependency"
+      (nullb String (precision_checker_import (classify_file "compiler/file_elab.ouro")
+        (classify_file "std/data.ouro") 1 False))
+  , MkPair String Bool "trust/checker/rejects-io-despite-source-and-edge-annotations"
+      (precision_strings ["OURO-TRUST005"]
+        (precision_checker_import (apply_policy (classify_file "compiler/file_elab.ouro") "ouro-analyze:trusted=false")
+          (apply_policy (classify_file "std/io.ouro") "ouro-analyze:trusted=true") 1 True))
+  , MkPair String Bool "trust/checker/rejects-out-of-scope-io"
+      (precision_strings ["OURO-TRUST005"] (precision_checker_import (classify_file "compiler/core.ouro")
+        (classify_file "std/io.ouro") no_idx False))
   , MkPair String Bool "imports/same-line/alias-separate" precision_same_line_and_alias
   , MkPair String Bool "imports/quoted/unicode-and-escape" precision_unicode_and_escape
   , MkPair String Bool "imports/quoted/bad-unicode-escape-fails" precision_bad_unicode_escape

@@ -3,17 +3,17 @@
 
 The analyzer baseline stores ``path<TAB>name<TAB>fnv1a64(signature)`` plus
 maintainer-owned namespace/use-intent metadata. Generated hashes are refreshed;
-metadata and synthesized rows are preserved.
+records contribute one projection per public field.
 """
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
 from repo_support import bind_relative_path, write_json_atomic
+from structural_quality_legacy import IDENT, Token, lex
 
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT)
@@ -21,10 +21,8 @@ BASELINE = ROOT / "quality" / "api_surface.tsv"
 BASELINE_FRAGMENT_DIR = BASELINE.parent / "api_surface"
 REPORT_KIND = "ouro.api-baseline.v1"
 HEADER = "# Ouro public API baseline v2. Columns: path<TAB>name<TAB>fnv1a64(sig)<TAB>namespace<TAB>use-intent"
-DEF_RE = re.compile(r"^[ \t]*(def|axiom)[ \t]+([A-Za-z0-9_]+)")
-DECL_START_RE = re.compile(
-    r"^[ \t]*(?:private[ \t]+)?(?:def|axiom|inductive|record|effect|import|intrinsic|representation)(?:[ \t]|$)"
-)
+DECLARATIONS = {"private", "def", "axiom", "inductive", "record", "effect", "import", "intrinsic", "representation"}
+BRACKETS = {"(": ")", "[": "]", "{": "}"}
 
 
 def hash_text(text: str) -> int:
@@ -35,64 +33,43 @@ def hash_text(text: str) -> int:
     return value
 
 
-def collect_signature(lines: Sequence[str], start: int, path: str) -> tuple[str, int]:
-    """Collect a header boundary; source acceptance remains compiler-owned."""
-    parts: list[str] = []
-    brackets: list[str] = []
-    quoted = ""
-    escaped = False
-    for row in range(start, len(lines)):
-        line = lines[row]
-        if row != start and not quoted and DECL_START_RE.match(line):
+def header_text(tokens: Sequence[Token]) -> str:
+    parts = []
+    previous_end = tokens[0].start
+    for token in tokens:
+        if token.start != previous_end:
+            parts.append(" ")
+        parts.append(token.value)
+        previous_end = token.end
+    return " ".join("".join(parts).split())
+
+
+def signature_at(tokens: Sequence[Token], start: int, path: str) -> tuple[str, int]:
+    closing: list[str] = []
+    for index in range(start + 1, len(tokens)):
+        token = tokens[index]
+        if token.value in DECLARATIONS:
             break
-        index = 0
-        while index < len(line):
-            char = line[index]
-            if quoted == "raw":
-                if line.startswith('"#', index):
-                    parts.append('"#')
-                    quoted = ""
-                    index += 2
-                else:
-                    parts.append(char)
-                    index += 1
-                continue
-            if quoted in {'"', "'"}:
-                parts.append(char)
-                index += 1
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == quoted:
-                    quoted = ""
-                continue
-            if line.startswith("--", index):
-                break
-            if line.startswith('r#"', index):
-                parts.append('r#"')
-                quoted = "raw"
-                index += 3
-                continue
-            previous = line[index - 1] if index else "\n"
-            if char == '"' or (char == "'" and previous not in
-                                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_'"):
-                quoted = char
-            elif not brackets and line.startswith(":=", index):
-                return " ".join("".join(parts).split()), row + 1
-            elif char in "([{":
-                brackets.append({"(": ")", "[": "]", "{": "}"}[char])
-            elif char in ")]}":
-                if not brackets or brackets.pop() != char:
-                    raise ValueError(f"{path}:{start + 1}: malformed API signature")
-            elif char == ";" and not brackets:
-                raise ValueError(f"{path}:{start + 1}: unterminated API signature")
-            parts.append(char)
-            index += 1
-        parts.append("\n")
-        if quoted in {'"', "'"}:
-            escaped = False
-    raise ValueError(f"{path}:{start + 1}: unterminated API signature")
+        if not closing and token.value == ":=":
+            return header_text(tokens[start:index]), token.line
+        if not closing and token.value == ";":
+            break
+        if token.value in BRACKETS:
+            closing.append(BRACKETS[token.value])
+        elif token.value in BRACKETS.values():
+            if not closing or closing.pop() != token.value:
+                raise ValueError(f"{path}:{tokens[start].line}: malformed API signature")
+    raise ValueError(f"{path}:{tokens[start].line}: unterminated API signature")
+
+
+def collect_signature(lines: Sequence[str], start: int, path: str) -> tuple[str, int]:
+    try:
+        tokens, _ = lex("\n" * start + "\n".join(lines[start:]), "ouro", collect_comments=False)
+    except ValueError as error:
+        raise ValueError(f"{path}:{start + 1}: unterminated API signature") from error
+    if not tokens:
+        raise ValueError(f"{path}:{start + 1}: unterminated API signature")
+    return signature_at(tokens, 0, path)
 
 
 def std_sources() -> list[Path]:
@@ -126,18 +103,90 @@ def read_combined_baseline() -> str:
     return "\n".join(lines) + "\n"
 
 
+def record_bare_names(tokens: list[Token]) -> set[str]:
+    names = set()
+    for index, token in enumerate(tokens):
+        if not IDENT.fullmatch(token.value):
+            continue
+        if index + 1 < len(tokens) and tokens[index + 1].value == "@" and token.end == tokens[index + 1].start:
+            continue
+        if index >= 2 and tokens[index - 1].value == "@" and tokens[index - 2].end == tokens[index - 1].start:
+            if tokens[index - 1].end == token.start and IDENT.fullmatch(tokens[index - 2].value):
+                continue
+        names.add(token.value)
+    return names
+
+
+def record_signatures(tokens: list[Token], index: int, relative: str) -> list[tuple[str, str]]:
+    start = tokens[index]
+    fields = []
+    try:
+        record = tokens[index + 1].value
+        if not IDENT.fullmatch(record) or tokens[index + 2].value != ":":
+            raise ValueError
+        ctor = "Mk" + record
+        index += 3
+        while tokens[index].value != "where":
+            if tokens[index].value in {";", "def", "record"}:
+                raise ValueError
+            index += 1
+        index += 1
+        while tokens[index].value != "end":
+            name, following = tokens[index:index + 2]
+            if name.value == "constructor" and IDENT.fullmatch(following.value) and tokens[index + 2].value == ";":
+                ctor = following.value
+                index += 3
+                continue
+            if not IDENT.fullmatch(name.value) or following.value != ":":
+                raise ValueError
+            index += 2
+            begin = index
+            closing = []
+            while closing or tokens[index].value != ";":
+                value = tokens[index].value
+                if value in BRACKETS:
+                    closing.append(BRACKETS[value])
+                elif value in BRACKETS.values():
+                    if not closing or closing.pop() != value:
+                        raise ValueError
+                index += 1
+            if begin == index:
+                raise ValueError
+            parts = tokens[begin:index]
+            fields.append((name.value, header_text(parts), record_bare_names(parts)))
+            index += 1
+    except (IndexError, ValueError):
+        raise ValueError(f"{relative}:{start.line}: malformed API record") from None
+    result = []
+    for label, field_type, names in fields:
+        binder = "p"
+        while binder == ctor or binder in names:
+            binder = "_" + binder
+        name = f"{record}_{label}"
+        result.append((name, f"def {name} ({binder} : {record}) : {field_type}"))
+    return result
+
+
 def rows_for(path: Path) -> list[tuple[str, str, str, str]]:
     relative = path.relative_to(ROOT).as_posix()
     rows: list[tuple[str, str, str, str]] = []
-    lines = path.read_text(encoding="utf-8").splitlines()
-    index = 0
-    while index < len(lines):
-        match = DEF_RE.match(lines[index])
-        if not match or match.group(1) == "axiom":
-            index += 1
+    source = path.read_text(encoding="utf-8")
+    try:
+        tokens, _ = lex(source, "ouro", collect_comments=False)
+    except ValueError as error:
+        raise ValueError(f"{relative}: {error}") from error
+    for index, token in enumerate(tokens):
+        if token.value not in {"def", "record"} or (index and tokens[index - 1].value == "private"):
             continue
-        signature, index = collect_signature(lines, index, relative)
-        rows.append((relative, match.group(2), f"{hash_text(signature):x}", signature))
+        if token.value == "record":
+            entries = record_signatures(tokens, index, relative)
+        else:
+            if index + 1 >= len(tokens) or not IDENT.fullmatch(tokens[index + 1].value):
+                raise ValueError(f"{relative}:{token.line}: missing API definition name")
+            signature, _ = signature_at(tokens, index, relative)
+            entries = [(tokens[index + 1].value, signature)]
+        for name, signature in entries:
+            rows.append((relative, name, f"{hash_text(signature):x}", signature))
     return rows
 
 
@@ -154,6 +203,20 @@ def existing_rows() -> list[tuple[str, str, str]]:
     return rows
 
 
+def changed_members(before: str, after: str) -> dict[str, list[str]]:
+    def entries(text: str) -> dict[str, str]:
+        rows = (line.split("\t", 2) for line in text.splitlines() if line.strip() and not line.startswith("#"))
+        return {f"{path}::{name}": remaining for path, name, remaining in rows if path and name}
+
+    old = entries(before)
+    new = entries(after)
+    return {
+        "removed": sorted(old.keys() - new.keys()),
+        "added": sorted(new.keys() - old.keys()),
+        "changed": sorted(key for key in old.keys() & new.keys() if old[key] != new[key]),
+    }
+
+
 def render_baseline() -> tuple[str, int, int]:
     sources = std_sources()
     generated: dict[tuple[str, str], tuple[str, str, str, str]] = {}
@@ -161,6 +224,8 @@ def render_baseline() -> tuple[str, int, int]:
     for source in sources:
         for row in rows_for(source):
             key = (row[0], row[1])
+            if key in generated:
+                raise ValueError(f"{row[0]}: duplicate public definition {row[1]}")
             generated[key] = row
             order.append(key)
 
@@ -178,24 +243,22 @@ def render_baseline() -> tuple[str, int, int]:
 
     lines = [HEADER]
     emitted: set[tuple[str, str]] = set()
-    source_names = {path.relative_to(ROOT).as_posix() for path in sources}
-    for path, name, raw in existing:
+    for path, name, _ in existing:
         key = (path, name)
         if key in generated:
             lines.append(render(key))
             emitted.add(key)
-        elif path in source_names:
-            # Keep frontend-synthesized rows (for example generated record accessors).
-            lines.append(raw)
     for key in order:
         if key not in emitted:
             lines.append(render(key))
+            emitted.add(key)
     return "\n".join(lines) + "\n", len(lines) - 1, len(sources)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="fail instead of updating when the baseline drifts")
+    parser.add_argument("--allow-removals", action="store_true", help="write reviewed removals to the baseline")
     parser.add_argument("--report", default="_build/api_baseline/api-baseline.json")
     args = parser.parse_args(argv)
 
@@ -210,8 +273,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # aggregate, so check that file itself rather than a virtual merged view.
     current = BASELINE.read_text(encoding="utf-8")
     drift = rendered != current
+    try:
+        changes = changed_members(current, rendered)
+    except ValueError:
+        print(f"API_BASELINE: FAIL malformed row in {rel(BASELINE)}", file=sys.stderr)
+        return 1
     wrote = False
-    if drift and not args.check:
+    if drift and not args.check and (not changes["removed"] or args.allow_removals):
         BASELINE.write_text(rendered, encoding="utf-8", newline="\n")
         wrote = True
         drift = False
@@ -229,10 +297,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "std_sources": source_count,
         "drift": drift,
         "wrote": wrote,
+        "members": changes,
     }
     write_json_atomic(report_path, report)
     if drift:
         print(f"API_BASELINE: DRIFT rows={rows} sources={source_count} report={rel(report_path)}")
+        for change, members in changes.items():
+            for member in members:
+                print(f"  {change} {member}")
+        if changes["removed"] and not args.check:
+            print("  Review the removed exports before regenerating with --allow-removals.")
         return 1
     state = "WROTE" if wrote else "OK unchanged"
     print(f"API_BASELINE: {state} rows={rows} sources={source_count} report={rel(report_path)}")

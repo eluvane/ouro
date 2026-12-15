@@ -2027,7 +2027,9 @@ class HarnessTests(unittest.TestCase):
             result(stdout="test: ok\n"),
             result(1, stderr="test: failed\n"),
             result(1, "ok run ./success_test.ouro\n", "FAIL run ./failure_test.ouro\ntest: failed\n"),
-            result(1, stderr="FAIL golden\n"),
+            result(1, stderr="test: no tests found\n"),
+            result(stdout="ok check literal [case] 雪.ouro\ntest: ok\n"),
+            result(1, stderr="FAIL golden\nFAIL run literal [case] 雪.ouro\n"),
         ])
         work = (ROOT / "_build").resolve()
         self.assertEqual(work.parent, ROOT)
@@ -2044,9 +2046,12 @@ class HarnessTests(unittest.TestCase):
             discover = Mock(side_effect=[directory / f"shell-{i}" / "sh" for i in range(7)])
             with patch.object(host, "shell", discover), patch.object(tools, "shell", discover):
                 tools.user_test_runner(run, directory)
+            self.assertIn("def  main", (directory / "failure_test.ouro").read_text(encoding="utf-8"))
+            self.assertFalse((directory / "failure_test.golden").exists())
         self.assertEqual(discover.call_count, 4)
-        shell_calls = [call for call in command.call_args_list if call.args[2] in ("test-program-build", "test-runner-discovery")]
-        self.assertEqual([call.kwargs["timeout"] for call in shell_calls], [120, 120, 180])
+        hosted = {"test-runner-discovery": [], "test-runner-empty": ["empty"], "test-runner-literal": ["literal [case] 雪.ouro"]}
+        shell_calls = [call for call in command.call_args_list if call.args[2] == "test-program-build" or call.args[2] in hosted]
+        self.assertEqual([call.kwargs["timeout"] for call in shell_calls], [120, 120, 180, 180, 180])
         for call in shell_calls:
             sh = call.args[0][0]
             child = call.kwargs["env"]
@@ -2055,7 +2060,7 @@ class HarnessTests(unittest.TestCase):
         builds = [call for call in command.call_args_list if call.args[2] == "test-program-build"]
         runs = [call for call in command.call_args_list if call.args[2].startswith("test-runner-")]
         self.assertEqual([call.args[2] for call in runs], ["test-runner-pass", "test-runner-fail",
-                                                           "test-runner-discovery", "test-runner-golden"])
+                                                           *hosted, "test-runner-golden"])
         for call in builds + runs:
             child = call.kwargs["env"]
             self.assertEqual(child["OURO_BUILD_TOOL_COMPILER"], selected["ouro1"].as_posix())
@@ -2063,8 +2068,8 @@ class HarnessTests(unittest.TestCase):
             child = call.kwargs["env"]
             self.assertEqual(child["OURO1_COMPILER"], selected["ouro1"].as_posix())
             self.assertEqual(child["OURO_PREPARED_COLLECTOR"], selected["ouro-collect"].as_posix())
-            if call.args[2] == "test-runner-discovery":
-                self.assertEqual(call.args[0][1:], [ROOT / "scripts/ouro1.sh", "test"])
+            if call.args[2] in hosted:
+                self.assertEqual(call.args[0][1:], [ROOT / "scripts/ouro1.sh", "test", *hosted[call.args[2]]])
                 self.assertEqual(child["OURO_PREPARED_TEST_RUNNER"], logical_runner.as_posix())
                 self.assertNotIn("OURO_TEST_OUT", child)
             else:

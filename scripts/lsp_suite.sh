@@ -681,6 +681,7 @@ other_target.write_bytes(
     b'def nav_original : LspNavNat := LspNavZero;\n')
 io_fixture = directory / "navigation-io.ouro"
 io_fixture.write_bytes(
+    b'intrinsic String : Type := "ouro.string";\n'
     b'inductive Unit : Type := | MkUnit : Unit;\n'
     b'representation Unit := "ouro.unit";\n'
     b'intrinsic Runtime : Type -> Type := "ouro.runtime";\n'
@@ -715,7 +716,15 @@ alias_source = (
     '  do let! nav_visible := io_pure LspNavNat LspNavZero;\n'
     '     io_unit;\n'
     '     io_pure LspNavNat nav_visible;\n'
-    'def nav_after_do : LspNavNat := nav_visible;\n')
+    'def nav_after_do : LspNavNat := nav_visible;\n'
+    'def nav_direct_member : LspNavNat := Direct.nav_original;\n'
+    'def nav_other_member : LspNavNat := let label : String := "😀😀😀" in Other.nav_original;\n'
+    'def nav_global : LspNavNat := LspNavZero;\n'
+    'def nav_shadow (nav_global : LspNavNat) : LspNavNat := nav_global;\n'
+    'def nav_literal : String := """\n'
+    'def nav_phantom : LspNavNat := Other.nav_original;\n'
+    '""";\n'
+    '-- Other.nav_original\n')
 alias_document.write_bytes(alias_source.encode())
 uri = document.as_uri()
 second_uri = second_document.as_uri()
@@ -876,35 +885,45 @@ with log.open("wb") as stderr, subprocess.Popen(
         send("textDocument/didOpen", {
             "textDocument": {"uri": alias_uri, "languageId": "ouro", "version": 1, "text": alias_source}})
         clean_diagnostics(alias_uri)
+        items = request(892, "textDocument/documentSymbol", {"textDocument": {"uri": alias_uri}})
+        labels = [item["name"] for item in items]
+        assert "nav_literal" in labels and "nav_phantom" not in labels, labels
+
         def alias_position(prefix, name):
             line, row = next((line, row) for line, row in enumerate(alias_source.splitlines())
                              if row.startswith(prefix))
+            character = len(row[:row.rindex(name) + 1].encode("utf-16-le")) // 2
             return {"textDocument": {"uri": alias_uri}, "position": {
-                "line": line, "character": row.rindex(name) + 1}}
+                "line": line, "character": character}}
 
         for request_id, (declaration, name, path, declaration_line, hover_text) in enumerate([
             ("nav_use_visible", "nav_visible", alias_target, 2, "Direct alias target."),
             ("nav_use_other", "nav_other_visible", other_target, 2, "Other alias target."),
             ("nav_use_local", "nav_local", alias_document, 7, "def nav_local"),
             ("nav_after_do", "nav_visible", alias_target, 2, "Direct alias target."),
+            ("nav_direct_member", "nav_original", alias_target, 2, "Direct alias target."),
+            ("nav_other_member", "nav_original", other_target, 2, "Other alias target."),
         ], start=840):
             params_at_alias = alias_position(f"def {declaration} ", name)
             location = request(request_id, "textDocument/definition", params_at_alias)
             assert location == {"uri": path.as_uri(), "range": {
                 "start": {"line": declaration_line, "character": 0},
                 "end": {"line": declaration_line, "character": 0}}}, location
-            hover = request(request_id + 4, "textDocument/hover", params_at_alias)
+            hover = request(request_id + 30, "textDocument/hover", params_at_alias)
             assert hover_text in hover["contents"]["value"], hover
         for request_id, (prefix, name) in enumerate([
             ("def nav_use_private ", "nav_private"),
             ("def nav_use_parameter ", "nav_visible"),
             ("def nav_use_first_parameter ", "nav_visible"),
             ("def nav_use_last_parameter ", "nav_visible"),
+            ("def nav_shadow ", "nav_global"),
+            ("def nav_phantom ", "nav_original"),
+            ("-- Other.nav_original", "nav_original"),
             ("     io_pure LspNavNat nav_visible;", "nav_visible"),
         ], start=850):
             params_at_alias = alias_position(prefix, name)
             assert request(request_id, "textDocument/definition", params_at_alias) is None
-            assert request(request_id + 5, "textDocument/hover", params_at_alias) is None
+            assert request(request_id + 30, "textDocument/hover", params_at_alias) is None
         send("textDocument/didClose", {"textDocument": {"uri": alias_uri}})
         clean_diagnostics(alias_uri, version=None)
         assert request(809, "shutdown", {}) is None

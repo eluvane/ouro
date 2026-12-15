@@ -141,7 +141,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if "--structural" in raw:
         ap = argparse.ArgumentParser(description=__doc__)
         ap.add_argument("--structural", action="store_true")
-        ap.add_argument("--profile", default="project")
+        ap.add_argument("--profile", action="append", default=[])
         ap.add_argument("--scope", action="append", default=None)
         ap.add_argument("--include-fixtures", action="store_true")
         ap.add_argument("--skip-fixture-check", action="store_true")
@@ -151,6 +151,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.add_argument("--list-diagnostics", action="store_true")
         args = ap.parse_args(raw)
         from structural_quality import run
+        if args.profile:
+            try:
+                profiles = read_json_object(CONFIG).get("profiles")
+            except ValueError as exc:
+                ap.error(str(exc))
+            if not isinstance(profiles, list) or not all(isinstance(name, str) and name for name in profiles):
+                ap.error(f"{rel(CONFIG)} profiles must be an array of nonempty names")
+            for name in args.profile:
+                if name not in profiles:
+                    ap.error(f"unknown profile: {name}")
         if args.scope or args.include_fixtures or args.skip_fixture_check or args.list_diagnostics:
             ap.error("--structural requires the complete repository inventory")
         report = Path(args.report)

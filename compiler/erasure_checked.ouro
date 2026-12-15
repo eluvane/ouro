@@ -1,6 +1,6 @@
 -- Derive an emission-only Core view from checked declarations. Local values
 -- stay transparent to these probes; the accepted program is never replaced.
-import "../std/listx.ouro", "erasure.ouro", "execution_erasure.ouro", "file_refine_scope.ouro",
+import "../std/listx.ouro", "erasure.ouro", "erasure_domain.ouro", "execution_erasure.ouro", "file_refine_scope.ouro",
   "file_check_result.ouro", "primitive_roles.ouro";
 
 -- Let values remain raw until a type probe needs them. Eager lifting of
@@ -216,17 +216,38 @@ def erasure_infer_indexed (fuel : Nat) (environment : CheckEnvironment)
         | CheckInternalFailure _ => result | CheckPrimitiveFailure _ => result end
     end;
 
+-- Expanding arguments cannot reduce an application headed by a local assumption.
+private def erasure_assumed_head (scope : ErasureScope) : Nat -> CoreTerm -> Bool :=
+    let (MkErasureScope _ definitions) := scope in
+    fix inspect (fuel : Nat) (term : CoreTerm) : Bool := match fuel with
+      | Z => False
+      | S next => if let CApp function _ := (term : CoreTerm) then inspect next function
+          else if let CRel index := (term : CoreTerm) then
+            if compiler_le_nat index next then match compiler_nth (Maybe CoreTerm) definitions index with
+              | Nothing => False | Just value => match value with | Nothing => True | Just _ => False end end
+            else False
+          else False
+      end;
+
 def erasure_annotation_normal_indexed (fuel : Nat) (environment : CheckEnvironment)
     (scope : ErasureScope) (annotation : CoreTerm) : CheckResult CoreTerm :=
-    check_map CoreTerm CoreTerm
-      (fun (normal : CoreTerm) => match is_sort_ann normal with
-        | True => normal | False => annotation end)
-      (erasure_normal_indexed fuel environment scope annotation);
+    check_map Bool CoreTerm (fun (erased : Bool) => if erased then CSort 0 else annotation)
+        (erasure_type_former ErasureScope erasure_scope_assume
+          (fun (budget : Nat) (inside : ErasureScope) (term : CoreTerm) =>
+            let reduce (_ : Unit) : CheckResult CoreTerm :=
+              if erasure_assumed_head inside budget term then CheckOk CoreTerm term
+              else erasure_normal_indexed budget environment inside term in
+            match term with
+            | CSort _ => CheckOk CoreTerm term | CPi _ _ => CheckOk CoreTerm term | CInd _ => CheckOk CoreTerm term
+            | CRel _ => reduce MkUnit | CConst _ => reduce MkUnit | CApp _ _ => reduce MkUnit
+            | CCase _ _ _ _ => reduce MkUnit | CLetIn _ _ _ => reduce MkUnit | CLam _ _ => reduce MkUnit
+            | CConstruct _ _ _ => reduce MkUnit | CFix _ _ _ _ _ => reduce MkUnit
+            | CStrLit _ _ => reduce MkUnit | CStrBytes _ _ => reduce MkUnit end) fuel scope annotation);
 
 def erasure_annotation_indexed (fuel : Nat) (environment : CheckEnvironment)
     (scope : ErasureScope) (annotation : CoreTerm) : CheckResult CoreTerm := match annotation with
     | CSort _ => CheckOk CoreTerm annotation | CInd _ => CheckOk CoreTerm annotation
-    | CPi _ _ => CheckOk CoreTerm annotation
+    | CPi _ _ => erasure_annotation_normal_indexed fuel environment scope annotation
     | CRel _ => erasure_annotation_normal_indexed fuel environment scope annotation
     | CConst _ => erasure_annotation_normal_indexed fuel environment scope annotation
     | CApp _ _ => erasure_annotation_normal_indexed fuel environment scope annotation
@@ -270,9 +291,9 @@ def erasure_computed_head (environment : CheckEnvironment) (scope : ErasureScope
 def erasure_computed_argument (environment : CheckEnvironment) (scope : ErasureScope)
     (argument : CoreTerm) : Bool := match argument with
     | CApp function _ => erasure_computed_head environment scope function
-    | CLetIn _ _ _ => True | CCase _ _ _ _ => True
+    | CLam _ _ => True | CLetIn _ _ _ => True | CCase _ _ _ _ => True
     | CFix _ _ _ annotation _ => notb (erasure_data_result annotation)
-    | CRel _ => False | CSort _ => False | CPi _ _ => False | CLam _ _ => False
+    | CRel _ => False | CSort _ => False | CPi _ _ => False
     | CConst _ => False | CInd _ => False | CConstruct _ _ _ => False
     | CStrLit _ _ => False | CStrBytes _ _ => False end;
 
@@ -287,7 +308,11 @@ private def erasure_argument_using (fuel : Nat) (environment : CheckEnvironment)
             (fun (annotation : CoreTerm) => check_bind CoreTerm CoreTerm
               (erasure_normal_indexed fuel environment scope annotation)
               (fun (normal_type : CoreTerm) => match is_sort_ann normal_type with
-                | False => CheckOk CoreTerm argument
+                | False => if let CPi _ _ := (normal_type : CoreTerm) then
+                    check_map CoreTerm CoreTerm (fun (domain : CoreTerm) =>
+                      if is_sort_ann domain then CSort 0 else argument)
+                      (erasure_annotation_indexed fuel environment scope normal_type)
+                  else CheckOk CoreTerm argument
                 | True => check_bind CoreTerm CoreTerm
                     (erasure_normal_indexed fuel environment scope argument)
                     (fun (normal : CoreTerm) => match is_type_arg_ctx_using type_global normal binders with
@@ -300,6 +325,105 @@ private def erasure_argument_using (fuel : Nat) (environment : CheckEnvironment)
 def erasure_argument_indexed (fuel : Nat) (environment : CheckEnvironment) (types : List Nat)
     : ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm :=
     erasure_argument_using fuel environment (erasure_type_global_lookup types);
+
+-- The callee keeps one layout across instantiations. Extend its telescope
+-- with assumptions so a supplied type cannot erase a retained parameter.
+private def erasure_residual_slots (environment : CheckEnvironment)
+    : Nat -> Nat -> ErasureScope -> (Unit -> ErasureScope) -> CoreTerm -> CheckResult Unit :=
+  fix visit (fuel position : Nat) (original : ErasureScope) (concrete : Unit -> ErasureScope)
+      (telescope : CoreTerm) : CheckResult Unit := match fuel with
+    | Z => CheckErr Unit CheckResourceLimit
+    | S next =>
+        let step (parts : PiParts) : CheckResult Unit := let (MkPi domain body) := parts in
+          let rest (_ : Unit) : CheckResult Unit := visit next (S position)
+            (erasure_scope_assume original domain)
+            (fun (_ : Unit) => erasure_scope_assume (concrete MkUnit) domain) body in
+          if erasure_data_result domain then rest MkUnit
+          else if is_sort_ann domain then rest MkUnit
+          else check_bind CoreTerm Unit (erasure_annotation_indexed next environment original domain)
+            (fun (before : CoreTerm) => check_bind CoreTerm Unit
+              (erasure_annotation_indexed next environment (concrete MkUnit) domain)
+              (fun (after : CoreTerm) =>
+                if (if is_sort_ann before then is_sort_ann after else notb (is_sort_ann after)) then rest MkUnit
+                else CheckErr Unit (erasure_mismatch position))) in
+        match piViewRaw telescope with | Just parts => step parts
+        | Nothing => if erasure_data_head telescope then CheckOk Unit MkUnit
+            else if erasure_assumed_head original next telescope then CheckOk Unit MkUnit
+            else check_bind CoreTerm Unit (erasure_normal_indexed next environment original telescope)
+              (fun (normal : CoreTerm) => match piViewRaw normal with
+                | Just parts => step parts | Nothing => CheckOk Unit MkUnit end)
+        end
+    end;
+
+private def erasure_call_domain (fuel : Nat) (environment : CheckEnvironment) (scope : ErasureScope)
+    (function argument : CoreTerm) (type_argument : Unit -> CheckResult CoreTerm)
+    (select : Nat -> Maybe Bool -> CheckResult CoreTerm) : CheckResult CoreTerm :=
+    check_bind Spine CoreTerm (check_from_normalize Spine (app_spine_checked fuel function))
+      (fun (spine : Spine) => let (MkSpine head applied) := spine in
+        let count : Nat := length CoreTerm applied in
+        let slot : Maybe Bool -> CheckResult CoreTerm := select (S count) in
+        let known (erased : Bool) : CheckResult CoreTerm := slot (Just Bool erased) in
+        let classify (inside : ErasureScope) (domain : CoreTerm) : CheckResult CoreTerm :=
+          if erasure_data_result domain then known False
+          else check_bind CoreTerm CoreTerm (erasure_annotation_indexed fuel environment inside domain)
+            (fun (normal : CoreTerm) => if is_sort_ann normal then known True else slot (Nothing Bool)) in
+        let lookup (parameter : Bool) (typ : CoreTerm) : CheckResult CoreTerm :=
+          (fix visit (remaining : List CoreTerm) (inside : ErasureScope)
+              (instantiated : Unit -> ErasureScope) (depth : Nat) (telescope : CoreTerm) : CheckResult CoreTerm :=
+            let step (parts : PiParts) : CheckResult CoreTerm := let (MkPi domain body) := parts in
+              let bind (value : CoreTerm) (_ : Unit) : ErasureScope :=
+                erasure_scope_define (instantiated MkUnit) domain (match depth with
+                  | Z => value | S _ => lift depth value end) in
+              match remaining with
+              | Nil =>
+                  let finish (_ : Unit) : CheckResult CoreTerm := if parameter then known True else classify inside domain in
+                  if orb (erasure_data_head body) (erasure_data_head argument) then finish MkUnit
+                  else check_bind Unit CoreTerm (erasure_residual_slots environment fuel (S (S count))
+                    (erasure_scope_assume inside domain) (bind argument) body) finish
+              | Cons value tail => visit tail (erasure_scope_assume inside domain) (bind value) (S depth) body end in
+            match piViewRaw telescope with | Just parts => step parts
+            | Nothing => check_bind CoreTerm CoreTerm (erasure_normal_indexed fuel environment inside telescope)
+                (fun (normal : CoreTerm) => match piViewRaw normal with
+                  | Just parts => step parts | Nothing => slot (Nothing Bool) end)
+            end) applied scope (fun (_ : Unit) => scope) 0 typ in
+        let infer (_ : Unit) : CheckResult CoreTerm :=
+          check_bind CoreTerm CoreTerm (erasure_infer_indexed fuel environment scope head) (lookup False) in
+        match head with
+        -- A type application has no runtime calling convention. Keep its value indices.
+        | CInd _ => type_argument MkUnit
+        | CConstruct family ordinal parameters => check_bind CoreTerm CoreTerm
+            (infer_constructor_indexed environment family ordinal parameters) (lookup (compiler_lt_nat count parameters))
+        | CLam _ _ => infer MkUnit | CFix _ _ _ typ _ => lookup False typ
+        | CConst name => check_bind CoreTerm CoreTerm
+            (check_from_maybe CoreTerm (CheckMalformedCore (CheckUnboundGlobal name)) (check_environment_type name environment))
+            (lookup False)
+        | CRel index => check_bind CoreTerm CoreTerm
+            (check_from_maybe CoreTerm (CheckMalformedCore (CheckUnboundVariable index))
+              (lookup_ctx (refine_scope_context (erasure_scope_refine scope)) index)) (lookup False)
+        | CLetIn _ _ _ => infer MkUnit
+        | CCase _ _ _ _ => infer MkUnit | CApp _ _ => infer MkUnit | CPi _ _ => infer MkUnit
+        | CSort _ => infer MkUnit | CStrLit _ _ => infer MkUnit | CStrBytes _ _ => infer MkUnit end);
+
+private def erasure_call_argument (fuel : Nat) (environment : CheckEnvironment)
+    (type_global : Nat -> Bool) (scope : ErasureScope) (binders : List BEntry)
+    (function argument : CoreTerm) : CheckResult CoreTerm :=
+    let resolved (_ : Unit) : CheckResult CoreTerm :=
+      erasure_argument_using fuel environment type_global scope binders argument in
+    let erased (term : CoreTerm) : Bool := is_type_arg_ctx_using type_global term binders in
+    let select : (Unit -> CheckResult CoreTerm) ->
+        (Nat -> Maybe Bool -> CheckResult CoreTerm) -> CheckResult CoreTerm :=
+      erasure_call_domain fuel environment scope function argument in
+    if let CLam _ _ := (argument : CoreTerm) then
+      select resolved (fun (position : Nat) (policy : Maybe Bool) => match policy with
+        | Just drop => CheckOk CoreTerm (if drop then CSort 0 else argument)
+        | Nothing => check_bind CoreTerm CoreTerm (resolved MkUnit) (fun (normal : CoreTerm) =>
+            if erased normal then CheckErr CoreTerm (erasure_mismatch position) else CheckOk CoreTerm normal) end)
+    else check_bind CoreTerm CoreTerm (resolved MkUnit) (fun (normal : CoreTerm) =>
+        select (fun (_ : Unit) => CheckOk CoreTerm normal) (fun (position : Nat) (policy : Maybe Bool) =>
+          if maybe Bool Bool False (fun (drop : Bool) => drop) policy then
+            CheckOk CoreTerm (if erased normal then normal else CSort 0)
+          else if erased normal then CheckErr CoreTerm (erasure_mismatch position)
+          else CheckOk CoreTerm normal));
 
 private def erasure_prepare_indexed (environment : CheckEnvironment) (type_global : Nat -> Bool)
     (named_erasure : Bool) : Nat -> ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm :=
@@ -315,8 +439,8 @@ private def erasure_prepare_indexed (environment : CheckEnvironment) (type_globa
         let assume (original : CoreTerm) (normal : CoreTerm) (body : CoreTerm) : CheckResult CoreTerm :=
           prepare next (erasure_scope_assume scope original)
             (Cons BEntry (MkB 0 (is_sort_ann normal)) binders) body in
-        let prepare_argument (argument : CoreTerm) : CheckResult CoreTerm :=
-          check_bind CoreTerm CoreTerm (erasure_argument_using next environment type_global scope binders argument) child in
+        let prepare_argument (function argument : CoreTerm) : CheckResult CoreTerm :=
+          check_bind CoreTerm CoreTerm (erasure_call_argument next environment type_global scope binders function argument) child in
         match term with
         | CRel _ => CheckOk CoreTerm term | CSort _ => CheckOk CoreTerm term
         | CConst _ => CheckOk CoreTerm term | CInd _ => CheckOk CoreTerm term
@@ -329,19 +453,15 @@ private def erasure_prepare_indexed (environment : CheckEnvironment) (type_globa
         | CApp function argument => match find_site term with
             | Nothing =>
                 let ordinary (_ : Unit) : CheckResult CoreTerm :=
-                  check_bind CoreTerm CoreTerm (erasure_argument_using next environment type_global scope binders argument)
+                  check_bind CoreTerm CoreTerm (erasure_call_argument next environment type_global scope binders function argument)
                     (fun (normal : CoreTerm) => check_bind CoreTerm CoreTerm (child function)
                       (fun (head : CoreTerm) => check_map CoreTerm CoreTerm (CApp head) (child normal))) in
                 if named_erasure then check_bind (Maybe (Pair Nat (List CoreTerm))) CoreTerm
-                    (execution_erasure_named_call next environment term)
+                    (execution_erasure_named_call_using next environment prepare_argument term)
                     (fun (found : Maybe (Pair Nat (List CoreTerm))) => match found with
                       | Nothing => ordinary MkUnit
                       | Just call => let (MkPair name arguments) := call in
-                          (fix apply (rest : List CoreTerm) (head : CoreTerm) : CheckResult CoreTerm :=
-                            match rest with | Nil => CheckOk CoreTerm head
-                            | Cons value tail => check_bind CoreTerm CoreTerm (prepare_argument value)
-                                (fun (prepared : CoreTerm) => apply tail (CApp head prepared))
-                            end) arguments (CConst name)
+                          CheckOk CoreTerm (mk_app (CConst name) arguments)
                       end)
                 else ordinary MkUnit
             | Just site => check_bind (Pair CoreTerm CoreTerm) CoreTerm

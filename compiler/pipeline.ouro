@@ -403,9 +403,17 @@ def preprocess_src (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg I
     (preprocess_src_observed False preprocess_imports_reg
       (pipeline_records_unobserved preprocess_records_reg) path rec_reg src);
 
--- Expand the last unit first and carry the record registry through that walk.
--- Return the expanded units in their original order.
-def preprocess_file_list_observed (retain : Bool)
+-- The collector puts the entry last. In-memory callers can supply the reverse order.
+def pipeline_units_entry_last (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : Bool :=
+  match files with | Nil => False | Cons first rest => match rest with | Nil => False
+    | Cons _ _ => let file := last (Pair (List Nat) (List Nat)) first rest in
+        source_bytes_equal (canon_path [] root) (canon_path [] (fst (List Nat) (List Nat) file))
+    end end;
+
+def pipeline_reverse_if (A : Type) (reversed : Bool) (rows : List A) : List A :=
+  if reversed then reverse_lin A rows else rows;
+
+private def preprocess_file_list_ordered (forward retain : Bool)
   (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
   (preprocess_records_reg : Bool -> List Nat -> ImpReg -> RecReg -> List Nat ->
       Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)))
@@ -417,7 +425,9 @@ def preprocess_file_list_observed (retain : Bool)
       : Pair FilesPrep (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) :=
     match xs with
     | Nil => MkPair FilesPrep (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
-        (FilesPrepOk acc alias_acc) origin_acc
+        (FilesPrepOk (pipeline_reverse_if (Pair (List Nat) (List Nat)) forward acc)
+          (pipeline_reverse_if (Pair (List Nat) ImpReg) forward alias_acc))
+        (pipeline_reverse_if (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))) forward origin_acc)
     | Cons f rest => let (MkPair path src) := f in
         let (MkPair prepared origin) := preprocess_src_observed retain preprocess_imports_reg
           preprocess_records_reg path reg src in
@@ -433,8 +443,24 @@ def preprocess_file_list_observed (retain : Bool)
                    (MkPair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)) path origin) origin_acc
                end)
         end
-    end) (reverse_lin (Pair (List Nat) (List Nat)) files) empty_rec_reg_pl
+    end) (pipeline_reverse_if (Pair (List Nat) (List Nat)) (notb forward) files) empty_rec_reg_pl
       (Nil (Pair(List Nat, List Nat))) (Nil (Pair(List Nat, ImpReg))) [];
+
+def preprocess_file_list_observed (retain : Bool)
+  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+  (preprocess_records_reg : Bool -> List Nat -> ImpReg -> RecReg -> List Nat ->
+      Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)))
+  (files : List (Pair (List Nat) (List Nat)))
+  : Pair FilesPrep (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) :=
+  preprocess_file_list_ordered False retain preprocess_imports_reg preprocess_records_reg files;
+
+def preprocess_file_list_for (root : List Nat)
+  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+  (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
+  (files : List (Pair (List Nat) (List Nat))) : FilesPrep :=
+  fst FilesPrep (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
+    (preprocess_file_list_ordered (pipeline_units_entry_last root files) False preprocess_imports_reg
+      (pipeline_records_unobserved preprocess_records_reg) files);
 
 def preprocess_file_list (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
   (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
@@ -515,7 +541,7 @@ def stitch_units_observed (retain_origin : Bool) (retain_slots : Bool) (A : Type
       Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)))
   (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : Pair (Pair A InternState)
       (Either SourceOriginError (Pair (List SourceModuleSlot) (List OwnedSourceOccurrence))) :=
-  let (MkPair prepared origin_files) := preprocess_file_list_observed retain_origin
+  let (MkPair prepared origin_files) := preprocess_file_list_ordered (pipeline_units_entry_last root files) retain_origin
     preprocess_imports_reg preprocess_records_reg files in
   stitch_prepared_units retain_origin retain_slots A lex_go intern_string parse_file resolve_imports
     compile reject fuel root prepared origin_files;

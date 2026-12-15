@@ -1,0 +1,76 @@
+import "../tools/native_build_core.ouro";
+
+private def type_location_prelude : String :=
+    "inductive Bool : Type := | True : Bool | False : Bool;\r\ninductive Unit : Type := | MkUnit : Unit;\r\ndef id (b : Bool) : Bool := b;\r\n-- π😀\r\n";
+
+private def type_location_check (raw : Bool) (declaration : String) (code : Maybe Nat) (expected : String) : Bool :=
+    let bytes : List Nat := str_codes (str_concat type_location_prelude declaration) in
+    let matches (original : Unit -> CompResult CheckedProgram) (failure : SourceFailure) (excerpt : String) : Bool :=
+      let (SourceFailureOf error _) := failure in let (ErrCode actual detail) := error in
+      str_eq excerpt expected && match code with | Just number => eq_nat actual number
+        | Nothing => match original MkUnit with | COk _ => False | CErr refused =>
+            let (ErrCode before prior) := refused in eq_nat actual before && eq_nat detail prior end end in
+    if raw then
+      let (MkPair result state) := compile_checked_source_with_origin 5000 bytes in
+      match result with | SourceOk _ => False | SourceErr failure =>
+        matches (fun (_ : Unit) => compile_checked_source 5000 bytes) failure
+          (str_of_codes (source_failure_excerpt parse_file_visibility_with_occurrences
+            5000 state failure (Left (List Nat) (List (Pair (List Nat) (List Nat))) bytes))) end
+    else
+      let provider : Pair (List Nat) (List Nat) :=
+        MkPair (List Nat) (List Nat) (str_codes "provider.ouro") bytes in
+      let root : Pair (List Nat) (List Nat) :=
+        MkPair (List Nat) (List Nat) (str_codes "main.ouro") (str_codes "import \"provider.ouro\";") in
+      let files : List (Pair (List Nat) (List Nat)) := [provider, root] in
+      match native_build_check_files_with_origin 5000 "main.ouro" files with
+      | Right _ => False | Left error => if let NativeBuildCheck failure _ excerpt := (error : NativeBuildFailure)
+          then matches (fun (_ : Unit) => native_build_check_files 5000 "main.ouro" files) failure excerpt else False end;
+
+private def type_location_generated_accessor : Bool :=
+    let prefix : String := "-- π😀\r\n" in
+    let source : String := str_concat prefix "record Box : Type where value : Unit; end;" in
+    let name : Pair (List Nat) Nat := MkPair (List Nat) Nat (str_codes "Box_value") 1 in
+    let path : Pair (List Nat) Nat := MkPair (List Nat) Nat (str_codes "record.ouro") 3 in
+    let state : InternState := MkIntern [name] 2 [path] 4 in
+    let file : Pair (List Nat) (List Nat) := MkPair (List Nat) (List Nat) (str_codes "record.ouro") (str_codes source) in
+    let files : List (Pair (List Nat) (List Nat)) := [file] in
+    let render (span : Maybe (Pair Nat Nat)) : String :=
+      let owner := SourceFailureOwnerOf (MkPair Nat CompileProgramPhase 1 CompileCorePhase)
+        (MkPair (Maybe Nat) (Maybe (Pair Nat Nat)) (Just Nat 3) span) in
+      native_build_check_excerpt 5000 files (SourceFailureOf (ErrCode 41 1)
+        (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause) (Just SourceFailureOwner owner)
+          (Nothing LowerRootCause))) state in
+    str_null (render (Nothing (Pair Nat Nat))) &&
+      str_eq (render (Just (Pair Nat Nat) (MkPair Nat Nat (str_len prefix) (str_len source))))
+        "\n --> record.ouro:2:1\n2 | record Box : Type where value : Unit; end;\n  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ declaration";
+
+def native_cli_type_locations : List (Pair String Bool) :=
+    [ MkPair String Bool "native-cli-check/let-value-type-location"
+        (type_location_check False "def f : Bool :=\r\n  let x : Unit := True in True;" (Just Nat 41)
+          "\n --> provider.ouro:6:19\n6 |   let x : Unit := True in True;\n  |                   ^^^^ expected Unit, found Bool")
+    , MkPair String Bool "native-cli-check/match-result-type-location"
+        (type_location_check False "def f (b : Bool) : Bool :=\r\n  match b with\r\n  | True => True\r\n  | False => MkUnit\r\n  end;" (Just Nat 41)
+          "\n --> provider.ouro:8:14\n8 |   | False => MkUnit\n  |              ^^^^^^ expected Bool, found Unit")
+    , MkPair String Bool "native-cli-check/single-input-call-argument-location"
+        (type_location_check True "def f : Bool :=\r\n  id MkUnit;" (Just Nat 41)
+          "\n --> <input>:6:6\n6 |   id MkUnit;\n  |      ^^^^^^ expected Bool, found Unit")
+    , MkPair String Bool "native-cli-check/local-shadow-type-location"
+        (type_location_check False "def f (True : Unit) : Bool :=\r\n  True;" (Just Nat 41)
+          "\n --> provider.ouro:6:3\n6 |   True;\n  |   ^^^^ expected Bool, found Unit")
+    , MkPair String Bool "native-cli-check/nested-named-hole-location"
+        (type_location_check False "def f (b : Bool) : Bool :=\r\n  match b with\r\n  | True => True\r\n  | False => ?missing\r\n  end;" (Just Nat 2)
+          "\n --> provider.ouro:8:14\n8 |   | False => ?missing\n  |              ^^^^^^^^ OURO-HOLE-001: unresolved named hole ?missing")
+    , MkPair String Bool "native-cli-check/nested-unknown-name-location"
+        (type_location_check False "def f : Bool :=\r\n  let x : Bool := truly in x;" (Just Nat 2)
+          "\n --> provider.ouro:6:19\n6 |   let x : Bool := truly in x;\n  |                   ^^^^^ unknown name truly")
+    , MkPair String Bool "native-cli-check/type-alias-preserves-declaration-location"
+        (type_location_check False "def Flag : Type := Bool;\r\ndef f : Flag :=\r\n  MkUnit;" (Just Nat 41)
+          "\n --> provider.ouro:6:1\n6 | def f : Flag :=\n  | ^^^^^^^^^^^^^^^ declaration")
+    , MkPair String Bool "native-cli-check/conflicting-lambda-annotation-preserves-declaration-location"
+        (type_location_check False "def f : (b : Bool) -> Unit :=\r\n  fun (b : Unit) => b;" (Just Nat 41)
+          "\n --> provider.ouro:5:1\n5 | def f : (b : Bool) -> Unit :=\n  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ declaration")
+    , MkPair String Bool "native-cli-check/incomplete-match-preserves-declaration-location"
+        (type_location_check False "def f : Bool :=\r\n  match True with | False => MkUnit end;" (Nothing Nat)
+          "\n --> provider.ouro:5:1\n5 | def f : Bool :=\n  | ^^^^^^^^^^^^^^^ declaration")
+    , MkPair String Bool "native-cli-check/generated-accessor-keeps-original-record-location" type_location_generated_accessor
+    ];

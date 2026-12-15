@@ -617,6 +617,15 @@ class RepositorySourceContracts(unittest.TestCase):
         self.assertIn("std/json.ouro", units)
         self.assertNotIn("compiler/base.ouro", units)
 
+    def test_platform_independent_modules_exclude_host_io(self):
+        roots = ("std/string.ouro", "std/bytes.ouro", "std/table.ouro", "runtime/native_types.ouro",
+                 "tools/analyze/model.ouro", "tools/lint_host.ouro", "tools/lint_names.ouro")
+        for root, units in frontend.collect_units_many(roots).items():
+            with self.subTest(root=root):
+                self.assertNotIn("std/io.ouro", units)
+                self.assertNotIn("std/runtime.ouro", units)
+                self.assertFalse(any(unit.startswith("runtime/platform/") for unit in units), units)
+
     def test_native_cli_check_closure_excludes_native_backends(self):
         check_fixture = "tests/native_cli_check_tests.ouro"
         build_driver = "tools/native_build.ouro"
@@ -1518,7 +1527,7 @@ class BatchContracts(unittest.TestCase):
     def test_conflicting_outputs_and_receipts_are_rejected(self):
         executable = "same.exe" if os.name == "nt" else "same"
         lock = f".{executable}{native.OUTPUT_LOCK_SUFFIX}"
-        for output in ("same", "same.sources", "same.build.json", lock):
+        for output in ("same", "same.sources", "same.build.json", "same.launch", lock):
             with self.subTest(output=output):
                 self.args.tool = [("a.ouro", str(self.root / "same")),
                                   ("b.ouro", str(self.root / output))]
@@ -1793,6 +1802,31 @@ class BatchContracts(unittest.TestCase):
                 self.assertEqual(shared.stat().st_size, saved.st_size)
                 self.assertEqual([call.args[0] for call in reads.call_args_list].count("shared.ouro"), 3)
                 self.assertEqual([call.args[1] for call in parses.call_args_list].count("shared.ouro"), 2)
+
+    def test_shed_prepares_stale_installed_firewall(self):
+        import shed
+        from ourosmith import host, limits
+
+        executable = self.root / "ouro-clippy-grade-firewall"
+        result = limits.RunResult("ok", 0, "", "", 0, 0)
+        with (patch.object(host, "build_config") as config,
+              patch.object(host, "binary", return_value=executable),
+              patch.object(host, "prepare_entry", return_value=executable) as build,
+              patch.object(limits, "run_limited", return_value=result) as run,
+              patch.object(native, "verify_published_tool") as verify):
+            config.return_value.path.return_value = self.root
+            self.assertEqual(shed.main(["--validate-rules"]), 0)
+            self.assertEqual(run.call_args.args[0], [str(executable), "--validate-rules"])
+            self.assertEqual(verify.call_args.args[0].output, executable)
+            build.assert_not_called()
+            verify.side_effect = ValueError("stale companion")
+            self.assertEqual(shed.main(["--validate-rules"]), 0)
+            build.assert_called_once_with("tools/clippy/main.ouro", "ouro-clippy-grade-firewall")
+            build.side_effect = ValueError("cannot repair")
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(shed.main(["--validate-rules"]), 1)
+            self.assertIn("cannot repair", errors.getvalue())
+            self.assertEqual(run.call_count, 2)
 
     def test_published_tool_verifies_companion_bytes_and_current_inputs(self):
         entry, companion = "tools/fmt.ouro", "tools/fix/check_main.ouro"

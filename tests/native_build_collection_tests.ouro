@@ -384,8 +384,11 @@ def native_collect_laws : IO (List (Pair String Bool)) :=
        let! seeded := collect_walk collect_fuel seed [] native_collect_root;
        let! normalized := collect_walk collect_fuel [] []
          "./tests/native_build_collection/positive path/./main.ouro";
-       let! backslashes := collect_walk collect_fuel [] []
-         (str_replace native_collect_root "/" "\\");
+       let backslash_root : String := str_replace native_collect_root "/" "\\";
+       let! host_backslashes := prim_fs_realpath backslash_root;
+       let! backslashes := collect_walk collect_fuel [] [] backslash_root;
+       let! newline := collect_walk collect_fuel [] [] "split\nroot.ouro";
+       let! carriage := collect_walk collect_fuel [] [] "split\rroot.ouro";
        let! missing := collect_walk collect_fuel [] [] native_collect_missing;
        let! read_kinds := native_collect_read_kinds;
        let! cycle := collect_walk collect_fuel [] [] native_collect_cycle;
@@ -401,8 +404,14 @@ def native_collect_laws : IO (List (Pair String Bool)) :=
                 | ColErr _ => False
                 | ColOk units => precision_strings units (append String seed (drop String 1 native_collect_expected))
                 end))
-         , MkPair String Bool "collector-normalized-root" (native_collect_units_match normalized)
-         , MkPair String Bool "collector-backslash-root" (native_collect_units_match backslashes)
+         , MkPair String Bool "collector-normalized-root"
+             (native_collect_units_match normalized &&
+              native_collect_error_match newline "collect_units: unsupported character in source path" &&
+              native_collect_error_match carriage "collect_units: unsupported character in source path")
+         , MkPair String Bool "collector-backslash-root"
+             (if str_null host_backslashes then
+                native_collect_error_match backslashes (str_concat "collect_units: missing " backslash_root)
+              else native_collect_units_match backslashes)
          , MkPair String Bool "missing-import-ColErr"
              (andb (native_collect_error_match missing native_collect_missing_error) read_kinds)
          , MkPair String Bool "cycle-ColErr" (native_collect_error_match cycle native_collect_cycle_error)

@@ -1,0 +1,58 @@
+import "../../std/listx.ouro";
+
+inductive BindingBox : Type := | BindingPack : Bool -> BindingBox;
+inductive BindingPair : Type := | BindingTwo : Bool -> Bool -> BindingPair;
+inductive BindingEqual (A : Type) (x : A) : A -> Type := | BindingRefl : BindingEqual A x x;
+
+def binding_subject (a : BindingBox) (b z : Bool) : Bool :=
+    match a, b with | BindingPack b, True => True | BindingPack _, False => False end;
+
+def binding_subject_renamed (a : BindingBox) (b z : Bool) : Bool :=
+    match a, b with | BindingPack fresh, True => True | BindingPack _, False => False end;
+
+def binding_row_scope (a : BindingBox) (b z : Bool) : Bool :=
+    match a, b with | BindingPack z, False => z | BindingPack _, True => z end;
+
+def binding_row_scope_renamed (a : BindingBox) (b z : Bool) : Bool :=
+    match a, b with | BindingPack fresh, False => fresh | BindingPack _, True => z end;
+
+def binding_inner_let (a : BindingBox) (b z : Bool) : Bool :=
+    match a, b with | BindingPack z, False => z | BindingPack y, True => let z := True in y end;
+
+def binding_inner_let_renamed (a : BindingBox) (b z : Bool) : Bool :=
+    match a, b with | BindingPack fresh, False => fresh | BindingPack y, True => let z := True in y end;
+
+def binding_fields (a : BindingPair) (b : Bool) : Bool :=
+    match a, b with | BindingTwo x _, False => x | BindingTwo _ x, True => x end;
+
+def binding_fields_reverse_rows (a : BindingPair) (b : Bool) : Bool :=
+    match a, b with | BindingTwo _ x, True => x | BindingTwo x _, False => x end;
+
+def binding_fields_renamed (a : BindingPair) (b : Bool) : Bool :=
+    match a, b with | BindingTwo x _, False => x | BindingTwo _ y, True => y end;
+
+def binding_fields_reverse_columns (a : BindingPair) (b : Bool) : Bool :=
+    match b, a with | False, BindingTwo x _ => x | True, BindingTwo _ x => x end;
+
+private def binding_repeated_fields (a : BindingPair) (b : BindingBox) : Bool :=
+    match a, b with | BindingTwo x x, BindingPack _ => x end;
+
+private def binding_repeated_columns (a : BindingPair) (b : BindingBox) : Bool :=
+    match a, b with | BindingTwo x _, BindingPack x => x end;
+
+private def binding_all_bits (predicate : Bool -> Bool) : Bool :=
+    if predicate False then predicate True else False;
+
+def multimatch_binding_law : Bool :=
+    binding_all_bits (fun (x : Bool) => binding_all_bits (fun (b : Bool) => binding_all_bits (fun (z : Bool) =>
+      let box := BindingPack x in
+      let pair := BindingTwo x z in
+      let selected : Bool := if b then z else x in
+      let agrees (expected : Bool) (outcomes : List Bool) : Bool :=
+        all Bool (fun (actual : Bool) => if expected then actual else notb actual) outcomes in
+      agrees z [binding_repeated_fields pair box] && agrees b [binding_repeated_columns pair (BindingPack b)] &&
+      agrees b [binding_subject box b z, binding_subject_renamed box b z] &&
+      agrees x [binding_inner_let box b z, binding_inner_let_renamed box b z] &&
+      agrees selected [binding_row_scope box b z, binding_row_scope_renamed box b z,
+        binding_fields pair b, binding_fields_reverse_rows pair b, binding_fields_renamed pair b,
+        binding_fields_reverse_columns pair b])));

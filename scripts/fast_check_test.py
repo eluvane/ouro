@@ -48,6 +48,14 @@ class FastCheckTests(unittest.TestCase):
         self.assertIn("compiler=not-run", self.out.getvalue())
         self.assertNotIn("CHECK_OK", self.out.getvalue())
 
+    def test_direct_command_uses_the_manifest_c_build_directory(self):
+        manifest = self.root / "Ouro.seal"
+        manifest.write_text('seal 1\nbuild {\nc_out = "alternate"\n}\n', encoding="utf-8")
+        with (patch.dict(os.environ, {"OURO_C_BUILD_DIR": ""}),
+              patch.object(fast, "binary", side_effect=ValueError("end probe")) as lookup):
+            self.assertEqual(self.run_cli(str(self.root / "a.ouro")), 2)
+        lookup.assert_called_once_with(self.root / "alternate", "ouro1", "OURO1_COMPILER")
+
     def test_missing_file_does_not_drop_the_remaining_plan(self):
         status = self.run_cli("--plan", str(self.root / "missing.ouro"), str(self.root / "a.ouro"))
         self.assertEqual(status, 1)
@@ -57,12 +65,29 @@ class FastCheckTests(unittest.TestCase):
     def test_advisory_hints_cannot_decide_the_compiler_verdict(self):
         with (patch.object(fast, "source_hints", return_value=["a.ouro:1:2: hint: annotate"]),
               patch.object(fast, "binary", side_effect=[self.compiler, self.collector]),
+              patch.object(fast, "verify_tool") as verify,
               patch.object(fast, "configure_native_stack"),
               patch.object(fast, "run_limited", side_effect=[process("a.ouro\n"), process()]) as run):
             status = self.run_cli(str(self.root / "a.ouro"))
         self.assertEqual(status, 0)
         self.assertEqual(run.call_count, 2)
+        verify.assert_called_once_with("tools/collect.ouro", self.collector, self.compiler)
         self.assertIn("hint: annotate", self.err.getvalue())
+
+    def test_source_mismatch_fails_before_invoking_collector(self):
+        with (patch.object(fast, "binary", side_effect=[self.compiler, self.collector]),
+              patch("native_tool_build.verify_published_tool", side_effect=ValueError("receipt differs")),
+              patch.object(fast, "run_limited", side_effect=AssertionError)):
+            self.assertEqual(self.run_cli(str(self.root / "a.ouro")), 2)
+        self.assertIn("receipt differs", self.err.getvalue())
+
+    def test_explicit_developer_collector_keeps_compiler_acceptance(self):
+        with (patch.dict(os.environ, {"OURO_PREPARED_COLLECTOR": str(self.collector)}),
+              patch.object(fast, "binary", side_effect=[self.compiler, self.collector]),
+              patch.object(fast, "verify_tool", side_effect=AssertionError),
+              patch.object(fast, "run_limited", side_effect=[process("a.ouro\n"), process("CHECK_FAIL\n", 1)]) as run):
+            self.assertEqual(self.run_cli(str(self.root / "a.ouro")), 1)
+        self.assertEqual(run.call_args.args[0][:2], [str(self.compiler), "check"])
 
     def test_selection_includes_staged_untracked_and_deleted_paths_since_merge_base(self):
         (self.root / "new file.ouro").touch()
@@ -103,6 +128,43 @@ class FastCheckTests(unittest.TestCase):
                 self.assertTrue(result.error)
                 run.assert_called_once()
 
+    def test_root_requires_the_same_file_and_import_directory(self):
+        shadow = self.root / "other"
+        shadow.mkdir()
+        (shadow / "a.ouro").touch()
+        for returned, valid in (("./a.ouro", True), ("other/a.ouro", False)):
+            with (self.subTest(returned=returned),
+                  patch.object(fast, "run_limited", return_value=process(returned + "\n")),
+                  patch.object(Path, "samefile", autospec=True, side_effect=[True, valid]) as identity):
+                if valid:
+                    self.assertEqual(self.tools.collect("a.ouro"), [returned])
+                else:
+                    with self.assertRaisesRegex(ValueError, "different root"):
+                        self.tools.collect("a.ouro")
+                identity.assert_called_with(self.root, (self.root / returned).parent)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX filename and symlink semantics")
+    def test_posix_names_and_symlink_parents_preserve_host_identity(self):
+        source = self.root / "slash\\name.ouro"
+        source.touch()
+        with self.assertRaisesRegex(ValueError, "invalid source path"):
+            fast.file_name(source)
+        sub = self.root / "other/sub"
+        sub.mkdir(parents=True)
+        (self.root / "other/a.ouro").touch()
+        alias = self.root / "alias"
+        alias.symlink_to(sub, target_is_directory=True)
+        path = fast.file_name(alias / "../a.ouro")
+        with patch.object(fast, "run_limited", return_value=process("a.ouro\n")):
+            with self.assertRaisesRegex(ValueError, "different root"):
+                self.tools.collect(path)
+        os.link(self.root / "a.ouro", sub / "a.ouro")
+        with patch.object(fast, "run_limited", return_value=process("other/sub/a.ouro\n")):
+            with self.assertRaisesRegex(ValueError, "different root"):
+                self.tools.collect("a.ouro")
+        with self.assertRaisesRegex(ValueError, "expected a readable .ouro"):
+            fast.file_name(self.root / "absent/../a.ouro")
+
     def test_unit_order_and_effect_singleton(self):
         (self.root / "b.ouro").write_text("effect X : Type;", encoding="utf-8")
         with patch.object(fast, "run_limited", return_value=process()) as run:
@@ -119,6 +181,7 @@ class FastCheckTests(unittest.TestCase):
         responses = [process("a.ouro\n"), process("", 1, error="CErr code=41"),
                      process("b.ouro\n"), process()]
         with (patch.object(fast, "binary", side_effect=[self.compiler, self.collector]),
+              patch.object(fast, "verify_tool"),
               patch.object(fast, "configure_native_stack"),
               patch.object(fast, "run_limited", side_effect=responses)):
             status = self.run_cli("--jobs", "1", str(self.root / "a.ouro"), str(self.root / "b.ouro"))
@@ -154,6 +217,7 @@ class FastCheckTests(unittest.TestCase):
         os.utime(lib, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         fixed = fast.Outcome("a.ouro", "", fast.snapshot(["lib.ouro", "a.ouro"]))
         with (patch.object(fast.time, "sleep", side_effect=[None, KeyboardInterrupt]),
+              patch.object(fast, "verify_tool"),
               patch.object(fast, "run_batch", return_value=[fixed]) as run):
             status = fast.watch(self.tools, [a, b], 1, None, [])
         self.assertEqual(run.call_args_list, [call(self.tools, ["a.ouro"], 1)])
@@ -167,6 +231,18 @@ class FastCheckTests(unittest.TestCase):
             self.assertEqual(fast.watch(self.tools, [broken], 1, None, []), 1)
             sleep.assert_called_once()
 
+    def test_watch_rejects_replaced_compiler_with_preserved_mtime_before_recheck(self):
+        snapshot = fast.Outcome("a.ouro", "", fast.snapshot(["a.ouro"]))
+        def edit(_seconds):
+            timestamp = self.compiler.stat().st_mtime_ns
+            self.compiler.write_bytes(b"replaced")
+            os.utime(self.compiler, ns=(timestamp, timestamp))
+            (self.root / "a.ouro").write_bytes(b"trigger check")
+        with (patch.object(fast.time, "sleep", side_effect=edit),
+              patch.object(fast, "run_batch", side_effect=AssertionError),
+              self.assertRaisesRegex(ValueError, "toolchain changed")):
+            fast.watch(self.tools, [snapshot], 1, None, [])
+
     def test_missing_linter_does_not_trigger_a_build(self):
         with patch("strict_quality_firewall._strict_binary", side_effect=AssertionError):
             self.assertEqual(self.run_cli("--lint", "--plan", str(self.root / "a.ouro")), 2)
@@ -179,10 +255,12 @@ class FastCheckTests(unittest.TestCase):
         source.write_bytes(b"def n : Nat := 1;")
         finding = '{"code":"OURO-LINT041","level":"deny","message":"type required","replacement":"use List Nat"}'
         with (patch.object(fast, "binary", return_value=self.compiler),
+              patch.object(fast, "verify_tool") as verify,
               patch("strict_quality_firewall._strict_binary", side_effect=AssertionError),
               patch("ourosmith.limits.run_limited", return_value=process(f"[{finding}]")) as run):
             status = self.run_cli("--plan", "--lint", str(source))
         self.assertEqual(status, 1)
+        verify.assert_called_once_with("tools/strict/main.ouro", self.compiler, self.compiler)
         self.assertEqual(run.call_args.args[0][0], str(self.compiler))
         self.assertEqual(run.call_args.kwargs["stdin_text"], "def n : Nat := 1;")
         self.assertIn("OURO-LINT041 type required use List Nat", self.err.getvalue())

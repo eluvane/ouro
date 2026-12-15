@@ -47,6 +47,41 @@ def extract_word_application (literal_ids : List Nat) (fuel : Nat) (head term : 
           let (MkPair bytes _) := packed in JApp (JGlob name) (JNat64 bytes)) (binary_nat_low_bytes fuel True function argument)
       else miss else miss else miss else miss;
 
+-- A checked word consumer identifies the Nat family. A wide binding must have no other runtime use.
+def extract_word_use (literal_ids : List Nat) (name : Nat) (full : Bool) (budget : Nat) (body : JsIR) : Bool :=
+    (fix search (fuel : Nat) (names : List Nat) (term : JsIR) : Bool := match fuel with
+    | Z => full
+    | S remaining =>
+        let visit (child : JsIR) : Bool := search remaining names child in
+        let some : List JsIR -> Bool := fix scan (rest : List JsIR) : Bool := match rest with
+          | Nil => False | Cons child tail => if visit child then True else scan tail end in
+        match term with
+        | JVar id => andb full (memNat id names)
+        | JApp f x =>
+            let narrow : Bool := if let JVar id := (x : JsIR) then if memNat id names then
+              if let JGlob key := (f : JsIR) then memNat key literal_ids else False else False else False in
+            if narrow then notb full else if visit f then True else visit x
+        | JLet alias value tail => if let JVar id := (value : JsIR) then
+            if memNat id names then search remaining (Cons Nat alias names) tail else visit tail
+            else if visit value then True else visit tail
+        | JLam _ body => visit body | JFix _ _ body => visit body
+        | JCtor _ _ fields => some fields
+        | JSwitch subject _ branches => if visit subject then True else some branches
+        | JGlob _ => False | JErr _ => False | JStr _ => False
+        | JStrBytes _ => False | JNat64 _ => False end end) budget [name] body;
+
+def extract_word_let (literal_ids : List Nat) (fuel name : Nat) (value : CoreTerm)
+    (body : JsIR) (ordinary : CoreTerm -> JsIR) : JsIR :=
+    let packed : Maybe JsIR := if let Cons _ _ := literal_ids then if let CApp f x := value then
+      if let Just decoded := binary_nat_low_bytes fuel True f x then
+        let (MkPair bytes overflow) := decoded in
+        if extract_word_use literal_ids name False fuel body then
+          let loses_bits : Bool := if overflow then extract_word_use literal_ids name True fuel body else False in
+          if loses_bits then Nothing JsIR else Just JsIR (JNat64 bytes)
+        else Nothing JsIR
+      else Nothing JsIR else Nothing JsIR else Nothing JsIR in
+    JLet name (if let Just literal := packed then literal else ordinary value) body;
+
 -- Fuel-bounded extract. CFix: bind self at Rel0; peel arity CLams as JLams.
 -- @bound(nodes <= 831)
 -- @bound(depth <= 57)
@@ -82,8 +117,9 @@ def extract_fuel_indexed (literal_ids : List Nat) (type_global : Nat -> Bool)
         | CLetIn v ty body =>
             if is_sort_ann ty then
               extract_fuel_with fuel' ns (Cons BEntry (MkB ns True) ctx) body
-            else JLet ns (extract_fuel_with fuel' (next_name ns) ctx v)
+            else extract_word_let literal_ids fuel' ns v
                 (extract_fuel_with fuel' (next_name ns) (Cons BEntry (MkB ns False) ctx) body)
+                (fun (value : CoreTerm) => extract_fuel_with fuel' (next_name ns) ctx value)
         | CCase ci _p s bs =>
             -- Arities: leading JLams are ctor args (printer).
             let (MkCaseInfo _ind _np arities) := ci in

@@ -264,6 +264,33 @@ def collect_path_normalize (path : String) : String :=
     let normalized : String := path_normalize path in
     if collect_unc_prefix path then str_concat "/" normalized else normalized;
 
+private def collect_host_path_supported (path : String) : Bool :=
+    notb (str_contains path "\n" || str_contains path "\r" || str_contains path "\u{0}");
+
+private def collect_host_parent_matches (spelling normalized : String) : IO Bool :=
+    let parent := path_dirname spelling in
+    let selected := path_dirname normalized in
+    if str_eq parent selected then io_pure Bool True
+    else do let! requested := prim_fs_realpath parent;
+            let! resolved := prim_fs_realpath selected;
+            io_pure Bool (notb (str_null requested) && str_eq requested resolved);
+
+def collect_host_entry (spelling : String) : IO (Either String String) :=
+    let accept (path : String) : IO (Either String String) := io_pure (Either String String) (Right String String path) in
+    let reject (message : String) : IO (Either String String) := io_pure (Either String String) (Left String String message) in
+    if notb (collect_host_path_supported spelling) then reject "collect_units: unsupported character in source path"
+    else let normalized := collect_path_normalize spelling in
+      if str_eq spelling normalized then accept spelling
+      else let changed := reject (str_cat4 "collect_units: normalization changes source " spelling " to " normalized) in
+        do let! requested := prim_fs_realpath spelling;
+           if str_null requested then reject (str_concat "collect_units: missing " spelling)
+           -- Windows realpath returns a drive or UNC path. POSIX backslashes name file bytes.
+           else if str_contains spelling "\\" && str_starts requested "/" && notb (str_starts requested "//") then changed
+           else do let! selected := prim_fs_realpath normalized;
+                   if notb (str_eq requested selected) then changed
+                   else do let! same_parent := collect_host_parent_matches spelling normalized;
+                           if same_parent then accept normalized else changed;
+
 private def collect_path_parent (base : String) : String :=
     let directory : String := path_dirname base in
     if andb (collect_unc_prefix base) (notb (str_starts directory "//")) then str_concat "/" directory
@@ -322,7 +349,9 @@ inductive CollectReadError : Type :=
   | CollectReadFailure : FsError -> CollectReadError;
 
 def collect_read_checked (path : String) : IO (Either CollectReadError String) :=
-  match! fs_read_checked path with
+  if notb (collect_host_path_supported path) then io_pure (Either CollectReadError String)
+      (Left CollectReadError String (CollectReadFailure (FsOperationFailed "unsupported source path" path)))
+  else match! fs_read_checked path with
   | Left error =>
       let reason : CollectReadError := match error with
         | FsEmptyPath => CollectMissing | FsMissing _ => CollectMissing
@@ -436,5 +465,8 @@ def collect_snapshot_with_reader (reader : String -> IO (Either CollectReadError
   (fuel : Nat) (input : String) : IO (Either String CollectSnapshot) :=
   collect_snapshot_with_import_check reader collect_allow_imports fuel input;
 
-def collect_walk : Nat -> List String -> List String -> String -> IO Col :=
-  collect_walk_with_reader collect_read_checked;
+def collect_walk (fuel : Nat) (seen visiting : List String) (input : String) : IO Col :=
+  match! collect_host_entry input with
+  | Left error => io_pure Col (ColErr error)
+  | Right path => collect_walk_with_reader collect_read_checked fuel seen visiting path
+  end;

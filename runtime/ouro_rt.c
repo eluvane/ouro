@@ -2041,21 +2041,23 @@ static ouro_v *list_append_codes(ouro_v *xs, ouro_v *ys)
 	return mk_cat(xs, ys);
 }
 
+static ouro_v **grow_list_stack(ouro_v **stack, ouro_v **local_stack,
+				unsigned long *capacity, const char *label);
+
 static ouro_v *list_reverse(ouro_v *xs)
 {
 	ouro_v *r = l_nil();
-	ouro_v *stack[128];
-	int sp = 0;
+	ouro_v *local_stack[64];
+	ouro_v **stack = local_stack;
+	unsigned long sp = 0, capacity = 64UL;
 	stack[sp++] = xs;
 	while (sp > 0) {
 		xs = stack[--sp];
 		if (is_empty_list(xs))
 			continue;
 		if (xs->tag == OURO_TAG_CAT && xs->n == 2) {
-			if (sp + 2 > 128) {
-				fputs("ouro_rt: reverse overflow\n", stderr);
-				exit(1);
-			}
+			if (capacity - sp < 2)
+				stack = grow_list_stack(stack, local_stack, &capacity, "reverse-stack");
 			stack[sp++] = OURO_F(xs, 1);
 			stack[sp++] = OURO_F(xs, 0);
 			continue;
@@ -2082,6 +2084,8 @@ static ouro_v *list_reverse(ouro_v *xs)
 			continue;
 		}
 	}
+	if (stack != local_stack)
+		free(stack);
 	return r;
 }
 
@@ -2569,7 +2573,6 @@ static ouro_v *f_mul_n(ouro_env *env, ouro_v *n)
 	return ouro_clos(f_mul_m, ouro_cons(n, 0));
 }
 
-/* Word32 operations deliberately retain only the low 32 bits. */
 static uint32_t nat32(ouro_v *n)
 {
 	return ouro_nat_low32(n);
@@ -2622,7 +2625,7 @@ static ouro_v *f_not32(ouro_env *env, ouro_v *n)
 static ouro_v *f_shl32_m(ouro_env *env, ouro_v *m)
 {
 	unsigned int k = nat32(m) & 31U;
-	return w32(nat32(env->v) << k);
+	return k == 0 ? env->v : w32(nat32(env->v) << k);
 }
 
 static ouro_v *f_shl32_n(ouro_env *env, ouro_v *n)
@@ -2634,7 +2637,20 @@ static ouro_v *f_shl32_n(ouro_env *env, ouro_v *n)
 static ouro_v *f_shr32_m(ouro_env *env, ouro_v *m)
 {
 	unsigned int k = nat32(m) & 31U;
-	return w32(nat32(env->v) >> k);
+	ouro_v *n, *result;
+	uint32_t *words;
+	int i, count;
+	if (k == 0)
+		return env->v;
+	n = nat_pack(env->v);
+	count = nat_limb_count(n);
+	if (count <= 1)
+		return w32(nat_limb(n, 0) >> k);
+	result = nat_allocate((unsigned long)count);
+	words = (uint32_t *)(result + 1);
+	for (i = 0; i < count; i++)
+		words[i] = (nat_limb(n, i) >> k) | (nat_limb(n, i + 1) << (32U - k));
+	return nat_finish(result);
 }
 
 static ouro_v *f_shr32_n(ouro_env *env, ouro_v *n)
@@ -2646,10 +2662,10 @@ static ouro_v *f_shr32_n(ouro_env *env, ouro_v *n)
 static ouro_v *f_rotr32_m(ouro_env *env, ouro_v *m)
 {
 	unsigned int k = nat32(m) & 31U;
-	uint32_t x = nat32(env->v);
+	uint64_t x = ouro_nat_low64(env->v);
 	if (k == 0)
-		return w32(x);
-	return w32((x >> k) | (x << (32U - k)));
+		return w32((uint32_t)x);
+	return w32((uint32_t)(x >> k) | ((uint32_t)x << (32U - k)));
 }
 
 static ouro_v *f_rotr32_n(ouro_env *env, ouro_v *n)

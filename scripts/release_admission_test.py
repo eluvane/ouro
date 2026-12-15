@@ -94,10 +94,42 @@ class WindowsWrapperTests(unittest.TestCase):
         self.env["ERRORLEVEL"] = "42"
         self.assert_wrapper_result("7", 7)
 
+    def test_build_tools_use_the_packaged_compiler(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "ouro1.sh").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "exe = Path.cwd() / 'bin' / 'ouro1.exe'\n"
+            "assert Path(os.environ['OURO1_COMPILER']) == exe\n"
+            "assert Path(os.environ['OURO_BUILD_TOOL_COMPILER']) == exe\n"
+            + self.child_script, encoding="ascii",
+        )
+        self.env["OURO_BUILD_TOOL_COMPILER"] = "stale compiler"
+        self.assert_wrapper_result("0", 0)
+
     def test_compiler_exit_status_when_bash_script_is_missing(self):
         shutil.copyfile(self.bin_dir / "bash.exe", self.bin_dir / "ouro1.exe")
         (self.root / "compiler fixture.py").write_text(self.child_script, encoding="ascii")
         self.assert_wrapper_result('"compiler fixture.py" 7', 7)
+
+
+@unittest.skipUnless(os.name == "posix", "requires a POSIX shell")
+class PosixWrapperTests(unittest.TestCase):
+    def test_build_tools_use_the_packaged_compiler(self):
+        with tempfile.TemporaryDirectory(prefix="ouro wrapper ") as work:
+            root = Path(work)
+            (root / "scripts").mkdir()
+            binary_dir = root / "bin"
+            binary_dir.mkdir()
+            wrapper = binary_dir / "ouro"
+            wrapper.write_text(package.posix_wrapper_text(), encoding="utf-8")
+            dispatch = root / "scripts/ouro1.sh"
+            dispatch.write_text('test "$OURO1_COMPILER" = "$OURO_ROOT/bin/ouro1" && '
+                                'test "$OURO_BUILD_TOOL_COMPILER" = "$OURO1_COMPILER"\n', encoding="utf-8")
+            result = subprocess.run(["/bin/sh", wrapper, "check", "case.ouro"], cwd=root.parent,
+                                    env=os.environ | {"OURO_BUILD_TOOL_COMPILER": "stale compiler"}, check=False)
+            self.assertEqual(result.returncode, 0)
 
 
 class AssemblyTests(unittest.TestCase):

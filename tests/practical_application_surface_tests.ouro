@@ -26,9 +26,17 @@ def app_test_csv_rows : List (List String) :=
 
 def app_test_csv_row_boundaries : Bool :=
     let form_feed_cr : String := str_of_codes [12, ch_cr] in
-    let text : String := str_cat3 " \t\r\n,x,,\n\"a,b\",\"c\"\"d\",e\"f,g\n" form_feed_cr "\n" in
+    let text : String := str_cat3 " \t\r\n,x,,\n\"a,b\",\"c\"\"d\",e\"f,g\n" form_feed_cr "\r\n" in
     list_eq (List String) (list_eq String str_eq) (csv_parse text)
       ([["", "x", "", ""], ["a,b", "c\"d", "ef,g"], [form_feed_cr]] : List (List String));
+
+private def app_test_csv_crlf : Bool :=
+    let values (text : String) : List String := table_col_named (table_from_csv text) "status" in
+    let equal : List String -> List String -> Bool := list_eq String str_eq in
+    equal (values "name,status\nx,ok\n") ["ok"] &&
+      equal (values "name,status\r\nx,ok\r\n") ["ok"] &&
+      equal (values "name,\"status\"\r\nx,\"ok\"\r\ny,\"a\rb\"\nz, tail ") ["ok", "a\rb", " tail "] &&
+      equal (values "name,status\r\nx,last\r") ["last\r"];
 
 def app_test_csv_nul_row : Bool :=
     list_eq String str_eq (csv_split_row (str_of_codes ['a', ch_nul, ch_comma, 'b']))
@@ -105,6 +113,7 @@ def main : IO Unit :=
        , assert_true "json minify" app_test_json_minify
        , assert_true "json minify invalid" app_test_json_minify_invalid
        , assert_true "csv empty fields, quotes, and whitespace" app_test_csv_row_boundaries
+       , assert_true "csv named columns preserve cells across LF and CRLF records" app_test_csv_crlf
        , assert_true "csv fields after a NUL" app_test_csv_nul_row
        , assert_eq "csv report" app_test_csv_report
           "{\"kind\":\"ouro.app_surface.csv.report\",\"label\":\"fixture.csv\",\"rows\":3,\"data_rows\":2,\"columns\":2}"

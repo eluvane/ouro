@@ -1117,6 +1117,7 @@ def _tool_output_paths(destination: Path) -> tuple[Path, Path]:
 
 def _tool_output_files(logical: Path, executable: Path) -> tuple[Path, ...]:
     return (logical, executable, Path(str(logical) + ".sources"), Path(str(logical) + ".build.json"),
+            Path(str(logical) + ".launch"),
             executable.with_name(f".{executable.name}{OUTPUT_LOCK_SUFFIX}"))
 
 
@@ -1368,7 +1369,14 @@ def verify_published_tool(args: argparse.Namespace, *,
             verify(companion_entry, output.parent / name)
         return key
 
-    return {"current": True, "key": verify(args.entry, args.output)}
+    key = verify(args.entry, args.output)
+    if getattr(args, "launch_context", False):
+        cc, location = build.locate_cc(cfg)
+        print(cfg.values["cc"])
+        print(Path(location or cc).absolute().as_posix())
+        outputs = _tool_outputs(args.entry, args.output)
+        print(" ".join(logical.name for _, logical, _ in outputs[1:]) or "-")
+    return {"current": True, "key": key}
 
 
 def build_requests(args: argparse.Namespace) -> list[argparse.Namespace]:
@@ -1461,6 +1469,7 @@ def main(argv: list[str] | None = None) -> int:
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--check", action="store_true", help="check installed content without building")
     check.add_argument("--verify-published", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--launch-context", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--prepared-companions", type=Path, help=argparse.SUPPRESS)
     build.add_common(parser)
     args = parser.parse_args(argv)
@@ -1468,6 +1477,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--fuel must be positive")
     if args.verify_published and args.prepared_companions is not None:
         parser.error("--verify-published cannot be combined with --prepared-companions")
+    if args.launch_context and not args.verify_published:
+        parser.error("--launch-context requires --verify-published")
     try:
         args.compiler_shard_c_workers = _compiler_shard_c_workers() if getattr(args, "jobs", None) is None else None
         requests = build_requests(args)

@@ -109,14 +109,15 @@ private def native_analyze_stage_baseline (workspace : NativeAnalyzeWorkspace) (
     end;
 
 def native_analyze_stage (workspace : NativeAnalyzeWorkspace) (mode : NativeSkeletonMode)
-    (source : NativeAnalyzeSource) : IO (Either NativeAnalyzeExecutorError String) :=
+    (source : NativeAnalyzeSource) (keep_source : Bool) : IO (Either NativeAnalyzeExecutorError String) :=
     let rel : String := native_analyze_source_rel source in
     let original : String := native_analyze_source_text source in
     match native_skeleton_project mode rel original with
     | Left error => io_pure (Either NativeAnalyzeExecutorError String)
         (Left NativeAnalyzeExecutorError String (NativeAnalyzeStagingFailure rel error))
     | Right projected => let (MkPair contents _) := projected in
-      do let! staged := native_analyze_workspace_stage_contents workspace mode rel original contents;
+      do let! staged := native_analyze_workspace_stage_contents workspace mode rel original
+            (if keep_source then original else contents);
         io_pure (Either NativeAnalyzeExecutorError String) (match staged with
           | Left error => Left NativeAnalyzeExecutorError String (NativeAnalyzeWorkspaceFailure error)
           | Right path => Right NativeAnalyzeExecutorError String path
@@ -191,6 +192,18 @@ def native_analyze_full_text (flags : List String) : Bool :=
     any String (fun (word : String) => native_analyze_flag_present word flags)
       ["--enable-format", "--enable-light", "--enable-all"];
 
+-- The strict format worker also compares the file with its API baseline.
+def native_analyze_format_keeps_exports (planned : Either NativeBaselineRefusal NativeBaselinePlan) : Bool :=
+    match planned with
+    | Left _ => False
+    | Right plan => match plan with
+      | NativeBaselineUnchanged _ => False
+      | MkNativeBaselineShard rel _ rows sentinel =>
+          let prefix := str_concat rel "\t" in
+          if sentinel then False else any String (fun (row : String) => str_starts row prefix) (str_lines rows)
+      end
+    end;
+
 def native_analyze_format_flags (flags : List String) : List String :=
     if native_analyze_flag_present "--include-fixtures" flags then ["--strict", "--include-fixtures"] else ["--strict"];
 
@@ -217,7 +230,7 @@ private def native_analyze_prepare_with_options (workspace : NativeAnalyzeWorksp
         (Left NativeAnalyzeExecutorError NativeAnalyzePrepared error)
     | Right file_flags => do let! staged := if local_full_text then
          io_pure (Either NativeAnalyzeExecutorError String) (Right NativeAnalyzeExecutorError String rel)
-         else native_analyze_stage workspace SkeletonLocal source;
+         else native_analyze_stage workspace SkeletonLocal source False;
        match staged with
        | Left error => io_pure (Either NativeAnalyzeExecutorError NativeAnalyzePrepared)
            (Left NativeAnalyzeExecutorError NativeAnalyzePrepared error)
@@ -225,10 +238,13 @@ private def native_analyze_prepare_with_options (workspace : NativeAnalyzeWorksp
          | Nothing => io_pure (Either NativeAnalyzeExecutorError NativeAnalyzePrepared)
              (Right NativeAnalyzeExecutorError NativeAnalyzePrepared
                (MkNativeAnalyzePrepared source file_flags (Nothing (List String))))
-         | Just words => match! native_analyze_stage_baseline workspace SkeletonFormat rel (format_baseline rel) words with
+         | Just words =>
+           let planned := format_baseline rel in
+           match! native_analyze_stage_baseline workspace SkeletonFormat rel planned words with
              | Left error => io_pure (Either NativeAnalyzeExecutorError NativeAnalyzePrepared)
                  (Left NativeAnalyzeExecutorError NativeAnalyzePrepared error)
-             | Right format_flags => do let! ready := native_analyze_stage workspace SkeletonFormat source;
+             | Right format_flags => do let! ready := native_analyze_stage workspace SkeletonFormat source
+                                          (native_analyze_format_keeps_exports planned);
                  io_pure (Either NativeAnalyzeExecutorError NativeAnalyzePrepared) (match ready with
                    | Left error => Left NativeAnalyzeExecutorError NativeAnalyzePrepared error
                    | Right _ => Right NativeAnalyzeExecutorError NativeAnalyzePrepared
@@ -339,7 +355,7 @@ def native_analyze_architecture_stage (workspace : NativeAnalyzeWorkspace)
     fix stage (remaining : List NativeAnalyzeSource) : IO (Either NativeAnalyzeExecutorError Unit) :=
       match remaining with
       | Nil => io_pure (Either NativeAnalyzeExecutorError Unit) (Right NativeAnalyzeExecutorError Unit MkUnit)
-      | Cons source rest => match! native_analyze_stage workspace SkeletonArchitecture source with
+      | Cons source rest => match! native_analyze_stage workspace SkeletonArchitecture source False with
         | Left error => io_pure (Either NativeAnalyzeExecutorError Unit) (Left NativeAnalyzeExecutorError Unit error)
         | Right _ => stage rest
         end

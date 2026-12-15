@@ -39,6 +39,13 @@ unsuppressed `deny` and all `fatal` findings. With `--profile project`,
 malformed registries, missing rules and incomplete inventories still fail.
 See [levels and profiles](quality.md#levels-and-profiles).
 
+Report mode and `--print-files` use the native file inventory. Set
+`OURO_CLIPPY_JOBS` to a number from 1 through 4 to limit parallel report
+workers. Each worker returns the paths it scanned. Shed checks those paths,
+the diagnostic counts, SARIF results and exit status before publishing the
+combined report. The JSON `files` array lists each selected source once.
+The lint companion runs once and writes its diagnostics to stdout.
+
 Use separate queries to list rules, validate the inventory, inspect file
 selection and check for gaps in the import model.
 

@@ -226,6 +226,13 @@ def native_build_snapshot_files (snapshot : CollectSnapshot) : NativeBuildFiles 
       let (MkPair path text) := file in native_build_file_input path text)
       (collect_snapshot_files snapshot);
 
+def native_build_capture_file (source : String) : IO (Either NativeBuildFailure CollectSnapshot) :=
+    match! collect_host_entry source with
+    | Left error => io_pure (Either NativeBuildFailure CollectSnapshot)
+        (Left NativeBuildFailure CollectSnapshot (NativeBuildCollection error))
+    | Right path => native_build_capture_source collect_read_checked path
+    end;
+
 def native_build_load_source_with_reader (reader : String -> IO (Either CollectReadError String))
     (source : String) : IO (Either NativeBuildFailure (Pair String NativeBuildFiles)) :=
     match! native_build_capture_source reader source with
@@ -239,7 +246,11 @@ def native_build_load_source_with_reader (reader : String -> IO (Either CollectR
 
 def native_build_load_source (source : String)
     : IO (Either NativeBuildFailure (Pair String NativeBuildFiles)) :=
-    native_build_load_source_with_reader collect_read_checked source;
+    match! collect_host_entry source with
+    | Left error => io_pure (Either NativeBuildFailure (Pair String NativeBuildFiles))
+        (Left NativeBuildFailure (Pair String NativeBuildFiles) (NativeBuildCollection error))
+    | Right path => native_build_load_source_with_reader collect_read_checked path
+    end;
 
 def native_build_check_files (fuel : Nat) (root : String) (files : NativeBuildFiles)
     : CompResult CheckedProgram :=
@@ -262,7 +273,7 @@ def native_build_check_snapshot (fuel : Nat) (snapshot : CollectSnapshot)
 
 def native_build_check_source (source : String) (fuel : Nat)
     : IO (Either NativeBuildFailure CheckedProgram) :=
-    match! native_build_capture_source collect_read_checked source with
+    match! native_build_capture_file source with
     | Left error => io_pure (Either NativeBuildFailure CheckedProgram)
         (Left NativeBuildFailure CheckedProgram error)
     | Right snapshot => io_pure (Either NativeBuildFailure CheckedProgram)

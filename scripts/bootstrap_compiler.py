@@ -29,8 +29,7 @@ import frontend_regen as frontend
 import repo_support
 from local_scheduler import MEMORY_ENV, Allocation, available_memory_mib, positive_integer
 from ourosmith.limits import RunBytesResult, RunResult, clean_env, run_limited, run_limited_bytes
-from pack_frontend import hook_prelude_arithmetic
-from repo_support import configure_native_stack, hash_json, memory_aware_jobs, read_json_object_or_none, sha256_file, write_json_atomic
+from repo_support import C_TOOLCHAIN_ENV_KEYS, c_toolchain_environment, configure_native_stack, hash_json, memory_aware_jobs, read_json_object_or_none, sha256_file, write_json_atomic
 from scoped_host_export_consumers import BACKEND_ROOT, current_backend_scoped_aliases
 from selfhost_module_cache import cached_import_parser, quoted_import_targets
 
@@ -45,8 +44,6 @@ TIMEOUT_S = 900
 SINGLE_COMMAND = Allocation(1, MEMORY_MIB)
 LOCAL_CACHE_ENV = "OURO_CI_BOOTSTRAP_CACHE"
 FRONTEND_ABI_SLOT_ENV = "OURO_BOOTSTRAP_FRONTEND_ABI_SLOT"
-C_TOOLCHAIN_ENV_KEYS = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT",
-                        "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH")
 CURRENT_EVIDENCE = ("report.json", "inputs.json",
                     *(f"out/{phase}/{name}" for phase in ("p1", "p2") for name in ("driver_u.c", "backend_u.c")))
 HISTORICAL_HELPERS = (
@@ -80,6 +77,8 @@ PASS resolver error retains code and missing path
 PASS 255 ordinary declarations retain the complete closure
 PASS 256 ordinary declarations use only graph fuel
 PASS large root and imported unit use only graph fuel
+PASS 129-unit chain and star share the same import budget
+PASS each repeated edge spends fuel and its declarations appear once
 PASS interleaved imports retain dependency order and diamond deduplication
 PASS zero graph fuel retains the entry path
 PASS exhausted graph fuel retains the next import path
@@ -164,10 +163,6 @@ def exact_index : IndexTag (prim_string_index "abc" "b") := IndexProof (Just Nat
 
 def fail(message: str):
     raise RuntimeError("BOOTSTRAP: FAIL " + message)
-
-
-def c_toolchain_environment() -> dict[str, str]:
-    return {name: value for name in C_TOOLCHAIN_ENV_KEYS if (value := os.environ.get(name)) is not None}
 
 
 def build_timing() -> dict:
@@ -271,9 +266,6 @@ def _checked_backend_exports(text: str, units: list[str], root: Path, digests: d
         if not text.startswith('#include "ouro_rt.h"'):
             raise ValueError("missing backend C header")
         canonical = frontend.collect_units_many([BACKEND_ROOT], parse_bytes=capture, source_root=root)[BACKEND_ROOT]
-        if not installed:
-            # Check the producer's own getters before driver aliases add duplicate getter IDs.
-            hook_prelude_arithmetic(text, units, canonical, BACKEND_ROOT, sources, "_be", installed=True)
         return current_backend_scoped_aliases(text, units, canonical, sources, installed=installed)
     except (RuntimeError, SystemExit, ValueError) as error:
         raise RuntimeError(f"BOOTSTRAP: FAIL backend export validation: {error}") from error

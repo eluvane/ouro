@@ -32,6 +32,8 @@ KIND = "ouro.conversion-trace-build.v1"
 RECEIPT = "conversion-trace-build.json"
 PHASE_PROFILE_V1 = "ouro.conversion-phase-report.v1"
 PHASE_PROFILE_V2 = "ouro.conversion-phase-report.v2"
+PHASE_PROFILE_V3 = "ouro.conversion-phase-report.v3"
+PHASE_PROFILE_V4 = "ouro.conversion-phase-report.v4"
 REGISTRY = "compiler/module_registry.ouro"
 REGISTRY_BASE = "compiler/module_registry_base.ouro"
 IMPORT_RESOLVE = "compiler/import_resolve.ouro"
@@ -70,6 +72,14 @@ PHASE_HOOKS_V2 = {
     "module_shadow_exports": (REGISTRY_BASE, 2),
     "module_unique_exports": (REGISTRY_BASE, 1),
 }
+PHASE_HOOKS_V3 = {
+    **PHASE_HOOKS_V2,
+    "positive_functor_checked_indexed": ("compiler/file_elab_positive.ouro", 4),
+}
+PHASE_HOOKS_V4 = {
+    **PHASE_HOOKS_V3,
+    "module_marker_maps": (REGISTRY, 14),
+}
 PHASE_WRAPPER_PREFIX = "ouro_phase_wrap_"
 # One shared getter records each phase for indexed and standalone callers.
 PHASE_SOURCES = {
@@ -81,7 +91,8 @@ PHASE_SOURCES = {
 HOOKS = {
     "conv_checked_worker": ("compiler/file_elab_core.ouro", "ouro_trace_wrap_conversion"),
     "check_indexed_declaration": ("compiler/file_elab.ouro", "ouro_trace_wrap_declaration"),
-    **{name: (owner, PHASE_WRAPPER_PREFIX + name) for name, (owner, _) in PHASE_HOOKS_V2.items()},
+    "check_prefix_declaration": ("compiler/file_elab.ouro", "ouro_trace_wrap_prefix_declaration"),
+    **{name: (owner, PHASE_WRAPPER_PREFIX + name) for name, (owner, _) in PHASE_HOOKS_V4.items()},
 }
 FIX_GETTERS = {"unit_decl_names", "module_validate_private"}
 GETTER = re.compile(r"ouro_g(?:0|[1-9][0-9]*)")
@@ -162,8 +173,8 @@ def hook_getters(text, getters):
         original, _, declaration = native.named_getter_parts(getter, wrapper)
         closure = f"ouro_clos(ouro_f{gid}_,env)"
         value = closure.replace("ouro_clos", "ouro_fix") if name in FIX_GETTERS else closure
-        if name in PHASE_HOOKS_V2:
-            arity = PHASE_HOOKS_V2[name][1]
+        if name in PHASE_HOOKS_V4:
+            arity = PHASE_HOOKS_V4[name][1]
             verify_phase_arity(text, starts, name, gid, arity)
             if name in scopes:
                 scope_arity, scope_owner, scope_wrapper, tail = scopes[name]
@@ -217,8 +228,8 @@ def instrument(text, units, sources):
     hooks = {}
     for name, (owner, wrapper) in HOOKS.items():
         hooks[name] = {"owner": owner, "getter": getters[name], "wrapper": wrapper}
-        if name in PHASE_HOOKS_V2:
-            hooks[name]["arity"] = PHASE_HOOKS_V2[name][1]
+        if name in PHASE_HOOKS_V4:
+            hooks[name]["arity"] = PHASE_HOOKS_V4[name][1]
     text = hook_getters(text, getters)
     lookup = {name: getters[name] for name in LOOKUP}
     lookup["trace_oracle"] = lookup["trace_reference"]
@@ -355,7 +366,7 @@ def build_trace(args, cfg, compiler, out, config_path):
         "kind": KIND,
         "status": "pass",
         "capture_coverage": "ouro.conversion-capture-coverage.v1",
-        "phase_profile": PHASE_PROFILE_V2,
+        "phase_profile": PHASE_PROFILE_V4,
         "observer_entry": TRACE_MAIN,
         "inputs": inputs,
         "inputs_sha256": hash_json(inputs),

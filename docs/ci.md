@@ -457,8 +457,10 @@ sh scripts/analyze_precision_suite.sh --profile=contracts --family=all \
 The `lint-semantic-contracts` gate in `lint-contracts` accepts distinct
 declaration types and rejects the ambiguous declaration with its required
 diagnostic. Changes to a lint rule or fixture also select its owning
-`lint-fixtures` or `lint-clippy` gate. The `lint-clippy` gate runs the Shed
-phase (`--phase=shed`) and covers the declaration pair.
+`lint-fixtures` or `lint-clippy` gate. When the plan selects `lint-clippy`,
+its Shed phase (`--phase=shed`) runs all five semantic contract cases. Kernel
+checks each observed exit status in that gate's report. An incomplete report
+fails admission.
 
 The nightly and manual profiles schedule `lint-fixtures`, `lint-production-1`
 through `lint-production-4`, and
@@ -1479,7 +1481,9 @@ with `scripts/kernel_scale.py --profile depth --scope contracts`. One build
 checks all 15 depth operations at depth 2 and rejects a free de Bruijn index
 with failure code 6 and process exit 1. Changes to a probe or its compiler
 or runtime inputs select the corresponding full scale or depth gate. Each
-full command uses its executable for both small and large inputs.
+full command uses its executable for both small and large inputs. When the
+plan selects `compiler-depth`, its report supplies the contract cases. Kernel
+checks both case inventories.
 
 ```sh
 python3 scripts/kernel_scale.py --profile scale --out _build/kernel_scale/scale

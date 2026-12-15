@@ -7,6 +7,8 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -142,9 +144,92 @@ class HostedResultTests(unittest.TestCase):
             [arg.split("=", 1)[1] for arg in command if arg.startswith("--family=")],
             [arg.split("=", 1)[1] for arg in command if arg.startswith("--core=")],
         )
-        return {"kind": quality_shadow.REPORT_KIND, "suite": suite, "profile": "contracts", "github_sha": self.sha,
+        return {"kind": quality_shadow.REPORT_KIND, "suite": suite, "profile": "clippy" if gate == "lint-clippy" else "contracts", "github_sha": self.sha,
                 "status": "passed", "cases": {name: {"status": "passed", "expected_exit_code": code, "actual_exit_code": code,
                                                      "elapsed_ms": 1} for name, code in expected.items()}}
+
+    def test_docs_text_worker_command_is_accepted_on_push_and_pull_request(self):
+        selected = ci_gate.hosted_pr_selection(["docs/tcb.md"], docs_text=True)
+        for pr in (False, True):
+            with self.subTest(pull_request=pr):
+                plan, outputs = ci_gate.hosted_plan(selected, "d" * 40, self.sha, pr_head="e" * 40 if pr else None,
+                                                     dependency_review=False, pull_request=pr)
+                needs = {job: {"result": "success" if job in {"paths", "fast-host"} else "skipped"}
+                         for job in plan["workflow_jobs"]}
+                needs["paths"]["outputs"] = {name: value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+                                             for name, value in outputs.items()}
+                group = "fast-host"
+                gates = [g for g in [*ci_gate.gates(), *ci_gate.hosted_contract_gates(selected, pull_request=pr)]
+                         if g.name in plan["jobs"][group]["gate_ids"]]
+                rows = [dict(self.row, name=g.name, fixture_ids=[], command=g.cmd) for g in gates]
+                report = dict(self.report, group=group, job_id=group, workflow_job=group, runner_python=sys.executable,
+                              plan_digest=outputs["plan_digest"], gates=rows,
+                              build_identity={"run_id": "234", "run_attempt": "1", "compiler_sha256": None})
+                self.record(report, group=group)
+                self.verify(plan=plan, needs=needs, digest=outputs["plan_digest"], pull_request=pr)
+                for actual in (["/opt/other/python", "-B", "scripts/docs_text_gate.py"], ["sh", "-B", "scripts/docs_text_gate.py"],
+                               [sys.executable, "scripts/docs_text_gate.py"],
+                               [sys.executable, "-B", "scripts/other.py"]):
+                    changed = [dict(row, command=actual) if row["name"] == "docs-text" else row for row in rows]
+                    self.record(dict(report, gates=changed), group=group)
+                    with self.assertRaisesRegex(ValueError, "executed command"):
+                        self.verify(plan=plan, needs=needs, digest=outputs["plan_digest"], pull_request=pr)
+                self.record(dict(report, runner_python="python"), group=group)
+                with self.assertRaisesRegex(ValueError, "absolute Python interpreter"):
+                    self.verify(plan=plan, needs=needs, digest=outputs["plan_digest"], pull_request=pr)
+
+    def test_expanded_plan_runs_each_contract_under_one_owner(self):
+        selected = ci_gate.hosted_pr_selection([])
+        self.assertIn("compiler-depth", selected.gates)
+        self.assertNotIn("compiler-depth-contracts", selected.gates)
+        fixtures = {"scripts/ci_gate.py", "quality/clippy_grade_rules.json", "compiler/native/codegen.ouro"}
+        with patch.object(ci_gate, "hosted_code_checks", return_value=({"compiler-depth", "lint-clippy"}, (), ())):
+            selected = ci_gate.hosted_pr_selection([*fixtures, "future/diff-kind"])
+        self.assertTrue(selected.expanded)
+        for scoped, parent in ci_gate.HOSTED_CONTRACT_OWNERS.items():
+            self.assertIn(parent, selected.gates)
+            self.assertNotIn(scoped, selected.gates)
+        self.assertEqual(ci_gate.hosted_gate_ids(set(ci_gate.HOSTED_CONTRACT_OWNERS)),
+                         tuple(sorted(ci_gate.HOSTED_CONTRACT_OWNERS)))
+
+    def test_positive_parity_rows_require_one_success_verdict_from_each_compiler(self):
+        from ourosmith.host import shell
+
+        root = self.directory / "parity"
+        scripts = root / "scripts"
+        scripts.mkdir(parents=True)
+        shutil.copyfile(ci_gate.ROOT / "scripts/parity_suite.sh", scripts / "parity_suite.sh")
+        (scripts / "python.sh").write_bytes(b': "${PYTHON:?}"\n')
+        (scripts / "anvil.py").write_text("", encoding="utf-8")
+        (scripts / "ouro1.sh").write_bytes(b'case "$1" in collect) printf "%s\\n" "$2";; check) cat "$2.host";; *) exit 2;; esac\n')
+        compiler = root / "_build/c/ouro1"
+        compiler.parent.mkdir(parents=True)
+        compiler.write_bytes(b'#!/bin/sh\ncat "$2.direct"\n')
+        compiler.chmod(0o755)
+        malformed = {
+            "std/io.ouro": (b"", b""),
+            "samples/examples/nat.ouro": (b"CHECK_FAIL\n", b"CHECK_FAIL\n"),
+            "std/record_demo.ouro": (b"CHECK_OK\nCHECK_OK\n",) * 2,
+            "std/import_alias_demo.ouro": (b"CHECK_FAIL: invalid\nCHECK_OK\n",) * 2,
+            "compiler/extract.ouro": (b"CHECK_OK\n", b""),
+        }
+        control = "compiler/desugar_record.ouro"
+        for path, (host, direct) in {**malformed, control: (b"CHECK_OK\r\n", b"CHECK_OK\n")}.items():
+            fixture = root / path
+            fixture.parent.mkdir(exist_ok=True, parents=True)
+            fixture.touch()
+            Path(str(fixture) + ".host").write_bytes(host)
+            Path(str(fixture) + ".direct").write_bytes(direct)
+        sh = shell()
+        env = {**os.environ, "PYTHON": Path(sys.executable).as_posix(), "PARITY_OUT": "_build/parity",
+               "PATH": os.pathsep.join([str(sh.parent), os.environ["PATH"]])}
+        result = subprocess.run([sh, "scripts/parity_suite.sh"], cwd=root, env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads((root / "_build/parity/result.json").read_bytes()),
+                         {"pass": False, "rows": 6, "fail": 5})
+        self.assertIn(f"PARITY_OK {control} status=0".encode(), result.stdout)
+        for path in malformed:
+            self.assertIn(f"PARITY_FAIL {path} ".encode(), result.stderr)
 
     def test_quality_commands_match_all_planned_sources_and_families(self):
         cases = {
@@ -215,6 +300,7 @@ class HostedResultTests(unittest.TestCase):
 
     def test_scoped_quality_reads_each_terminal_native_case(self):
         for gate, command, negative in (
+            ("lint-clippy", ci_results.registered_commands()["lint-clippy"], "unresolved-callee"),
             ("lint-semantic-contracts", ["sh", "scripts/lint_suite.sh", "--phase=contracts"], "unresolved-callee"),
             ("analyze-precision-affected", ["sh", "scripts/analyze_precision_suite.sh", "--profile=contracts",
                                             "--family=errors", "--core=frontend_helpers"], "errors_bad"),
@@ -227,9 +313,14 @@ class HostedResultTests(unittest.TestCase):
             path.write_text(json.dumps(report), encoding="utf-8")
             observed = ci_results.quality_case_results(self.directory, gate, command, env)
             row = dict(self.row, name=gate, fixture_ids=[], command=command, quality_cases=observed)
-            self.admit(row, {gate: command})
+            planned = {gate: command} if gate in ci_results.SCOPED_PR_GATES else {}
+            self.admit(row, planned)
             self.assertEqual(observed["cases"][negative]["actual_exit_code"], 1)
-            changes = [{"github_sha": "f" * 40}, {"profile": "extended"}, {"status": "incomplete"}, {"cases": {}},
+            if gate == "lint-clippy":
+                unconfigured = {key: value for key, value in env.items() if key != "OURO_CI_SHADOW_REPORT"}
+                self.assertEqual(ci_results.quality_report_path(self.directory, gate, unconfigured), path)
+            other_profile = "contracts" if gate == "lint-clippy" else "clippy"
+            changes = [{"github_sha": "f" * 40}, {"profile": other_profile}, {"status": "incomplete"}, {"cases": {}},
                        {"cases": {**report["cases"], "extra": report["cases"][negative]}}]
             for wrong in ({"status": "not_run"}, {"expected_exit_code": 0}, {"actual_exit_code": 0},
                           {"actual_exit_code": True}, {"elapsed_ms": None}):
@@ -241,9 +332,9 @@ class HostedResultTests(unittest.TestCase):
                 with self.subTest(gate=gate, changed=change.keys()), self.assertRaises(ValueError):
                     ci_results.quality_case_results(self.directory, gate, command, env)
                 with self.assertRaises(ValueError):
-                    self.admit(dict(row, quality_cases=invalid), {gate: command})
+                    self.admit(dict(row, quality_cases=invalid), planned)
             with self.assertRaises(ValueError):
-                self.admit(dict(row, quality_cases=None), {gate: command})
+                self.admit(dict(row, quality_cases=None), planned)
             with self.assertRaisesRegex(ValueError, "path"):
                 ci_results.quality_report_path(self.directory, gate, {**env, "OURO_CI_SHADOW_REPORT": str(path.parent / "other.json")})
 
@@ -259,10 +350,16 @@ class HostedResultTests(unittest.TestCase):
             kind = kernel_scale.CONTRACT_KIND if scope == "contracts" else kernel_scale.REPORT_KIND
             cases = [list(case) for case in kernel_scale.expected_cases(profile, scope)]
             evidence = {"kind": kind, "profile": profile, "scope": scope, "report_sha256": self.key, "cases": cases}
+            if scope == "full":
+                evidence["contract_cases"] = [list(case) for case in kernel_scale.expected_cases(profile, "contracts")]
             for interpreter in ("/opt/python/bin/python", r"C:\hosted runner\Python.exe"):
                 actual = [interpreter, *command[1:]]
                 row = dict(self.row, name=gate, fixture_ids=[], command=actual, kernel_scale_scope=evidence)
                 self.admit(row, planned, interpreter)
+                if scope == "full":
+                    for incomplete in ([], evidence["contract_cases"][1:]):
+                        with self.assertRaisesRegex(ValueError, "contracts"):
+                            self.admit(dict(row, kernel_scale_scope=dict(evidence, contract_cases=incomplete)), planned, interpreter)
                 for other in ([*actual[:-1], "other"], [actual[0], *actual[2:]], command, ["/opt/other/python", *actual[1:]]):
                     with self.subTest(gate=gate, command=other), self.assertRaisesRegex(ValueError, "executed command"):
                         self.admit(dict(row, command=other), planned, interpreter)
@@ -537,6 +634,9 @@ class HostedResultTests(unittest.TestCase):
                     build["prepared_tools"] = tool_hashes
                 rows = [dict(self.row, name=name, command=command, fixture_ids=self.inventory.get(name, []))
                         for name, command in ci_results.registered_commands().items() if name in job["gate_ids"]]
+                for row in rows:
+                    if row["name"] in ci_results.QUALITY_CASE_GATES:
+                        row["quality_cases"] = self.quality_report(row["name"], row["command"])
                 reports[group] = dict(self.report, job_id=group, workflow_job=owner, group=group, plan_digest=digest,
                                       gates=rows, build_identity=build)
                 self.record(reports[group], group=group)

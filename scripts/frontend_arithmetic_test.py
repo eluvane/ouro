@@ -35,6 +35,13 @@ DROP_SOURCES = {**COMPARE_SOURCES, packer.PE_UNWIND_OWNER:
                 (ROOT / packer.PE_UNWIND_OWNER).read_text(encoding="utf-8")}
 DROP_SOURCES[UNITS[-1]] = 'import "../compiler/native/pe_unwind.ouro";\nprivate def trigger : Nat := Z;\n'
 DROP_GID = 301
+REVERSE_GID = 351
+REVERSE_HELPERS = """\
+static ouro_v *ouro_t1_0_351_(ouro_env *env,ouro_v *arg){(void)arg;(void)env;return ouro_ctor(0,0,0);}
+static ouro_v *ouro_f0_2_0_351_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_app(ouro_app(ouro_g171(),ouro_app(ouro_get(env,3),ouro_get(env,0))),ouro_ctor(1,2,(ouro_v *[]){ouro_get(env,1),ouro_ctor(0,0,0)}));}
+static ouro_v *ouro_f2_0_351_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_clos(ouro_f0_2_0_351_,env);}
+static ouro_v *ouro_f351_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_case(ouro_get(env,0),2,(ouro_v *[]){ouro_thunk(ouro_t1_0_351_,env),ouro_clos(ouro_f2_0_351_,env)});}
+"""
 DROP_HELPERS = """\
 static ouro_v *ouro_f1_0_GID_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_get(env,0);}
 static ouro_v *ouro_t1_0_0_2_0_GID_(ouro_env *env,ouro_v *arg){(void)arg;(void)env;return ouro_ctor(0,0,0);}
@@ -52,7 +59,7 @@ mem_nat_helpers = lookup_controls.mem_nat_helpers
 
 
 def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow=False,
-                      comparison=False, equality=False, elem_scoped=False, drop=False, raw_mem_nat=False):
+                      comparison=False, equality=False, elem_scoped=False, drop=False, raw_mem_nat=False, reverse=False):
     bindings = [("add", 31), ("mul", 41)]
     if comparison or equality:
         bindings.append(("compareNat", 71))
@@ -71,10 +78,15 @@ def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow
     if equality:
         bindings.append(("memNat", 92))
         owners["memNat"] = 3
+    if reverse:
+        bindings.append(("reverse", REVERSE_GID))
+        owners["reverse"] = 2
     rows = [(f"_ouro_m_{owners[name]}_{name}" if qualified else name, gid + offset)
             for name, gid in bindings]
     if shadow:
-        if drop:
+        if reverse:
+            rows.append(("reverse", REVERSE_GID + 1 + offset))
+        elif drop:
             rows.append(("drop", 311 + offset))
         elif equality:
             rows.extend((("eqNat", 101 + offset), ("memNat", 102 + offset)))
@@ -105,11 +117,14 @@ def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow
                         append_helpers(gid) + f"static ouro_v *ouro_c{gid};", 1)
     text = text.replace(f"ouro_c{gid}=ouro_clos(ouro_f{gid}_,env);",
                         f"ouro_c{gid}=ouro_fix(ouro_f{gid}_,env);", 1)
-    if drop:
-        gid = DROP_GID + offset
+    for selected, base_gid, helper_text in ((drop, DROP_GID, DROP_HELPERS), (reverse, REVERSE_GID, REVERSE_HELPERS)):
+        if not selected:
+            continue
+        gid = base_gid + offset
+        helpers = helper_text.replace("ouro_g171()", f"ouro_g{171 + offset}()")
         text = re.sub(rf"^static ouro_v \*ouro_f(?:0_)?{gid}_\([^\n]*\n", "", text, flags=re.MULTILINE)
         text = text.replace(f"static ouro_v *ouro_c{gid};",
-                            DROP_HELPERS.replace(str(DROP_GID), str(gid)) + f"static ouro_v *ouro_c{gid};", 1)
+                            helpers.replace(str(base_gid), str(gid)) + f"static ouro_v *ouro_c{gid};", 1)
         text = text.replace(f"ouro_c{gid}=ouro_clos(ouro_f{gid}_,env);",
                             f"ouro_c{gid}=ouro_fix(ouro_f{gid}_,env);", 1)
     if fast:
@@ -117,7 +132,7 @@ def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow
             if name in ("elem", "orb") or (name == "memNat" and raw_mem_nat):
                 continue
             gid = unshifted + offset
-            initializer = "fix" if name in ("append", "drop") else "clos"
+            initializer = "fix" if name in ("append", "drop", "reverse") else "clos"
             start = (f"static ouro_v *ouro_g{gid}(void){{ouro_env *env=0;(void)env;"
                      f"if(ouro_c{gid}==0){{ouro_static_begin();ouro_c{gid}=ouro_{initializer}(ouro_f{gid}_,env);"
                      f"ouro_static_end();}}return ouro_c{gid};}}")
@@ -147,6 +162,47 @@ def equality_hook(text, *, module="", sources=None, units=EQUALITY_UNITS,
 
 
 class PreludeArithmeticControls(unittest.TestCase):
+    def test_only_the_bridge2_list_nth_getter_is_restored(self):
+        owner = "std/listx.ouro"
+        units = (*COMPARE_UNITS[:-1], "std/natx.ouro", owner, COMPARE_UNITS[-1])
+        definition = ('import "natx.ouro";\n'
+                      'def nth (A : Type) (d : A) : Nat -> List A -> A := '
+                      'fix nth (n : Nat) (xs : List A) : A := match xs with | Nil => d | Cons x xs2 => '
+                      'match n with | Z => x | S n2 => nth n2 xs2 end end;\n')
+        sources = {**COMPARE_SOURCES, owner: definition, "std/natx.ouro": 'import "data.ouro";\n',
+                   units[-1]: 'import "../std/listx.ouro";\ndef nth : Nat := Z;\n'}
+        raw = export_source((("_ouro_m_4_nth", 140), ("nth", 352)), "_lx", fast={140: "nth"})
+
+        def restore(text, inputs=sources):
+            return packer.restore_bridge2_list_nth(text, units, units, units[-1], inputs, "_lx")
+
+        result = restore(raw)
+        self.assertNotIn('ouro_fast("nth")', result)
+        self.assertIn("ouro_c352=ouro_clos(ouro_f352_,env)", result)
+        self.assertIn("ouro_c140=ouro_clos(ouro_f140_,env)", result)
+        self.assertIn("return ouro_fix(ouro_f0_140_,env);", result)
+        self.assertIn("return ouro_app(ouro_app(ouro_get(env,5),ouro_get(env,0)),ouro_get(env,1));", result)
+        self.assertIn("(void)arg;(void)env;return ouro_get(env,3);", result)
+        self.assertIn("(void)arg;(void)env;return ouro_get(env,1);", result)
+        bare = export_source((("nth", 140),), "_lx", fast={140: "nth"})
+        self.assertNotIn('ouro_fast("nth")', restore(bare, {**sources, units[-1]: 'import "../std/listx.ouro";'}))
+        with self.assertRaisesRegex(RuntimeError, "ambiguous or malformed"):
+            restore(bare)
+        for invalid in (raw.replace('ouro_fast("nth")', 'ouro_fast("add")'),
+                        raw.replace('"_ouro_m_4_nth"', '"_ouro_m_3_nth"'),
+                        raw.replace("ouro_c140=ouro_fast", "ouro_c352=ouro_fast"),
+                        raw + "static ouro_v *ouro_f0_140_(ouro_env *env,ouro_v *arg){return arg;}\n"):
+            with self.subTest(invalid=invalid[-100:]), self.assertRaises(RuntimeError):
+                restore(invalid)
+        for changed in (definition.replace("Nil => d", "Nil => xs"),
+                        definition.replace('"natx.ouro"', '"data.ouro"'),
+                        definition + definition):
+            with self.subTest(changed=changed[-100:]), self.assertRaises(RuntimeError):
+                restore(raw, {**sources, owner: changed})
+        ordinary = arithmetic_source(comparison=True, fast=True) + 'ouro_v *user(void){return ouro_fast("nth");}\n'
+        with self.assertRaisesRegex(RuntimeError, "unbound or duplicate"):
+            comparison_hook(ordinary, installed=True)
+
     def test_source_contract_lexes_each_owner_once(self):
         sources = dict(EQUALITY_SOURCES)
         owners = packer.prelude_arithmetic_source_paths(EQUALITY_UNITS)
@@ -186,6 +242,24 @@ class PreludeArithmeticControls(unittest.TestCase):
                 self.assertEqual(hook(transformed, module=module), transformed)
                 with self.assertRaises(RuntimeError):
                     hook(raw, module=module, installed=True)
+
+    def test_reverse_binds_the_checked_append_and_preserves_a_homonym(self):
+        raw = arithmetic_source(comparison=True, reverse=True, shadow=True)
+        sources = {**COMPARE_SOURCES, COMPARE_UNITS[-1]:
+                   COMPARE_SOURCES[COMPARE_UNITS[-1]] + "def reverse : Nat := Z;\n"}
+        bound = comparison_hook(raw, sources=sources)
+        self.assertIn('ouro_c351=ouro_fast("reverse")', bound)
+        self.assertIn("ouro_c352=ouro_clos(ouro_f352_,env)", bound)
+        self.assertEqual(bound, arithmetic_source(comparison=True, reverse=True, shadow=True, fast=True))
+        self.assertEqual(comparison_hook(bound, sources=sources, installed=True), bound)
+        for malformed in (raw.replace("ouro_app(ouro_g171(),ouro_app(ouro_get(env,3)", "ouro_app(ouro_g352(),ouro_app(ouro_get(env,3)"),
+                          raw.replace("ouro_get(env,1),ouro_ctor(0,0,0)", "ouro_get(env,0),ouro_ctor(0,0,0)"),
+                          raw + 'static ouro_v *extra(void){return ouro_fast("add32");}\n'):
+            with self.subTest(malformed=malformed[-100:]), self.assertRaises(RuntimeError):
+                comparison_hook(malformed, sources=sources)
+        changed = sources["std/data.ouro"].replace("append A (reverse xs') [x]", "append A [x] (reverse xs')")
+        with self.assertRaisesRegex(RuntimeError, "list reverse source shape changed"):
+            comparison_hook(bound, sources={**sources, "std/data.ouro": changed}, installed=True)
 
     def test_helper_family_uses_final_getter_number_and_rejects_versions(self):
         unrelated = ("static ouro_v *ouro_f31_9001__d2(void){return 0;}\n"

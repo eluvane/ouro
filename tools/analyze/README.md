@@ -464,7 +464,12 @@ tests/analyze/architecture_bad/inner.ouro:3:7: error[OURO-ARCH002] architecture/
 - `OURO-ARCH004`: wider layer-boundary escape.
 - `OURO-ARCH005`: non-TCB source crosses into trusted/kernel source without explicit policy allowance.
 
-The native extractor classifies production source by explicit versioned policy: `std/` is lower shared/runtime layer, `compiler/` is compiler-internal, `compiler/kernel.ouro` is trusted, `tools/analyze/` is analyzer policy, and samples are outer users. Fixtures may override this with `-- ouro-analyze:layer=N trusted=true compiler-internal=true std-runtime=true` policy comments.
+The native extractor places the pure checker and `std/` in the lowest layer.
+Other `compiler/` modules are compiler-internal, `tools/analyze/` contains
+analyzer policy, and samples are outer users. Fixture annotations such as
+`-- ouro-analyze:layer=N trusted=true compiler-internal=true std-runtime=true`
+declare additional test boundaries. The production checker paths keep their
+assigned layer and trust status.
 
 ### Dead code
 
@@ -487,7 +492,7 @@ Bound variables are compared by binding depth; unbound/global `AVar` ids must ma
 
 - `OURO-API001`: unexpected new export.
 - `OURO-API002`: duplicate public API.
-- `OURO-API003`: API/ABI signature hash changed relative to baseline.
+- `OURO-API003`: a recorded definition disappeared from its module or its signature hash changed.
 - `OURO-API004`: public definition appears internal-only.
 - `OURO-API005`: unnecessary public surface growth.
 
@@ -495,15 +500,22 @@ The explicit production baseline is `quality/api_surface.tsv`. It is reproducibl
 
 ### Trust
 
-- `OURO-TRUST001`: untrusted definition influences kernel/checking/proof path.
+- `OURO-TRUST001` reports an unreviewed import from an untrusted source into an explicitly marked trust boundary.
 - `OURO-TRUST002`: effect crosses a trust boundary without policy allowance.
 - `OURO-TRUST003`: untrusted component reaches a trusted runtime primitive.
 - `OURO-TRUST004`: tainted value reaches proof/trusted path.
 - `OURO-TRUST005`: component violates declared TCB policy.
 
 The base runner passes import edges to [trust.ouro](trust.ouro) for
-`OURO-TRUST001` and `OURO-TRUST005`. The drive passes per-definition
-effect and taint facts for `OURO-TRUST002` through `OURO-TRUST004`.
+`OURO-TRUST001` and `OURO-TRUST005`. Any caller may import the public
+checker. An import from a checker module to a path outside its pure dependency
+closure raises `OURO-TRUST005`, including when the target is outside the
+analysis scope. Both runners compare repository-relative paths with the
+[checker module list](../repo_gate/checker_boundary_paths.ouro).
+Explicitly marked trust boundaries keep their reviewed import policy.
+The [compiler boundary gate](../repo_gate/compiler_boundary.ouro) checks which
+compiler modules may construct a checked result. The drive passes per-definition effect
+and taint facts for `OURO-TRUST002` through `OURO-TRUST004`.
 Use `--enable-trust` on a bounded scope to run both checks.
 
 ### Suppressions

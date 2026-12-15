@@ -205,7 +205,7 @@ def cg_sarif (root : String) (source_root : String) (findings : List QrFinding) 
                ] ]
          , qr_jstr "version" "2.1.0" ];
 
-def cg_report_json (root : String) (source_root : String) (opts : CgOpts) (scopes : List String) (files : Nat)
+def cg_report_json (root : String) (source_root : String) (opts : CgOpts) (scopes files : List String)
     (mp : List (Pair String QrClippy)) (findings : List QrFinding) (issues : List String) : Json :=
     let visible : List QrFinding := qr_visible findings in
     let blocking : List QrFinding := filter QrFinding qr_clip_blocks findings in
@@ -217,7 +217,8 @@ def cg_report_json (root : String) (source_root : String) (opts : CgOpts) (scope
          , qr_jnum("diagnostics_total", length QrFinding visible)
          , qr_jnum("family_count", length(String, scan_families mp))
          , qr_jarr("findings", map QrFinding Json qr_clip_finding_json findings)
-         , qr_jnum "files_scanned" files
+         , qr_jarr("files", qr_str_items (map String String (qr_rel root) files))
+         , qr_jnum("files_scanned", length String files)
          , qr_jstr "kind" "ouro.clippy-grade-firewall-report.v1"
          , qr_jbool "pass" passed
          , qr_jstr("profile", cg_o_profile opts)
@@ -335,11 +336,11 @@ def cg_emit (root : String) (source_root : String) (opts : CgOpts)
     let advisory : Bool := andb (cg_o_warn opts)
       (andb(notb fatal, match issues with | Nil => True | Cons _ _ => False end)) in
     let file_count : Nat := length String files in
-    do let! _w1 := qr_write_json report_path
-         (cg_report_json root source_root opts scopes file_count mp findings issues);
-       let! _w2 := qr_write_json sarif_path (cg_sarif root source_root findings);
-       let! _p1 := cg_print_findings findings;
-       let! _p2 := cg_print_inv issues;
+    do cg_print_findings findings;
+       cg_print_inv issues;
+       qr_require_report (qr_write_json sarif_path (cg_sarif root source_root findings));
+       qr_require_report (qr_write_json report_path
+         (cg_report_json root source_root opts scopes files mp findings issues));
        let! _p3 := println (cg_status_line root opts file_count mp blocking passed report_path);
        (if orb advisory passed then exit 0 else exit 1)
 
@@ -435,18 +436,26 @@ def cg_run_companion (worker : String) (root : String) (opts : CgOpts)
         end
     end;
 
-def cg_run_files (worker : String) (root : String)
+def cg_run_files (list_files : Bool) (worker : String) (root : String)
     (source_root : String) (opts : CgOpts) (scopes : List String)
     (mp : List (Pair String QrClippy)) (issues : List String) (files : List String) : IO Unit :=
     match filter String (fun (path : String) => notb (st_under source_root path)) files with
     | Cons outside _ => cg_fail (cg_cat4 (qr_rel root outside)
         " is outside the declared source root: " (qr_rel root source_root) "; analysis did not run")
-    | Nil =>
-        do let! findings := cg_scan_many worker mp (cg_o_profile opts) root source_root files (Nil QrFinding);
+    | Nil => if list_files then print (qr_dumps (JObj
+        [ qr_jstr "kind" "ouro.shed-inputs.v1"
+        , qr_jarr("files", qr_str_items (map String String (qr_rel root) files))
+        , qr_jarr("scopes", qr_str_items scopes)
+        , qr_jstr("source_root", qr_rel root source_root)
+        , qr_jstr("profile", cg_o_profile opts)
+        , qr_jbool("warn_only", cg_o_warn opts)
+        , qr_jnum("family_count", length(String, scan_families mp))
+        , qr_jnum("rule_count", length(Pair String QrClippy, mp)) ]))
+      else do let! findings := cg_scan_many worker mp (cg_o_profile opts) root source_root files (Nil QrFinding);
            cg_emit root source_root opts scopes files mp findings issues
     end;
 
-def cg_run_firewall (worker : String) (root : String)
+def cg_run_firewall (list_files : Bool) (worker : String) (root : String)
     (opts : CgOpts) (mp : List (Pair String QrClippy)) (issues : List String) : IO Unit :=
     let requested : List String := cg_o_scopes opts in
     let scopes : List String := if let Nil := requested then
@@ -466,7 +475,7 @@ def cg_run_firewall (worker : String) (root : String)
                    (map String String (qr_resolve root) scopes) with
                  | Left err => cg_fail (prim_string_concat
                      "native quality inventory failed: " (quality_input_message err))
-                 | Right files => cg_run_files worker root canonical opts scopes mp issues files
+                 | Right files => cg_run_files list_files worker root canonical opts scopes mp issues files
                  end
              end
            end
@@ -476,7 +485,7 @@ def cg_run_firewall (worker : String) (root : String)
 def cg_run (worker : String) (root : String) (opts : CgOpts)
     (mp : List (Pair String QrClippy)) (issues : List String) : IO Unit :=
     if cg_o_companion opts then cg_run_companion worker root opts mp issues
-    else cg_run_firewall worker root opts mp issues;
+    else cg_run_firewall False worker root opts mp issues;
 
 -- Only compact rules and validation issues survive into worker supervision.
 def cg_load_inventory (root : String) (_request : Unit)
@@ -490,7 +499,7 @@ def cg_load_inventory (root : String) (_request : Unit)
             (MkPair (List (Pair String QrClippy)) (List String) mp (scan_validate_registry obj mp)))
     end
 
-def cg_start (root : String) (opts : CgOpts) : IO Unit :=
+def cg_start (list_files : Bool) (root : String) (opts : CgOpts) : IO Unit :=
     match! cg_load_inventory root MkUnit with
     | Left err => cg_fail (prim_string_concat "unreadable rule inventory "
         (prim_string_concat (qr_rel(root, scan_rules_path root)) (prim_string_concat ": " err)))
@@ -501,6 +510,7 @@ def cg_start (root : String) (opts : CgOpts) : IO Unit :=
              cg_fail "invalid rule inventory; analysis did not run"
       | Nil => if cg_o_list opts then cg_list_rules(mp, cg_o_profile opts)
         else if cg_o_validate opts then exit 0
+        else if list_files then cg_run_firewall True "" root opts mp issues
         else match! cg_locate_worker with
           | Left err => cg_fail (quality_input_message err)
           | Right path => cg_run path root opts mp issues
@@ -508,10 +518,15 @@ def cg_start (root : String) (opts : CgOpts) : IO Unit :=
       end
     end
 
+private def cg_command (list_files : Bool) (args : List String) : IO Unit :=
+    match cg_parse args cg_opts0 with
+    | Left err => cg_fail (quality_input_message err)
+    | Right opts => match! quality_repo_root with
+        | Left err => cg_fail (quality_input_message err) | Right canonical => cg_start list_files canonical opts end
+    end;
+
 def main : IO Unit :=
     do let! argv := prim_argv;
-       match cg_parse(tail String argv, cg_opts0) with
-       | Left err => cg_fail (quality_input_message err)
-       | Right opts => match! quality_repo_root with
-           | Left err => cg_fail (quality_input_message err) | Right canonical => cg_start canonical opts end
-       end
+       let args : List String := tail String argv;
+       if str_eq (head String "" args) "--inventory-files" then cg_command True (tail String args)
+       else cg_command False args

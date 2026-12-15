@@ -70,38 +70,6 @@ def _pair_return(terms: _Terms, pos: int):
     return None
 
 
-def _field_test(terms: _Terms, pos: int, constructors: set[str]):
-    destruct = terms.unpack(pos)
-    if not destruct:
-        return None
-    pattern, first, end = destruct
-    if end == first + 1 and pattern[0] not in constructors:
-        return None
-    # branch_binder_pairs gives the final field a separate family hint.
-    fields = set(pattern[1:-1]) - {"_"}
-    body = end + 1
-    if terms.at(body) == "match" and terms.words[body + 2:body + 4] == ["with", "|"]:
-        body += 4
-        if not _name(terms.at(body)):
-            return None
-        body += 1
-        while _name(terms.at(body)):
-            fields.discard(terms.at(body))
-            body += 1
-        if terms.at(body) != "=>":
-            return None
-        body += 1
-    if terms.words[body:body + 2] != ["if", "let"] or not _name(terms.at(body + 2)):
-        return None
-    assign = body + 3
-    while _name(terms.at(assign)):
-        assign += 1
-    field = terms.at(assign + 1)
-    if terms.at(assign) == ":=" and field in fields and terms.at(assign + 2) == "then":
-        return assign + 1, f"Give destructured field '{field}' an explicit type in this 'if let'."
-    return None
-
-
 def _alias_arguments(terms: _Terms, pos: int, aliases: set[str]) -> dict[int, str]:
     result = {}
     bound: set[str] = set()
@@ -135,17 +103,14 @@ def source_hints(path: str, source: str) -> list[str]:
     terms = _Terms(tokens)
     words = terms.words
     aliases: set[str] = set()
-    constructors: set[str] = set()
     signatures: dict[str, dict[int, str]] = {}
     masked: set[str] = set()
     hints = []
     in_definition = False
-    in_monomorphic_family = False
     for pos, word in enumerate(words):
         if word in {"def", "axiom", "inductive", "record", "import", "effect", "intrinsic", "extern"}:
             name = terms.at(pos + 1)
             in_definition = word == "def"
-            in_monomorphic_family = word == "inductive" and words[pos + 2:pos + 5] == [":", "Type", ":="]
             masked.clear()
             if in_definition:
                 if (words[pos + 2:pos + 6] == [":", "Type", ":=", "List"]
@@ -154,16 +119,11 @@ def source_hints(path: str, source: str) -> list[str]:
                 arguments = _alias_arguments(terms, pos + 2, aliases)
                 if arguments:
                     signatures[name] = arguments
-        elif in_monomorphic_family:
-            if word == ";":
-                in_monomorphic_family = False
-            elif word == "|" and terms.at(pos + 2) == ":":
-                constructors.add(terms.at(pos + 1))
         elif in_definition:
             if word == ":" and terms.at(pos + 1) in aliases and words[pos + 2:pos + 4] == [":=", "["] and pos + 3 in terms.links:
                 hints.append((pos + 3, f"Give the literal its full List type before using alias '{terms.at(pos + 1)}'."))
             if word == "let":
-                hint = _field_test(terms, pos, constructors) or _pair_return(terms, pos)
+                hint = _pair_return(terms, pos)
                 if hint:
                     hints.append(hint)
             if word in signatures and word not in masked:

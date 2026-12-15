@@ -49,13 +49,12 @@ private inductive PreparedCacheBatch : Type :=
   | PreparedCacheRejected : CompError -> Nat -> PreparedCacheBatch
   | PreparedCacheReady : List PreparedCacheUnit -> Nat -> PreparedCacheBatch;
 
-private def incremental_prepare (retain : Bool) (previous : List PreparedCacheUnit) (files : List CacheFile) : PreparedCacheBatch :=
-  let backwards := reverse_lin PreparedCacheUnit previous in
+private def incremental_prepare (forward retain : Bool) (previous : List PreparedCacheUnit) (files : List CacheFile) : PreparedCacheBatch :=
   (fix walk (pending : List CacheFile) (registry : RecReg) (aligned : List PreparedCacheUnit)
       (same_prefix : Bool) (prepared : List PreparedCacheUnit) (count : Nat) : PreparedCacheBatch := match pending with
-    | Nil => PreparedCacheReady prepared count
+    | Nil => PreparedCacheReady (pipeline_reverse_if PreparedCacheUnit forward prepared) count
     | Cons file rest => let (MkPair path source) := file in
-      let (MkPair at_position candidate) := incremental_prior PreparedCacheUnit incremental_prepared_path path aligned backwards in
+      let (MkPair at_position candidate) := incremental_prior PreparedCacheUnit incremental_prepared_path path aligned previous in
       let same : Maybe PreparedCacheUnit := match candidate with
         | Nothing => Nothing PreparedCacheUnit
         | Just row => let (PreparedCacheUnitOf original _ _ _ _ _ _) := row in
@@ -82,7 +81,7 @@ private def incremental_prepare (retain : Bool) (previous : List PreparedCacheUn
               (Cons PreparedCacheUnit (PreparedCacheUnitOf file imported registry after aliases expanded mapping) prepared) count
           end
       end
-    end) (reverse_lin CacheFile files) empty_rec_reg_pl backwards True [] 0;
+    end) (pipeline_reverse_if CacheFile (notb forward) files) empty_rec_reg_pl previous True [] 0;
 
 private inductive ParsedCacheBatch : Type :=
   | ParsedCacheBatchOf : UnitsParse -> CacheOccurrences -> List ParsedCacheUnit -> Nat -> ParsedCacheBatch;
@@ -146,7 +145,8 @@ def stitch_units_cached (retain_origin retain_slots : Bool) (A : Type)
   let (SourceCacheHistoryOf prior_origin prior_fuel prepared_before parsed_before _) := cache in
   let compatible := if retain_origin then prior_origin else notb prior_origin in
   let output := MkPair SourceUnitCache (CachedStitch A) in
-  match incremental_prepare retain_origin (if compatible then prepared_before else []) files with
+  let forward := pipeline_units_entry_last root files in
+  match incremental_prepare forward retain_origin (if compatible then prepared_before else []) files with
   | PreparedCacheRejected error count => output
       (SourceCacheHistoryOf prior_origin prior_fuel prepared_before parsed_before (MkPair Nat Nat count 0))
       (pipeline_origin_stitch A (reject error) empty_intern [] (Right SourceOriginError (List OwnedSourceOccurrence) []))
@@ -159,7 +159,9 @@ def stitch_units_cached (retain_origin retain_slots : Bool) (A : Type)
       let aliases := map PreparedCacheUnit (Pair (List Nat) ImpReg) (fun (item : PreparedCacheUnit) =>
         let (PreparedCacheUnitOf raw _ _ _ rules _ _) := item in MkPair (List Nat) ImpReg
           (fst (List Nat) (List Nat) raw) rules) prepared in
-      output (SourceCacheHistoryOf retain_origin fuel prepared rows (MkPair Nat Nat prep_hits parse_hits))
+      -- Prepared rows follow registry traversal. Parsed rows follow the caller's intern order.
+      output (SourceCacheHistoryOf retain_origin fuel (pipeline_reverse_if PreparedCacheUnit (notb forward) prepared)
+        rows (MkPair Nat Nat prep_hits parse_hits))
         (stitch_parsed_units retain_slots A intern_string resolve_imports compile reject fuel root expanded aliases
           (MkPair UnitsParse CacheOccurrences parsed origins))
   end;

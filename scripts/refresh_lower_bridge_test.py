@@ -42,7 +42,7 @@ PREVIOUS_SPREAD_COPY = {'name': 'spread_max_names',
 class LowerBridgeRefreshTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.sources = refresh.load_sources(refresh.ROOT)
+        cls.sources = refresh.archived_sources(refresh.ROOT)
         encoded = (refresh.ROOT / MANIFEST).read_bytes()
         manifest, contents = read_bundle()
         cls.original, cls.contents = refresh.predecessor(encoded, manifest, contents, cls.sources)
@@ -121,7 +121,7 @@ class LowerBridgeRefreshTests(unittest.TestCase):
                         target = root / name
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes(data)
-                    self.assertEqual(refresh.candidate(root), result)
+                    self.assertEqual(refresh.candidate(root, source_root=root), result)
                 expected = copy.deepcopy(installed)
                 expected['provenance']['lowering_refresh']['source_blobs'] = refresh.SOURCE_BLOBS
                 expected['provenance']['lowering_refresh']['source_copies'] = self.generated['provenance']['lowering_refresh']['source_copies']
@@ -156,7 +156,8 @@ class LowerBridgeRefreshTests(unittest.TestCase):
     def test_exact_installed_package_regenerates_identical_bytes(self):
         with tempfile.TemporaryDirectory(prefix='ouro-lower-bridge-repeat-') as directory:
             root = Path(directory)
-            files = {**self.sources, MANIFEST: self.encoded, ARCHIVE: self.archive}
+            files = {refresh.SOURCE_ARCHIVE: (refresh.ROOT / refresh.SOURCE_ARCHIVE).read_bytes(),
+                     MANIFEST: self.encoded, ARCHIVE: self.archive}
             files.update({name: (refresh.ROOT / name).read_bytes() for name in refresh.nat.SEED})
             for name, data in files.items():
                 target = root / name
@@ -182,6 +183,7 @@ class LowerBridgeRefreshTests(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
             self.assertEqual(refresh.load_sources(root), self.sources)
+            self.assertEqual(refresh.pack_sources(root), (refresh.ROOT / refresh.SOURCE_ARCHIVE).read_bytes())
             for name, data in self.sources.items():
                 with self.subTest(source=name):
                     target = root / name
@@ -189,6 +191,15 @@ class LowerBridgeRefreshTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'product source blob changed: ' + name):
                         refresh.load_sources(root)
                     target.write_bytes(data)
+
+    def test_damaged_source_archive_fails_before_decompression(self):
+        with tempfile.TemporaryDirectory(prefix='ouro-lower-bridge-damaged-') as directory:
+            root = Path(directory)
+            archive = root / refresh.SOURCE_ARCHIVE
+            archive.parent.mkdir(parents=True)
+            archive.write_bytes(b'damaged')
+            with self.assertRaisesRegex(ValueError, 'historical source archive differs'):
+                refresh.archived_sources(root)
 
     def test_changed_nat_and_ascription_fragments_are_rejected(self):
         name = 'compiler/lower_nat.ouro'

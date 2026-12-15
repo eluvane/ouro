@@ -191,6 +191,20 @@ def check_host_quality_retirement(tmp: Path, *, source_root: Path = ROOT) -> Non
         raise AssertionError("collector wrapper lost the working-Python resolver")
 
 
+def bind_lint_test_worker(root: Path, binary: Path, *, source_root: Path = ROOT) -> None:
+    from repo_support import sha256_file
+
+    scripts = root / "scripts"
+    scripts.mkdir(exist_ok=True)
+    shutil.copyfile(source_root / "scripts/python.sh", scripts / "python.sh")
+    (scripts / "native_tool_build.py").write_text(
+        'import hashlib, sys\nfrom pathlib import Path\n'
+        'assert sys.argv[1] == "tools/lint.ouro" and sys.argv[3] == "--compiler"\n'
+        'assert sys.argv[5:] == ["--verify-published", "--launch-context"]\n'
+        'digest = hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()\n'
+        f'raise SystemExit(digest != {sha256_file(binary)!r})\n', encoding="utf-8")
+
+
 def check_lint_launcher_protocol(tmp: Path, *, source_root: Path = ROOT) -> None:
     """Exercise host argv/status plumbing; the child is not an analysis oracle."""
     root = tmp / "quality launcher"
@@ -213,6 +227,7 @@ printf '%s' "$PROTOCOL_STDERR" >&2
 exit "$PROTOCOL_STATUS"
 ''', encoding="utf-8")
     binary.chmod(0o755)
+    bind_lint_test_worker(root, binary, source_root=source_root)
     cases = [(0, "", "", 0), (1, "finding\n", "", 1),
              (137, "", "crashed\n", 137), (0, "finding\n", "", 1),
              (0, "", "failed\n", 1), (2, "", "bad option\n", 2)]
@@ -226,7 +241,8 @@ exit "$PROTOCOL_STATUS"
     command = ["sh", "-c", f'exec sh "$1" lint {forwarded}',
                "lint-launcher-protocol", str(scripts / "ouro1.sh")]
     for status, stdout, stderr, expected_status in cases:
-        env = {**os.environ, **argument_env, "OURO_CI_GATE_NAME": "",
+        env = {**os.environ, **argument_env, "OURO_CI_GATE_NAME": "", "OURO_CI_PREPARED_LINT": "0",
+               "PYTHON": sys.executable,
                "OURO_ROOT": str(root), "OURO_C_BUILD_DIR": str(bindir),
                "OURO1_COMPILER": str(compiler), "PROTOCOL_ARGS": str(root / "argv"),
                "PROTOCOL_CWD": str(root / "cwd"), "PROTOCOL_STATUS": str(status),
@@ -415,6 +431,34 @@ def check_production_sweep_reuse(tmp: Path) -> None:
             raise AssertionError(f"{case}: shared sweep did not retain its complete checked result")
 
 
+def check_rebuilt_collector_paths(collector: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="ouro-collector-paths-") as directory:
+        root = Path(directory)
+        nested = root / "nested"
+        nested.mkdir()
+        (nested / "main.ouro").write_text("def value : Nat := 7;\n", encoding="utf-8")
+
+        def collect(entry: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([str(collector), entry], cwd=root, text=True, capture_output=True,
+                                  timeout=30, check=False)
+
+        accepted = collect("./nested/main.ouro")
+        assert (accepted.returncode, accepted.stdout, accepted.stderr) == (0, "nested/main.ouro\n", ""), accepted
+        if os.name == "nt":
+            accepted = collect(r"nested\main.ouro")
+            assert (accepted.returncode, accepted.stdout, accepted.stderr) == (0, "nested/main.ouro\n", ""), accepted
+            return
+
+        (root / r"nested\main.ouro").symlink_to(nested / "main.ouro")
+        (nested / "sub").mkdir()
+        (root / "alias").symlink_to(nested / "sub", target_is_directory=True)
+        (root / "main.ouro").symlink_to(nested / "main.ouro")
+        for entry in (r"nested\main.ouro", "alias/../main.ouro"):
+            rejected = collect(entry)
+            assert rejected.returncode == 1 and not rejected.stdout, rejected
+            assert "normalization changes source" in rejected.stderr and entry in rejected.stderr, rejected
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ouro-quality-host-contract-") as directory:
         tmp = Path(directory)
@@ -455,6 +499,7 @@ def main() -> int:
     for tool in ("collect", "test"):
         run(["sh", "scripts/build_tool.sh", tool_entry(tool), (c_build_dir / f"ouro-{tool}").as_posix()],
             env={**native_build_env, "OURO_C_BUILD_DIR": c_build_dir.as_posix()})
+    check_rebuilt_collector_paths((c_build_dir / ("ouro-collect.exe" if os.name == "nt" else "ouro-collect")).absolute())
     manifest_cmd = [
         "sh", "scripts/ouro1.sh", "test",
         "--manifest=" + (fixtures / "manifest.tsv").as_posix(),

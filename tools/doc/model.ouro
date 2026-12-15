@@ -2,6 +2,7 @@
 -- runs can supply the module header or attach to a top-level declaration.
 
 import "../../std/stringx.ouro", "../../std/pathx.ouro", "../../std/map.ouro";
+import "../../compiler/source_text.ouro" as Source exposing (source_mask_literals);
 
 -- Kind, name, signature, doc lines, and 1-based declaration line for LSP jumps.
 inductive DocDecl : Type :=
@@ -78,8 +79,10 @@ private def doc_signature_head (line : String) (assignment : Maybe Nat) : String
     let sig : String := doc_signature_prefix line assignment in
     if str_ends sig ";" then str_rtrim (str_take(sig, sub(str_len sig, S Z))) else sig;
 
--- The first literal `:=` ends the signature. A trailing semicolon is omitted.
-def doc_sig_of (line : String) : String := doc_signature_head line (str_index line ":=");
+private def doc_code (text : String) : String :=
+    str_of_codes (Source.source_mask_literals (str_codes text));
+
+def doc_sig_of (line : String) : String := doc_signature_head line (str_index (doc_code line) ":=");
 
 -- The scanner keeps pending comments, the module header, declarations in
 -- reverse source order, and the number of the next line.
@@ -135,23 +138,23 @@ private def doc_signature_needs_tail (kind : String) (assignment : Maybe Nat) : 
     | Just _ => False
     end;
 
-def doc_signature_tail (remaining : List String) (first : String) : String :=
-    (fix go (lines : List String) (signature : String) : String :=
+private def doc_signature_rows (remaining : List (Pair String String)) (first : String) : String :=
+    (fix go (lines : List (Pair String String)) (signature : String) : String :=
       match lines with
       | Nil => signature
-      | Cons line rest =>
+      | Cons row rest => let (MkPair line code) := row in
           let width : Nat := str_len line in
           let start : Nat := doc_content_start line width in
           if start == width then signature
           else
-            match doc_kind_at line with
+            match doc_kind_at code with
             | Just _ => signature
             | Nothing =>
-                let comment : Bool := eq_nat (prim_string_byte_at line start) ch_minus &&
-                  eq_nat (prim_string_byte_at line (add 1 start)) ch_minus in
+                let comment : Bool := eq_nat (prim_string_byte_at code start) ch_minus &&
+                  eq_nat (prim_string_byte_at code (add 1 start)) ch_minus in
                 if comment then go rest signature
                 else
-                  let assignment : Maybe Nat := str_index line ":=" in
+                  let assignment : Maybe Nat := str_index code ":=" in
                   let part : String := doc_signature_prefix line assignment in
                   let next : String :=
                     if str_null part then signature else str_cat3 signature "\n" part in
@@ -159,35 +162,41 @@ def doc_signature_tail (remaining : List String) (first : String) : String :=
             end
       end) remaining first;
 
-def scan_decl_line (s : Scan) (line : String) (kind : String)
-    (remaining : List String) : Scan :=
-    let assignment : Maybe Nat := str_index line ":=" in
+private def doc_rows (text : String) : List (Pair String String) :=
+    zip String String (str_lines text) (str_lines (doc_code text));
+
+def doc_signature_tail (remaining : List String) (first : String) : String :=
+    doc_signature_rows (doc_rows (str_join "\n" remaining)) first;
+
+private def scan_decl_line (s : Scan) (line code kind : String)
+    (remaining : List (Pair String String)) : Scan :=
+    let assignment : Maybe Nat := str_index code ":=" in
     let first : String := doc_signature_head line assignment in
     let signature : String := if doc_signature_needs_tail kind assignment then
-        doc_signature_tail remaining first
+        doc_signature_rows remaining first
       else first in
     MkScan (Nil String) (scan_header s)
       (Cons DocDecl (MkDecl kind (doc_name_of line kind) signature (scan_pending s) (scan_at s))
         (scan_decls_reversed s)) (S (scan_at s));
 
-def scan_line (s : Scan) (line : String) (remaining : List String) : Scan :=
-    if doc_is_comment line then scan_comment s line
+private def scan_row (s : Scan) (line code : String) (remaining : List (Pair String String)) : Scan :=
+    if doc_is_comment code then scan_comment s line
     else
       let width : Nat := str_len line in
       if eq_nat (doc_content_start line width) width then scan_close s
       else
-        match doc_kind_at line with
-        | Just kind => scan_decl_line s line kind remaining
+        match doc_kind_at code with
+        | Just kind => scan_decl_line s line code kind remaining
         | Nothing => scan_skip s
         end;
 
 -- Lines inspected for a signature still pass through the scanner for comments and positions.
 def doc_module (path : String) (text : String) : ModDoc :=
-    let s : Scan := (fix go (lines : List String) (state : Scan) : Scan :=
+    let s : Scan := (fix go (lines : List (Pair String String)) (state : Scan) : Scan :=
       match lines with
       | Nil => state
-      | Cons line rest => go rest (scan_line state line rest)
-      end) (str_lines text) scan_empty in
+      | Cons row rest => let (MkPair line code) := row in go rest (scan_row state line code rest)
+      end) (doc_rows text) scan_empty in
     MkModDoc path (fromMaybe(List String, Nil String, scan_header s))
       (scan_decls s);
 

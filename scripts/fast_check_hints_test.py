@@ -55,10 +55,8 @@ class FastCheckHintsTests(unittest.TestCase):
                 self.assertEqual(source_hints("valid.ouro", source), [])
 
     def test_if_let_on_field_returned_by_call(self):
-        self.assertEqual(source_hints("walk.ouro", PAIR_BRANCH.replace("\n", "\r\n")), [
-            "walk.ouro:4:40: hint: Give destructured field 'location' an explicit type in this 'if let'.",
-        ])
         for source in (
+            PAIR_BRANCH.replace("\n", "\r\n"),
             PAIR_BRANCH.replace(":= location then", ":= (location : Maybe (Pair Nat Nat)) then"),
             PAIR_BRANCH.replace("EHole _", "EHole location"),
             PAIR_BRANCH.replace(":= peel 16 (Nothing (Pair Nat Nat)) node", ":= pair"),
@@ -68,9 +66,7 @@ class FastCheckHintsTests(unittest.TestCase):
                 self.assertEqual(source_hints("walk.ouro", source), [])
 
     def test_if_let_on_field_of_concrete_constructor(self):
-        self.assertEqual(source_hints("fresh.ouro", RECORD_FIELD), [
-            "fresh.ouro:5:24: hint: Give destructured field 'expression' an explicit type in this 'if let'.",
-        ])
+        self.assertEqual(source_hints("fresh.ouro", RECORD_FIELD), [])
         typed = RECORD_FIELD.replace(":= expression then", ":= (expression : Candidate) then")
         self.assertEqual(source_hints("fresh.ouro", typed), [])
         parameterized = RECORD_FIELD.replace("Term : Type", "Term (A : Type) : Type")

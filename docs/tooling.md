@@ -33,9 +33,13 @@ sh scripts/ouro1.sh eval samples/examples/nat.ouro --eval 'add four two' --type 
 
 `check` typechecks the module and all its imports. Look for `CHECK_OK`.
 `collect` prints the source paths in dependency order, entry file last.
-Both resolve relative input paths from the caller's directory. To set the
-check budget, pass the fuel after the file name. The hosted default is
-`OURO1_CHECK_FUEL` or `16000` if unset.
+Both resolve relative input paths from the caller's directory. The checked
+program output path also starts there. The collector verifies that normalizing
+the entry path preserves the file and its directory for relative imports.
+Hosted `check` and `collect` reject line breaks in entry paths and literal
+backslashes in POSIX entry paths. Use forward slashes
+for portable module names. To set the check budget, pass the fuel after
+the file name. The hosted default is `OURO1_CHECK_FUEL` or `16000` if unset.
 
 `check` and `build` reject [repeated pure calls](architecture.md#checking-and-checked-data)
 with `OURO-WORK-001`. For example, if `work` computes a `Nat` from a local
@@ -54,12 +58,17 @@ scope, emits C, and runs the resulting program with the C runtime. The two
 examples print four and six as `Nat` constructors. The default result type
 is `Nat`. Use `--type TYPE` for another type and `--fuel N` to override the
 evaluation command's default compiler budget of `2000`.
+The printer uses the checked result type to select the `Nat` format.
+Other constructors use the runtime tag and field list, without a type label.
 
 For transformation tests, write a
 [checked snapshot](kernel_core_artifact.md#current-checked-snapshot)
 to a dedicated output file. This can overwrite the destination. Use the
 snapshot only after a successful check. An earlier file may survive a
 failed check and a write failure can leave partial output.
+The hosted `check FILE` command accepts one optional decimal fuel argument
+and one `--emit-checked-program PATH`. Invalid arguments exit with status 2
+before the collector or compiler starts.
 
 ```sh
 sh scripts/ouro1.sh check samples/examples/nat.ouro --emit-checked-program _build/nat.checked
@@ -72,9 +81,15 @@ The [serializer](../compiler/checked_program_output.ouro) writes
 ### Fast checks while editing
 
 Use the prepared compiler and collector to check several files in one run.
-The hosted command never builds missing tools. Its results reflect the
-prepared compiler version, even after edits to compiler sources. In PowerShell, replace
+The hosted command checks the installed collector's build receipt against its current
+sources and build settings. It also checks the scanner receipt when using `--lint`.
+The command reports missing or stale tools without starting a build. To check with
+a separate development toolchain, set `OURO1_COMPILER` and `OURO_PREPARED_COLLECTOR`
+to the executable paths. This explicit collector can have its own sources and build settings.
+Results reflect the selected compiler version, even after compiler source edits. In PowerShell, replace
 `sh scripts/coil.sh check --fast` with `python -B scripts/fast_check.py`.
+Both entry points select the compiler directory from `OURO_C_BUILD_DIR`,
+then from the toolchain's `Ouro.seal`, with `_build/c` as the default.
 
 ```sh
 sh scripts/coil.sh check --fast samples/examples/nat.ouro std/types.ouro
@@ -712,7 +727,8 @@ or isolated-host independence.
 ## Formatter
 
 Preview formatted text on stdout, check a file without changing it or
-write the result in place. Replace the sample path with your file.
+write the result in place. Hosted `fmt` and `fix` resolve relative paths
+from the caller's directory. Replace the sample path with your file.
 
 ```sh
 sh scripts/ouro1.sh fmt samples/demo/01_hello.ouro
@@ -960,12 +976,13 @@ sh scripts/ouro1.sh test samples/examples/test_demo.ouro
 ```
 
 Name a file explicitly or give a directory to discover `*_test.ouro`
-files. The runner checks each file. It also builds and runs files whose
-source contains both `-- @entry` and `def main`, as in
-[test_demo.ouro](../samples/examples/test_demo.ouro). For a runnable test,
-a sibling file with the same stem and the extension `.golden` supplies
-the expected stdout. The comparison strips carriage returns from both
-texts. See [the test helpers](../std/test.ouro) for assertions.
+files. The runner checks each file. A definition named `main`, an
+`@entry` comment naming `main`, or a sibling `.golden` file requests
+execution. The program must export `main` and exit successfully.
+A golden file supplies the expected stdout. The runner
+strips carriage returns from both texts before comparing them. Other files
+receive a type check. See [the example](../samples/examples/test_demo.ouro)
+and [test helpers](../std/test.ouro).
 
 On Windows x86-64, provision `coil.exe`, its checked build backend, and the
 standalone test runner before running these PowerShell examples.
@@ -1005,9 +1022,8 @@ finds no tests, the runner prints `test: no tests found` and exits 1.
 An unreadable or exhausted native inventory fails explicitly. Native checks and
 builds use sibling `coil.exe` and pass fixture stdin through bounded capture.
 
-The hosted wrapper expands ordinary paths in the shell and splits the
-result on whitespace. Use the standalone runner for paths containing spaces.
-Manifest and native-suite modes are forwarded directly. Repository-owned
+The hosted wrapper forwards paths and options to the same runner. Quote
+shell arguments that contain spaces or wildcard characters. Repository-owned
 check batches use the same native tool in strict manifest mode.
 
 ```sh
@@ -1210,9 +1226,11 @@ by `#reflect` and `#derive` and points definition requests back to the
 directive. For example, `level_parse` leads to `#derive Level as level;`.
 These suggestions use source expansion and can appear before checking finishes.
 
-Hover and definition lookup follow a renamed declaration in a direct
-`exposing` import. If a local binding may shadow the imported name, lookup
-can return `null`.
+Hover and definition lookup follow direct module aliases and renamed
+`exposing` imports. A qualified reference uses the member's original name.
+When an ordinary reference may refer to a local binder, or several imported
+declarations share the name, lookup can return `null`. Identifier text
+inside comments and literals has no definition.
 
 Completion keeps name-prefix suggestions. In a direct top-level definition
 with a simple explicit result type, such as `def value : Choice := Re`, it also

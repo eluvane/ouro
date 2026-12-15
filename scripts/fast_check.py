@@ -16,6 +16,7 @@ from fast_check_graph import plan_changes
 from fast_check_hints import source_hints
 from fast_check_inventory import inventory_issues, native_law_issues
 from local_scheduler import available_memory_mib, bounded_jobs
+from ouro_seal import load_build_keys
 from ourosmith.limits import run_limited
 from repo_support import configure_native_stack, sha256_file
 
@@ -46,13 +47,13 @@ def changed_files(root: Path, base: str | None) -> tuple[list[str], list[str]]:
 
 
 def clean_path(value: str) -> str:
-    if not value or value.startswith("-") or any(c in value for c in "\r\n\0"):
+    if not value or value.startswith("-") or any(c in value for c in "\r\n\0") or (os.name == "posix" and "\\" in value):
         raise ValueError(f"invalid source path {value!r}")
     return value
 
 
 def file_name(path: Path) -> str:
-    path = path.resolve()
+    path = path if path.is_absolute() else Path.cwd() / path
     if path.suffix != ".ouro" or not path.is_file():
         raise ValueError(f"expected a readable .ouro file: {path}")
     return clean_path((path.relative_to(ROOT) if path.is_relative_to(ROOT) else path).as_posix())
@@ -134,6 +135,20 @@ def binary(directory: Path, name: str, override: str | None = None) -> Path:
     raise ValueError(f"prepared {name} unavailable: {candidates[0]}")
 
 
+def verify_tool(entry: str, executable: Path, compiler: Path) -> None:
+    from native_tool_build import verify_published_tool
+
+    logical = executable
+    if os.name == "nt" and logical.suffix == ".exe":
+        stem = logical.with_suffix("")
+        if Path(str(stem) + ".build.json").exists() or not Path(str(logical) + ".build.json").exists():
+            logical = stem
+    try:
+        verify_published_tool(argparse.Namespace(entry=entry, output=logical, compiler=compiler, fuel=60000))
+    except (OSError, ValueError, RuntimeError, SystemExit) as exc:
+        raise ValueError(f"prepared tool verification failed for {executable}: {exc}") from exc
+
+
 @dataclass(frozen=True)
 class Toolchain:
     compiler: Path
@@ -149,14 +164,16 @@ class Toolchain:
         return result.stdout
 
     def collect(self, path: str) -> list[str]:
-        rows = self.execute([str(self.collector), clean_path(path)], 60).splitlines()
-        if not rows or len(set(rows)) != len(rows):
+        output = self.execute([str(self.collector), clean_path(path)], 60)
+        rows = output.removesuffix("\n").split("\n")
+        if not output or len(set(rows)) != len(rows):
             raise ValueError("empty or duplicate collector output")
         for unit in rows:
             clean_path(unit)
             if not (ROOT / unit).is_file():
                 raise ValueError(f"missing unit {unit}")
-        if (ROOT / rows[-1]).resolve() != (ROOT / path).resolve():
+        requested, returned = ROOT / path, ROOT / rows[-1]
+        if not requested.samefile(returned) or not requested.parent.samefile(returned.parent):
             raise ValueError(f"collector returned a different root: {rows[-1]}")
         return rows
 
@@ -262,20 +279,27 @@ def recheck_paths(results: list[Outcome]) -> list[str]:
 
 def watch(tools: Toolchain, results: list[Outcome], jobs: int, scanner: Path | None, issues: list[str]) -> int:
     latest = {result.root: result for result in results}
-    versions = {path: path.stat().st_mtime_ns for path in (tools.compiler, tools.collector, scanner) if path}
+    versions = {path: (path.stat().st_mtime_ns, sha256_file(path))
+                for path in (tools.compiler, tools.collector, scanner) if path}
     while True:
         if any(not item.inputs for item in latest.values()):
             print("FAST_CHECK_FAIL incomplete import graph, restart watch after fixing it", file=sys.stderr)
             return 1
         try:
             time.sleep(1)
-            if any(path.stat().st_mtime_ns != version for path, version in versions.items()):
+            if any(path.stat().st_mtime_ns != version[0] for path, version in versions.items()):
                 raise ValueError("toolchain changed, restart watch")
             paths = recheck_paths(list(latest.values()))
         except KeyboardInterrupt:
             return int(bool(issues) or any(item.error for item in latest.values()))
         if not paths:
             continue
+        if any(sha256_file(path) != version[1] for path, version in versions.items()):
+            raise ValueError("toolchain changed, restart watch")
+        if "OURO_PREPARED_COLLECTOR" not in os.environ:
+            verify_tool("tools/collect.ouro", tools.collector, tools.compiler)
+        if scanner:
+            verify_tool("tools/strict/main.ouro", scanner, tools.compiler)
         issues = preflight(list(latest), scanner)
         for result in run_batch(tools, paths, jobs):
             latest[result.root] = result
@@ -305,8 +329,15 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = arguments(argv)
     try:
-        directory = Path(os.environ.get("OURO_C_BUILD_DIR", ROOT / "_build/c"))
+        configured = os.environ.get("OURO_C_BUILD_DIR")
+        if not configured:
+            configured = str(load_build_keys(ROOT / "Ouro.seal").get("c_build_dir", "_build/c"))
+        directory = ROOT / configured
         scanner = binary(directory, "ouro-strict-quality-firewall") if args.lint else None
+        compiler = None
+        if scanner:
+            compiler = binary(directory, "ouro1", "OURO1_COMPILER")
+            verify_tool("tools/strict/main.ouro", scanner, compiler)
         selection = select_files(args, scanner)
         issues = selection.issues
         if args.plan:
@@ -318,8 +349,11 @@ def main(argv: list[str] | None = None) -> int:
             print("FAST_CHECK no affected Ouro roots, compiler not run")
             return int(bool(issues))
         configure_native_stack()
-        tools = Toolchain(binary(directory, "ouro1", "OURO1_COMPILER"),
-                          binary(directory, "ouro-collect", "OURO_PREPARED_COLLECTOR"), args.fuel)
+        compiler = compiler or binary(directory, "ouro1", "OURO1_COMPILER")
+        collector = binary(directory, "ouro-collect", "OURO_PREPARED_COLLECTOR")
+        if "OURO_PREPARED_COLLECTOR" not in os.environ:
+            verify_tool("tools/collect.ouro", collector, compiler)
+        tools = Toolchain(compiler, collector, args.fuel)
         results = run_batch(tools, selection.roots, args.jobs)
         failures = len(issues) + sum(bool(item.error) for item in results)
         print(f"FAST_CHECK roots={len(results)} failures={failures}", flush=True)

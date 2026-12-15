@@ -202,10 +202,11 @@ def lower_xvapp
                     | MarkedCtorWithoutHint => ordinary_app (Nothing Surface) end
                 end
             | SConst _ =>
-                match lower_implicit_function_head lower_run fuel' env er fixSelf locals
-                    (implicit_def_head_resolved env name args resolved) with
-                | InferredDef term => VSurf term | NoMarkedDef => ordinary_app er
-                | MarkedDefWithoutHint => ordinary_app (Nothing Surface) end
+                match implicit_def_head_resolved env name args resolved with | Nothing => ordinary_app er
+                | Just head => let (MkPair info values) := head in
+                    match implicit_def_application lower_run fuel' env er fixSelf locals info values with
+                    | Just value => value | Nothing => ordinary_app (Nothing Surface) end
+                end
             | SVar _ => ordinary_app er | SSort _ => ordinary_app er
             | SPi _ _ _ => ordinary_app er | SLam _ _ _ => ordinary_app er
             | SApp _ _ => ordinary_app er | SLet _ _ _ _ => ordinary_app er
@@ -227,7 +228,7 @@ def lower_xvlam
       | Nothing => match expectedDomain with | Nothing => SInd Z | Just domain => domain end
       | Just _ => vsurf_or_hole (lower_run fuel' env er fixSelf locals (LExpr annE)) end in
     let locals' : List (Pair Nat Surface) := cons_local name annS locals in
-    let erBody : Maybe Surface := match ann with | Just _ => peel_er_lam er
+    let erBody : Maybe Surface := match ann with | Just _ => lambda_body_expected er name
       | Nothing => match expectedDomain with
           | Nothing => peel_er_lam er | Just _ => lambda_body_expected er name end
       end in
@@ -281,13 +282,24 @@ def lower_xvmatch
   (fuel' : Nat)
   (env : LowerEnv) (er : Maybe Surface) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
   (scrut : Expr) (branches : Expr) : LowerVal :=
-    let keys : List (Pair Nat Surface) := scan_branch_keys env branches in
-    match prepare_match env scrut locals keys with
-    | NoMatchSetup => lower_run fuel' env er fixSelf locals (LExpr scrut)
+    match prepare_match env scrut locals branches with
+    | NoMatchSetup => if let ENoBranch := lower_unspan branches then
+        let subject := vsurf_or_hole (lower_run fuel' env (Nothing Surface) fixSelf locals (LExpr scrut)) in
+        match surface_type_hint env locals fuel1k subject with | Nothing => VSurf hole0
+        | Just ty => match peel_ind_apps ty with | Nothing => VSurf hole0
+          | Just app => let (MkPair owner args) := app in
+              VSurf (finish_match env er subject (ReadyMatch owner (nparams_of_ind owner (env_ctors env)) args ty) [])
+          end end
+      else VSurf hole0
     | ReadyMatch indId nparams params family =>
         let scrutS : Surface := vsurf_or_hole (lower_run fuel' env er fixSelf locals (LExpr scrut)) in
+        let inputs : List Surface := if compiler_lt_nat (length Surface params) nparams then
+          match surface_type_hint env locals fuel1k scrutS with | Nothing => params
+          | Just typ => match peel_ind_apps typ with | Nothing => params
+            | Just applied => let (MkPair owner args) := applied in if eqNat owner indId then args else params end
+          end else params in
         let pairs : List (Pair Nat Surface) := vbranches_or_nil
-            (lower_run fuel' env er fixSelf locals (LBranch params family branches)) in
+            (lower_run fuel' env er fixSelf locals (LBranch inputs family branches)) in
         VSurf (finish_match env er scrutS (ReadyMatch indId nparams params family) pairs)
     end;
 
@@ -418,20 +430,22 @@ def lower_lbranch
   (fuel' : Nat) (env : LowerEnv) (er : Maybe Surface) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
   (params : List Surface) (family : Surface) (br : Expr) : LowerVal :=
     match view_branch br with | BranchEnd => VBranchPairs (Nil (Pair Nat Surface))
-    | BranchNode packed body rest => match peel_branch_pack env packed with | MkPair ctorOpt pvars =>
-            let bps : List (Pair Nat Surface) := branch_binder_pairs pvars params family in
-            let locals' : List (Pair Nat Surface) := extend_locals bps locals in
-            let bodyS : Surface := vsurf_or_hole (lower_run fuel' env er fixSelf locals' (LExpr body)) in
-            let restPs : List (Pair Nat Surface) := vbranches_or_nil
-                (lower_run fuel' env er fixSelf locals (LBranch params family rest)) in
-            let one : Pair Nat Surface := match ctorOpt with
-              | Nothing => MkPair Nat Surface (length Nat pvars) (fold_lam bps bodyS)
-              | Just ctor => MkPair Nat Surface (ctor_nameId ctor)
-                    (if eqNat (length Nat pvars) (ctor_arity ctor)
-                     then fold_lam bps bodyS else hole0)
-              end in
-            VBranchPairs (Cons (Pair Nat Surface) one restPs)
-        end
+    | BranchNode packed body rest =>
+        let one : Pair Nat Surface := match packed with | Nil => MkPair Nat Surface Z hole0
+          | Cons name fields => match lookup_ctor name (env_ctors env) with | Nothing => MkPair Nat Surface name hole0
+            | Just ctor => if eqNat (length Nat fields) (ctor_arity ctor) then
+                let bindings : List (Pair Nat Surface) := match fields with | Nil => Nil (Pair Nat Surface)
+                  | Cons _ _ => match lookup_decl_type env name with
+                    | Nothing => branch_binder_pairs fields (Nil Surface) (SInd Z)
+                    | Just signature => match_field_bindings ctor signature params fields end
+                  end in
+                let term := vsurf_or_hole (lower_run fuel' env er fixSelf (extend_locals bindings locals) (LExpr body)) in
+                MkPair Nat Surface name (fold_lam bindings term)
+              else MkPair Nat Surface name hole0
+            end
+          end in
+        let tail := vbranches_or_nil (lower_run fuel' env er fixSelf locals (LBranch params family rest)) in
+        VBranchPairs (Cons (Pair Nat Surface) one tail)
     end;
 
 def coalesce_payload_hint (env : LowerEnv)

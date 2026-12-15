@@ -8,6 +8,12 @@ int ouro_export_count(void);
 const char *ouro_export_name(int i);
 ouro_v *ouro_export_value(int i);
 
+#ifdef OURO_EVAL_CHECKED
+extern const int ouro_eval_is_nat;
+#else
+static const int ouro_eval_is_nat = 1;
+#endif
+
 static int is_z(ouro_v *v)
 {
 	return v != 0 && ((v->tag == 0 && v->n == 0) ||
@@ -80,7 +86,7 @@ int main(void)
 		fputs("<fun>\n", stdout);
 		return 0;
 	}
-	if (v->tag == OURO_TAG_NAT || v->tag == OURO_TAG_BIG_NAT || is_z(v) || is_s(v)) {
+	if (ouro_eval_is_nat && (v->tag == OURO_TAG_NAT || v->tag == OURO_TAG_BIG_NAT || is_z(v) || is_s(v))) {
 		print_nat(v);
 		fputs(" : Nat\n", stdout);
 		return 0;

@@ -41,6 +41,11 @@ Use the [formatter](tooling.md#formatter) for layout and the
 Use the [redundant-work audit](../tools/analyze/README.md#redundant-work-audit)
 to combine performance diagnostics with Python AST and C frontend evidence.
 It reports incomplete coverage and provides a narrow certified Python edit path.
+The [compiler's repeated-work rule](architecture.md#checking-and-checked-data)
+checks executable arguments and continuation bodies. Once execution erasure
+succeeds, it skips the type operands and witness of `ouro.erased.apply`,
+the type operands of `ouro.erased.function`, and the witness slots of named
+erased functions. A repeated pure call in a kept argument still stops the build.
 See [fixtures and reports](#fixtures-and-reports) for the strict gate's
 output files.
 
@@ -192,8 +197,11 @@ process, configuration, report, diagnostic, stdlib, and host-policy rule familie
 Candidates combine names, calls, fields, constants, control shape, and module
 context; they do not assert cross-language equivalence. Types, global owners,
 operators, and literals stay rigid for blocking clones. Ambiguous lexical binder
-scopes stay unnormalized. Public APIs and explicit docs/config/dispatch references
-are conservative roots. This may miss dead code; it must not invent proof.
+scopes stay unnormalized. An otherwise identical synchronous and asynchronous
+Python function pair qualifies for an advisory comparison. Public APIs and
+explicit docs/config/dispatch references are conservative roots. A private Ouro
+definition needs a reference in its own module, an explicit entry, or a backend
+lookup through `managed_runtime_symbol` for a native runtime entry.
 Per-file native deadcode runs omit callers in other modules. Use this repository
 graph to assess those candidates before deleting declarations.
 
@@ -210,8 +218,8 @@ Shed precision inputs come from `tests/clippy_semantic/cases.json`; only its
 listed files receive fixture boundaries. Unlisted sources and law harnesses
 remain in the ownership graph. Missing or escaping fixture paths fail the gate.
 
-Native symbol names written as ASCII `List Nat` literals count as explicit
-references, just like quoted names. Comments and malformed byte lists do not
+For externally visible native symbols, ASCII `List Nat` literals count as
+explicit references, just like quoted names. Comments and malformed byte lists do not
 create roots. The structural lexer corpus declares its negative inputs in
 `quality/fixtures/structural_lex/manifest.json`; an unexpected successful parse,
 missing input, or path outside that corpus fails validation.
@@ -284,6 +292,16 @@ brackets, braces, and quoted literals keep inner delimiters from ending the
 header. Simple one-line fingerprints retain their existing values. A malformed
 or unterminated header fails extraction rather than borrowing the next
 declaration's body. This lexical boundary does not establish source acceptance.
+
+The API baseline records the exporting module in addition to the name. The
+generator derives public definitions and record field projections from their
+current sources. The native analyzer reports `OURO-API003` when a selected
+module loses a recorded definition. Run `python3 scripts/api_baseline_regen.py --check`
+to check the entire standard library, including deleted modules. Its report
+lists the added, removed and changed members. Review clients before running
+`python3 scripts/api_baseline_regen.py --allow-removals` for an intentional removal.
+See the [standard library migration notes](practical_stdlib.md#selective-import-migrations)
+for earlier differences between the recorded and importable API.
 
 ## Code-review profile
 
@@ -416,6 +434,8 @@ The strict firewall registry defines five profiles.
 | `compiler` | Compiler and trust-sensitive areas |
 | `release` | Fail-closed release validation |
 
+The strict firewall rejects an unknown or empty profile name before scanning.
+
 A rule without a clean replacement should remain advisory until its precision
 and migration path are demonstrated.
 
@@ -497,8 +517,11 @@ Look under `_build/quality/` for the default report paths.
 | Structural gate | `structural-quality.json` |
 | [Shed report mode](clippy_grade_firewall.md#run-it) | `clippy-grade-firewall.json`, `clippy-grade-firewall.sarif` |
 
-Use the exit status and the report from the same run. Compiler and kernel
-tests remain required for their separate acceptance contracts.
+Use the exit status and the report from the same run. The native Strict and
+Shed reporters print the source findings before they write the reports. A
+failed write names the destination and exits with status 73. Earlier outputs
+from the same run may exist. Compiler and kernel tests remain required for
+their separate acceptance contracts.
 
 Ouro-native repository reports keep a stable `repo-gate.json` shape. The
 Ouro-native CI runner writes `ci-summary.json`, per-gate JSON files, and

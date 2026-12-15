@@ -173,13 +173,12 @@ def lower_bodies_equal (fuel : Nat) : List (Pair Nat CoreTerm) -> List (Pair Nat
 
 -- Internal host seam: the traversal and all metadata/body checks remain
 -- here. Public native consumers always use the strict default below.
-def lower_recheck_program_with
-    (check_one : CheckMode -> Nat -> CheckEnvironment -> FileItem -> IndexedDeclarationResult)
+private def lower_recheck_declarations (check_all : Nat -> List FileItem -> DeclarationResult)
     (fuel : Nat) (program : CheckedProgram) : Either NativeLowerError CheckedProgram :=
     match program with | CheckedProgramOf state entries bodies =>
       lower_bind (List FileItem) CheckedProgram (lower_rebuild_items(fuel, reverse Entry entries))
         (fun (items : List FileItem) => match
-          check_indexed_declarations_with check_one CheckExactCore keep_checking fuel (Nil Nat) items with
+          check_all fuel items with
           | DeclarationsErr id phase failure => match lower_failure_resource failure with
             | True => Left NativeLowerError CheckedProgram LowerResourceExhausted
             | False => Left NativeLowerError CheckedProgram (LowerDeclarationFailure id phase failure) end
@@ -188,5 +187,17 @@ def lower_recheck_program_with
                 (fun (_ : Unit) => CheckedProgramOf state fresh bodies)
                 (lower_bodies_equal fuel bodies (lower_expected_bodies (reverse Entry fresh)))) end) end;
 
+def lower_recheck_program_with
+    (check_one : CheckMode -> Nat -> CheckEnvironment -> FileItem -> IndexedDeclarationResult)
+    : Nat -> CheckedProgram -> Either NativeLowerError CheckedProgram :=
+    lower_recheck_declarations (fun fuel items =>
+      check_indexed_declarations_with check_one CheckExactCore keep_checking fuel [] items);
+
+def lower_recheck_prefix_with
+    (check_one : CheckMode -> Nat -> DeclarationPrefix -> FileItem -> DeclarationStep DeclarationPrefix)
+    : Nat -> CheckedProgram -> Either NativeLowerError CheckedProgram :=
+    lower_recheck_declarations (fun fuel items =>
+      check_prefix_declarations_with check_one CheckExactCore keep_checking fuel [] items);
+
 def lower_recheck_program (fuel : Nat) (program : CheckedProgram) : Either NativeLowerError CheckedProgram :=
-    lower_recheck_program_with check_indexed_declaration fuel program;
+    lower_recheck_prefix_with check_prefix_declaration fuel program;

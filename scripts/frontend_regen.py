@@ -906,6 +906,9 @@ def emit_one(
             static_index = packer.StaticSymbolIndex.for_text(text, static_index)
             return static_index
 
+        if bridge2:
+            text = packer.restore_bridge2_list_nth(text, units, canonical_units, root, lookup_sources, mod,
+                                                   static_index=current_static_index())
         if not historical_bridge:
             # The first bridge emits bound getters. Check their exact form before packing bridge2.
             text = packer.hook_prelude_arithmetic(text, units, canonical_units, root, lookup_sources, mod,

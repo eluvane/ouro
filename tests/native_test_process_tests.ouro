@@ -3,6 +3,7 @@ import "../std/args.ouro",
   "../tools/test/cli.ouro",
   "../tools/test/common.ouro",
   "analyze/precision/assertions.ouro";
+import "../tools/test/entry.ouro" as Entry exposing (test_source_runnable);
 
 def native_test_cli_argv (words : List String) : List String :=
     Cons String "ouro-test" words;
@@ -24,9 +25,27 @@ def native_test_limit_values (limits : ProcessCaptureLimits) : List String :=
       [show_nat timeout, show_nat memory, show_nat cpu, show_nat output, show_nat error]
     end;
 
+private def native_test_entry_is (source : String) (expected : Bool) : Bool :=
+    match Entry.test_source_runnable source with
+    | Left _ => False
+    | Right runnable => if expected then runnable else notb runnable
+    end;
+
 def native_test_process_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-test-process/check-literal-path"
         (list_eq String str_eq (test_check_arguments "C:\\source 雪\\a.ouro" False) ["check", "C:\\source 雪\\a.ouro"])
+    , MkPair String Bool "native-test-process/main-double-space"
+        (native_test_entry_is "-- @entry main\ndef  main : IO Unit := exit 1" True)
+    , MkPair String Bool "native-test-process/main-without-directive"
+        (native_test_entry_is "def main : IO Unit := exit 1" True)
+    , MkPair String Bool "native-test-process/main-across-comment"
+        (native_test_entry_is "def\t-- note\r\n  main : IO Unit := exit 1" True)
+    , MkPair String Bool "native-test-process/main-in-entry-list"
+        (native_test_entry_is "--\t@entry helper\tmain\r\n" True)
+    , MkPair String Bool "native-test-process/other-entry-and-comments"
+        (native_test_entry_is "-- @entry helper\n-- note @entry main\n-- def main\ndef main_value : Nat := 1" False)
+    , MkPair String Bool "native-test-process/main-inside-strings"
+        (native_test_entry_is "def samples := [\"def main\", r#\"-- @entry main\"#, \"\"\"\n-- @entry main\ndef main\n\"\"\"]" False)
     , MkPair String Bool "native-test-process/suite-retains-fuel"
         (list_eq String str_eq (test_check_arguments "sample.ouro" True) ["check", "sample.ouro", "999999"])
     , MkPair String Bool "native-test-process/build-native-argv"

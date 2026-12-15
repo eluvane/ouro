@@ -593,12 +593,16 @@ static ouro_v *trace_declaration_item(ouro_env *env, ouro_v *item)
 	ouro_v *mode = ouro_get(env, 2);
 	ouro_v *fuel = ouro_get(env, 1);
 	ouro_v *sig = ouro_get(env, 0);
+	ouro_v *prefix = ouro_get(env, 4);
+	ouro_v *environment = sig;
 	ouro_v *result;
 
+	if (prefix != NULL && trace_shape(sig, 0, 2))
+		environment = OURO_F(sig, 0);
 	if ((!trace_shape(mode, 0, 0) && !trace_shape(mode, 1, 0))
-	    || fuel == NULL || !trace_shape(sig, 0, 2) || !trace_file_item(item))
+	    || fuel == NULL || !trace_shape(sig, 0, 2) || !trace_shape(environment, 0, 2) || !trace_file_item(item))
 		trace_fail("declaration", "invalid checker arguments");
-	if (!trace_store_enter_declaration(trace_store, mode, item, sig))
+	if (!trace_store_enter_declaration(trace_store, mode, item, environment))
 		trace_fail("declaration", trace_store_error(trace_store));
 	++capture.declarations;
 	result = trace_apply_four(raw, mode, fuel, sig, item);
@@ -624,11 +628,21 @@ static ouro_v *trace_declaration_mode(ouro_env *env, ouro_v *mode)
 	return ouro_clos(trace_declaration_fuel, ouro_cons(mode, env));
 }
 
-ouro_v *ouro_trace_wrap_declaration(ouro_v *raw)
+static ouro_v *trace_wrap_declaration(ouro_v *raw, ouro_v *prefix)
 {
 	if (engine_enabled() || !trace_enabled())
 		return raw;
 	if (raw == NULL || raw->tag != OURO_TAG_CLOS)
 		trace_fail("declaration", "invalid checker closure");
-	return ouro_clos(trace_declaration_mode, ouro_cons(raw, NULL));
+	return ouro_clos(trace_declaration_mode, ouro_cons(raw, ouro_cons(prefix, NULL)));
+}
+
+ouro_v *ouro_trace_wrap_declaration(ouro_v *raw)
+{
+	return trace_wrap_declaration(raw, NULL);
+}
+
+ouro_v *ouro_trace_wrap_prefix_declaration(ouro_v *raw)
+{
+	return trace_wrap_declaration(raw, raw);
 }

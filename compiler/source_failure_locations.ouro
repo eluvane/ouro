@@ -1,5 +1,5 @@
 import "module_registry_base.ouro", "source_spans.ouro", "source_origin.ouro",
-  "pipeline_abi.ouro", "../std/listx.ouro";
+  "pipeline_abi.ouro", "source_type_locations.ouro", "../std/listx.ouro";
 
 -- A forwarding definition can hide a call to the reported callee. Only
 -- mark two sites when no other eligible call could account for the error.
@@ -109,42 +109,55 @@ private def location_call_ranges (spans : TokenSpans) (decls : List Decl)
   end;
 
 private def location_definition (name : Nat) (rows : List ParsedSourceOccurrence)
-    : Maybe (Pair Expr (Pair Nat Nat)) :=
+    : Maybe (Pair Decl (Pair Nat Nat)) :=
   let matching : List ParsedSourceOccurrence := filter ParsedSourceOccurrence
     (fun (row : ParsedSourceOccurrence) => let (ParsedSourceOccurrenceOf decl _) := row in
       elem Nat eqNat name (module_decl_names [decl])) rows in
-  let unknown : Maybe (Pair Expr (Pair Nat Nat)) := Nothing (Pair Expr (Pair Nat Nat)) in
+  let unknown : Maybe (Pair Decl (Pair Nat Nat)) := Nothing (Pair Decl (Pair Nat Nat)) in
   if let Cons row rest := matching then
     if let Nil := (rest : List ParsedSourceOccurrence) then
       let (ParsedSourceOccurrenceOf decl occurrence) := row in
       let (MkPair _ range) := occurrence in
-      if let DDef _ _ body _ _ := (decl : Decl) then
-        Just (Pair Expr (Pair Nat Nat)) (MkPair Expr (Pair Nat Nat) body range)
+      if let DDef _ _ _ _ _ := (decl : Decl) then
+        Just (Pair Decl (Pair Nat Nat)) (MkPair Decl (Pair Nat Nat) decl range)
       else unknown
     else unknown
   else unknown;
 
 inductive SourceFailureLocation : Type :=
   | FailureLocationUnknown : SourceFailureLocation
-  | FailureLocationOf : Pair Nat Nat -> Maybe (Pair (Pair Nat Nat) (Pair Nat Nat)) -> SourceFailureLocation;
+  | FailureLocationOf : Pair Nat Nat -> Maybe (Pair (Pair Nat Nat) (Pair Nat Nat)) -> SourceFailureLocation
+  | FailureExpressionAt : Pair Nat Nat -> List Nat -> SourceFailureLocation;
 
 def source_failure_locations
     (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (List ParsedSourceOccurrence)))
-    (fuel : Nat) (state : InternState) (name : Nat) (error : CompError)
+    (fuel : Nat) (state : InternState) (name : Nat) (phase : CompileProgramPhase) (error : CompError)
     (source : List Nat) : SourceFailureLocation :=
   let (MkLexSpanned result spans) := lex_spanned_import fuel source state in
-  if let LexOk tokens _ := (result : LexResult) then
+  if let LexOk tokens captured_state := (result : LexResult) then
     if let POk captured _ _ := parse_file fuel tokens Z then
       let (MkPair parsed rows) := captured in
       if let Just definition := location_definition name rows then
-        let (MkPair body range) := definition in
+        let (MkPair decl range) := definition in
         let (MkPair first past) := range in
-        if let Just span := token_span_bytes spans first past then
+        if let DDef _ signature body _ _ := (decl : Decl) then match token_span_bytes spans first past with
+        | Nothing => FailureLocationUnknown | Just span =>
           let (MkParsedFile decls _) := parsed in
           let (ErrCode code detail) := error in
-          FailureLocationOf span
-            (if eqNat code repeated_work_code then location_call_ranges spans decls detail body
-             else Nothing (Pair (Pair Nat Nat) (Pair Nat Nat)))
+          let eligible : Bool := match phase with
+            | CompileCorePhase => andb (eqNat code 41) (eqNat detail name)
+            | CompileSurfacePhase => andb (eqNat code 2) (eqNat detail 0)
+            | CompileFutureSlotPhase => False | CompileDuplicatePhase => False
+            | CompileFutureGlobalPhase => False end in
+          let declaration := FailureLocationOf span (Nothing (Pair (Pair Nat Nat) (Pair Nat Nat))) in
+          if eqNat code repeated_work_code then FailureLocationOf span (location_call_ranges spans decls detail body)
+          else if eligible then match source_expression_location fuel captured_state decls signature body code with
+            | Nothing => declaration | Just located =>
+              let (MkPair token_range label) := located in let (MkPair start stop) := token_range in
+              match token_span_bytes spans start stop with | Nothing => declaration
+                | Just interval => FailureExpressionAt interval label end end
+          else declaration
+        end
         else FailureLocationUnknown
       else FailureLocationUnknown
     else FailureLocationUnknown

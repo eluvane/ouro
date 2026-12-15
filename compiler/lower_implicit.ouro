@@ -1,6 +1,6 @@
 -- Opt-in constructor arguments are inserted before ordinary checked applications.
 
-import "lower_support.ouro", "lower_fallible.ouro", "../std/natx.ouro";
+import "lower_support.ouro", "lower_fallible.ouro", "../std/listx.ouro", "../std/natx.ouro";
 
 inductive ImplicitCtorResult : Type :=
   | NoMarkedCtor : ImplicitCtorResult
@@ -107,29 +107,36 @@ def implicit_apply_exprs
         go tail (SApp function value)
     end) args head;
 
--- Only type shapes with a stable, finite spelling participate in repeated
--- field constraints. This is structural agreement, not type unification.
+-- Tag 7 encodes a bound variable by its distance to the binder. Tag 1
+-- preserves a free name in the caller's scope.
+private def implicit_var_key (scope : List Nat) (name : Nat) : Pair Nat Nat :=
+    (fix seek (binders : List Nat) (depth : Nat) : Pair Nat Nat := match binders with
+      | Nil => MkPair Nat Nat 1 name
+      | Cons binder rest => if eqNat binder name then MkPair Nat Nat 7 depth else seek rest (S depth)
+      end) scope Z;
+
 def implicit_hint_key (fuel : Nat) (ty : Surface) : Maybe (List Nat) :=
-  (fix encode (remaining : Nat) (part : Surface) : Maybe (List Nat) := match remaining with
+  (fix encode (remaining : Nat) (scope : List Nat) (part : Surface) : Maybe (List Nat) := match remaining with
     | Z => Nothing (List Nat)
-    | S next => match part with | SVar name => Just (List Nat) ([1, name] : List Nat)
+    | S next => match part with | SVar name => let (MkPair tag key) := implicit_var_key scope name in
+            Just (List Nat) ([tag, key] : List Nat)
         | SSort level => Just (List Nat) ([2, level] : List Nat)
         | SInd name => Just (List Nat) ([3, name] : List Nat)
         | SConst name => Just (List Nat) ([4, name] : List Nat)
-        | SApp function argument => match encode next function with | Nothing => Nothing (List Nat)
-            | Just head => match encode next argument with | Nothing => Nothing (List Nat)
+        | SApp function argument => match encode next scope function with | Nothing => Nothing (List Nat)
+            | Just head => match encode next scope argument with | Nothing => Nothing (List Nat)
                 | Just tail => Just (List Nat) (Cons Nat 5 (append Nat head tail)) end
             end
-        | SPi binder domain codomain => match encode next domain with | Nothing => Nothing (List Nat)
-            | Just head => match encode next codomain with | Nothing => Nothing (List Nat)
-                | Just tail => Just (List Nat) (Cons Nat 6 (Cons Nat binder (append Nat head tail))) end
+        | SPi binder domain codomain => match encode next scope domain with | Nothing => Nothing (List Nat)
+            | Just head => match encode next (Cons Nat binder scope) codomain with | Nothing => Nothing (List Nat)
+                | Just tail => Just (List Nat) (Cons Nat 6 (append Nat head tail)) end
             end
         | SLam _ _ _ => Nothing (List Nat) | SLet _ _ _ _ => Nothing (List Nat)
         | SConstruct _ _ _ => Nothing (List Nat) | SCase _ _ _ _ => Nothing (List Nat)
         | SFix _ _ _ _ _ => Nothing (List Nat) | SHole _ => Nothing (List Nat)
         | SEffectRow _ => Nothing (List Nat) | SPerform _ _ => Nothing (List Nat)
         | SStr _ _ => Nothing (List Nat) end
-    end) fuel ty;
+    end) fuel (Nil Nat) ty;
 
 def implicit_nat_keys_equal (left : List Nat) (right : List Nat) : Bool :=
   (fix same (xs : List Nat) (ys : List Nat) : Bool := match xs, ys with | Nil, Nil => True
@@ -137,30 +144,31 @@ def implicit_nat_keys_equal (left : List Nat) (right : List Nat) : Bool :=
     | Cons x rest, Cons y tail => andb(eqNat x y, same rest tail)
     end) left right;
 
--- Match the key encoding directly. Binder names count, and unsupported
--- shapes disagree even with themselves.
 def implicit_hints_agree (left : Surface) (right : Surface) : Bool :=
-  (fix same (remaining : Nat) (a : Surface) (b : Surface) : Bool := match remaining with
+  (fix same (remaining : Nat) (lhs rhs : List Nat) (a : Surface) (b : Surface) : Bool := match remaining with
     | Z => False
     | S next => match a with
-        | SVar name => if let SVar other := (b : Surface) then eqNat name other else False
+        | SVar name => if let SVar other := (b : Surface) then
+            let (MkPair left_tag left_key) := implicit_var_key lhs name in
+            let (MkPair right_tag right_key) := implicit_var_key rhs other in
+            andb (eqNat left_tag right_tag) (eqNat left_key right_key)
+            else False
         | SSort level => if let SSort other := (b : Surface) then eqNat level other else False
         | SInd name => if let SInd other := (b : Surface) then eqNat name other else False
         | SConst name => if let SConst other := (b : Surface) then eqNat name other else False
         | SApp fn arg =>
             if let SApp other_fn other_arg := (b : Surface) then
-              if same next fn other_fn then same next arg other_arg else False
+              if same next lhs rhs fn other_fn then same next lhs rhs arg other_arg else False
             else False
         | SPi binder domain codomain =>
             if let SPi other other_domain other_codomain := (b : Surface) then
-              if eqNat binder other then
-                if same next domain other_domain then same next codomain other_codomain else False
-              else False
+              if same next lhs rhs domain other_domain then
+                same next (Cons Nat binder lhs) (Cons Nat other rhs) codomain other_codomain else False
             else False
         | SLam _ _ _ => False | SLet _ _ _ _ => False | SConstruct _ _ _ => False
         | SCase _ _ _ _ => False | SFix _ _ _ _ _ => False | SHole _ => False
         | SEffectRow _ => False | SPerform _ _ => False | SStr _ _ => False end
-    end) fuel1k left right;
+    end) fuel1k (Nil Nat) (Nil Nat) left right;
 
 private def implicit_hint_has_key : Nat -> Surface -> Bool :=
   fix supports (remaining : Nat) (part : Surface) : Bool := match remaining with | Z => False
@@ -244,18 +252,42 @@ def implicit_result_matches (ctor : CtorInfo) (names : List Nat) (result : Surfa
       end
   end;
 
+def implicit_probe_args
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
+      List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (fixSelf : Maybe Nat)
+    (locals : List (Pair Nat Surface)) (args : List Expr) : List (Pair Expr LowerVal) :=
+  map Expr (Pair Expr LowerVal) (fun (argument : Expr) =>
+    MkPair Expr LowerVal argument (lower_run fuel env (Nothing Surface) fixSelf locals (LExpr argument))) args;
+
+def implicit_probe_hints (env : LowerEnv) (locals : List (Pair Nat Surface))
+    (probes : List (Pair Expr LowerVal)) : List (Maybe Surface) :=
+  map (Pair Expr LowerVal) (Maybe Surface) (fun (probe : Pair Expr LowerVal) =>
+    surface_type_hint env locals fuel1k (vsurf_or_hole (snd Expr LowerVal probe))) probes;
+
 def implicit_arg_hints
     (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
       List (Pair Nat Surface) -> LowerMode -> LowerVal)
     (fuel : Nat) (env : LowerEnv) (fixSelf : Maybe Nat)
     (locals : List (Pair Nat Surface)) (args : List Expr) : List (Maybe Surface) :=
-  (fix go (rest : List Expr) : List (Maybe Surface) := match rest with
-    | Nil => Nil (Maybe Surface)
-    | Cons argument tail =>
-        let value : Surface := vsurf_or_hole
-            (lower_run fuel env (Nothing Surface) fixSelf locals (LExpr argument)) in
-        Cons (Maybe Surface) (surface_type_hint env locals fuel1k value) (go tail)
-    end) args;
+  implicit_probe_hints env locals (implicit_probe_args lower_run fuel env fixSelf locals args);
+
+def implicit_apply_probes
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
+      List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
+    (head : Surface) (probes : List (Pair Expr LowerVal)) : Surface :=
+  let apply_one (fn : Surface) (probe : Pair Expr LowerVal) : Surface :=
+    let (MkPair arg value) := probe in
+    let contextual (target : Surface) : Surface := vsurf_or_hole
+      (lower_run fuel env (Just Surface target) fixSelf locals (LExpr arg)) in
+    let argument : Surface := match lower_argument_expected env locals fn arg with
+      | Nothing => vsurf_or_hole value
+      | Just target => if let VSynthesized term accepts := (value : LowerVal) then
+          if accepts target then term else contextual target
+        else contextual target
+      end in SApp fn argument in
+  foldl (Pair Expr LowerVal) Surface apply_one head probes;
 
 private def implicit_record_checked_field (names : List Nat)
     (known : List (Pair Nat Surface)) (domain : Surface) (hint : Surface) : Maybe (List (Pair Nat Surface)) :=
@@ -313,32 +345,49 @@ def implicit_prefix_from_known (names : List Nat) (known : List (Pair Nat Surfac
         end
     end) names;
 
+private def implicit_value_fields (env : LowerEnv) (ctor : CtorInfo) (args : List Expr)
+    : Maybe (Pair (List Nat) Surface) :=
+  let marked : Nat := ctor_implicit_prefix ctor in
+  match marked with | Z => Nothing (Pair (List Nat) Surface)
+  | S _ => let arity : Nat := ctor_arity ctor in
+      match andb(eqNat(marked, ctor_nparams ctor),
+          andb(ltb_nat Z arity, eqNat(length Expr args, arity))) with
+      | False => Nothing (Pair (List Nat) Surface)
+      | True => match lookup_ctor_type env (ctor_indId ctor) (ctor_idx ctor) with
+          | Nothing => Nothing (Pair (List Nat) Surface)
+          | Just signature => implicit_marked_binders marked signature
+          end
+      end
+  end;
+
+private inductive ImplicitCtorProbe : Type :=
+  | ImplicitCtorProbeOf : List Surface -> List (Pair Expr LowerVal) -> ImplicitCtorProbe;
+
+private def implicit_prepare_ctor
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
+      List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
+    (ctor : CtorInfo) (args : List Expr) : Maybe ImplicitCtorProbe :=
+  match implicit_value_fields env ctor args with
+  | Nothing => Nothing ImplicitCtorProbe
+  | Just split => let (MkPair names fields) := split in
+      let probes := implicit_probe_args lower_run fuel env fixSelf locals args in
+      match implicit_collect_field_hints env locals ctor names fields (implicit_probe_hints env locals probes) with
+      | Nothing => Nothing ImplicitCtorProbe
+      | Just known => match implicit_prefix_from_known names known with
+          | Nothing => Nothing ImplicitCtorProbe
+          | Just prefix => Just ImplicitCtorProbe (ImplicitCtorProbeOf prefix probes) end
+      end
+  end;
+
 def implicit_value_prefix
     (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
       List (Pair Nat Surface) -> LowerMode -> LowerVal)
     (fuel : Nat) (env : LowerEnv) (fixSelf : Maybe Nat)
     (locals : List (Pair Nat Surface)) (ctor : CtorInfo) (args : List Expr) : Maybe (List Surface) :=
-  let marked : Nat := ctor_implicit_prefix ctor in
-  match marked with | Z => Nothing (List Surface)
-  | S _ => let arity : Nat := ctor_arity ctor in
-      match andb(eqNat(marked, ctor_nparams ctor),
-          andb(ltb_nat Z arity, eqNat(length Expr args, arity))) with
-      | False => Nothing (List Surface)
-      | True => match lookup_ctor_type env (ctor_indId ctor) (ctor_idx ctor) with
-          | Nothing => Nothing (List Surface)
-          | Just signature => match implicit_marked_binders (ctor_nparams ctor) signature with
-              | Nothing => Nothing (List Surface)
-              | Just split => match split with
-                  | MkPair names fields =>
-                      match implicit_collect_field_hints env locals ctor names fields
-                          (implicit_arg_hints lower_run fuel env fixSelf locals args) with
-                      | Nothing => Nothing (List Surface)
-                      | Just known => implicit_prefix_from_known names known end
-                  end
-              end
-          end
-      end
-  end;
+  match implicit_prepare_ctor lower_run fuel env fixSelf locals ctor args with
+  | Nothing => Nothing (List Surface)
+  | Just probe => let (ImplicitCtorProbeOf prefix _) := probe in Just (List Surface) prefix end;
 
 def lower_implicit_constructor_head
     (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
@@ -348,12 +397,12 @@ def lower_implicit_constructor_head
     (candidate : Maybe (Pair CtorInfo (List Expr))) : ImplicitCtorResult := match er with
   | Nothing => match candidate with | Nothing => NoMarkedCtor
       | Just head => match head with
-          | MkPair ctor args => match implicit_value_prefix lower_run fuel env fixSelf locals ctor args with
+          | MkPair ctor args => match implicit_prepare_ctor lower_run fuel env fixSelf locals ctor args with
               | Nothing => NoMarkedCtor
-              | Just prefix =>
+              | Just probe => let (ImplicitCtorProbeOf prefix probes) := probe in
                   let start : Surface := implicit_apply_surfaces
-                      (SConstruct(ctor_indId ctor, ctor_idx ctor, ctor_nparams ctor)) prefix in
-                  InferredCtor (implicit_apply_exprs lower_run fuel env fixSelf locals start args)
+                    (SConstruct(ctor_indId ctor, ctor_idx ctor, ctor_nparams ctor)) prefix in
+                  InferredCtor (implicit_apply_probes lower_run fuel env fixSelf locals start probes)
               end
           end
       end

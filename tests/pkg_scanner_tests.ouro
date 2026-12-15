@@ -47,6 +47,16 @@ private def pkg_scanner_other_block_key : Bool :=
     | Just doc => str_eq (seal_field_text (seal_block_named doc "build") "_cache-mode-" "") "warm"
     end;
 
+private def pkg_scanner_size (value : String) : String :=
+    let source : String := str_cat3 "seal 1\ncache {\nsize = " value " -- cache\n}\n" in
+    match seal_parse_checked source with
+    | Left line => str_of_nat line
+    | Right doc => seal_field_text (seal_block_named doc "cache") "size" ""
+    end;
+
+private def pkg_scanner_error_line (source : String) : Nat :=
+    match seal_parse_checked source with | Left line => line | Right _ => 0 end;
+
 def pkg_scanner_selected_request (locked : List Locked) (name : String) (range : String)
     : String :=
     match lock_request_checked locked name range with
@@ -75,6 +85,16 @@ def main : IO Unit := test_run
         (pkg_scanner_name "seal 1 # header\nproject { -- block\nname = \"a#b--c\" # value\n}\n") "a#b--c"
     , assert_true "seal round trip preserves dependency names" pkg_scanner_dep_roundtrip
     , assert_true "seal distinguishes dependency names from comments" pkg_scanner_dep_comments
+    , assert_eq "seal accepts bare megabytes" (pkg_scanner_size "2048mb") "2048mb"
+    , assert_eq "seal accepts mixed-case megabytes" (pkg_scanner_size "12mB") "12mB"
+    , assert_eq "seal accepts quoted megabytes" (pkg_scanner_size "\"2048mb\"") "2048mb"
+    , assert_eq "seal accepts a negative cache limit" (pkg_scanner_size "-12") "-12"
+    , assert_eq "seal rejects a malformed size on its line" (pkg_scanner_size "1.5mb") "3"
+    , assert_eq "seal rejects a quoted invalid size on its line" (pkg_scanner_size "\"automatic\"") "3"
+    , assert_eq "seal counts the final unterminated block line"
+        (str_of_nat (pkg_scanner_error_line "seal 1\ncache {\n\n")) "3"
+    , assert_eq "seal reports a missing header at line one"
+        (str_of_nat (pkg_scanner_error_line "# no header\n\n")) "1"
     , assert_true "seal checks the dependency name byte limit" pkg_scanner_dep_limit
     , assert_true "seal keeps existing keys in other blocks" pkg_scanner_other_block_key
     , assert_true "seal preserves the project key grammar"

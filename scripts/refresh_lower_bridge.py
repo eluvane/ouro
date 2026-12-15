@@ -5,17 +5,20 @@ from __future__ import annotations
 import argparse
 import copy
 import difflib
+import io
 import json
-from typing import TYPE_CHECKING
+from pathlib import Path
+import tarfile
 
 from bootstrap_inputs import ARCHIVE, MANIFEST, ROOT, archive_bytes, read_bundle, verify_stage0
+from generated_c_shards import write_bytes_if_changed
 from repo_support import sha256_bytes
 import refresh_nat_bridge as nat
 import refresh_ascription_bridge as ascribe
 
 
-if TYPE_CHECKING:
-    from pathlib import Path
+SOURCE_ARCHIVE = "compiler/bootstrap/lower-sources-v1.tar.gz"
+SOURCE_ARCHIVE_SHA256 = "66ccef5f669e4ede21177f31131a9d8ae6aa0e8023d6345aa85e6ad19c2710dc"
 
 BASE_REVISION = "b672d5620591fd37dc6e33992e1b13d403ba781e"
 FEATURE_REVISIONS = {
@@ -49,12 +52,37 @@ def encoded_manifest(manifest: dict) -> bytes:
     return (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode()
 
 
-def load_sources(root: Path) -> dict[str, bytes]:
-    sources = {name: (root / name).read_bytes() for name in SOURCE_BLOBS}
+def verify_sources(sources: dict[str, bytes]) -> dict[str, bytes]:
     for name, expected in SOURCE_BLOBS.items():
         if nat.git_blob(sources[name]) != expected or b"\r" in sources[name]:
             raise ValueError("product source blob changed: " + name)
     return sources
+
+
+def load_sources(root: Path) -> dict[str, bytes]:
+    return verify_sources({name: (root / name).read_bytes() for name in SOURCE_BLOBS})
+
+
+def pack_sources(root: Path) -> bytes:
+    data = archive_bytes({"bridge/" + name: contents for name, contents in load_sources(root).items()})
+    if sha256_bytes(data) != SOURCE_ARCHIVE_SHA256:
+        raise ValueError("historical source archive differs")
+    return data
+
+
+def archived_sources(root: Path) -> dict[str, bytes]:
+    data = (root / SOURCE_ARCHIVE).read_bytes()
+    if sha256_bytes(data) != SOURCE_ARCHIVE_SHA256:
+        raise ValueError("historical source archive differs")
+    sources = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        for name in SOURCE_BLOBS:
+            stream = archive.extractfile("bridge/" + name)
+            if stream is None:
+                raise ValueError(f"unreadable historical source: {name}")
+            with stream:
+                sources[name] = stream.read()
+    return verify_sources(sources)
 
 
 def source_copies(sources: dict[str, bytes]) -> tuple[bytes, bytes, list[dict]]:
@@ -165,8 +193,8 @@ def compose(manifest: dict, contents: dict[str, bytes],
     return generated, changed, archive, encoded_manifest(generated)
 
 
-def candidate(root: Path = ROOT) -> tuple[dict, dict[str, bytes], bytes, bytes]:
-    sources = load_sources(root)
+def candidate(root: Path = ROOT, *, source_root: Path | None = None) -> tuple[dict, dict[str, bytes], bytes, bytes]:
+    sources = archived_sources(root) if source_root is None else load_sources(source_root)
     encoded = (root / MANIFEST).read_bytes()
     manifest, contents = read_bundle(root)
     verify_stage0(root, manifest)
@@ -179,17 +207,28 @@ def candidate(root: Path = ROOT) -> tuple[dict, dict[str, bytes], bytes, bytes]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write", action="store_true", help="install the exact composed archive and manifest")
+    parser.add_argument("--source-root", type=Path, help="directory with the six pinned LF source files")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--write", action="store_true", help="install the exact composed archive and manifest")
+    actions.add_argument("--pack-sources", type=Path, metavar="ARCHIVE", help="reproduce the historical source archive")
     args = parser.parse_args()
+    if args.pack_sources is not None:
+        if args.source_root is None:
+            parser.error("--pack-sources requires --source-root")
+        write_bytes_if_changed(args.pack_sources, pack_sources(args.source_root))
+        return
     before = ((ROOT / MANIFEST).read_bytes(), (ROOT / ARCHIVE).read_bytes())
-    manifest, contents, archive, encoded = candidate()
+    manifest, contents, archive, encoded = candidate(source_root=args.source_root)
     print(json.dumps({"member": MEMBER, "member_sha256": NEW_MEMBER,
         "archive_sha256": sha256_bytes(archive), "archive_bytes": len(archive),
         "manifest_sha256": sha256_bytes(encoded), "source_copies": manifest["provenance"]["lowering_refresh"]["source_copies"],
         "stage0_unchanged": True, "historical_members_unchanged": 67,
         "current_host_validation": "requires fresh P1/P2, ABI, and behavior evidence", "write": args.write}, indent=2))
     if args.write:
-        load_sources(ROOT)
+        if args.source_root is None:
+            archived_sources(ROOT)
+        else:
+            load_sources(args.source_root)
         if before != ((ROOT / MANIFEST).read_bytes(), (ROOT / ARCHIVE).read_bytes()):
             raise ValueError("historical inputs changed before installation")
         verify_stage0(ROOT, manifest)

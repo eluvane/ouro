@@ -638,7 +638,7 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
         staged[work / f"stage0_{name}"] = source
     cfg = stage_loop.StageConfig(
         promote=False, max_stages=2, fuel="16000", pack_strict="1", cc="fixture-cc",
-        c_build_dir=cdir, build_dir=tmp, cache_root=tmp / "cache", cache_enabled=False,
+        c_build_dir=cdir, build_dir=tmp, cache_root=tmp / "cache", cache_enabled=True,
         work=work, result=work / "result.json", status_pub=work / "status.json", env={},
         build_cfg=stage_loop.OB.ResolvedConfig({"opt_level": "O0", "reproducible": False}, {}),
     )
@@ -674,6 +674,11 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
         source.write_bytes(source.read_bytes() + b"\n# updated seed\n")
         copy_atomic(source, dest)
 
+    def reject_promotion(*_args):
+        pending = stage_loop.load_json(cfg.result)
+        assert pending["pass"] is False and pending["pending"] == "promotion"
+        raise RuntimeError("fixture bootstrap refusal")
+
     log = StringIO()
     with (
         redirect_stdout(log),
@@ -682,6 +687,7 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
         patch.object(stage_loop, "ROOT", tmp),
         patch.object(stage_loop.freg, "capture_unit_inputs", return_value=({}, {})),
         patch.object(stage_loop.OB, "compiler_id", return_value="fixture cc"),
+        patch.object(stage_loop, "c_compile_identity", return_value=None),
         patch.object(Path, "symlink_to", autospec=True, side_effect=partial_symlink),
         patch.object(os.path, "samefile", side_effect=samefile_with_driver_link),
         patch.object(stage_loop, "emit_backend", side_effect=emit_backend),
@@ -715,22 +721,63 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
         builder.reset_mock()
         for fields in (
             {"pass": "false"}, {"fixpoint": "false"}, {"stages": "2"},
-            {"stages": "bad"}, {"stages": 3}, {"artifacts": []},
+            {"stages": "bad"}, {"stages": 3}, {"artifacts": []}, {"gate": "other"},
+            {"backend_eq": False}, {"frontend_eq": False}, {"stage_reports": []},
+            {"stage_reports": [first["stage_reports"][0], {**first["stage_reports"][1], "eq_prev": {"backend": False, "frontend": True}}]},
         ):
             stage_loop.write_json_atomic(cfg.result, {**first, **fields})
             assert stage_loop.run_loop(cfg) == 0, fields
             assert stage_loop.load_json(cfg.result)["fast_path"] is False, fields
         builder.assert_not_called()
 
+        for damaged in ("stage1/driver_u.c", "stage1/backend_u.c", "ouro1_stage1"):
+            (work / damaged).unlink()
+            builder.reset_mock()
+            assert stage_loop.run_loop(cfg) == 0
+            assert stage_loop.load_json(cfg.result)["fast_path"] is False
+            assert [call.args[3] for call in builder.call_args_list] == [1]
+
+        stage1 = work / "stage1"
+        stage1_stamp = stage1 / "stage.stamp.json"
+        valid_stage1 = stage_loop.load_json(stage1_stamp)
+        for component in ("driver_u.c", "backend_u.c"):
+            path = stage1 / component
+            saved = path.read_bytes()
+            path.write_bytes(saved + b"\n")
+            arts = stage_loop.artifact_summary(stage1, work / "ouro1_stage1")
+            reports = [{**first["stage_reports"][0], "artifacts": arts}, first["stage_reports"][1]]
+            stage_loop.write_json_atomic(stage1_stamp, {**valid_stage1, "artifacts": arts})
+            stage_loop.write_json_atomic(cfg.result, {**first, "stage_reports": reports})
+            builder.reset_mock()
+            assert stage_loop.run_loop(cfg) == 1, component
+            assert stage_loop.load_json(cfg.result)["fixpoint"] is False
+            builder.assert_not_called()
+            path.write_bytes(saved)
+            stage_loop.write_json_atomic(stage1_stamp, valid_stage1)
+
         stamp = work / "stage2/stage.stamp.json"
         valid_stamp = stage_loop.load_json(stamp)
-        for fields in ({"stage": 2.0}, {"artifacts": []}):
+        for fields in ({"stage": 2.0}, {"artifacts": []}, {"prev_sha256": "0" * 64}):
             stage_loop.write_json_atomic(stamp, {**valid_stamp, **fields})
             cfg.result.unlink()
             builder.reset_mock()
             assert stage_loop.run_loop(cfg) == 0, fields
             assert [call.args[3] for call in builder.call_args_list] == [2], fields
 
+        cfg.promote = True
+        builder.reset_mock()
+        with patch.object(stage_loop, "promote", side_effect=reject_promotion):
+            assert stage_loop.run_loop(cfg) == 1
+        failed = stage_loop.load_json(cfg.result)
+        assert failed["pass"] is False and failed["failed_at"] == "promotion" and "promoted" not in failed
+        assert [call.args[3] for call in builder.call_args_list] == [1, 2]
+        cfg.promote = False
+
+        cfg.cache_enabled = False
+        builder.reset_mock()
+        assert stage_loop.run_loop(cfg) == 0
+        assert stage_loop.load_json(cfg.result)["fast_path"] is False
+        assert [call.args[3] for call in builder.call_args_list] == [1, 2]
         builder.reset_mock()
         with (
             patch.dict(os.environ, {"OURO_STAGE_FAST_PATH": "0"}),

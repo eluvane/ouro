@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -773,6 +774,76 @@ def check_syntax_fixtures() -> list[Check]:
     ]
 
 
+def check_strict_report_outputs() -> Check:
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        work = Path(directory)
+        config, registry = strict_quality.load_registry()
+        rule = registry["OURO-LINT029"]
+        (work / "quality").mkdir()
+        write_json_atomic(work / "quality/diagnostics.json", {**config, "diagnostics": [rule]})
+        for doc in rule["docs"]:
+            path = work / doc
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(" ".join([*config["profiles"], *config["levels"]]), encoding="utf-8")
+        source = work / "probe.ouro"
+        source.write_text("def old : List Nat := Cons Nat Z (Nil Nat);\n", encoding="utf-8")
+        flags = {"--report": "report.json", "--sarif": "report.sarif", "--migration-report": "migration.md"}
+        for invalid in [None, *flags]:
+            case = work / (invalid[2:] if invalid else "control")
+            case.mkdir()
+            outputs = {flag: case / name for flag, name in flags.items()}
+            if invalid:
+                outputs[invalid].mkdir()
+            args = ["--profile", "project", "--scope", source.name, "--skip-fixture-check"]
+            for flag, path in outputs.items():
+                args.extend((flag, path.as_posix()))
+            output = StringIO()
+            with patch.object(strict_quality, "ROOT", work):
+                status = run_prepared_strict(args, output=output)
+            log = output.getvalue()
+            if "OURO-LINT029" not in log:
+                raise AssertionError(f"strict lost its source finding for {invalid}: {log}")
+            if invalid:
+                if status != 73 or outputs[invalid].as_posix() not in log or "STRICT_QUALITY_FIREWALL: PASS" in log:
+                    raise AssertionError(f"strict accepted invalid {invalid}: {status} {log}")
+            elif status != 0 or not all(path.is_file() for path in outputs.values()):
+                raise AssertionError(f"strict report control failed: {status} {log}")
+    return Check("strict-report-output", "pass", "all three requested writes determine the exit status")
+
+
+def check_strict_profiles_and_positions() -> Check:
+    cfg, registry = strict_quality.load_registry()
+    rule = "OURO-LINT029"
+    path = OUT / "positions.ouro"
+    line = 'def first := "ёж雪"; def a : List Nat := Cons Nat Z (Nil Nat); def b : List Nat := Cons Nat Z (Nil Nat);'
+    last = "    def end_list : List Nat := Nil Nat;"
+    source = "\r\n" * 17 + line + "\n\n" + last
+    expected = [(18, mark + 1, line) for mark in (line.encode().index(b"Cons"), line.encode().rindex(b"Cons"))]
+    expected.append((20, last.index(":=") + 1, last.strip()))
+    for profile in cfg["profiles"]:
+        findings = [f for f in scan_source(path, source, registry, profile) if f.code == rule]
+        if [(f.line, f.column, f.witness) for f in findings] != expected:
+            raise AssertionError(f"wrong strict literal witnesses or byte coordinates: {findings}")
+        if any(f.level != registry[rule]["levels"][profile] for f in findings):
+            raise AssertionError(f"strict selected the wrong level for {profile}")
+    for profile in ("releaes", ""):
+        for mode in (["--list-diagnostics"], ["--scan-source", rel(path)], ["--scope", rel(path)]):
+            output = StringIO()
+            status = run_prepared_strict([*mode, "--profile", profile], output=output)
+            if status != 1 or "unknown profile:" not in output.getvalue() or "PASS" in output.getvalue():
+                raise AssertionError(f"strict accepted profile {profile!r} in {mode}: {output.getvalue()}")
+        with patch("sys.stderr", new_callable=StringIO) as stderr, patch("structural_quality.run") as structural:
+            try:
+                strict_quality.main(["--structural", "--profile", profile, "--profile", "release"])
+            except SystemExit as exc:
+                if exc.code != 2 or "unknown profile:" not in stderr.getvalue():
+                    raise AssertionError(f"unexpected structural profile error: {stderr.getvalue()}") from exc
+            else:
+                raise AssertionError(f"strict structural accepted profile {profile!r}")
+            structural.assert_not_called()
+    return Check("strict-profiles-and-positions", "pass", "five profiles, invalid names and ordered byte positions")
+
+
 def check_suppression_comments() -> Check:
     registry = strict_quality.load_registry()[1]
     for source in ('def text : String := "ouro-lint:disable-all";\n',
@@ -908,7 +979,7 @@ def check_style_grouped_imports() -> Check:
     return Check("style-grouped-imports", "pass", "clean/duplicate/malformed/open-only native CLI cases")
 
 
-def check_release_firewall() -> Check:
+def check_release_firewall_boundaries() -> None:
     from tempfile import TemporaryDirectory
 
     from ourosmith.limits import RunResult
@@ -929,7 +1000,9 @@ def check_release_firewall() -> Check:
     with TemporaryDirectory(prefix="release-test-", dir=OUT) as directory:
         out = Path(directory)
         artifacts = (out / "release.json", out / "release.sarif", out / "release.md")
-        clean = {"diagnostics_debt_allowed": 0, "diagnostics_blocking": 0}
+        clean = {"kind": "ouro.strict-quality-firewall-report.v1", "profile": "release", "pass": True,
+                 "files_scanned": 1, "findings": [], "issues": [], "diagnostics_total": 0,
+                 "diagnostics_debt_allowed": 0, "diagnostics_blocking": 0}
 
         def publish(argv, *, output, counts, omit, exit_code):
             expected = ["--profile", "release", "--report", rel(artifacts[0]),
@@ -946,6 +1019,13 @@ def check_release_firewall() -> Check:
 
         for counts, omit, exit_code, error in (
             (clean, None, 0, None),
+            ({}, None, 0, "incomplete release firewall report"),
+            ({**clean, "pass": False}, None, 0, "incomplete release firewall report"),
+            ({**clean, "files_scanned": 0}, None, 0, "incomplete release firewall report"),
+            ({**clean, "issues": ["invalid"]}, None, 0, "incomplete release firewall report"),
+            ({**clean, "profile": "project"}, None, 0, "incomplete release firewall report"),
+            ({**clean, "findings": [{"blocking": True, "allowed_by_debt": None}],
+              "diagnostics_total": 1}, None, 0, "inconsistent release firewall findings"),
             ({**clean, "diagnostics_debt_allowed": False}, None, 0, "unexpected release firewall counts"),
             ({**clean, "diagnostics_blocking": 0.0}, None, 0, "unexpected release firewall counts"),
             (clean, "release.json", 0, "missing release firewall artifacts"),
@@ -966,6 +1046,9 @@ def check_release_firewall() -> Check:
                     if error is not None:
                         raise AssertionError(f"strict release firewall accepted invalid output, expected {error}")
 
+
+def check_release_firewall() -> Check:
+    check_release_firewall_boundaries()
     return run_release_firewall(OUT)
 
 
@@ -989,10 +1072,20 @@ def run_release_firewall(out: Path) -> Check:
     if missing:
         raise AssertionError(f"missing release firewall artifacts {', '.join(missing)}")
     data = load_json_object(report)
+    files = data.get("files_scanned")
+    if (data.get("kind") != "ouro.strict-quality-firewall-report.v1" or data.get("profile") != "release"
+            or data.get("pass") is not True or type(files) is not int or files < 1 or data.get("issues") != []):
+        raise AssertionError("incomplete release firewall report")
     debt = data.get("diagnostics_debt_allowed")
     blocking = data.get("diagnostics_blocking")
     if any(type(count) is not int or count != 0 for count in (debt, blocking)):
         raise AssertionError(f"unexpected release firewall counts debt={debt!r} blocking={blocking!r}")
+    findings = data.get("findings")
+    total = data.get("diagnostics_total")
+    if (not isinstance(findings, list) or type(total) is not int or total != len(findings)
+            or any(not isinstance(row, dict) or row.get("blocking") is not False
+                   or "allowed_by_debt" not in row or row["allowed_by_debt"] is not None for row in findings)):
+        raise AssertionError("inconsistent release firewall findings")
     return Check("release-firewall", "pass", f"debt={debt} blocking={blocking}")
 
 
@@ -1012,6 +1105,8 @@ def main() -> int:
         checks.extend(check_native_inventory())
         checks.extend(check_inventory_scale())
         checks.extend(check_syntax_fixtures())
+        checks.append(check_strict_report_outputs())
+        checks.append(check_strict_profiles_and_positions())
         checks.extend(check_grouped_imports())
         checks.append(check_style_grouped_imports())
         checks.append(check_suppression_comments())
