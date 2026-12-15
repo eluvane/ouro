@@ -988,7 +988,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                 return RunBytesResult("ok", 0 if permission else 1, b"", b"CHECK_OK\n", 0.01, 1, argv), row
 
             def run_checks():
-                return bootstrap.strict_roots(tasks, jobs, 4096, invoke,
+                memory = 2 * bootstrap.MEMORY_MIB if jobs == 1 else 4096
+                return bootstrap.strict_roots(tasks, jobs, memory, invoke,
                     lambda _result, row: recorded.append(row["label"]), emit_abi=True, pipeline_root=root)
 
             if rejected:
@@ -1002,9 +1003,12 @@ class BootstrapCompilerTests(unittest.TestCase):
                 self.assertTrue(pipeline["pipeline_emission"])
                 self.assertEqual(recorded, [task[0] for task in tasks])
             expected_byte = b"" if rejected else b"1"
-            self.assertEqual(permitted, {bootstrap.PIPELINE_ROOT: expected_byte, bootstrap.ABI_ROOT: expected_byte})
+            expected = {bootstrap.PIPELINE_ROOT: expected_byte}
+            if jobs > 1 or not rejected:
+                expected[bootstrap.ABI_ROOT] = expected_byte
+            self.assertEqual(permitted, expected)
 
-        for jobs, rejected in itertools.product((2, 3), (False, True)):
+        for jobs, rejected in itertools.product((1, 2, 3), (False, True)):
             with self.subTest(jobs=jobs, rejected=rejected):
                 check(jobs, rejected)
 
@@ -2038,6 +2042,57 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertLessEqual(row["finished_s"], commands["abi-build"]["started_s"])
         self.assertLessEqual(commands["abi-laws"]["finished_s"], commands["link"]["started_s"])
         self.assertEqual(report["peak_allocated_workers"], 2)
+
+    @scheduler_host(1)
+    def test_one_slot_retains_the_pipeline_only_with_memory_for_both_checks(self):
+        work = self.work
+        pair = 2 * bootstrap.MEMORY_MIB
+        physical_minimum = pair + bootstrap.MEMORY_RESERVE_MIB
+        cases = ((bootstrap.MEMORY_MIB, physical_minimum, None, False),
+                 (pair - 1, physical_minimum, None, False),
+                 (pair, physical_minimum - 1, None, False),
+                 (pair, physical_minimum, pair - 1, False),
+                 (pair, physical_minimum, None, True),
+                 (pair, None, None, True),
+                 (None, None, None, False))
+        for index, (budget, physical, cgroup, retain) in enumerate(cases):
+            with self.subTest(budget=budget, physical=physical, cgroup=cgroup):
+                self.work = work / str(index)
+                self.work.mkdir()
+                snapshot = self.fixture(compact_sources=True, pipeline=True)
+                snapshot["memory_budget_mib"] = budget
+                write_json_atomic(self.work / "inputs.json", snapshot)
+                with (patch("repo_support.available_memory_mb", return_value=physical),
+                      patch("local_scheduler.cgroup_memory_mib", return_value=cgroup),
+                      patch.dict(os.environ, {MEMORY_ENV: str(budget)} if budget is not None else {}),
+                      patch.object(bootstrap, "run_limited", side_effect=self.fake_run)):
+                    report = bootstrap.chain(self.work, snapshot, build)
+                self.assertTrue(report["pass"])
+                self.assertEqual(report["peak_allocated_workers"], 1)
+                p2 = report["phases"][-1]
+                commands = {row["label"]: row for row in p2["commands"]}
+                pipeline = commands["check-compact-13"]
+                abi = commands[bootstrap.ABI_CHECK_LABEL]
+                self.assertTrue(abi["checked_c"])
+                self.assertFalse(commands["check-13"].get("pipeline_emission"))
+                frontend = commands["frontend"]["argv"]
+                if not retain:
+                    self.assertFalse(pipeline.get("pipeline_emission"))
+                    self.assertNotIn("--checked-c-sha256", frontend)
+                    self.assertNotIn("source_check_memory_mib", p2)
+                    self.assertEqual(report["parallel_memory_mib"], bootstrap.MEMORY_MIB)
+                    self.assertEqual(report["peak_commands"], 1)
+                else:
+                    self.assertEqual(report["parallel_memory_mib"], pair)
+                    self.assertEqual(p2["source_check_memory_mib"], pair)
+                    self.assertEqual((pipeline["memory_mib"], abi["memory_mib"]), (bootstrap.MEMORY_MIB,) * 2)
+                    self.assertTrue(pipeline["pipeline_emission"] and pipeline["checked_c"])
+                    self.assertEqual(frontend[frontend.index("--checked-c-sha256") + 1], pipeline["stdout_sha256"])
+                    self.assertLessEqual(pipeline["started_s"], pipeline["worker_wait_started_s"])
+                    self.assertLessEqual(pipeline["worker_wait_started_s"], abi["started_s"])
+                    self.assertLessEqual(abi["finished_s"], pipeline["worker_wait_finished_s"])
+                    self.assertLessEqual(pipeline["worker_wait_finished_s"], pipeline["finished_s"])
+                    self.assertEqual(report["peak_commands"], 2)
 
     @scheduler_host(2)
     def test_pipeline_emission_failure_keeps_abi_precedence(self):

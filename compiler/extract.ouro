@@ -54,9 +54,9 @@ def extract_word_application (literal_ids : List Nat) (fuel : Nat) (head term : 
 -- @bound(stack <= 20)
 -- @bound(steps <= 382)
 -- @bound(cyclo <= 91)
--- Keep the structurally decreasing fuel before invariant type-global names.
-def extract_fuel_for (literal_ids : List Nat) : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsIR :=
-  fix extract_fuel_with (fuel : Nat) (type_globals : List Nat) (ns : Nat)
+private def extract_fuel_indexed (literal_ids : List Nat) (type_global : Nat -> Bool)
+    : Nat -> Nat -> List BEntry -> CoreTerm -> JsIR :=
+  fix extract_fuel_with (fuel : Nat) (ns : Nat)
       (ctx : List BEntry) (t : CoreTerm) : JsIR := match fuel with
     | Z => JErr Z
     | S fuel' => match t with
@@ -70,27 +70,27 @@ def extract_fuel_for (literal_ids : List Nat) : Nat -> List Nat -> Nat -> List B
         | CStrBytes bytes _ => JStrBytes bytes | CConstruct i j _ => JCtor i j (Nil JsIR)
         | CLam ann body =>
             if is_sort_ann ann then
-              extract_fuel_with fuel' type_globals ns (Cons BEntry (MkB ns True) ctx) body
-            else JLam ns (extract_fuel_with fuel' type_globals (next_name ns)
+              extract_fuel_with fuel' ns (Cons BEntry (MkB ns True) ctx) body
+            else JLam ns (extract_fuel_with fuel' (next_name ns)
                 (Cons BEntry (MkB ns False) ctx) body)
         | CApp f a =>
-            if let S _ := ctor_params_remaining f then extract_fuel_with fuel' type_globals ns ctx f
-            else if is_type_arg_ctx_with type_globals a ctx then extract_fuel_with fuel' type_globals ns ctx f
+            if let S _ := ctor_params_remaining f then extract_fuel_with fuel' ns ctx f
+            else if is_type_arg_ctx_using type_global a ctx then extract_fuel_with fuel' ns ctx f
             else if let Just application := extract_word_application literal_ids fuel' f a then application
-            else JApp (extract_fuel_with fuel' type_globals ns ctx f)
-                (extract_fuel_with fuel' type_globals ns ctx a)
+            else JApp (extract_fuel_with fuel' ns ctx f)
+                (extract_fuel_with fuel' ns ctx a)
         | CLetIn v ty body =>
             if is_sort_ann ty then
-              extract_fuel_with fuel' type_globals ns (Cons BEntry (MkB ns True) ctx) body
-            else JLet ns (extract_fuel_with fuel' type_globals (next_name ns) ctx v)
-                (extract_fuel_with fuel' type_globals (next_name ns) (Cons BEntry (MkB ns False) ctx) body)
+              extract_fuel_with fuel' ns (Cons BEntry (MkB ns True) ctx) body
+            else JLet ns (extract_fuel_with fuel' (next_name ns) ctx v)
+                (extract_fuel_with fuel' (next_name ns) (Cons BEntry (MkB ns False) ctx) body)
         | CCase ci _p s bs =>
             -- Arities: leading JLams are ctor args (printer).
             let (MkCaseInfo _ind _np arities) := ci in
-            JSwitch (extract_fuel_with fuel' type_globals ns ctx s) arities
+            JSwitch (extract_fuel_with fuel' ns ctx s) arities
               ((fix go (xs : List CoreTerm) : List JsIR :=
                   if let Cons b xs' := xs then
-                    Cons JsIR (extract_fuel_with fuel' type_globals ns ctx b) (go xs')
+                    Cons JsIR (extract_fuel_with fuel' ns ctx b) (go xs')
                   else Nil JsIR) bs)
         | CFix _name _ra arity _ty body =>
             -- Binder order is independent of name interning. Advancing ns
@@ -109,14 +109,18 @@ def extract_fuel_for (literal_ids : List Nat) : Nat -> List Nat -> Nat -> List B
                           (Cons BEntry (MkB peel_ns False) peel_ctx)
                           (next_name peel_ns) (Cons Nat peel_ns params)
                     else JFix ns (reverse Nat params)
-                      (extract_fuel_with fuel' type_globals peel_ns peel_ctx term)
+                      (extract_fuel_with fuel' peel_ns peel_ctx term)
                   else JFix ns (reverse Nat params)
-                    (extract_fuel_with fuel' type_globals peel_ns peel_ctx term)
+                    (extract_fuel_with fuel' peel_ns peel_ctx term)
                 else JFix ns (reverse Nat params)
-                  (extract_fuel_with fuel' type_globals peel_ns peel_ctx term))
+                  (extract_fuel_with fuel' peel_ns peel_ctx term))
               fuel' arity body ctx1 ns0 (Nil Nat)
         end
     end;
+
+def extract_fuel_for (literal_ids : List Nat) (fuel : Nat) (type_globals : List Nat)
+    : Nat -> List BEntry -> CoreTerm -> JsIR :=
+    extract_fuel_indexed literal_ids (erasure_type_global_lookup type_globals) fuel;
 
 def extract_fuel_with : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsIR := extract_fuel_for (Nil Nat);
 
@@ -237,10 +241,12 @@ def extract_size : CoreTerm -> Nat :=
             if let Cons b rest := xs then add(extract_size b, sum rest) else Z) bs))
     | CFix _ _ _ ty body => add(extract_size ty, extract_size body) end);
 
-def extract_term_for_words (literal_ids type_globals : List Nat) (t : CoreTerm) : JsIR :=
-  let size : Nat := extract_size t in
-  -- Normalization visits a node and its argument-list cell on each edge.
-  normalize_ir (S (add size size)) (extract_fuel_for literal_ids size type_globals Z (Nil BEntry) t);
+def extract_term_for_words (literal_ids type_globals : List Nat) : CoreTerm -> JsIR :=
+    let extract := extract_fuel_indexed literal_ids (erasure_type_global_lookup type_globals) in
+    fun (term : CoreTerm) =>
+      let size : Nat := extract_size term in
+      -- Normalization visits a node and its argument-list cell on each edge.
+      normalize_ir (S (add size size)) (extract size Z (Nil BEntry) term);
 
 def extract_term_with : List Nat -> CoreTerm -> JsIR := extract_term_for_words (Nil Nat);
 

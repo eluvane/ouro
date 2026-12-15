@@ -1,7 +1,7 @@
 -- Public source compilation uses the canonical declaration checker for roots
 -- and imported bodies, and returns the bodies that checker actually produced.
 
-import "../compiler/driver.ouro",
+import "../compiler/driver.ouro", "../compiler/edit_check.ouro",
   "../std/io.ouro",
   "../std/collections.ouro",
   "compiler_program_lookup.ouro",
@@ -85,6 +85,34 @@ def driver_test_import_root : String :=
 
 def driver_test_bad_dependency : String :=
     prim_string_concat driver_test_nat "def hidden : Nat := Type;";
+
+private def driver_edit_check (root dependency : String) : CompResult CheckedProgram :=
+    let path := prim_string_to_char_codes "main.ouro" in
+    let files (body dep : String) : List (Pair (List Nat) (List Nat)) :=
+      [compiler_test_unit "dep.ouro" dep, compiler_test_unit "main.ouro" body] in
+    match check_units_before_edit driver_test_fuel path (files driver_test_import_root driver_test_nat) with
+    | CErr error => CErr CheckedProgram error
+    | COk saved => check_units_after_edit saved driver_test_fuel path (files root dependency)
+    end;
+
+private def driver_edit_record_change : Bool :=
+    let path := prim_string_to_char_codes "main.ouro" in
+    let files (record_source : String) : List (Pair (List Nat) (List Nat)) :=
+      [compiler_test_unit "main.ouro" "import \"dep.ouro\"; def point : Point := {x := Z};",
+       compiler_test_unit "dep.ouro" (prim_string_concat driver_test_nat record_source)] in
+    let original := files "record Point : Type where x : Nat; end;" in
+    let changed := files "record Point : Type where y : Nat; end;" in
+    match check_units_before_edit driver_test_fuel path original with
+    | CErr _ => False
+    | COk saved =>
+        if let CErr failure := check_units_after_edit saved driver_test_fuel path changed then
+          if let CErr expected := driver_test_checked_units changed then
+            let (ErrCode code detail) := failure in
+            let (ErrCode wanted position) := expected in
+            andb (eqNat code wanted) (eqNat detail position)
+          else False
+        else False
+    end;
 
 def driver_test_private_name_validation : Bool :=
     let public_unit : SrcUnit := mk_src_unit 1 [DAxiom 10 (ESort 0)] [] in
@@ -1066,6 +1094,14 @@ def driver_test_import_laws : List DriverLaw :=
             : List Decl))
     , driver_test_accept_units "accept a checked dependency"
         driver_test_import_root driver_test_nat
+    , driver_test_accept CheckedProgram "an edited import alias resolves the unchanged dependency"
+        (driver_edit_check "import \"dep.ouro\" as D; def value : D.Nat := D.Z;" driver_test_nat)
+    , driver_test_error CheckedProgram "a same-length edit cannot reuse a stale import" 92
+        (driver_edit_check "import \"bad.ouro\"; def value : Nat := Z;" driver_test_nat)
+    , driver_test_error CheckedProgram "an edited dependency still checks an unused body" 41
+        (driver_edit_check driver_test_import_root driver_test_bad_dependency)
+    , MkDriverLaw "a changed record invalidates expansion of an unchanged importing file"
+        driver_edit_record_change "expected the same rejection as a fresh check"
     , driver_test_accept_units "braced Unicode import resolves the checked dependency"
         "import \"\\u{64}ep.ouro\"; def value : Nat := Z;"
         driver_test_nat

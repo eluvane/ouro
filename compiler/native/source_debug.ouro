@@ -4,10 +4,9 @@ inductive NativeDebugCompilation : Type :=
   | NativeDebugCompilationOf : SourceOriginCompilation -> Either NativeSourceError NativeImage
       -> Either NativeDebugError NativeSourceMap -> NativeDebugCompilation;
 
-def native_debug_build_managed (fuel : Nat) (entry : Nat) (program : CheckedProgram) (types : List Nat)
+private def native_debug_build_prepared (fuel : Nat) (prepared : Either NativeLowerError ManagedSourcePlan)
     : Either NativeLowerError (Pair ManagedProgramParts (List NativeFunctionOrigin)) :=
-    lower_bind ManagedSourcePlan (Pair ManagedProgramParts (List NativeFunctionOrigin))
-      (managed_prepare_rechecked fuel entry program types)
+    lower_bind ManagedSourcePlan (Pair ManagedProgramParts (List NativeFunctionOrigin)) prepared
       (fun (plan : ManagedSourcePlan) => match plan with | ManagedSourcePlanOf compiler contracts _ _ _ =>
         lower_bind (List MirFunction) (Pair ManagedProgramParts (List NativeFunctionOrigin))
           (lower_functions_indexed fuel (managed_compiler_program compiler) (managed_compiler_environment compiler)
@@ -15,14 +14,19 @@ def native_debug_build_managed (fuel : Nat) (entry : Nat) (program : CheckedProg
           (managed_finish_plan_with_origins
             (fun (work : Unit -> Either NativeLowerError ManagedState) => work MkUnit) fuel plan) end);
 
+def native_debug_build_managed (fuel : Nat) (entry : Nat) (program : CheckedProgram) (types : List Nat)
+    : Either NativeLowerError (Pair ManagedProgramParts (List NativeFunctionOrigin)) :=
+    native_debug_build_prepared fuel (managed_prepare_rechecked fuel entry program types);
+
 private def native_debug_managed_rechecked (limits : MirLimits) (entry : Nat)
     (rechecked : NativeRecheckedProgram)
     : Either NativeSourceError (Pair NativeLoweredProgram (List NativeFunctionOrigin)) :=
     let fuel : Nat := native_rechecked_fuel rechecked in
     let checked : CheckedProgram := native_rechecked_program rechecked in
-    match checked_program_type_globals_indexed source_normalize_indexed fuel checked with
+    match managed_rechecked_types source_normalize_indexed fuel checked with
     | CErr error => Left NativeSourceError (Pair NativeLoweredProgram (List NativeFunctionOrigin)) (NativeSourceCheckError error)
-    | COk types => match native_debug_build_managed fuel entry checked types with
+    | COk classified => let (MkPair context types) := classified in
+      match native_debug_build_prepared fuel (managed_prepare_indexed fuel entry context types) with
       | Left error => Left NativeSourceError (Pair NativeLoweredProgram (List NativeFunctionOrigin)) (NativeSourceLowerError error)
       | Right built => match built with | MkPair parts origins => match managed_validate_parts limits parts with
         | Left error => Left NativeSourceError (Pair NativeLoweredProgram (List NativeFunctionOrigin)) (NativeSourceLowerError error)

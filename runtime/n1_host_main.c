@@ -21,6 +21,7 @@ ouro_v *ouro_export_value(int i);
 void ouro_fe_reset_mir_pins(void);
 void ouro_fe_set_progress(int enabled);
 void ouro_fe_set_lowering_timings(int enabled);
+void ouro_fe_set_managed_type_index_timing(int enabled);
 void ouro_fe_set_codegen_timings(void (*emit)(const char *));
 void ouro_fe_set_check_profile(double (*clock_now)(void));
 
@@ -490,14 +491,20 @@ static ouro_v *lower_raw_parts(ouro_v *step, ouro_v *contracts)
 }
 
 static ouro_v *build_managed_parts(ouro_v **fuel, ouro_v **entry,
-				   ouro_v **checked, ouro_v *types)
+				   ouro_v **checked, ouro_v *classified)
 {
-	ouro_v *result = ouro_apply(ouro_apply(ouro_apply(ouro_apply(
-		find_export("managed_prepare_rechecked"), *fuel), *entry), *checked), types);
+	ouro_v *result;
 	ouro_v *plan;
 	ouro_v *contracts;
 	ouro_v *step;
 
+	if (classified == 0 || classified->tag != 0 || classified->n != 2 ||
+	    OURO_F(classified, 0) == 0 || OURO_F(classified, 1) == 0) {
+		fputs("n1-host: invalid managed type classification\n", stderr);
+		exit(2);
+	}
+	result = ouro_apply(ouro_apply(ouro_apply(ouro_apply(find_export("managed_prepare_indexed"),
+		*fuel), *entry), OURO_F(classified, 0)), OURO_F(classified, 1));
 	require_lower_result("prepare", result);
 	result = keep_lower_output(result, fuel, entry, checked);
 	if (result->tag == 0)
@@ -598,16 +605,18 @@ int main(int argc, char **argv)
 	n1_timing("recheck-end");
 	fprintf(stderr, "n1-host: RECHECK_OK live=%llu\n", ouro_heap_live_bytes());
 	n1_timing("types-start");
+	ouro_fe_set_managed_type_index_timing(timings);
 	result = ouro_apply(ouro_apply(ouro_apply(
-		find_export("checked_program_type_globals_indexed"),
+		find_export("managed_rechecked_types"),
 		find_export("normalize_checked_indexed")), fuel), checked);
+	ouro_fe_set_managed_type_index_timing(0);
 	if (result == 0 || result->tag != 1 || result->n < 1)
 		die_as_source("types", 0, result == 0 ? 0 : OURO_F(result, 0));
 	result = keep_reset(pair(checked, OURO_F(result, 0)));
 	checked = OURO_F(result, 0);
 	n1_timing("types-end");
 	{
-		ouro_v *types = OURO_F(result, 1);
+		ouro_v *classified = OURO_F(result, 1);
 
 		fprintf(stderr, "n1-host: TYPES_OK live=%llu\n",
 			ouro_heap_live_bytes());
@@ -615,7 +624,7 @@ int main(int argc, char **argv)
 		entry = lookup_main(checked);
 		fprintf(stderr, "n1-host: lower live=%llu\n",
 			ouro_heap_live_bytes());
-		result = build_managed_parts(&fuel, &entry, &checked, types);
+		result = build_managed_parts(&fuel, &entry, &checked, classified);
 		n1_timing("lower-end");
 	}
 	if (result == 0 || result->tag != 1 || result->n < 1) {

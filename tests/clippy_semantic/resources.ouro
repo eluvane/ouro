@@ -113,7 +113,7 @@ def cr_check_api_builders (first_owner : Nat) (accepts : Either QualityInputErro
     let unit : ClippySemanticUnit := CmUnit (lexer_intern_state indexed) 1 "" [mk_src_unit 1 [] []]
       [first, second] index [] 1 [] cm_empty_resolved_imports in
     andb (accepts (cm_build_checked_apis unit))
-      (accepts (cm_build_indexed_checked_apis (CmIndexedRootOf unit indexed cm_cache0)));
+      (accepts (cm_build_indexed_checked_apis (CmIndexedRootOf unit indexed cm_cache0 True)));
 
 def cr_checked_api_selection : Bool :=
     cr_check_api_builders 1 (fun (result : Either QualityInputError CmApiIndex) => match result with
@@ -248,12 +248,16 @@ private def cr_shared_root_indexes : IO Bool :=
       | Nothing => io_pure Bool False
       | Just _ => match! cm_load_indexed_root True root "qualified.ouro" intern cache with
         | Left _ => io_pure Bool False
-        | Right prepared => let (CmIndexedRootOf unit indexed _) := prepared in
+        | Right prepared => let (CmIndexedRootOf unit indexed next_cache original) := prepared in
           let (LexerInternOf current names values) := indexed in
-          io_pure Bool (andb (cr_same_indexed_name names intern "one")
-            (andb (cr_same_indexed_name names current "previous")
-              (match source_name_index_lookup (prim_string_to_char_codes "qualified.ouro") values with
-               | Nothing => False | Just id => eq_nat id (cm_entry unit) end)))
+          let known : Bool := cr_same_indexed_name names intern "one" && cr_same_indexed_name names current "previous" in
+          let root_id : Bool := match source_name_index_lookup (prim_string_to_char_codes "qualified.ouro") values with
+            | Nothing => False | Just id => eq_nat id (cm_entry unit) end in
+          match! cm_load_indexed_root True root "numbers.ouro" current next_cache with
+          | Left _ => io_pure Bool False
+          | Right numbers => let (CmIndexedRootOf _ _ _ original_numbers) := numbers in
+              io_pure Bool (known && root_id && original_numbers && notb original)
+          end
         end
       end
     end;

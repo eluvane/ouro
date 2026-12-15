@@ -276,10 +276,10 @@ def erasure_computed_argument (environment : CheckEnvironment) (scope : ErasureS
     | CConst _ => False | CInd _ => False | CConstruct _ _ _ => False
     | CStrLit _ _ => False | CStrBytes _ _ => False end;
 
-def erasure_argument_indexed (fuel : Nat) (environment : CheckEnvironment)
-    (types : List Nat) (scope : ErasureScope) (binders : List BEntry)
+private def erasure_argument_using (fuel : Nat) (environment : CheckEnvironment)
+    (type_global : Nat -> Bool) (scope : ErasureScope) (binders : List BEntry)
     (argument : CoreTerm) : CheckResult CoreTerm :=
-    match is_type_arg_ctx_with types argument binders with | True => CheckOk CoreTerm argument
+    match is_type_arg_ctx_using type_global argument binders with | True => CheckOk CoreTerm argument
     | False => match erasure_computed_argument environment scope argument with
         | False => CheckOk CoreTerm argument
         | True => check_bind CoreTerm CoreTerm
@@ -290,14 +290,18 @@ def erasure_argument_indexed (fuel : Nat) (environment : CheckEnvironment)
                 | False => CheckOk CoreTerm argument
                 | True => check_bind CoreTerm CoreTerm
                     (erasure_normal_indexed fuel environment scope argument)
-                    (fun (normal : CoreTerm) => match is_type_arg_ctx_with types normal binders with
+                    (fun (normal : CoreTerm) => match is_type_arg_ctx_using type_global normal binders with
                       | True => CheckOk CoreTerm normal
                       | False => CheckErr CoreTerm (CheckUnsupported 1) end)
                 end))
         end
     end;
 
-private def erasure_prepare_indexed (environment : CheckEnvironment) (types : List Nat)
+def erasure_argument_indexed (fuel : Nat) (environment : CheckEnvironment) (types : List Nat)
+    : ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm :=
+    erasure_argument_using fuel environment (erasure_type_global_lookup types);
+
+private def erasure_prepare_indexed (environment : CheckEnvironment) (type_global : Nat -> Bool)
     (named_erasure : Bool) : Nat -> ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm :=
   let find_site : CoreTerm -> Maybe ExecutionErasedCall :=
     execution_erasure_site (execution_erasure_marker environment) in
@@ -312,7 +316,7 @@ private def erasure_prepare_indexed (environment : CheckEnvironment) (types : Li
           prepare next (erasure_scope_assume scope original)
             (Cons BEntry (MkB 0 (is_sort_ann normal)) binders) body in
         let prepare_argument (argument : CoreTerm) : CheckResult CoreTerm :=
-          check_bind CoreTerm CoreTerm (erasure_argument_indexed next environment types scope binders argument) child in
+          check_bind CoreTerm CoreTerm (erasure_argument_using next environment type_global scope binders argument) child in
         match term with
         | CRel _ => CheckOk CoreTerm term | CSort _ => CheckOk CoreTerm term
         | CConst _ => CheckOk CoreTerm term | CInd _ => CheckOk CoreTerm term
@@ -325,7 +329,7 @@ private def erasure_prepare_indexed (environment : CheckEnvironment) (types : Li
         | CApp function argument => match find_site term with
             | Nothing =>
                 let ordinary (_ : Unit) : CheckResult CoreTerm :=
-                  check_bind CoreTerm CoreTerm (erasure_argument_indexed next environment types scope binders argument)
+                  check_bind CoreTerm CoreTerm (erasure_argument_using next environment type_global scope binders argument)
                     (fun (normal : CoreTerm) => check_bind CoreTerm CoreTerm (child function)
                       (fun (head : CoreTerm) => check_map CoreTerm CoreTerm (CApp head) (child normal))) in
                 if named_erasure then check_bind (Maybe (Pair Nat (List CoreTerm))) CoreTerm
@@ -491,12 +495,12 @@ private def erasure_prepare_telescope
           | ExecutionErasedParameter _ original => keep original (CSort 0) end
       end) parameters;
 
-def erasure_prepare_closed_indexed (fuel : Nat) (environment : CheckEnvironment)
-    (types : List Nat) : CoreTerm -> CheckResult CoreTerm :=
+def erasure_prepare_closed_using (fuel : Nat) (environment : CheckEnvironment)
+    (type_global : Nat -> Bool) : CoreTerm -> CheckResult CoreTerm :=
     let markers : List Nat := execution_erasure_markers PrimitiveErasedFunction (check_environment_entries environment) in
     let named_erasure : Bool := notb (nullb Nat markers) in
     let prepare : ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm :=
-      erasure_prepare_indexed environment types named_erasure fuel in
+      erasure_prepare_indexed environment type_global named_erasure fuel in
     let scope : ErasureScope :=
       MkErasureScope (refine_scope_from_context (Nil CoreTerm)) (Nil (Maybe CoreTerm)) in
     let prepare_closed (term : CoreTerm) : CheckResult CoreTerm :=
@@ -520,3 +524,7 @@ def erasure_prepare_closed_indexed (fuel : Nat) (environment : CheckEnvironment)
             else original
           else original
       end;
+
+def erasure_prepare_closed_indexed (fuel : Nat) (environment : CheckEnvironment)
+    (types : List Nat) : CoreTerm -> CheckResult CoreTerm :=
+    erasure_prepare_closed_using fuel environment (erasure_type_global_lookup types);

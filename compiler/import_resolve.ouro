@@ -28,6 +28,12 @@ def findUnit (path : Nat) : List SrcUnit -> Option (List Decl) :=
         Some(List Decl, src_unit_decls u)
       else None (List Decl);
 
+def import_unit_lookup (units : List SrcUnit) : Nat -> Option (List Decl) :=
+  let lookup : Nat -> Maybe SrcUnit := nat_index_lookup_from SrcUnit
+    (fun (unit : SrcUnit) => let (MkSrcUnit path _) := unit in path) units in
+  fun (path : Nat) => if let Just unit := lookup path then Some (List Decl) (src_unit_decls unit)
+    else None (List Decl);
+
 -- The local stack proxy counts one argument plus five constructor fields.
 -- @bound(stack <= 6)
 def importDeclPath (d : Decl) : Option Nat := if let DImport path := d then Some(Nat, path) else None Nat;
@@ -160,16 +166,20 @@ inductive ImportPathMode : Type :=
   | ImportPathVisit : Nat -> List Nat -> List Nat -> ImportPathMode
   | ImportPathImports : Nat -> List Decl -> List Nat -> List Nat -> ImportPathMode;
 
-def run_import_paths (fuel : Nat) (units : List SrcUnit) (mode : ImportPathMode) : ResolveResult (List Nat) :=
+private def run_import_paths_using (find_decls : Nat -> Option (List Decl))
+    (fuel : Nat) (mode : ImportPathMode) : ResolveResult (List Nat) :=
   let graph_mode : SourceRMode := match mode with
     | ImportPathVisit path stack imported =>
         SourceVisit (MkPair Nat (List Nat) path stack) (SourceStOf imported (Nil SourceDecl))
     | ImportPathImports path remaining stack imported =>
         SourceImports path remaining (Nil Decl) stack (SourceStOf imported (Nil SourceDecl))
     end in
-  match run_source_graph False fuel units graph_mode with | RErr code detail => RErr (List Nat) code detail
+  match run_source_graph_using False find_decls fuel graph_mode with | RErr code detail => RErr (List Nat) code detail
   | ROk state => let (SourceStOf paths _) := state in ROk (List Nat) paths
   end;
+
+def run_import_paths (fuel : Nat) (units : List SrcUnit) (mode : ImportPathMode) : ResolveResult (List Nat) :=
+  run_import_paths_using (import_unit_lookup units) fuel mode;
 
 private def resolve_sources_using (find_decls : Nat -> Option (List Decl))
     (fuel : Nat) (entry : Nat) : ResolveResult (List SourceDecl) :=
@@ -210,18 +220,19 @@ def resolve_imports (units : List SrcUnit) (entry : Nat) : ResolveResult (List D
 
 -- @entry resolve_imports_with_sources
 def resolve_imports_with_sources (units : List SrcUnit) (entry : Nat) : ResolveResult (List SourceDecl) :=
-  let lookup : Nat -> Maybe SrcUnit := nat_index_lookup_from SrcUnit
-    (fun (unit : SrcUnit) => let (MkSrcUnit path _) := unit in path) units in
-  let find_decls (path : Nat) : Option (List Decl) :=
-    if let Just unit := lookup path then Some (List Decl) (src_unit_decls unit)
-    else None (List Decl) in
-  resolve_sources_using find_decls resolve_imports_cap entry;
+  resolve_sources_using (import_unit_lookup units) resolve_imports_cap entry;
+
+private def import_paths_with_fuel (find_decls : Nat -> Option (List Decl)) (fuel entry : Nat) : ResolveResult (List Nat) :=
+  match run_import_paths_using find_decls fuel (ImportPathVisit entry (Nil Nat) (Nil Nat)) with
+  | RErr code detail => RErr (List Nat) code detail
+  | ROk paths => ROk (List Nat) (reverse_lin Nat paths) end;
 
 def resolve_import_paths_fuel (fuel : Nat) (units : List SrcUnit) (entry : Nat) : ResolveResult (List Nat) :=
-  match run_import_paths fuel units (ImportPathVisit entry (Nil Nat) (Nil Nat)) with
-  | RErr code detail => RErr (List Nat) code detail
-  | ROk paths => ROk (List Nat) (reverse Nat paths) end;
+  import_paths_with_fuel (fun (path : Nat) => findUnit path units) fuel entry;
+
+def import_paths_using (find_decls : Nat -> Option (List Decl)) (entry : Nat) : ResolveResult (List Nat) :=
+  import_paths_with_fuel find_decls resolve_imports_cap entry;
 
 -- The path list contains each reached canonical unit once, in dependency order.
 def resolve_import_paths (units : List SrcUnit) (entry : Nat) : ResolveResult (List Nat) :=
-  resolve_import_paths_fuel resolve_imports_cap units entry;
+  import_paths_using (import_unit_lookup units) entry;

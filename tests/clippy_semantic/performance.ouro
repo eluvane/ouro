@@ -209,28 +209,29 @@ def cp_reference (unit : ClippySemanticUnit) (apis : CmApiIndex)
     end;
 
 -- Imports in these fixtures can trigger a rewrite. All declarations are local.
-def cp_unit_at (source : String) (path : String) : Either QualityInputError ClippySemanticUnit :=
-    match cm_parse source empty_intern with
-    | Left error => Left QualityInputError ClippySemanticUnit error
-    | Right parsed => let (MkPair decls intern) := parsed in
-      let (MkPair entry keyed) := load_intern_string intern (prim_string_to_char_codes path) in
-      let (MkHarvest updated symbols _ canonical origins) :=
-        cm_after_parse path entry True
-          (MkParsedFile decls (Nil Nat)) keyed in
+def cp_root_at (source : String) (path : String) : Either QualityInputError CmIndexedRoot :=
+    match cm_parse_indexed True source (lexer_intern_from empty_intern) with
+    | Left error => Left QualityInputError CmIndexedRoot error
+    | Right parsed => let (CmParsedSourceOf file indexed _ original) := parsed in
+      let (MkPair entry keyed) := lexer_intern_string indexed (prim_string_to_char_codes path) in
+      let (MkPair harvest updated) := cm_after_parse_indexed path entry True file keyed in
+      let (MkHarvest intern symbols _ canonical origins) := harvest in
       match sc_index_sorted (quality_sort ScDecl
           (fun (a : ScDecl) (b : ScDecl) =>
             leb_nat(sc_decl_name a, sc_decl_name b)) symbols) with
-      | Left error => Left QualityInputError ClippySemanticUnit
+      | Left error => Left QualityInputError CmIndexedRoot
           (QualityInvalidInput (sc_error_message error))
-      | Right index => Right QualityInputError ClippySemanticUnit
-          (CmUnit updated entry source
+      | Right index => Right QualityInputError CmIndexedRoot
+          (CmIndexedRootOf (CmUnit intern entry source
             [mk_src_unit entry (cm_parsed_decls canonical) (cm_parsed_private canonical)]
-            symbols index (cm_parsed_decls canonical) 1 origins cm_empty_resolved_imports)
+            symbols index (cm_parsed_decls canonical) 1 origins cm_empty_resolved_imports) updated cm_cache0 original)
       end
     end;
 
 def cp_unit (source : String) : Either QualityInputError ClippySemanticUnit :=
-    cp_unit_at source "tests/clippy_semantic/performance_subject.ouro";
+    match cp_root_at source "tests/clippy_semantic/performance_subject.ouro" with
+    | Left error => Left QualityInputError ClippySemanticUnit error
+    | Right root => let (CmIndexedRootOf unit _ _ _) := root in Right QualityInputError ClippySemanticUnit unit end;
 
 def cp_rank_pair (tokens : List Nat) : Pair Nat CmCloneRank :=
     MkPair Nat CmCloneRank (cp_legacy_rank tokens) (cm_clone_rank tokens);
@@ -387,18 +388,18 @@ def cp_structural_span_parity (unit : ClippySemanticUnit) (cache : CgSSpanCache)
     end;
 
 def cp_span_parity (source : String) (with_range : Bool) : Bool :=
-    match cp_unit_at source "std/natx.ouro" with
+    match cp_root_at source "std/natx.ouro" with
     | Left _ => False
-    | Right unit => match cm_build_apis(unit, cm_index unit) with
+    | Right root => let (CmIndexedRootOf unit _ _ original) := root in match cm_build_apis(unit, cm_index unit) with
       | Left _ => False
       | Right apis => match cp_reference unit apis with
         | Left _ => False
         | Right expected => match cm_fold_root_proofs unit apis
-            (cm_declarations unit) [] [] CgSSpansPending with
+            (cm_declarations unit) [] [] (CgSSpansPrepared original) with
           | Left _ => False
           | Right report => let (MkPair actual cache) := report in
             let cached : Bool := match cache with
-              | CgSSpansPending => False
+              | CgSSpansPending | CgSSpansPrepared _ => False
               | CgSSpansReady spans => match spans with
                 | Nothing => notb with_range
                 | Just _ => with_range
@@ -440,16 +441,20 @@ def cp_span_index_bounds : Bool :=
          proof 17 missing, proof 14 (present 2 16), proof 42 missing, proof 15 (present 1 2)]);
 
 def cp_no_proof_spans : Bool :=
-    match cp_unit "def keep (A : Type) (value : A) : A := value;" with
+    match cp_root_at "def keep (A : Type) (value : A) : A := value;" "plain.ouro" with
     | Left _ => False
-    | Right unit => match cm_semantic_proofs unit with
-      | Left _ => False
-      | Right report => let (MkPair proofs cache) := report in
-        match cache with
-        | CgSSpansPending => nullb CgSProof proofs
-        | CgSSpansReady _ => False
-        end
-      end
+    | Right root => let (CmIndexedRootOf unit _ _ _) := root in
+      if let Right plain := cm_semantic_proofs unit then
+        if let Right indexed := cm_indexed_semantic_proofs root then
+          let (MkPair plain_proofs plain_cache) := plain in
+          let (MkPair proofs cache) := indexed in
+          if let CgSSpansPending := plain_cache then
+            if let CgSSpansPrepared original := cache then
+              andb original (andb (nullb CgSProof plain_proofs) (nullb CgSProof proofs))
+            else False
+          else False
+        else False
+      else False
     end;
 
 -- Exact field equality: argument taint/constant/IO flags are not collapsed

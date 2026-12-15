@@ -14,12 +14,12 @@ def module_resolved_units_project (result : ResolveResult ModuleResolvedUnits)
 -- resolve_import_paths returns dependency-first order. The cache preserves
 -- each file's exported names across its own import edges, while the compiler
 -- still checks every declaration in the full import closure.
-def module_export_cache (units : List SrcUnit) (reached : List Nat)
+private def module_export_cache_using (find_decls : Nat -> Option (List Decl)) (reached : List Nat)
     (aliases : List ModuleAliasUnit) (members : List ModuleMember)
     (st : InternState) : ResolveResult (List ModuleExports) :=
   (fix go (paths : List Nat) (cache : List ModuleExports) : ResolveResult (List ModuleExports) :=
     match paths with | Nil => ROk (List ModuleExports) cache
-    | Cons owner rest => match findUnit owner units with | None => RErr (List ModuleExports) 2 owner
+    | Cons owner rest => match find_decls owner with | None => RErr (List ModuleExports) 2 owner
       | Some decls => let rules : List ModuleRule := module_rules_for owner aliases in
         match module_validate_selected st members rules with
         | RErr code detail => RErr (List ModuleExports) code detail
@@ -34,6 +34,11 @@ def module_export_cache (units : List SrcUnit) (reached : List Nat)
         end
       end
     end) reached (Nil ModuleExports);
+
+def module_export_cache (units : List SrcUnit) (reached : List Nat)
+    (aliases : List ModuleAliasUnit) (members : List ModuleMember)
+    (st : InternState) : ResolveResult (List ModuleExports) :=
+  module_export_cache_using (import_unit_lookup units) reached aliases members st;
 
 def module_has_selected_rules : List ModuleRule -> Bool :=
   any ModuleRule (fun (rule : ModuleRule) => if let ModuleSelected _ _ := rule then True else False);
@@ -147,7 +152,7 @@ def module_scope_decision (owner : Nat) (name : Nat) (members : List ModuleMembe
         if eqNat short name then module_add_decision choice symbol else choice) ModuleAbsent exports
   end;
 
-def module_field_decision (units : List SrcUnit)
+private def module_field_decision_using (paths_for : Nat -> ResolveResult (List Nat))
     (scope_cache : List ModuleExports) (all_aliases : List ModuleAliasUnit)
     (st : InternState) (owner : Nat) (atom : List Nat)
     (members : List ModuleMember) (isolate : Bool) : ModuleDecision := match module_split_marker atom with
@@ -156,11 +161,16 @@ def module_field_decision (units : List SrcUnit)
     | Just short => match isolate with
       | True => match module_exports_for owner scope_cache with | Nothing => ModuleAbsent
         | Just exports => module_scope_decision owner short members exports end
-      | False => match resolve_import_paths units owner with | RErr _ _ => ModuleAbsent
+      | False => match paths_for owner with | RErr _ _ => ModuleAbsent
         | ROk visible => module_unqualified owner visible short members end
       end
     end
   end;
+
+def module_field_decision (units : List SrcUnit) (scope_cache : List ModuleExports)
+    (all_aliases : List ModuleAliasUnit) (st : InternState) (owner : Nat) (atom : List Nat)
+    (members : List ModuleMember) (isolate : Bool) : ModuleDecision :=
+  module_field_decision_using (resolve_import_paths units) scope_cache all_aliases st owner atom members isolate;
 
 def module_all_names (members : List ModuleMember) : List Nat :=
   (fix go (rows : List ModuleMember) (seen : List Nat) (index : SourceNameIndex) : List Nat := match rows with
@@ -278,7 +288,7 @@ def module_source_guard (fuel : Nat) (aliases : ImpReg)
       end
   end;
 
-def module_marker_maps (units : List SrcUnit) (scope_cache : List ModuleExports)
+private def module_marker_maps_using (paths_for : Nat -> ResolveResult (List Nat)) (scope_cache : List ModuleExports)
     (all_aliases : List ModuleAliasUnit) (st : InternState) (current : Nat)
     (visible : List Nat) (aliases : List (Pair (List Nat) Nat))
     (rules : List ModuleRule) (members : List ModuleMember) (exports : List (Pair Nat Nat)) (isolate : Bool)
@@ -307,7 +317,7 @@ def module_marker_maps (units : List SrcUnit) (scope_cache : List ModuleExports)
         end
       | Nothing => match module_field_grant_for spelling rules with
         | Just field_grant => let (MkPair owner atom) := field_grant in
-          match module_field_decision units scope_cache all_aliases st owner atom members isolate with
+          match module_field_decision_using paths_for scope_cache all_aliases st owner atom members isolate with
           | ModuleFound symbol => match module_foreign_private_symbol current symbol members with
             | True => go rest refs (Cons (Pair Nat Nat) (MkPair Nat Nat id 5) errors) heads
             | False => go rest (Cons (Pair Nat Nat) (MkPair Nat Nat id symbol) refs) errors heads end
@@ -332,6 +342,14 @@ def module_marker_maps (units : List SrcUnit) (scope_cache : List ModuleExports)
       (match initial with | MkModuleMaps _ refs _ => refs end)
       (match initial with | MkModuleMaps _ _ errors => errors end)
       (match initial with | MkModuleMaps heads _ _ => heads end);
+
+def module_marker_maps (units : List SrcUnit) (scope_cache : List ModuleExports)
+    (all_aliases : List ModuleAliasUnit) (st : InternState) (current : Nat)
+    (visible : List Nat) (aliases : List (Pair (List Nat) Nat))
+    (rules : List ModuleRule) (members : List ModuleMember) (exports : List (Pair Nat Nat)) (isolate : Bool)
+    (markers : List (Pair (List Nat) Nat)) (initial : ModuleMaps) : ModuleMaps :=
+  module_marker_maps_using (resolve_import_paths units) scope_cache all_aliases st current visible
+    aliases rules members exports isolate markers initial;
 
 def module_symbol_is_ctor (units : List SrcUnit) (members : List ModuleMember) (symbol : Nat) : Bool :=
   (fix go (rows : List ModuleMember) : Bool := match rows with | Nil => False
@@ -470,7 +488,8 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
     : ResolveResult (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) :=
   let (MkPair isolate retained) := cache in
   let (MkPair cached_names ctor_index) := retained in
-  match resolve_import_paths units owner with
+  let paths_for : Nat -> ResolveResult (List Nat) := import_paths_using (import_unit_lookup units) in
+  match paths_for owner with
   | RErr code detail => RErr (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) code detail
   | ROk visible => let (MkModuleAliasUnit _ local_aliases rules) := module_alias_unit_for owner aliases in
       match module_validate_selected st members rules with
@@ -505,8 +524,10 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
                   end
                 end in
               let mapped : ModuleMaps := match marker_maps_unchanged with | True => base_maps
-                | False => module_marker_maps units scope_cache aliases st owner visible
-                    local_aliases rules members exports isolate markers base_maps
+                -- A field grant can name an owner outside the current import closure.
+                | False => module_marker_maps_using (fun (target : Nat) =>
+                    if eqNat target owner then ROk (List Nat) visible else paths_for target)
+                    scope_cache aliases st owner visible local_aliases rules members exports isolate markers base_maps
                 end in
               let (MkModuleMaps _ refs errors) := mapped in
               let candidates : List Nat := if isolate then names else module_visible_ctors units visible in
@@ -669,7 +690,8 @@ private def module_resolve_units_unmarked (retain_slots : Bool) (fuel : Nat) (un
       | False => ROk ModuleResolvedUnits
           (ModuleResolvedUnitsOf (MkPair (List SrcUnit) InternState units st)
             (match retain_slots with | False => [] | True => source_module_unit_slots units end))
-      | True => match resolve_import_paths units root with
+      | True => let find_decls : Nat -> Option (List Decl) := import_unit_lookup units in
+        match import_paths_using find_decls root with
         | RErr code detail => RErr ModuleResolvedUnits code detail
         | ROk reached => match module_alias_units st alias_files with
           | RErr code detail => RErr ModuleResolvedUnits code detail
@@ -679,7 +701,7 @@ private def module_resolve_units_unmarked (retain_slots : Bool) (fuel : Nat) (un
             | False => ROk ModuleResolvedUnits
                 (ModuleResolvedUnitsOf (MkPair (List SrcUnit) InternState units st)
                   (match retain_slots with | False => [] | True => source_module_unit_slots units end))
-            | True => let seeds : List (Pair Nat Nat) := module_seed_units units reached in
+            | True => let seeds : List (Pair Nat Nat) := module_seed_units_using find_decls reached in
               let conflicts : List Nat := module_conflict_names seeds in
               let has_selection : Bool := module_has_reached_selection reached aliases in
               let isolate : Bool := orb(has_selection, has_private) in
@@ -699,7 +721,7 @@ private def module_resolve_units_unmarked (retain_slots : Bool) (fuel : Nat) (un
                   | ROk built => let (MkPair members st2) := built in
                     let scopes : ResolveResult (List ModuleExports) := match isolate with
                       | False => ROk (List ModuleExports) (Nil ModuleExports)
-                      | True => module_export_cache units reached aliases members st2 end in
+                      | True => module_export_cache_using find_decls reached aliases members st2 end in
                     match scopes with | RErr code detail => RErr ModuleResolvedUnits code detail
                     | ROk cache =>
                         module_rewrite_units_with_metadata retain_slots fuel units reached aliases

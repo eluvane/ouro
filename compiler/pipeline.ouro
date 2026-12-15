@@ -433,7 +433,7 @@ def preprocess_file_list_observed (retain : Bool)
                    (MkPair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)) path origin) origin_acc
                end)
         end
-    end) (reverse(Pair(List Nat, List Nat), files)) empty_rec_reg_pl
+    end) (reverse_lin (Pair (List Nat) (List Nat)) files) empty_rec_reg_pl
       (Nil (Pair(List Nat, List Nat))) (Nil (Pair(List Nat, ImpReg))) [];
 
 def preprocess_file_list (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
@@ -460,19 +460,16 @@ def pipeline_origin_stitch (A : Type) (original : A) (state : InternState)
          (MkPair (List SourceModuleSlot) (List OwnedSourceOccurrence) slots rows)
      end);
 
-def stitch_units_observed (retain_origin : Bool) (retain_slots : Bool) (A : Type)
+def stitch_prepared_units (retain_origin : Bool) (retain_slots : Bool) (A : Type)
   (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
   (compile : List (Pair (List Nat) (List Nat)) -> List Nat -> Nat -> InternState -> List SourceDecl -> List SourceModuleSlot -> A)
-  (reject : CompError -> A) (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
-  (preprocess_records_reg : Bool -> List Nat -> ImpReg -> RecReg -> List Nat ->
-      Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)))
-  (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : Pair (Pair A InternState)
+  (reject : CompError -> A) (fuel : Nat) (root : List Nat)
+  (prepared : FilesPrep)
+  (origin_files : List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) : Pair (Pair A InternState)
       (Either SourceOriginError (Pair (List SourceModuleSlot) (List OwnedSourceOccurrence))) :=
-  let (MkPair prepared origin_files) := preprocess_file_list_observed retain_origin
-    preprocess_imports_reg preprocess_records_reg files in
   match prepared with
   | FilesPrepErr code detail => pipeline_origin_stitch A (reject (ErrCode code detail)) empty_intern []
       (Right SourceOriginError (List OwnedSourceOccurrence) [])
@@ -496,6 +493,22 @@ def stitch_units_observed (retain_origin : Bool) (retain_slots : Bool) (A : Type
           end
       end
   end;
+
+def stitch_units_observed (retain_origin : Bool) (retain_slots : Bool) (A : Type)
+  (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
+  (intern_string : InternState -> List Nat -> Pair Nat InternState)
+  (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))
+  (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
+  (compile : List (Pair (List Nat) (List Nat)) -> List Nat -> Nat -> InternState -> List SourceDecl -> List SourceModuleSlot -> A)
+  (reject : CompError -> A) (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+  (preprocess_records_reg : Bool -> List Nat -> ImpReg -> RecReg -> List Nat ->
+      Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)))
+  (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : Pair (Pair A InternState)
+      (Either SourceOriginError (Pair (List SourceModuleSlot) (List OwnedSourceOccurrence))) :=
+  let (MkPair prepared origin_files) := preprocess_file_list_observed retain_origin
+    preprocess_imports_reg preprocess_records_reg files in
+  stitch_prepared_units retain_origin retain_slots A lex_go intern_string parse_file resolve_imports
+    compile reject fuel root prepared origin_files;
 
 def stitch_units_with_metadata (retain_slots : Bool) (A : Type)
   (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
