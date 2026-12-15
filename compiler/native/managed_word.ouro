@@ -180,11 +180,10 @@ def managed_word_result (compiler : ManagedCompiler) (word : PrimitiveWord) (ope
     | PrimitiveMulChecked => managed_word_mul_checked compiler word left right state
     | PrimitiveDivChecked => managed_word_div_rem_checked compiler word MirDiv left right state
     | PrimitiveRemChecked => managed_word_div_rem_checked compiler word MirRem left right state
-    | PrimitiveAddWrap => ordinary MkUnit | PrimitiveSubWrap => ordinary MkUnit | PrimitiveMulWrap => ordinary MkUnit
-    | PrimitiveFloatDiv => ordinary MkUnit
-    | PrimitiveBitAnd => ordinary MkUnit | PrimitiveBitOr => ordinary MkUnit | PrimitiveBitXor => ordinary MkUnit
-    | PrimitiveShiftLeft => ordinary MkUnit | PrimitiveShiftRight => ordinary MkUnit
-    | PrimitiveWordEqual => ordinary MkUnit | PrimitiveWordLess => ordinary MkUnit end;
+    | PrimitiveAddWrap | PrimitiveSubWrap | PrimitiveMulWrap | PrimitiveFloatDiv => ordinary MkUnit
+    | PrimitiveBitAnd | PrimitiveBitOr | PrimitiveBitXor => ordinary MkUnit
+    | PrimitiveShiftLeft | PrimitiveShiftRight => ordinary MkUnit
+    | PrimitiveWordEqual | PrimitiveWordLess => ordinary MkUnit end;
 
 private def managed_word_operands (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (word : PrimitiveWord) (right_word : PrimitiveWord)
@@ -260,3 +259,26 @@ def managed_word_to_nat (compiler : ManagedCompiler) (step : ManagedStep) (scope
       (fun (term : CoreTerm) => managed_then (managed_word_argument compiler step scope word term state)
         (fun value next =>
           managed_nat_from_word compiler word value next));
+
+private def managed_word_low_nat (compiler : ManagedCompiler) (word : PrimitiveWord)
+    (value : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_then (managed_nat_count compiler value state) (fun count counted =>
+      managed_then (managed_nat_small_bits value count counted) (fun low loaded =>
+        managed_then (managed_nat_narrow word low loaded) (fun scalar narrowed =>
+          managed_box_word compiler word scalar narrowed)));
+
+def managed_word_literal (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (fuel : Nat) (word : PrimitiveWord) (arguments : List CoreTerm) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    if primitive_word_float word then Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive (PrimitiveWordLiteral word))
+    else let entries : List Entry := managed_compiler_entries compiler in
+      lower_bind Nat ManagedResult (lower_role_identity entries PrimitiveNatRole) (fun (family : Nat) =>
+        lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
+          let box (value : LowerNatValue) : Either NativeLowerError ManagedResult :=
+            managed_box_word compiler word (lower_word_low_bits word value) state in
+          if let Just compact := lower_compact_nat entries family fuel term then box compact
+          else lower_bind (Maybe Nat) ManagedResult (managed_nat_literal family fuel term) (fun (literal : Maybe Nat) =>
+            match literal with
+            | Nothing => managed_then (step scope term state) (managed_word_low_nat compiler word)
+            | Just small => lower_bind Unit ManagedResult (lower_require(leb_nat small pe_max_rva, LowerResourceExhausted))
+                (fun (_ : Unit) => box (LowerNatBits (X64Words64 (pe_word32 small) codegen_zero) False)) end)));

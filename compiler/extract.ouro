@@ -4,7 +4,7 @@
 -- @entry extract_term
 
 import "../std/data.ouro", "base.ouro", "core.ouro", "erasure.ouro",
-  "jsir.ouro";
+  "jsir.ouro", "binary_nat_literal.ouro";
 
 -- CaseInfo/CoreTerm come from core.ouro, JsIR from jsir.ouro.
 -- Type-argument erasure lives in erasure.ouro so native lowering can
@@ -38,6 +38,15 @@ inductive LamView : Type :=
 def view_lam (t : CoreTerm) : LamView :=
     if let CLam ann body := (t : CoreTerm) then IsLam ann body else NotLam;
 
+-- A checked literal binding consumes only its argument's low bits. Other Nat uses keep the complete value.
+def extract_word_application (literal_ids : List Nat) (fuel : Nat) (head term : CoreTerm) : Maybe JsIR :=
+    let miss : Maybe JsIR := Nothing JsIR in
+    if let CConst name := head then if let CApp function argument := term then
+      if let CConstruct _ _ _ := argument then if memNat name literal_ids then
+        mapMaybe (Pair (List Nat) Bool) JsIR (fun (packed : Pair (List Nat) Bool) =>
+          let (MkPair bytes _) := packed in JApp (JGlob name) (JNat64 bytes)) (binary_nat_low_bytes fuel True function argument)
+      else miss else miss else miss else miss;
+
 -- Fuel-bounded extract. CFix: bind self at Rel0; peel arity CLams as JLams.
 -- @bound(nodes <= 831)
 -- @bound(depth <= 57)
@@ -46,7 +55,7 @@ def view_lam (t : CoreTerm) : LamView :=
 -- @bound(steps <= 382)
 -- @bound(cyclo <= 91)
 -- Keep the structurally decreasing fuel before invariant type-global names.
-def extract_fuel_with : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsIR :=
+def extract_fuel_for (literal_ids : List Nat) : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsIR :=
   fix extract_fuel_with (fuel : Nat) (type_globals : List Nat) (ns : Nat)
       (ctx : List BEntry) (t : CoreTerm) : JsIR := match fuel with
     | Z => JErr Z
@@ -67,6 +76,7 @@ def extract_fuel_with : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsI
         | CApp f a =>
             if let S _ := ctor_params_remaining f then extract_fuel_with fuel' type_globals ns ctx f
             else if is_type_arg_ctx_with type_globals a ctx then extract_fuel_with fuel' type_globals ns ctx f
+            else if let Just application := extract_word_application literal_ids fuel' f a then application
             else JApp (extract_fuel_with fuel' type_globals ns ctx f)
                 (extract_fuel_with fuel' type_globals ns ctx a)
         | CLetIn v ty body =>
@@ -108,6 +118,8 @@ def extract_fuel_with : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsI
         end
     end;
 
+def extract_fuel_with : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsIR := extract_fuel_for (Nil Nat);
+
 -- Type-error IR codes produced above: 3=CSort, 4=CPi, 5=CInd.
 def err_csort : Nat := 3;
 def err_cpi : Nat := S err_csort;
@@ -119,7 +131,7 @@ def is_type_ir : JsIR -> Bool :=
     | JApp f _ => is_type_ir f
     | JVar _ => False | JGlob _ => False | JLam _ _ => False
     | JCtor _ _ _ => False | JSwitch _ _ _ => False | JFix _ _ _ => False
-    | JLet _ _ _ => False | JStr _ => False | JStrBytes _ => False end;
+    | JLet _ _ _ => False | JStr _ => False | JStrBytes _ => False | JNat64 _ => False end;
 
 def drop_type_prefix : List JsIR -> List JsIR :=
   fix drop_type_prefix (xs : List JsIR) : List JsIR :=
@@ -197,7 +209,7 @@ def normalize_work : Nat -> NormMode -> NormVal :=
                   else NVOne j
               | JVar _ => normalize_rebuild spine1 base | JErr _ => normalize_rebuild spine1 base
               | JStr _ => normalize_rebuild spine1 base | JStrBytes _ => normalize_rebuild spine1 base
-              | JApp _ _ => normalize_rebuild spine1 base end
+              | JNat64 _ => normalize_rebuild spine1 base | JApp _ _ => normalize_rebuild spine1 base end
             else NVOne j
         end
     end;
@@ -225,10 +237,31 @@ def extract_size : CoreTerm -> Nat :=
             if let Cons b rest := xs then add(extract_size b, sum rest) else Z) bs))
     | CFix _ _ _ ty body => add(extract_size ty, extract_size body) end);
 
-def extract_term_with (type_globals : List Nat) (t : CoreTerm) : JsIR :=
+def extract_term_for_words (literal_ids type_globals : List Nat) (t : CoreTerm) : JsIR :=
   let size : Nat := extract_size t in
   -- Normalization visits a node and its argument-list cell on each edge.
-  normalize_ir (S (add size size)) (extract_fuel_with size type_globals Z (Nil BEntry) t);
+  normalize_ir (S (add size size)) (extract_fuel_for literal_ids size type_globals Z (Nil BEntry) t);
+
+def extract_term_with : List Nat -> CoreTerm -> JsIR := extract_term_for_words (Nil Nat);
+
+def extract_bytes_equal : List Nat -> List Nat -> Bool :=
+  fix same (left right : List Nat) : Bool := match left, right with
+    | Nil, Nil => True | Cons x xs, Cons y ys => if eqNat x y then same xs ys else False
+    | Nil, Cons _ _ => False | Cons _ _, Nil => False end;
+
+def extract_term_with_bindings (bindings : List (Pair Nat (List Nat))) : List Nat -> CoreTerm -> JsIR :=
+    let words : List (List Nat) :=
+      [[117,56],[117,49,54],[117,51,50],[117,54,52],[117,115,105,122,101],
+       [105,56],[105,49,54],[105,51,50],[105,54,52]] in
+    let keys : List (List Nat) := map (List Nat) (List Nat) (fun (word : List Nat) =>
+      append Nat [111,117,114,111,46] (append Nat word [46,108,105,116,101,114,97,108])) words in
+    let known (key : List Nat) : Bool :=
+      (fix member (rest : List (List Nat)) : Bool := match rest with | Nil => False | Cons head tail =>
+        if extract_bytes_equal key head then True else member tail end) keys in
+    let ids : List Nat := foldr (Pair Nat (List Nat)) (List Nat)
+      (fun (binding : Pair Nat (List Nat)) (tail : List Nat) => let (MkPair name key) := binding in
+        if known key then Cons Nat name tail else tail) (Nil Nat) bindings in
+    extract_term_for_words ids;
 
 -- @bound(nodes <= 24)
 -- @bound(depth <= 10)

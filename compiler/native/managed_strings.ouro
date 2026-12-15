@@ -19,12 +19,15 @@ def managed_string_allocate (compiler : ManagedCompiler) (length : MirValue) (st
                         (managed_emit(MirStore value (codegen_disp 32) length, after)) end)
                     (managed_allocate_sized compiler 6 bytes after_size))))));
 
+def managed_string_literal_count (bytes : List Nat) : Either NativeLowerError Nat :=
+    let count : Nat := length Nat bytes in
+    lower_map Unit Nat (fun (_ : Unit) => count) (lower_require (andb (leb_nat count (sub pe_max_rva 47))
+      (all Nat (fun (byte : Nat) => ltb_nat byte native_byte_base) bytes)) LowerResourceExhausted);
+
 def managed_string_literal (compiler : ManagedCompiler) (bytes : List Nat) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    let count : Nat := length Nat bytes in
-    lower_bind Unit ManagedResult (lower_require
-      (andb(leb_nat(count, sub pe_max_rva 47), all Nat (fun (byte : Nat) => ltb_nat byte native_byte_base) bytes)) LowerResourceExhausted)
-      (fun (_ : Unit) => lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
+    lower_bind Nat ManagedResult (managed_string_literal_count bytes)
+      (fun (count : Nat) => lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
         (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair symbol next =>
           let saved : ManagedState := managed_add_data
             (MirDataDef symbol False (append Nat bytes ([0] : List Nat))) next in

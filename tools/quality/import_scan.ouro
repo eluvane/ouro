@@ -17,11 +17,6 @@ inductive ImportScanStep : Type :=
 
 def import_scan_place (source : String) (offset : Nat) : Pair Nat Nat := qt_line_col(source, offset);
 
--- C-host search stops at NUL. Native search uses the full byte length.
-private def import_scan_nul_stops (byte : Nat) : Bool :=
-  match prim_string_index (prim_string_of_char_codes ([byte, ch_lf] : List Nat)) "\n" with
-  | Nothing => True | Just _ => False end;
-
 private def import_scan_find_from (source : String) (start : Nat)
     (matches : Nat -> Nat -> Bool) : Maybe Nat :=
   let size : Nat := prim_string_length source in
@@ -30,10 +25,8 @@ private def import_scan_find_from (source : String) (start : Nat)
     | Z => Nothing Nat
     | S remaining => let byte : Nat := prim_string_byte_at source pos in
         if matches pos byte then Just(Nat, pos)
-        else
-          let stopped : Bool := if is_nul byte then import_scan_nul_stops byte else False in
-          if stopped then Nothing Nat else find remaining (add pos 1)
-    end) (sub size start) start;
+        else find remaining (pos + 1)
+    end) (size - start) start;
 
 def import_scan_comment_past (source : String) (start : Nat) : Nat :=
   match import_scan_find_from source start (fun (_ : Nat) => is_lf) with
@@ -43,8 +36,8 @@ def import_scan_trivia (source : String) (start : Nat) : Nat :=
   (fix go (fuel : Nat) (pos : Nat) : Nat :=
     match fuel with
     | Z => pos
-    | S remaining => if ltb_nat(pos, prim_string_length source) then
-          if is_ws (prim_string_byte_at source pos) then go(remaining, add pos 1)
+    | S remaining => if pos < prim_string_length source then
+          if is_ws (prim_string_byte_at source pos) then go(remaining, pos + 1)
           else
             if qt_starts_at source pos "--" then
               go(remaining, import_scan_comment_past source pos)
@@ -60,11 +53,11 @@ def import_scan_quote_past (source : String) (start : Nat) : Maybe Nat :=
   (fix go (fuel : Nat) (pos : Nat) : Maybe Nat :=
     match fuel with
     | Z => Nothing Nat
-    | S remaining => if ltb_nat pos size then
+    | S remaining => if pos < size then
           let byte : Nat := prim_string_byte_at source pos in
-          if eq_nat byte ch_bslash then
-            if ltb_nat(add pos 1, size) then go(remaining, add pos 2) else Nothing Nat
-          else if eq_nat byte quote then Just(Nat, add pos 1) else go(remaining, add pos 1)
+          if byte == ch_bslash then
+            if pos + 1 < size then go(remaining, pos + 2) else Nothing Nat
+          else if byte == quote then Just(Nat, pos + 1) else go(remaining, pos + 1)
         else Nothing Nat
     end) (S size) (S start);
 
@@ -72,8 +65,8 @@ def import_scan_raw_start (source : String) (start : Nat) : Bool := qt_starts_at
 
 def import_scan_literal_past (source : String) (start : Nat) : Maybe Nat :=
   if import_scan_raw_start source start then
-    match import_scan_find_from source (add start 3) (fun (pos : Nat) (byte : Nat) =>
-        if eq_nat byte ch_quote then qt_starts_at source pos "\"#" else False) with
+    match import_scan_find_from source (start + 3) (fun (pos : Nat) (byte : Nat) =>
+        byte == ch_quote && qt_starts_at source pos "\"#") with
     | Nothing => Nothing Nat | Just at => Just(Nat, add at 2) end
   else import_scan_quote_past source start;
 
@@ -82,47 +75,47 @@ def import_scan_literal_past (source : String) (start : Nat) : Maybe Nat :=
 def import_scan_escaped (byte : Nat) (acc : List Nat) : List Nat := source_string_escape_byte byte acc;
 
 def import_scan_decoded (source : String) (first : Nat) (past : Nat) : Maybe String :=
-  let close : Nat := sub(past, 1) in
+  let close : Nat := past - 1 in
   (fix go (fuel : Nat) (pos : Nat) (acc : List Nat) : Maybe String :=
     match fuel with
     | Z => Nothing String
-    | S remaining => if ltb_nat pos close then
+    | S remaining => if pos < close then
           let byte : Nat := prim_string_byte_at source pos in
-          if eq_nat byte ch_bslash then
-            if ltb_nat(add pos 1, close) then
-              let escaped : Nat := prim_string_byte_at(source, add pos 1) in
-              let brace : Nat := add pos 2 in
-              if andb(eq_nat escaped 117,
-                  andb(ltb_nat brace close, eq_nat(prim_string_byte_at source brace, ch_lbrace))) then
+          if byte == ch_bslash then
+            if pos + 1 < close then
+              let escaped : Nat := prim_string_byte_at(source, pos + 1) in
+              let brace : Nat := pos + 2 in
+              if andb(escaped == 117,
+                  andb(brace < close, eq_nat(prim_string_byte_at source brace, ch_lbrace))) then
                 -- The lexer accepts at most six digits between the braces.
                 let raw : List Nat := prim_string_to_char_codes
-                  (prim_string_slice source brace (minNat (sub close brace) 8)) in
+                  (prim_string_slice source brace (minNat (close - brace) 8)) in
                 match source_unicode_braced raw with
                 | Nothing => Nothing String
                 | Just parsed => let (MkPair bytes rest) := parsed in
                   go(remaining, add(brace, sub(length Nat raw, length Nat rest)),
                     append Nat (reverse Nat bytes) acc)
                 end
-              else go(remaining, add pos 2, import_scan_escaped escaped acc)
+              else go(remaining, pos + 2, import_scan_escaped escaped acc)
             else Nothing String
-          else go(remaining, add pos 1, Cons Nat byte acc)
+          else go(remaining, pos + 1, Cons Nat byte acc)
         else Just(String, prim_string_of_char_codes(reverse Nat acc))
-    end) (add(sub past first, 1)) (add first 1) (Nil Nat);
+    end) (past - first + 1) (first + 1) (Nil Nat);
 
 def import_scan_literal_decoded (source : String) (first : Nat) (past : Nat) : Maybe String :=
   if import_scan_raw_start source first then
-    Just(String, prim_string_slice source (add first 3) (sub(past, add first 5)))
+    Just(String, prim_string_slice source (first + 3) (past - (first + 5)))
   else
-    let start : Nat := add first 1 in
-    let close : Nat := sub past 1 in
-    if andb(leb_nat start close, leb_nat past (prim_string_length source)) then
-      let operand : String := prim_string_slice source start (sub close start) in
+    let start : Nat := first + 1 in
+    let close : Nat := past - 1 in
+    if andb(start <= close, past <= prim_string_length source) then
+      let operand : String := prim_string_slice source start (close - start) in
       -- Escapes after an embedded NUL still need decoding.
       if prim_string_contains operand "\\" then import_scan_decoded source first past else Just String operand
     else import_scan_decoded source first past;
 
 def import_scan_at_byte (source : String) (pos : Nat) (byte : Nat) : Bool :=
-  andb(ltb_nat(pos, prim_string_length source), eq_nat(prim_string_byte_at source pos, byte));
+  andb(pos < prim_string_length source, eq_nat(prim_string_byte_at source pos, byte));
 
 def import_scan_group (source : String) (declaration : Nat) (first : Nat)
     (collected : List ScannedImport) : ImportScanStep :=
@@ -137,15 +130,15 @@ def import_scan_group (source : String) (declaration : Nat) (first : Nat)
               let plain : ScannedImport :=
                 MkScannedImport(path, Nothing String, declaration, quote, past, Nothing Nat) in
               if import_scan_at_byte source after ch_comma then
-                let next : Nat := import_scan_trivia(source, add after 1) in
+                let next : Nat := import_scan_trivia(source, after + 1) in
                 if import_scan_at_byte source next ch_semi then
-                  ImportScanOk(add next 1, Cons ScannedImport plain acc)
+                  ImportScanOk(next + 1, Cons ScannedImport plain acc)
                 else if orb(import_scan_at_byte source next ch_quote, import_scan_raw_start source next) then
                   go remaining next False (Cons ScannedImport plain acc)
                 else ImportScanBad next
               else if qt_at_word source after "as" then
                 if first_path then
-                  let alias_start : Nat := import_scan_trivia(source, add after 2) in
+                  let alias_start : Nat := import_scan_trivia(source, after + 2) in
                   match qt_ident_at source alias_start with
                   | Nothing => ImportScanBad alias_start
                   | Just alias => let alias_past : Nat := qt_ident_end source alias_start in
@@ -155,22 +148,22 @@ def import_scan_group (source : String) (declaration : Nat) (first : Nat)
                       let row : ScannedImport := MkScannedImport(path, Just(String, alias), declaration,
                           quote, past, Just(Nat, alias_start)) in
                       if import_scan_at_byte source next ch_semi then
-                        ImportScanOk(add next 1, Cons ScannedImport row acc)
+                        ImportScanOk(next + 1, Cons ScannedImport row acc)
                       else ImportScanOk(next, Cons ScannedImport row acc)
                   end
                 else ImportScanBad after
               else if import_scan_at_byte source after ch_semi then
-                ImportScanOk(add after 1, Cons ScannedImport plain acc)
+                ImportScanOk(after + 1, Cons ScannedImport plain acc)
               else ImportScanOk(after, Cons ScannedImport plain acc)
           end
         end
     end) (add(prim_string_length source, 1)) first True collected;
 
 private def import_scan_marker (source : String) (pos : Nat) (byte : Nat) : Bool :=
-  if eq_nat byte ch_minus then qt_starts_at source pos "--"
-  else if eq_nat byte 114 then import_scan_raw_start source pos
-  else if eq_nat byte 105 then qt_starts_at source pos "import"
-  else orb(eq_nat byte ch_quote, eq_nat byte ch_squote);
+  if byte == ch_minus then qt_starts_at source pos "--"
+  else if byte == 114 then import_scan_raw_start source pos
+  else if byte == 105 then qt_starts_at source pos "import"
+  else orb(byte == ch_quote, byte == ch_squote);
 
 -- The gap has no quotes or comments: the forward walk consumed those first.
 -- Carry the previous code byte across comments so their punctuation cannot
@@ -179,12 +172,12 @@ def import_scan_after_projection (source : String) (cursor : Nat) (start : Nat) 
   (fix before (fuel : Nat) (pos : Nat) : Bool :=
     match fuel with
     | Z => prior_dot
-    | S remaining => if ltb_nat cursor pos then
-        let previous : Nat := sub(pos, 1) in
+    | S remaining => if cursor < pos then
+        let previous : Nat := pos - 1 in
         let byte : Nat := prim_string_byte_at source previous in
-        if is_ws byte then before remaining previous else eq_nat byte ch_dot
+        if is_ws byte then before remaining previous else byte == ch_dot
       else prior_dot
-    end) (add(sub start cursor, 1)) start;
+    end) (start - cursor + 1) start;
 
 def scan_source_imports (input : String) : Either ImportScanError (List ScannedImport) :=
   -- Byte indexing is constant time on a flat host string.

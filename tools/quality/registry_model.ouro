@@ -311,15 +311,15 @@ def qr_fnmatch (name : String) (pat : String) : Bool :=
       | S fuel2 => let nlen : Nat := prim_string_length n in
         let plen : Nat := prim_string_length p in
         match plen with
-        | Z => eq_nat nlen 0
+        | Z => nlen == 0
         | S prest => let pc : Nat := prim_string_byte_at p 0 in
-          if eq_nat pc 42 then orb (go fuel2 n (prim_string_slice p 1 prest))
+          if pc == 42 then orb (go fuel2 n (prim_string_slice p 1 prest))
               (match nlen with | Z => False | S nrest => go fuel2 (prim_string_slice n 1 nrest) p end)
           else match nlen with
             | Z => False
             | S nrest =>
-                let ok : Bool := if eq_nat pc 63 then True else eq_nat(pc, prim_string_byte_at n 0) in
-                if ok then go fuel2 (prim_string_slice n 1 nrest) (prim_string_slice p 1 prest) else False
+                let ok : Bool := pc == 63 || pc == prim_string_byte_at n 0 in
+                ok && go fuel2 (prim_string_slice n 1 nrest) (prim_string_slice p 1 prest)
             end
         end
       end) (add(add(prim_string_length name, prim_string_length pat), 2))
@@ -328,8 +328,8 @@ def qr_fnmatch (name : String) (pat : String) : Bool :=
 def qr_parse_nat_field (j : Json) (k : String) : Maybe Nat := match qr_get j k with
     | Nothing => Nothing Nat
     | Just v => match v with
-      | JNum s => qt_parse_nat s | JNull => Nothing Nat | JBool _ => Nothing Nat
-      | JStr s => qt_parse_nat s | JArr _ => Nothing Nat | JObj _ => Nothing Nat end
+      | JNum s => qt_parse_nat s | JNull | JBool _ => Nothing Nat
+      | JStr s => qt_parse_nat s | JArr _ | JObj _ => Nothing Nat end
     end;
 
 def qr_load_debt_entry (item : Json) (idx : Nat) : QrDebt :=
@@ -350,22 +350,20 @@ def qr_load_debt_entries (items : List Json) : List QrDebt :=
     reverse_lin QrDebt ((fix go (xs : List Json) (idx : Nat) (acc : List QrDebt) : List QrDebt :=
         match xs with
         | Nil => acc
-        | Cons item rest => go rest (add idx 1) (Cons QrDebt (qr_load_debt_entry item idx) acc)
+        | Cons item rest => go rest (idx + 1) (Cons QrDebt (qr_load_debt_entry item idx) acc)
         end) items 0 []);
 
 def qr_debt_hit (e : QrDebt) (f : QrFinding) (profile : String) : Bool :=
-    if prim_string_eq(qr_find_code f, qr_debt_code e) then
-      if qr_fnmatch(qr_find_path f, qr_debt_glob e) then
-        elem String prim_string_eq profile (qr_debt_profiles e)
-      else False
-    else False;
+    prim_string_eq(qr_find_code f, qr_debt_code e) &&
+      qr_fnmatch(qr_find_path f, qr_debt_glob e) &&
+      elem String prim_string_eq profile (qr_debt_profiles e);
 
 def qr_inc_at (xs : List Nat) (idx : Nat) : List Nat :=
     reverse_lin Nat ((fix go (ys : List Nat) (i : Nat) (acc : List Nat) : List Nat :=
         match ys with
         | Nil => acc
-        | Cons n rest => let v : Nat := if eq_nat i idx then add n 1 else n in
-          go(rest, add i 1, Cons Nat v acc)
+        | Cons n rest => let v : Nat := if i == idx then add n 1 else n in
+          go(rest, i + 1, Cons Nat v acc)
         end) xs 0 []);
 
 def qr_apply_debt (findings : List QrFinding) (entries : List QrDebt) (profile : String)
@@ -380,7 +378,7 @@ def qr_apply_debt (findings : List QrFinding) (entries : List QrDebt) (profile :
             | Nil => go rest usage (Cons QrFinding f rev)
             | Cons e more => if qr_debt_hit e f profile then go rest (qr_inc_at usage idx)
                   (Cons QrFinding (qr_with_mark(f, Just(String, qr_debt_id e))) rev)
-              else search(more, add idx 1)
+              else search(more, idx + 1)
             end) entries 0
       end) findings zeros [];
 
@@ -563,7 +561,7 @@ def qr_list_eq (a : List String) (b : List String) : Bool :=
       | Nil => match ys with | Nil => True | Cons _ _ => False end
       | Cons x xr => match ys with
         | Nil => False
-        | Cons y yr => if prim_string_eq x y then go xr yr else False
+        | Cons y yr => prim_string_eq x y && go xr yr
         end
       end) a b;
 
@@ -573,22 +571,20 @@ def qr_is_digit (c : Nat) : Bool := is_digit c;
 
 def qr_code_suffix_ok (rest : String) : Bool :=
     let len : Nat := prim_string_length rest in
-    if ltb_nat len 4 then False
+    if len < 4 then False
     else
       (fix go (fuel : Nat) (i : Nat) : Bool := match fuel with
         | Z => False
-        | S fuel2 => if eq_nat i len then False
+        | S fuel2 => if i == len then False
           else
             let c : Nat := prim_string_byte_at rest i in
-            if qr_is_az c then go(fuel2, add i 1)
-            else if qr_is_digit c then
-              if eq_nat(sub len i, 3) then qt_chars_all qr_is_digit (prim_string_slice rest i (sub len i))
-              else False
-            else False
-        end) (add len 1) 0;
+            if qr_is_az c then go(fuel2, i + 1)
+            else qr_is_digit c && len - i == 3 &&
+              qt_chars_all qr_is_digit (prim_string_slice rest i (len - i))
+        end) (len + 1) 0;
 
 def qr_code_ok (code : String) : Bool :=
-    if prim_string_starts code "OURO-" then qr_code_suffix_ok (qt_drop_prefix code "OURO-") else False;
+    prim_string_starts code "OURO-" && qr_code_suffix_ok (qt_drop_prefix code "OURO-");
 
 def qr_clip_id_ok (code : String) : Bool :=
     if prim_string_starts code "OURO-CLIPPY-" then
@@ -597,9 +593,8 @@ def qr_clip_id_ok (code : String) : Bool :=
       | Nothing => False
       | Just dash => let fam : String := prim_string_slice rest 0 dash in
         let num : String := prim_string_slice rest (add dash 1) (sub(prim_string_length rest, add dash 1)) in
-        if andb(ltb_nat(0, prim_string_length fam), eq_nat(prim_string_length num, 3)) then
+        andb(ltb_nat(0, prim_string_length fam), eq_nat(prim_string_length num, 3)) &&
           andb (qt_chars_all qr_is_az fam) (qt_chars_all qr_is_digit num)
-        else False
       end
     else False;
 

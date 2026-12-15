@@ -217,11 +217,10 @@ def workflow_publish_setup_action (entries : List WorkflowEntry) (entry : Workfl
     if str_eq action "actions/checkout" then
       andb (workflow_field_equals entries (workflow_child_path step "with/ref") "${{ needs.candidate.outputs.sha }}")
         (workflow_field_equals entries (workflow_child_path step "with/persist-credentials") "false")
-    else if str_eq action "actions/download-artifact" then
+    else str_eq action "actions/download-artifact" &&
       andb (workflow_field_equals entries (workflow_child_path step "with/name")
               "${{ needs.assemble-release-files.outputs.artifact }}")
-        (workflow_field_equals entries (workflow_child_path step "with/path") "_build/release_bundle")
-    else False;
+        (workflow_field_equals entries (workflow_child_path step "with/path") "_build/release_bundle");
 
 
 def release_write_allowed_doc (path : String) (doc : WorkflowDoc) : Bool :=
@@ -336,7 +335,7 @@ def workflow_needs_match (entries : List WorkflowEntry) (path : String) (wanted 
         let needs : List String := if str_null raw then
             filter_map WorkflowEntry String (fun (entry : WorkflowEntry) => match entry with
               | WorkflowSequenceItem parent value => if str_eq parent path then Just String value else Nothing String
-              | WorkflowField _ _ _ => Nothing String | WorkflowBody _ _ => Nothing String
+              | WorkflowField _ _ _ | WorkflowBody _ _ => Nothing String
               end) entries
           else if andb (str_starts raw "[") (str_ends raw "]") then
             str_split (str_slice raw 1 (sub (str_len raw) 2)) ch_comma
@@ -479,7 +478,7 @@ def workflow_permission_issues_for_doc (path : String) (doc : WorkflowDoc)
     let entries : List WorkflowEntry := workflow_doc_entries doc in
     let composite : Bool := workflow_composite_path path in
     let release : Bool := str_eq (path_basename path) "ouro-release.yml" in
-    let attested : Bool := if release then workflow_attestation_allowed entries workflow_publication_condition else False in
+    let attested : Bool := release && workflow_attestation_allowed entries workflow_publication_condition in
     let parsed : List GateIssue := append GateIssue issues (workflow_doc_issues doc) in
     let issues0 : List GateIssue :=
       if composite then
@@ -606,9 +605,8 @@ def workflow_scan_actions (root : String) (workflows : List String) (scan : Work
          | FsWalkComplete actions =>
              do let! result := io_fold String WorkflowScan (workflow_scan_file root) scan actions;
                 io_pure (Pair GateCheck GateCheck) (workflow_scan_complete workflows actions result)
-         | FsWalkTruncated _ => workflow_scan_failure ".github/actions" walked scan
-         | FsWalkUnreadable _ => workflow_scan_failure ".github/actions" walked scan
-         | FsWalkUnsafe _ => workflow_scan_failure ".github/actions" walked scan
+         | FsWalkTruncated _ | FsWalkUnreadable _ | FsWalkUnsafe _ =>
+             workflow_scan_failure ".github/actions" walked scan
          end
     end;
 
@@ -620,7 +618,6 @@ def workflow_policy_checks (root : String) : IO (Pair GateCheck GateCheck) :=
        | FsWalkComplete paths =>
            do let! scan := io_fold String WorkflowScan (workflow_scan_file root) empty paths;
               workflow_scan_actions root paths scan
-       | FsWalkTruncated _ => workflow_scan_failure ".github/workflows" walked empty
-       | FsWalkUnreadable _ => workflow_scan_failure ".github/workflows" walked empty
-       | FsWalkUnsafe _ => workflow_scan_failure ".github/workflows" walked empty
+       | FsWalkTruncated _ | FsWalkUnreadable _ | FsWalkUnsafe _ =>
+           workflow_scan_failure ".github/workflows" walked empty
        end

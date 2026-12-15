@@ -41,7 +41,7 @@ def native_pe_import_library_symbols (library : NativePeImportLibrary) : List St
 
 -- Subtraction guards avoid computing an unchecked offset + width.
 def native_pe_inspect_range (size : Nat) (offset : Nat) (width : Nat) : Bool :=
-    andb(leb_nat offset size, leb_nat(width, sub size offset));
+    andb(offset <= size, width <= size - offset);
 
 def native_pe_inspect_u32_span : Nat := mul(256, mul(256, mul 256 256));
 
@@ -53,7 +53,7 @@ def native_pe_inspect_u16 (image : String) (offset : Nat) : Nat :=
 
 def native_pe_inspect_u32 (image : String) (offset : Nat) : Nat :=
     add (native_pe_inspect_u16 image offset)
-      (mul(mul 256 256, native_pe_inspect_u16(image, add offset 2)));
+      (mul(mul 256 256, native_pe_inspect_u16(image, offset + 2)));
 
 def native_pe_inspect_overlaps (address : Nat) (span : Nat)
     (sections : List NativePeInspectSection) : Bool :=
@@ -83,7 +83,7 @@ def native_pe_inspect_sections_with (read : Nat -> Either NativePeInspectError N
             (andb (native_pe_inspect_range native_pe_inspect_u32_span raw_start raw_size)
               (orb(eq_nat raw_size 0, leb_nat headers_size raw_start)))) in
         if valid then
-          match go(rest, add offset 40) with
+          match go(rest, offset + 40) with
           | Left error => Left NativePeInspectError (List NativePeInspectSection) error
           | Right tail => if native_pe_inspect_overlaps address span tail then
               Left(NativePeInspectError, List NativePeInspectSection, NativePeRvaError "ambiguous" address)
@@ -101,33 +101,33 @@ def NativePeSectionTableReader : Type :=
 def native_pe_inspect_sections (image : String) : NativePeSectionTableReader :=
     native_pe_inspect_sections_with (fun (offset : Nat) =>
       Right NativePeInspectError NativePeInspectSection (native_pe_inspect_section
-        (native_pe_inspect_u32(image, add offset 8)) (native_pe_inspect_u32(image, add offset 12))
-        (native_pe_inspect_u32(image, add offset 16)) (native_pe_inspect_u32(image, add offset 20))))
+        (native_pe_inspect_u32(image, offset + 8)) (native_pe_inspect_u32(image, offset + 12))
+        (native_pe_inspect_u32(image, offset + 16)) (native_pe_inspect_u32(image, offset + 20))))
       (str_len image);
 
 def native_pe_inspect_optional_with (image : String) (read_sections : NativePeSectionTableReader) (pe : Nat)
     : Either NativePeInspectError NativePeInspectHeaders :=
-    let optional : Nat := add pe 24 in
-    let optional_size : Nat := native_pe_inspect_u16(image, add pe 20) in
-    let sections : Nat := native_pe_inspect_u16(image, add pe 6) in
+    let optional : Nat := pe + 24 in
+    let optional_size : Nat := native_pe_inspect_u16(image, pe + 20) in
+    let sections : Nat := native_pe_inspect_u16(image, pe + 6) in
     if
-      andb (leb_nat 128 optional_size)
+      andb (128 <= optional_size)
       (native_pe_inspect_range (str_len image) optional optional_size) then
       if eq_nat(native_pe_inspect_u16 image optional, add(mul 2 256, 11)) then
-        let count : Nat := native_pe_inspect_u32(image, add optional 108) in
-        if andb(leb_nat 2 count, native_pe_inspect_range optional_size 112 (mul 8 count)) then
-          if andb(leb_nat 1 sections, leb_nat sections 96) then
-            let table : Nat := add optional optional_size in
-            let headers_size : Nat := native_pe_inspect_u32(image, add optional 60) in
+        let count : Nat := native_pe_inspect_u32(image, optional + 108) in
+        if andb(2 <= count, native_pe_inspect_range optional_size 112 (8 * count)) then
+          if andb(1 <= sections, sections <= 96) then
+            let table : Nat := optional + optional_size in
+            let headers_size : Nat := native_pe_inspect_u32(image, optional + 60) in
             if
-              andb (leb_nat(headers_size, str_len image))
-              (native_pe_inspect_range headers_size table (mul sections 40)) then
+              andb (headers_size <= str_len image)
+              (native_pe_inspect_range headers_size table (sections * 40)) then
               match read_sections headers_size sections table with
               | Left error => Left NativePeInspectError NativePeInspectHeaders error
               | Right parsed => Right NativePeInspectError NativePeInspectHeaders
                   (NativePeInspectHeadersOf parsed
-                    (native_pe_inspect_u32(image, add optional 120))
-                    (native_pe_inspect_u32(image, add optional 124)))
+                    (native_pe_inspect_u32(image, optional + 120))
+                    (native_pe_inspect_u32(image, optional + 124)))
               end
             else
               Left NativePeInspectError NativePeInspectHeaders (NativePeHeaderError "section_table" table)
@@ -146,11 +146,11 @@ def native_pe_inspect_headers_with (image : String) (optional : Nat -> Either Na
     : Either NativePeInspectError NativePeInspectHeaders :=
     if andb(leb_nat(64, str_len image), str_eq(str_slice image 0 2, "MZ")) then
       let pe : Nat := native_pe_inspect_u32 image 60 in
-      if andb(leb_nat 64 pe, native_pe_inspect_range (str_len image) pe 24) then
+      if andb(64 <= pe, native_pe_inspect_range (str_len image) pe 24) then
         if
           andb (eq_nat(native_pe_inspect_u16 image pe, add(mul 69 256, 80)))
-            (eq_nat(native_pe_inspect_u16(image, add pe 2), 0)) then
-          if eq_nat(native_pe_inspect_u16(image, add pe 4), add(mul 134 256, 100)) then
+            (eq_nat(native_pe_inspect_u16(image, pe + 2), 0)) then
+          if eq_nat(native_pe_inspect_u16(image, pe + 4), add(mul 134 256, 100)) then
             optional pe
           else
             Left NativePeInspectError NativePeInspectHeaders (NativePeHeaderError "machine" pe)
@@ -184,7 +184,7 @@ def native_pe_inspect_find_section (rva : Nat)
 
 def native_pe_inspect_map (sections : List NativePeInspectSection) (rva : Nat) (width : Nat)
     : Either NativePeInspectError NativePeInspectSpan :=
-    if eq_nat rva 0 then
+    if rva == 0 then
       Left NativePeInspectError NativePeInspectSpan (NativePeRvaError "unmapped" rva)
     else
       if native_pe_inspect_range native_pe_inspect_u32_span rva width then
@@ -206,15 +206,15 @@ def native_pe_inspect_ascii (image : String) (start : Nat) (available : Nat)
   fix go (fuel : Nat) (size : Nat) : Either NativePeInspectError String :=
     match fuel with
     | Z => Left NativePeInspectError String (NativePeImportError "name_limit" start)
-    | S rest => if ltb_nat size available then
-        let byte : Nat := prim_string_byte_at(image, add start size) in
-        if eq_nat byte 0 then
-          if eq_nat size 0 then
+    | S rest => if size < available then
+        let byte : Nat := prim_string_byte_at(image, start + size) in
+        if byte == 0 then
+          if size == 0 then
             Left NativePeInspectError String (NativePeImportError "empty_name" start)
           else Right NativePeInspectError String (str_slice image start size)
         else
-          if ltb_nat byte 128 then go(rest, S size)
-          else Left NativePeInspectError String (NativePeImportError("ascii", add start size))
+          if byte < 128 then go(rest, S size)
+          else Left NativePeInspectError String (NativePeImportError("ascii", start + size))
       else Left NativePeInspectError String (NativePeImportError "name_terminator" start)
     end;
 
@@ -236,23 +236,23 @@ def native_pe_inspect_thunks (image : String) (sections : List NativePeInspectSe
     match fuel with
     | Z => Left(NativePeInspectError, List String, NativePeImportError "thunk_limit" start)
     | S rest => if native_pe_inspect_range available cursor 8 then
-        let offset : Nat := add start cursor in
+        let offset : Nat := start + cursor in
         let low : Nat := native_pe_inspect_u32 image offset in
-        let high : Nat := native_pe_inspect_u32(image, add offset 4) in
-        if andb(eq_nat low 0, eq_nat high 0) then
+        let high : Nat := native_pe_inspect_u32(image, offset + 4) in
+        if andb(low == 0, high == 0) then
           Right(NativePeInspectError, List String, reverse_lin String symbols)
         else
-          if leb_nat(128, prim_string_byte_at(image, add offset 7)) then
+          if leb_nat(128, prim_string_byte_at(image, offset + 7)) then
             Left(NativePeInspectError, List String, NativePeImportError "ordinal" offset)
           else
             if
-              andb (eq_nat high 0)
-                (ltb_nat(prim_string_byte_at(image, add offset 3), 128)) then
+              andb (high == 0)
+                (ltb_nat(prim_string_byte_at(image, offset + 3), 128)) then
               match native_pe_inspect_name image sections low 2 with
               | Left error => Left NativePeInspectError (List String) error
               | Right name => if elem String str_eq name symbols then
                   Left(NativePeInspectError, List String, NativePeDuplicateSymbol name)
-                else go(rest, add cursor 8, Cons String name symbols)
+                else go(rest, cursor + 8, Cons String name symbols)
               end
             else Left(NativePeInspectError, List String, NativePeImportError "name_rva" offset)
       else Left(NativePeInspectError, List String, NativePeImportError "thunk_terminator" start)
@@ -261,8 +261,8 @@ def native_pe_inspect_thunks (image : String) (sections : List NativePeInspectSe
 def native_pe_inspect_library (image : String) (sections : List NativePeInspectSection)
     (offset : Nat) (dll : String) : Either NativePeInspectError NativePeImportLibrary :=
     let original : Nat := native_pe_inspect_u32 image offset in
-    let first : Nat := native_pe_inspect_u32(image, add offset 16) in
-    let lookup : Nat := match eq_nat original 0 with | True => first | False => original end in
+    let first : Nat := native_pe_inspect_u32(image, offset + 16) in
+    let lookup : Nat := match original == 0 with | True => first | False => original end in
     match native_pe_inspect_map sections lookup 8 with
     | Left error => Left NativePeInspectError NativePeImportLibrary error
     | Right span => let (NativePeInspectSpanAt start available) := span in
@@ -275,10 +275,10 @@ def native_pe_inspect_library (image : String) (sections : List NativePeInspectS
 
 def native_pe_inspect_null_descriptor (image : String) (offset : Nat) : Bool :=
     andb (eq_nat(native_pe_inspect_u32 image offset, 0))
-      (andb (eq_nat(native_pe_inspect_u32(image, add offset 4), 0))
-        (andb (eq_nat(native_pe_inspect_u32(image, add offset 8), 0))
-          (andb (eq_nat(native_pe_inspect_u32(image, add offset 12), 0))
-            (eq_nat(native_pe_inspect_u32(image, add offset 16), 0)))));
+      (andb (eq_nat(native_pe_inspect_u32(image, offset + 4), 0))
+        (andb (eq_nat(native_pe_inspect_u32(image, offset + 8), 0))
+          (andb (eq_nat(native_pe_inspect_u32(image, offset + 12), 0))
+            (eq_nat(native_pe_inspect_u32(image, offset + 16), 0)))));
 
 def native_pe_inspect_descriptors (image : String) (sections : List NativePeInspectSection)
     (start : Nat) (size : Nat)
@@ -289,12 +289,12 @@ def native_pe_inspect_descriptors (image : String) (sections : List NativePeInsp
     match fuel with
     | Z => Left(NativePeInspectError, List NativePeImportLibrary, NativePeImportError "descriptor_limit" start)
     | S rest => if native_pe_inspect_range size cursor 20 then
-        let offset : Nat := add start cursor in
+        let offset : Nat := start + cursor in
         if native_pe_inspect_null_descriptor image offset then
           Right(NativePeInspectError, List NativePeImportLibrary, reverse_lin NativePeImportLibrary libraries)
         else
           match native_pe_inspect_name image sections
-            (native_pe_inspect_u32(image, add offset 12)) 0 with
+            (native_pe_inspect_u32(image, offset + 12)) 0 with
           | Left error => Left NativePeInspectError (List NativePeImportLibrary) error
           | Right dll =>
               let name : String := str_lower dll in
@@ -305,7 +305,7 @@ def native_pe_inspect_descriptors (image : String) (sections : List NativePeInsp
               else
                 match native_pe_inspect_library image sections offset name with
                 | Left error => Left NativePeInspectError (List NativePeImportLibrary) error
-                | Right library => go(rest, add cursor 20, Cons NativePeImportLibrary library libraries)
+                | Right library => go(rest, cursor + 20, Cons NativePeImportLibrary library libraries)
                 end
           end
       else

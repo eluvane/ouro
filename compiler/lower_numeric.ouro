@@ -1,0 +1,58 @@
+import "lower_nat.ouro", "literal_float.ouro", "primitive_contracts.ouro", "../std/natx.ouro";
+
+def literal_expected_word (env : LowerEnv) (expected : Maybe Surface) : Maybe PrimitiveWord :=
+    if let Just typ := expected then
+      if let SConst name := typ then
+        let slots : List Nat := env_word_slots env in
+        let target : Nat := env_literal_type_id env name in
+        if eqNat target Z then Nothing PrimitiveWord else
+          (fix lookup (words : List PrimitiveWord) (ids : List Nat) : Maybe PrimitiveWord :=
+            match words with | Nil => Nothing PrimitiveWord
+            | Cons word tail => match ids with
+              | Nil => Nothing PrimitiveWord
+              | Cons current rest => if eqNat current target then Just PrimitiveWord word
+                else match rest with | Nil => Nothing PrimitiveWord | Cons _ after => lookup tail after end
+              end
+            end) primitive_words slots
+      else Nothing PrimitiveWord
+    else Nothing PrimitiveWord;
+
+def literal_constructor (env : LowerEnv) (word : PrimitiveWord) (argument : Surface) : Surface :=
+    let slot : Nat := S (mul 2 (primitive_word_code word)) in
+    match nth_nat_or_zero (env_word_slots env) slot with
+    | Z => hole0
+    | S index => SApp (SConst (S index)) argument
+    end;
+
+private def literal_integer_bits (word : PrimitiveWord) (negative : Bool) (value : Nat) : Maybe Nat :=
+    let width : Nat := primitive_word_bits word in
+    if primitive_word_signed word then
+      let limit : Nat := pow_nat 2 (sub width 1) in
+      if negative then
+        if compiler_le_nat value limit then
+          Just Nat (if eqNat value Z then Z else sub (add limit limit) value)
+        else Nothing Nat
+      else if compiler_lt_nat value limit then Just Nat value else Nothing Nat
+    else if negative then Nothing Nat
+    else if compiler_lt_nat value (pow_nat 2 width) then Just Nat value else Nothing Nat;
+
+def lower_numeric_literal (fuel : Nat) (env : LowerEnv) (expected : Maybe Surface)
+    (self : Maybe Nat) (locals : List (Pair Nat Surface)) (negative : Bool)
+    (magnitude places : Nat) : Surface :=
+    let natural : Nat -> Surface := lower_nat_literal fuel env self locals in
+    match literal_expected_word env expected with
+    | Nothing => if orb negative (notb (eqNat places Z)) then hole0 else natural magnitude
+    | Just word =>
+        if primitive_word_float word then
+          let wide : Bool := primitive_word_equal word PrimitiveWordF64 in
+          let carrier : PrimitiveWord := if wide then PrimitiveWordU64 else PrimitiveWordU32 in
+          match literal_float_bits wide negative magnitude places with
+          | Nothing => hole0
+          | Just bits => literal_constructor env word (literal_constructor env carrier (natural bits))
+          end
+        else if eqNat places Z then
+          match literal_integer_bits word negative magnitude with
+          | Just bits => literal_constructor env word (natural bits)
+          | Nothing => hole0 end
+        else hole0
+    end;

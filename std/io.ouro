@@ -66,17 +66,69 @@ def read_chunk : Nat := mul 64 64;
 -- The byte limit for `read_all` is `read_chunk * read_all_fuel`.
 def read_all_fuel : Nat := mul(add 128 128, add 128 128);
 
-def read_all_go : Nat -> String -> IO String :=
-  fix read_all_go (fuel : Nat) (acc : String) : IO String := match fuel with
-    | Z => io_pure String acc
-    | S fuel2 =>
-        io_bind String String (prim_stdin_read_bytes read_chunk)
-          (fun (chunk : String) => match prim_string_length chunk with
-            | Z => io_pure String acc
-            | S _ => read_all_go(fuel2, prim_string_concat acc chunk)
-            end)
-    end;
+inductive StdinReadResult : Type :=
+  | StdinReadEnd : String -> StdinReadResult
+  | StdinReadLimit : String -> StdinReadResult;
 
--- Read until the runtime returns an empty block or the read budget runs out.
--- Budget exhaustion returns the collected bytes without a truncation flag.
-def read_all : IO String := read_all_go read_all_fuel "";
+-- Slot i holds 2^i consecutive reads. Lower slots contain newer input.
+-- Merge whole strings so the stack never grows with the number of bytes.
+private def stdin_push : List (Maybe String) -> String -> List (Maybe String) :=
+    fix push (slots : List (Maybe String)) (chunk : String) : List (Maybe String) :=
+      match slots with
+      | Nil => [Just String chunk]
+      | Cons slot rest => match slot with
+          | Nothing => Cons (Maybe String) (Just String chunk) rest
+          | Just older => Cons (Maybe String) (Nothing String) (push rest (prim_string_concat older chunk))
+          end
+      end;
+
+private def stdin_finish : List (Maybe String) -> String -> String :=
+    fix finish (slots : List (Maybe String)) (suffix : String) : String :=
+      match slots with
+      | Nil => suffix
+      | Cons slot rest => match slot with
+          | Nothing => finish rest suffix
+          | Just older => finish rest
+              (if let Z := prim_string_length suffix then older else prim_string_concat older suffix)
+          end
+      end;
+
+-- StdinReadEnd records an empty read. StdinReadLimit returns the bytes read in
+-- max_reads calls and leaves the next byte in the stream. Short nonempty reads count as calls.
+def read_all_bounded (max_reads : Nat) : IO StdinReadResult :=
+    (fix read (left : Nat) (slots : List (Maybe String)) : IO StdinReadResult :=
+      match left with
+      | Z => io_pure StdinReadResult (StdinReadLimit (stdin_finish slots ""))
+      | S remaining =>
+          do let! chunk := prim_stdin_read_bytes read_chunk;
+             match prim_string_length chunk with
+             | Z => io_pure StdinReadResult (StdinReadEnd (stdin_finish slots ""))
+             | S _ => read remaining (stdin_push slots chunk)
+             end
+      end) max_reads [];
+
+-- Append at most fuel reads to prefix. Use read_all_bounded when the caller needs the stop reason.
+def read_all_go (fuel : Nat) (prefix : String) : IO String :=
+    let finish (text : String) : IO String :=
+      io_pure String (if let Z := prim_string_length prefix then text else
+        if let Z := prim_string_length text then prefix else prim_string_concat prefix text) in
+    do let! result := read_all_bounded fuel;
+       match result with
+       | StdinReadEnd text => finish text
+       | StdinReadLimit text => finish text
+       end
+
+-- At the read limit, probe one byte for EOF. Excess input exits with status 73.
+def read_all : IO String :=
+    do let! result := read_all_bounded read_all_fuel;
+       match result with
+       | StdinReadEnd text => io_pure String text
+       | StdinReadLimit text =>
+           do let! probe := prim_stdin_read_bytes 1;
+              match prim_string_length probe with
+              | Z => io_pure String text
+              | S _ => do eprintln "read_all: standard input exceeds the read limit";
+                          exit 73;
+                          io_pure String ""
+              end
+       end

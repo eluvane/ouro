@@ -1,0 +1,87 @@
+import "../compiler/native/execution_contracts.ouro", "../compiler/native/managed_stdio_compile.ouro",
+  "../compiler/native/codegen.ouro", "../compiler/native/mir.ouro", "native_build_core.ouro",
+  "../compiler/native/lower_model.ouro", "../compiler/native/errors_model.ouro", "../compiler/checked_program.ouro",
+  "../compiler/source_text.ouro", "../compiler/pipeline_abi.ouro", "../std/listx.ouro";
+
+private inductive ExecutionTarget : Type :=
+  | ExecutionTargetOf : NativeExecutionRule -> String -> Nat -> ExecutionTarget;
+
+private def execution_option_name (rule : NativeExecutionRule) : String := match rule with
+    | NativeNoAlloc => "--noalloc" | NativeTailRec => "--tailrec" end;
+
+private def execution_failure_message (failure : NativeExecutionFailure) : String := match failure with
+    | NativeExecutionAllocation id => str_concat("managed allocation in symbol ", str_of_nat id)
+    | NativeExecutionIndirect id => str_concat("indirect call in symbol ", str_of_nat id)
+    | NativeExecutionMissing id => str_concat("no local body for symbol ", str_of_nat id)
+    | NativeExecutionRecursive id => str_concat("recursive call remains to symbol ", str_of_nat id)
+    | NativeExecutionBudget => "execution contract budget exhausted" end;
+
+private def execution_build_error (rule : NativeExecutionRule) (name message : String) : NativeBuildFailure :=
+    NativeBuildConfiguration (str_join " " [execution_option_name rule, name, message]);
+
+private def execution_resolve (lowered : NativeLoweredProgram) (rule : NativeExecutionRule) (name : String)
+    : Either NativeBuildFailure ExecutionTarget :=
+    let (NativeLoweredOf checked contracts program) := lowered in
+    let (MkIntern names _ _ _) := checked_program_intern checked in
+    let absent : Either NativeBuildFailure ExecutionTarget := Left NativeBuildFailure ExecutionTarget
+      (execution_build_error rule name "requires a defined scalar function") in
+    match source_lookup_id names (prim_string_to_char_codes name) with | Nothing => absent
+    | Just id => match lower_find_contract id contracts with | Nothing => absent
+      | Just contract => match contract with | LowerContractOf _ _ _ _ binding =>
+        match binding with | Just _ => absent | Nothing =>
+          let (MirProgramDef functions _ _ _) := program in
+          match mir_find_function id functions with | Nothing => absent
+          | Just _ => Right NativeBuildFailure ExecutionTarget (ExecutionTargetOf rule name id) end end end end end;
+
+private def execution_targets (lowered : NativeLoweredProgram) (contracts : NativeBuildContracts)
+    : Either NativeBuildFailure (List ExecutionTarget) :=
+    let (NativeBuildContractsOf noalloc tailrec) := contracts in
+    let prepend (rule : NativeExecutionRule) (name : Maybe String)
+        (rest : Unit -> Either NativeBuildFailure (List ExecutionTarget)) : Either NativeBuildFailure (List ExecutionTarget) :=
+      match name with | Nothing => rest MkUnit
+      | Just value => match execution_resolve lowered rule value with
+        | Left error => Left NativeBuildFailure (List ExecutionTarget) error
+        | Right target => mapRight NativeBuildFailure (List ExecutionTarget) (List ExecutionTarget)
+            (Cons ExecutionTarget target) (rest MkUnit) end end in
+    prepend NativeNoAlloc noalloc (fun (_ : Unit) => prepend NativeTailRec tailrec
+      (fun (_ : Unit) => Right NativeBuildFailure (List ExecutionTarget) ([] : List ExecutionTarget)));
+
+private def execution_check_targets (limits : MirLimits) (program : MirProgram)
+    : List ExecutionTarget -> Either NativeBuildFailure Unit :=
+  fix check (remaining : List ExecutionTarget) : Either NativeBuildFailure Unit := match remaining with
+    | Nil => Right NativeBuildFailure Unit MkUnit
+    | Cons target rest => let (ExecutionTargetOf rule name id) := target in
+      match execution_contract_check limits program rule id with | Right _ => check rest
+      | Left cause => Left NativeBuildFailure Unit (execution_build_error rule name (execution_failure_message cause)) end end;
+
+private def execution_compile (limits : MirLimits) (program : MirProgram) (targets : List ExecutionTarget)
+    : Either NativeBuildFailure NativeImage :=
+    let backend_error (error : NativeCodegenError) : NativeBuildFailure :=
+      NativeBuildSource (NativeSourceLowerError (LowerBackendFailure error)) in
+    let roots : List Nat := map ExecutionTarget Nat (fun (target : ExecutionTarget) =>
+      let (ExecutionTargetOf _ _ id) := target in id) targets in
+    match mir_validate limits program with
+    | Left cause => Left NativeBuildFailure NativeImage (backend_error (NativeMirError cause))
+    | Right checked => match codegen_optimize_with roots limits checked with
+      | Left cause => Left NativeBuildFailure NativeImage (backend_error (NativeMirError cause))
+      | Right verified => match execution_check_targets limits verified targets with
+        | Left error => Left NativeBuildFailure NativeImage error
+        | Right _ => mapLeft NativeCodegenError NativeImage NativeBuildFailure backend_error (codegen_checked verified)
+        end end end;
+
+def native_build_checked_image (request : NativeBuildRequest) (checked : CheckedProgram)
+    : Either NativeBuildFailure NativeImage :=
+    let fuel : Nat := native_build_request_fuel request in
+    let entry : List Nat := prim_string_to_char_codes (native_build_request_entry request) in
+    let contracts : NativeBuildContracts := native_build_request_contracts request in
+    let (NativeBuildContractsOf noalloc tailrec) := contracts in
+    let specified (name : Maybe String) : Bool := match name with | Nothing => False | Just _ => True end in
+    match orb (specified noalloc) (specified tailrec) with | False =>
+      mapLeft NativeSourceError NativeImage NativeBuildFailure NativeBuildSource
+        (native_compile_checked_auto fuel native_build_limits entry checked)
+    | True => match native_lower_checked_by_name fuel native_build_limits entry checked with
+      | Left error => Left NativeBuildFailure NativeImage (NativeBuildSource error)
+      | Right lowered => match execution_targets lowered contracts with
+        | Left error => Left NativeBuildFailure NativeImage error
+        | Right targets => let (NativeLoweredOf _ _ program) := lowered in
+          execution_compile native_build_limits program targets end end end;

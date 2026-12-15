@@ -113,13 +113,18 @@ The exact metadata and concurrency limits are in the
 [runtime contract](effects_design.md#runtime-surface). Artifact publication
 retains its separate contract.
 
-`fix --write` and `fmt --write` run `ouro-fix-check` before replacement. The
-worker accepts candidate bytes on stdin or `SOURCE file PATH`. It reads each
-normalized imported path once and checks file kinds in dependency order before
-passing the captured bytes to the compiler.
+`fix --write` and `fmt --write` run `ouro-fix-check` before replacement. For an
+edit the worker accepts `SOURCE ORIGINAL_BYTES+CANDIDATE_BYTES` and reads the
+two sources in order from stdin. File mode uses `SOURCE pair-file PATH
+ORIGINAL_BYTES+CANDIDATE_BYTES` with the same bytes in `PATH`. Each source has
+an 8 MiB limit. For each version the worker reads each normalized imported path
+once and checks file kinds in dependency order. A successful edit produces a
+completion record for each version. The single-source forms are `SOURCE
+STDIN_BYTES` and `SOURCE file PATH`. On Windows the two versions share the
+worker's 120-second deadline and memory cap.
 
 POSIX C-host bounded capture returns OS status 120. The frontend then uses file mode and
-`process_run_spec_checked`. On this path the 120-second deadline and memory
+`process_run_expected_codes`. On this path the 120-second deadline and memory
 cap do not apply. If the worker hangs, the caller can wait indefinitely.
 
 Formatter writes skip the gate only when the original

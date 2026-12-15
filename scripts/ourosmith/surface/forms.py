@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import struct
 
 from ourosmith.surface.gen import IDENTITY_IO, PRELUDE, nat_output
 
@@ -10,6 +11,62 @@ def programs(seed):
     n, m = seed % 7, (seed * 3) % 5
     values = [(seed + i) % 7 for i in range(seed % 6)]
     flag = "True" if seed % 2 else "False"
+    digit = seed % 9 + 1
+    expected_bits = int.from_bytes(struct.pack(">f", -digit / 10), "big")
+    yield "machine-literals", PRELUDE + f"""representation Bool := "ouro.bool";
+intrinsic I8 : Type := "ouro.i8";
+intrinsic U32 : Type := "ouro.u32";
+intrinsic F32 : Type := "ouro.f32";
+intrinsic small_literal : Nat -> I8 := "ouro.i8.literal";
+intrinsic word_literal : Nat -> U32 := "ouro.u32.literal";
+intrinsic single_from_bits : U32 -> F32 := "ouro.convert.u32.f32.reinterpret";
+intrinsic small_bits : I8 -> Nat := "ouro.i8.to_nat.bits";
+intrinsic single_bits : F32 -> U32 := "ouro.convert.f32.u32.reinterpret";
+intrinsic word_equal : U32 -> U32 -> Bool := "ouro.u32.eq";
+def signed : I8 := -{digit};
+def fraction : F32 := -0.{digit};
+def result : Nat :=
+  if word_equal (single_bits fraction) (word_literal {expected_bits}) then
+    if word_equal (word_literal (small_bits signed)) (word_literal {256 - digit}) then 1 else 0
+  else 0;
+""", 1, False
+    word = (250 + m + 2 * (n + 1)) % 256
+    yield "infix-arithmetic", PRELUDE + f"""representation Bool := "ouro.bool";
+intrinsic U8 : Type := "ouro.u8";
+intrinsic byte_literal : Nat -> U8 := "ouro.u8.literal";
+intrinsic byte_bits : U8 -> Nat := "ouro.u8.to_nat.bits";
+intrinsic byte_add : U8 -> U8 -> U8 := "ouro.u8.add.wrap";
+intrinsic byte_mul : U8 -> U8 -> U8 := "ouro.u8.mul.wrap";
+intrinsic byte_less : U8 -> U8 -> Bool := "ouro.u8.lt";
+intrinsic byte_equal : U8 -> U8 -> Bool := "ouro.u8.eq";
+def scaled (x : U8) : U8 := x + 2 * {n + 1};
+def sample : U8 := scaled {250 + m};
+def result : Nat := if sample <= {n} then S (byte_bits sample) else 0;
+""", word + 1 if word <= n else 0, False
+    first, last = n % 4, m % 4
+    step = 1 if first <= last else -1
+    forward, backward = 0, 1
+    for index in range(first, last, step):
+        forward = 2 * forward + index
+    for index in range(last, first - step, -step):
+        backward = 2 * backward + index
+    yield "range-fold", PRELUDE + f"""def fold (first last : Nat) : Nat :=
+  for index in first..last with subtotal := 0 do add (add subtotal subtotal) index end;
+def inclusive (first last : Nat) : Nat :=
+  for index in first..=last with subtotal := 1 do add (add subtotal subtotal) index end;
+def result : Nat := add (fold {first} {last}) (inclusive {last} {first});
+""", forward + backward, False
+    yield "interpolated-string", PRELUDE + """representation Bool := "ouro.bool";
+intrinsic prim_string_concat : String -> String -> String := "ouro.string.concat";
+intrinsic prim_string_of_nat : Nat -> String := "ouro.string.of_nat";
+intrinsic prim_string_eq : String -> String -> Bool := "ouro.string.eq";
+def message (count : Nat) (ok : Bool) (unit : String) : String := f"{{{unit}}}:{count}/{ok}";
+""" + f"""def result : Nat := match prim_string_eq (message {n} {flag} "ms") "{{ms}}:{n}/{flag.lower()}" with
+  | True => 1 | False => 0 end;
+""", 1, False
+    yield "static-definition", PRELUDE + f"""static def subtotal : Nat := add {n} {m};
+def result : Nat := add subtotal {n};
+""", 2 * n + m, False
     yield "polymorphic-id", PRELUDE + f"""def identity (A : Type) (value : A) : A := value;
 def result : Nat := match identity Bool {flag} with
   | True => identity Nat {n} | False => identity Nat {m} end;

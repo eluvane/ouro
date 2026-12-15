@@ -19,8 +19,41 @@ private def gc_test_shadow_descriptor_order : Test :=
          end
        end);
 
+private def gc_test_allocation_layout : Test :=
+    let name : String := "All Win64 allocation sites load the budget after the shared descriptor table" in
+    let other : MirInstruction := MirManagedAlloc 2 10 11 101 (mir_fixture_nat MirUSize 40) in
+    let base : MirProgram := gc_test_heap [other, gc_test_allocate] [] [] [gc_test_body 2 [other]] MirNoGc in
+    let (MirProgramDef functions objects libraries entry) := base in
+    let program : MirProgram := MirProgramDef functions
+      (Cons MirData (MirDataDef 101 False (mir_managed_descriptor_bytes 11)) objects) libraries entry in
+    let symbols : List Nat := concat_map CodegenAtom Nat (fun (atom : CodegenAtom) =>
+      if let CodegenSymbolAddress symbol _ := atom then [symbol] else []) (codegen_runtime_initialize program entry) in
+    match mir_validate mir_default_limits program with
+    | Left error => test_fail name (mir_test_error_text error)
+    | Right checked => let (MirChecked verified) := checked in match codegen_prepare verified with
+      | Left _ => test_fail name "code preparation failed"
+      | Right prepared =>
+        let (CodegenPreparedOf image _) := prepared in
+        let (PeProgramParts text _ writable _ _ _ _ _) := image in
+        -- mov r10, [rax + 136]. The footer follows six 16-byte entries and the 40-byte prefix.
+        let load : List Nat := [76, 139, 144, 136, 0, 0, 0] in
+        let sites : Nat := (fix count (bytes : List Nat) (found : Nat) : Nat := match bytes with
+          | Nil => found
+          | Cons _ rest => count rest (if is_prefix Nat eq_nat load bytes then S found else found)
+          end) text 0 in
+        -- The fixture imports ExitProcess at 1000. The probe and runtime take the next two IDs.
+        if notb (eq_nat_list symbols [1002, 100, 101, 1003, 1004, 1005, 1006]) then
+          test_fail name (str_concat "descriptor symbols " (str_join "," (map Nat String str_of_nat symbols)))
+        else if sites == 3 then
+          if pe_bytes_equal writable (pe_zeros 152) then test_ok name
+          else test_fail name "expected 152 zeroed context bytes"
+        else test_fail name (str_concat "budget loads " (str_of_nat sites))
+      end
+    end;
+
 def gc_tests : List Test := [
     gc_test_shadow_descriptor_order,
+    gc_test_allocation_layout,
     let program : MirProgram := gc_test_heap [gc_test_allocate] [] [] [] MirNoGc in
       assert_true "Context footer preserves the four-entry descriptor table and budget offset"
         (andb (eq_nat(codegen_runtime_budget_offset program, 104))

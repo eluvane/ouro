@@ -9,17 +9,17 @@ inductive ElfError : Type :=
   | ElfInvalidEntry : Nat -> ElfError
   | ElfBytesRejected : PeError -> ElfError;
 
-def elf_image_base : Nat := mul 64 pe_byte2_place;
+def elf_image_base : Nat := 64 * pe_byte2_place;
 def elf_text_offset : Nat := 176;
-def elf_text_capacity : Nat := sub(pe_max_rva, add elf_image_base elf_text_offset);
+def elf_text_capacity : Nat := pe_max_rva - (elf_image_base + elf_text_offset);
 def elf_page_alignment : Nat := 4096;
 
 -- The layout bounds text size and entry position to the range of the shared
 -- little-endian emitters.
 def elf_check_layout (text_size : Nat) (entry_offset : Nat) : Either ElfError Nat :=
     match text_size with | Z => Left ElfError Nat ElfEmptyText
-    | S _ => if leb_nat text_size elf_text_capacity then
-        if ltb_nat entry_offset text_size then Right ElfError Nat (add elf_text_offset text_size)
+    | S _ => if text_size <= elf_text_capacity then
+        if entry_offset < text_size then Right ElfError Nat (elf_text_offset + text_size)
         else Left ElfError Nat (ElfInvalidEntry entry_offset)
       else Left ElfError Nat ElfImageTooLarge end;
 
@@ -28,7 +28,7 @@ def elf_file_header (entry_offset : Nat) : List Nat :=
     pe_join
       [ ([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] : List Nat)
       , pe_le16 2, pe_le16 62, pe_le32 1
-      , pe_le64_rva (add(add elf_image_base elf_text_offset, entry_offset))
+      , pe_le64_rva (elf_image_base + elf_text_offset + entry_offset)
       , pe_le64_rva 64, pe_zeros 12
       , pe_le16 64, pe_le16 56, pe_le16 2, pe_zeros 6 ];
 

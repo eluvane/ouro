@@ -26,14 +26,23 @@ int ouro_export_count_be(void);
 const char *ouro_export_name_be(int i);
 ouro_v *ouro_export_value_be(int i);
 
-static ouro_v *find_in(const char *name, int n, const char *(*nm)(int),
-		       ouro_v *(*val)(int))
+static ouro_v *find_optional_in(const char *name, int n, const char *(*nm)(int),
+				ouro_v *(*val)(int))
 {
 	int i;
 	for (i = 0; i < n; i++) {
 		if (strcmp(nm(i), name) == 0)
 			return val(i);
 	}
+	return 0;
+}
+
+static ouro_v *find_in(const char *name, int n, const char *(*nm)(int),
+		       ouro_v *(*val)(int))
+{
+	ouro_v *value = find_optional_in(name, n, nm, val);
+	if (value != 0)
+		return value;
 	fprintf(stderr, "ouro1: no export named %s\n", name);
 	exit(2);
 	return 0;
@@ -1239,8 +1248,13 @@ int main(int argc, char **argv)
 		ouro_heap_report("after-phase-discard");
 		fprintf(stderr, "ouro1: walked cores n=%d\n", n);
 
-		extract_with = find_in("extract_term_with", ouro_export_count_be(),
-				       ouro_export_name_be, ouro_export_value_be);
+		extract_with = find_optional_in("extract_term_with_bindings", ouro_export_count_be(),
+						ouro_export_name_be, ouro_export_value_be);
+		if (extract_with != 0)
+			extract_with = ouro_clone_perm(ouro_apply(extract_with, bindings_v));
+		else
+			extract_with = find_in("extract_term_with", ouro_export_count_be(),
+					       ouro_export_name_be, ouro_export_value_be);
 		if (module_emission)
 			emit_g = find_in("emit_globals", ouro_export_count_be(),
 					 ouro_export_name_be, ouro_export_value_be);

@@ -6,6 +6,9 @@
 
 import "lower_env.ouro", "ast.ouro";
 
+def lower_unspan : Expr -> Expr :=
+  fix go (term : Expr) : Expr := if let ESpan _ _ inner := term then go inner else term;
+
 def map_bodies : List (Pair Nat Surface) -> List Surface :=
   fix map_bodies (xs : List (Pair Nat Surface)) : List Surface :=
     if let Cons p xs' := xs then
@@ -196,6 +199,8 @@ def applied_lambda : Expr -> Bool :=
     | ENat _ => False | ERange _ _ _ => False | EStr _ => False
     | EPi _ _ _ => False | ELet _ _ _ _ => False | EAscribe _ _ => False
     | EMatch _ _ => False | EIf _ _ _ => False | EIfLet _ _ _ _ => False
+    | EOperator _ _ => False
+    | ENumeric _ _ _ => False | EInterpolate _ _ _ => False
     | ECoalesce _ _ => False | EFix _ _ _ _ => False | EEffectRow _ _ => False
     | EPerform _ _ => False | EDo _ => False | EDoBind _ _ => False
     | EList _ => False | EListSpread _ _ => False | EHandle _ _ => False
@@ -210,13 +215,16 @@ def app_function_expected (function : Expr) (er : Maybe Surface) : Maybe Surface
     else er;
 
 -- A local always resolves to SVar. A global may need the domain to infer its implicit prefix.
-private def argument_needs_expected : Expr -> List (Pair Nat Surface) -> Bool :=
+private def argument_needs_expected (env : LowerEnv) : Expr -> List (Pair Nat Surface) -> Bool :=
   fix needs (argument : Expr) (locals : List (Pair Nat Surface)) : Bool := match argument with
     | ESpan _ _ inner => needs inner locals
     | EVar name => match lookup_local name locals with | Just _ => False | Nothing => True end
-    | EHole _ => False | ESort _ => False | ENat _ => False | ERange _ _ _ => False | EStr _ => False
+    | EHole _ => False | ESort _ => False | ERange _ _ _ => False | EStr _ => False
+    | ENat _ => if let Nil := env_word_slots env then False else True
     | EApp _ _ => True | ELam _ _ _ => True | EPi _ _ _ => True
     | ELet _ _ _ _ => True | EAscribe _ _ => True | EMatch _ _ => True
+    | EOperator _ _ => False
+    | ENumeric _ _ _ => True | EInterpolate _ _ _ => False
     | EIf _ _ _ => True | EIfLet _ _ _ _ => True | ECoalesce _ _ => True
     | EFix _ _ _ _ => True | EEffectRow _ _ => True | EPerform _ _ => True
     | EDo _ => True | EDoBind _ _ => True | EList _ => True | EListSpread _ _ => True
@@ -226,7 +234,7 @@ private def argument_needs_expected : Expr -> List (Pair Nat Surface) -> Bool :=
 
 def lower_argument_expected (env : LowerEnv) (locals : List (Pair Nat Surface))
     (function : Surface) (argument : Expr) : Maybe Surface :=
-    if argument_needs_expected argument locals then surface_argument_expected env locals function
+    if argument_needs_expected env argument locals then surface_argument_expected env locals function
     else Nothing Surface;
 
 -- Names in the expected codomain must not capture the replacement lambda name.
@@ -307,7 +315,9 @@ inductive ExprView : Type :=
   | XVUnsupported : ExprView
   | XVIf : Expr -> Expr -> Expr -> ExprView
   | XVIfLet : List Nat -> Expr -> Expr -> Expr -> ExprView
-  | XVCoalesce : Expr -> Expr -> ExprView;
+  | XVCoalesce : Expr -> Expr -> ExprView
+  | XVNumeric : Bool -> Nat -> Nat -> ExprView
+  | XVInterpolate : Nat -> Nat -> List Expr -> ExprView;
 
 def view_expr : Expr -> ExprView :=
   fix view_expr (e : Expr) : ExprView := match e with
@@ -322,6 +332,9 @@ def view_expr : Expr -> ExprView :=
     | EAscribe tm ty => XVAscribe tm ty | EMatch scrut branches => XVMatch scrut branches
     | EIf condition yes no => XVIf condition yes no
     | EIfLet pattern subject yes no => XVIfLet pattern subject yes no
+    | EOperator _ _ => XVUnsupported
+    | ENumeric negative magnitude places => XVNumeric negative magnitude places
+    | EInterpolate yes no pieces => XVInterpolate yes no pieces
     | ECoalesce operand fallback => XVCoalesce operand fallback
     | EFix name binders ret body => XVFix name binders ret body
     | EEffectRow ty ops => XVEffectRow ty ops | EPerform op args => XVPerform op args
@@ -346,6 +359,8 @@ def view_branch : Expr -> BranchView :=
     | EStr _ => BranchEnd | EApp _ _ => BranchEnd | ELam _ _ _ => BranchEnd
     | EPi _ _ _ => BranchEnd | ELet _ _ _ _ => BranchEnd | EAscribe _ _ => BranchEnd
     | EMatch _ _ => BranchEnd | EIf _ _ _ => BranchEnd | EIfLet _ _ _ _ => BranchEnd
+    | EOperator _ _ => BranchEnd
+    | ENumeric _ _ _ => BranchEnd | EInterpolate _ _ _ => BranchEnd
     | ECoalesce _ _ => BranchEnd | EFix _ _ _ _ => BranchEnd | EEffectRow _ _ => BranchEnd
     | EPerform _ _ => BranchEnd | EDo _ => BranchEnd | EDoBind _ _ => BranchEnd
     | EList _ => BranchEnd | EListSpread _ _ => BranchEnd | EHandle _ _ => BranchEnd
@@ -365,6 +380,8 @@ def view_binder : Expr -> BinderView :=
     | EStr _ => BinderEnd | EApp _ _ => BinderEnd | ELam _ _ _ => BinderEnd
     | EPi _ _ _ => BinderEnd | ELet _ _ _ _ => BinderEnd | EAscribe _ _ => BinderEnd
     | EMatch _ _ => BinderEnd | EIf _ _ _ => BinderEnd | EIfLet _ _ _ _ => BinderEnd
+    | EOperator _ _ => BinderEnd
+    | ENumeric _ _ _ => BinderEnd | EInterpolate _ _ _ => BinderEnd
     | ECoalesce _ _ => BinderEnd | EFix _ _ _ _ => BinderEnd | EEffectRow _ _ => BinderEnd
     | EPerform _ _ => BinderEnd | EDo _ => BinderEnd | EDoBind _ _ => BinderEnd
     | EList _ => BinderEnd | EListSpread _ _ => BinderEnd | EHandle _ _ => BinderEnd
@@ -392,6 +409,8 @@ def scan_branch_keys (env : LowerEnv) : Expr -> List (Pair Nat Surface) :=
       | ELam _ _ _ => Nil (Pair Nat Surface) | EPi _ _ _ => Nil (Pair Nat Surface)
       | ELet _ _ _ _ => Nil (Pair Nat Surface) | EAscribe _ _ => Nil (Pair Nat Surface)
       | EMatch _ _ => Nil (Pair Nat Surface) | EIf _ _ _ => Nil (Pair Nat Surface)
+      | EOperator _ _ => Nil (Pair Nat Surface)
+      | ENumeric _ _ _ => Nil (Pair Nat Surface) | EInterpolate _ _ _ => Nil (Pair Nat Surface)
       | EIfLet _ _ _ _ => Nil (Pair Nat Surface) | ECoalesce _ _ => Nil (Pair Nat Surface)
       | EFix _ _ _ _ => Nil (Pair Nat Surface) | EEffectRow _ _ => Nil (Pair Nat Surface)
       | EPerform _ _ => Nil (Pair Nat Surface) | EDo _ => Nil (Pair Nat Surface)
@@ -444,11 +463,14 @@ def finish_match (env : LowerEnv) (expected : Maybe Surface) (scrut : Surface) (
         let arities : List Nat := match packed with
           | True => arities_in_ctor_order env indId | False => map_arities_env env pairs
           end in
-        let bodies : List Surface := match packed with
-          | True => ordered_match_bodies (env_ctors env) indId (length Nat arities) pairs
-          | False => map_bodies pairs end in
         let result : Surface := ret_or_ind expected indId in
-        SCase (MkCaseInfo indId nparams arities) (mk_match_motive indId nparams params result) scrut bodies
+        let emit (bodies : List Surface) : Surface :=
+          SCase (MkCaseInfo indId nparams arities) (mk_match_motive indId nparams params result) scrut bodies in
+        if packed then
+          let count : Nat := length Nat arities in
+          if compiler_lt_nat count (length (Pair Nat Surface) pairs) then SConst Z
+          else emit (ordered_match_bodies (env_ctors env) indId count pairs)
+        else emit (map_bodies pairs)
     end;
 
 def peel_do_bind : Expr -> Pair (Maybe Nat) Expr :=
@@ -474,6 +496,9 @@ def peel_do_bind : Expr -> Pair (Maybe Nat) Expr :=
     | EMatch _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)
     | EIf _ _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)
     | EIfLet _ _ _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)
+    | EOperator _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)
+    | ENumeric _ _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)
+    | EInterpolate _ _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)
     | ECoalesce _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)
     | EFix _ _ _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)
     | EEffectRow _ _ => MkPair(Maybe Nat, Expr, Nothing Nat, e)

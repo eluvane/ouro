@@ -43,8 +43,8 @@ def lower_scalar_type (fuel : Nat) (sig : CheckEnvironment) (normal : CoreTerm)
             (primitive_environment (check_environment_entries sig)) (primitive_roles_environment (check_environment_entries sig)) normal))
         (fun (abi : PrimitiveAbiValue) => match abi with
           | PrimitiveAbiWord word => Right NativeLowerError LowerType (LowerTypeOf normal (Just(MirType, lower_word word)) False)
-          | PrimitiveAbiPointer _ => Right NativeLowerError LowerType (LowerTypeOf normal (Just MirType MirRawPtr) False)
-          | PrimitiveAbiFunction _ => Right NativeLowerError LowerType (LowerTypeOf normal (Just MirType MirRawPtr) False) end) end end;
+          | PrimitiveAbiPointer _ | PrimitiveAbiFunction _ =>
+              Right NativeLowerError LowerType (LowerTypeOf normal (Just MirType MirRawPtr) False) end) end end;
 
 def lower_classify_type (fuel : Nat) (sig : CheckEnvironment) (typ : CoreTerm)
     : Either NativeLowerError LowerType :=
@@ -56,8 +56,7 @@ def lower_classify_type (fuel : Nat) (sig : CheckEnvironment) (typ : CoreTerm)
             (fun (scalar : LowerType) => LowerTypeOf normal (lower_type_mir scalar) True)
             (lower_scalar_type fuel sig result)
         | False => lower_scalar_type fuel sig normal end
-      | PrimitiveShapeAtom _ _ => lower_scalar_type fuel sig normal
-      | PrimitiveShapeOther => lower_scalar_type fuel sig normal end);
+      | PrimitiveShapeAtom _ _ | PrimitiveShapeOther => lower_scalar_type fuel sig normal end);
 
 def lower_type_same (fuel : Nat) (left : LowerType) (right : LowerType) : Either NativeLowerError Unit :=
     lower_bind Unit Unit
@@ -71,8 +70,8 @@ def lower_pure_type (typ : LowerType) : Either NativeLowerError LowerType :=
         | PrimitiveShapePair tag _ inner => lower_map Unit LowerType
             (fun (_ : Unit) => LowerTypeOf inner mir False)
             (lower_require(eqNat tag 5, LowerUnsupportedType core))
-        | PrimitiveShapeAtom _ _ => Left NativeLowerError LowerType (LowerUnsupportedType core)
-        | PrimitiveShapeOther => Left NativeLowerError LowerType (LowerUnsupportedType core) end end end;
+        | PrimitiveShapeAtom _ _ | PrimitiveShapeOther =>
+            Left NativeLowerError LowerType (LowerUnsupportedType core) end end end;
 
 def lower_runtime_type (sig : CheckEnvironment) (typ : LowerType) : Either NativeLowerError LowerType :=
     lower_bind Unit LowerType (lower_require(notb (lower_type_action typ), LowerEffectMismatch))
@@ -103,8 +102,7 @@ def lower_signature_parts (sig : CheckEnvironment)
                   lower_map (Pair(List LowerType, LowerType)) (Pair(List LowerType, LowerType))
                     (fun (tail : Pair (List LowerType) LowerType) => match tail with | MkPair args result =>
                       MkPair(List LowerType, LowerType, Cons LowerType argument args, result) end) (parts next codomain))) end
-      | PrimitiveShapeAtom _ _ => lower_signature_result next sig normal
-      | PrimitiveShapeOther => lower_signature_result next sig normal end end;
+      | PrimitiveShapeAtom _ _ | PrimitiveShapeOther => lower_signature_result next sig normal end end;
 
 def lower_make_contract_indexed (fuel : Nat) (sig : CheckEnvironment) (id : Nat) (typ : CoreTerm)
     (binding : Maybe PrimitiveBinding) : Either NativeLowerError LowerContract :=
@@ -141,8 +139,7 @@ def lower_collect_contracts_indexed (sig : CheckEnvironment)
             | PrimitiveExternBinding _ => lower_map LowerContract (Maybe LowerContract)
                 (fun (contract : LowerContract) => Just LowerContract contract)
                 (lower_make_contract_indexed next sig id typ (Just PrimitiveBinding binding)) end
-          | MkIndEntry _ _ => Right(NativeLowerError, Maybe LowerContract, Nothing LowerContract)
-          | MkRoleEntry _ => Right(NativeLowerError, Maybe LowerContract, Nothing LowerContract) end in
+          | MkIndEntry _ _ | MkRoleEntry _ => Right(NativeLowerError, Maybe LowerContract, Nothing LowerContract) end in
         lower_bind (Maybe LowerContract) (List LowerContract) current (fun (contract : Maybe LowerContract) =>
           lower_map (List LowerContract) (List LowerContract) (fun (contracts : List LowerContract) =>
             match contract with | Nothing => contracts | Just value => Cons LowerContract value contracts end)

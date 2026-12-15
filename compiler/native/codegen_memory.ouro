@@ -1,4 +1,4 @@
-import "codegen_model.ouro", "codegen_roots.ouro", "mir_model.ouro", "x64.ouro", "pe_model.ouro";
+import "codegen_model.ouro", "mir_model.ouro", "x64.ouro", "pe_model.ouro";
 
 def codegen_load_memory_with (lookup_slot : CodegenSlotLookup) (id : Nat) (address : MirValue) (disp : X64Displacement)
     : Either NativeCodegenError (List CodegenAtom) :=
@@ -56,16 +56,15 @@ def codegen_managed_check_atoms (condition : X64Condition) (block : Nat) (site :
 -- Registers are distinct volatile ABI arguments, excluding RAX/RSP/R10/R11.
 def codegen_managed_alloc_arguments_with (context_argument : X64Register)
     (descriptor_argument : X64Register) (bytes_argument : X64Register)
-    (program : MirProgram) (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
+    (runtime_id budget_offset : Nat) (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
     (id : Nat) (allocator : Nat) (collector : Nat) (descriptor : Nat) (bytes : MirValue)
     : Either NativeCodegenError (List CodegenAtom) :=
-    let runtime_id : Nat := codegen_runtime_id program in
     let page : Nat := mul 64 64 in
     let collect : CodegenLabel := CodegenSiteLabel block site 7 in
     let allocate : CodegenLabel := CodegenSiteLabel block site 8 in
     codegen_parts ([
       codegen_ready ([CodegenSymbolAddress(runtime_id, False),
-        CodegenInstruction (X64Load X64Bits64 X64R10 (X64Base(X64Rax, codegen_disp (codegen_runtime_budget_offset program)))),
+        CodegenInstruction (X64Load X64Bits64 X64R10 (X64Base(X64Rax, codegen_disp budget_offset))),
         CodegenInstruction (X64ArithmeticImm32 X64Bits64 X64Compare X64R10 (pe_word32 page)),
         CodegenJumpIf X64Below collect,
         CodegenInstruction (X64ArithmeticImm32 X64Bits64 X64Subtract X64R10 (pe_word32 page))] : List CodegenAtom),
@@ -105,7 +104,7 @@ def codegen_managed_alloc_arguments_with (context_argument : X64Register)
       codegen_ready (codegen_managed_check_atoms X64Equal block site 5),
       codegen_save_with lookup_slot id X64R11] : List (Either(NativeCodegenError, List CodegenAtom)));
 
-def codegen_managed_alloc_with (program : MirProgram) (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
+def codegen_managed_alloc_with (runtime_id budget_offset : Nat) (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
     (id : Nat) (allocator : Nat) (collector : Nat) (descriptor : Nat) (bytes : MirValue)
     : Either NativeCodegenError (List CodegenAtom) := codegen_managed_alloc_arguments_with X64Rcx X64Rdx X64R8
-      program lookup_slot block site id allocator collector descriptor bytes;
+      runtime_id budget_offset lookup_slot block site id allocator collector descriptor bytes;

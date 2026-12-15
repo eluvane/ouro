@@ -1,98 +1,119 @@
--- Expression substitution for handler rewriting.
--- Kept off lower_rewrite.ouro so both modules stay under the size cap.
+import "lower_spread.ouro", "desugar_match.ouro";
 
-import "lower_env.ouro";
+private def handler_bind (rename : Nat -> Nat) (scope : List (Pair Nat Expr)) (name : Nat)
+    : List (Pair Nat Expr) :=
+    if eqNat name Z then scope else Cons (Pair Nat Expr) (MkPair Nat Expr name (EVar (rename name))) scope;
 
-def subst_expr : Nat -> Nat -> Expr -> Expr -> Expr :=
-  fix subst_expr (fuel : Nat) (name : Nat) (replacement : Expr) (e : Expr) : Expr := match fuel with
-    | Z => e
-    | S fuel' => match e with
-        | EVar n => if eqNat n name then replacement else EVar n
-        | EHole h => EHole h | ESort u => ESort u | ENat n => ENat n
-        | ERange start stop inclusive => ERange start stop inclusive
-        | EStr s => EStr s
-        | EApp f a => EApp (subst_expr fuel' name replacement f) (subst_expr fuel' name replacement a)
-        | ELam n ann body =>
-            ELam n (mapMaybe Expr Expr (fun (ty : Expr) => subst_expr fuel' name replacement ty) ann)
-              (if eqNat n name then body else subst_expr fuel' name replacement body)
-        | EPi n dom cod => EPi n (subst_expr fuel' name replacement dom)
-              (if eqNat n name then cod else subst_expr fuel' name replacement cod)
-        | ELet n ann value body =>
-            ELet n (mapMaybe Expr Expr (fun (ty : Expr) => subst_expr fuel' name replacement ty) ann)
-              (subst_expr fuel' name replacement value)
-              (if eqNat n name then body else subst_expr fuel' name replacement body)
-        | EAscribe e0 ty =>
-            EAscribe (subst_expr fuel' name replacement e0) (subst_expr fuel' name replacement ty)
-        | EMatch scrut branches => EMatch(subst_expr fuel' name replacement scrut, branches)
-        | EIf condition yes no => EIf (subst_expr fuel' name replacement condition)
-              (subst_expr fuel' name replacement yes) (subst_expr fuel' name replacement no)
-        | EIfLet pattern subject yes no =>
-            let yes_result : Expr := match pattern with | Nil => subst_expr fuel' name replacement yes
-              | Cons _ binders => if memNat(name, binders) then yes else subst_expr fuel' name replacement yes
-              end in
-            EIfLet pattern (subst_expr fuel' name replacement subject)
-              yes_result (subst_expr fuel' name replacement no)
-        | ECoalesce operand fallback => ECoalesce (subst_expr fuel' name replacement operand)
-              (subst_expr fuel' name replacement fallback)
-        | EFix fn binders ret body => let shadows : Bool := eqNat fn name in
-            EFix fn (subst_expr fuel' name replacement binders)
-              (if shadows then ret else subst_expr fuel' name replacement ret)
-              (if shadows then body else subst_expr fuel' name replacement body)
-        | EEffectRow ty ops => EEffectRow(subst_expr fuel' name replacement ty, ops)
-        | EPerform op args =>
-            EPerform op (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) args)
-        | EDo es => EDo (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) es)
-        | EDoBind n action => EDoBind(n, subst_expr fuel' name replacement action)
-        | EList elems => EList (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) elems)
-        | EListSpread elems tail =>
-            EListSpread (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) elems)
-              (subst_expr fuel' name replacement tail)
-        | EHandle comp clauses => EHandle (subst_expr fuel' name replacement comp)
-              ((fix go (cs : List (Pair Nat (Pair (List Nat) Expr)))
-                  : List (Pair Nat (Pair (List Nat) Expr)) := match cs with
-                | Nil => Nil (Pair(Nat, Pair(List Nat, Expr)))
-                | Cons c cs' => let (MkPair op payload) := c in
-                    let (MkPair binders body) := payload in
-                    let shadowed : Bool :=
-                      (fix has (xs : List Nat) : Bool := match xs with | Nil => False
-                        | Cons x xs' => orb(eqNat x name, has xs')
-                        end) binders in
-                    Cons (Pair(Nat, Pair(List Nat, Expr)))
-                      (MkPair Nat (Pair(List Nat, Expr)) op
-                        (MkPair (List Nat) Expr binders
-                          (if shadowed then body else subst_expr fuel' name replacement body)))
-                      (go cs')
-                end) clauses)
-        | EBranch packed body rest => EBranch packed (subst_expr fuel' name replacement body)
-              (subst_expr fuel' name replacement rest)
-        | ENoBranch => ENoBranch
-        | EBinder n ty rest => EBinder n (subst_expr fuel' name replacement ty)
-              (if eqNat n name then rest else subst_expr fuel' name replacement rest)
-        | ENoBinder => ENoBinder | EMultiMatch scruts rows => EMultiMatch scruts rows
-        | ESpan first past inner => ESpan first past (subst_expr fuel' name replacement inner)
-        | EFallible container failure success body =>
-            EFallible (subst_expr fuel' name replacement container)
-              failure success (subst_expr fuel' name replacement body)
-        | EOpen alias inner => EOpen alias (subst_expr fuel' name replacement inner)
-        | ENamedCall head rows => ENamedCall (subst_expr fuel' name replacement head)
-              ((fix go (items : List (Pair Nat Expr)) : List (Pair Nat Expr) :=
-                match items with | Nil => Nil (Pair Nat Expr)
-                | Cons row rest => let (MkPair label value) := row in
-                    Cons (Pair Nat Expr)
-                      (MkPair Nat Expr label (subst_expr fuel' name replacement value)) (go rest)
-                end) rows)
-        end
+private def handler_pattern (is_ctor : Nat -> Bool) (rename : Nat -> Nat)
+    (packed : List Nat) : List Nat :=
+    match packed with | Nil => Nil Nat | Cons head fields =>
+      Cons Nat (if is_ctor head then head else rename head) (map Nat Nat rename fields) end;
+
+private def handler_substitute (is_ctor : Nat -> Bool) (rename : Nat -> Nat)
+    : Nat -> List (Pair Nat Expr) -> Expr -> Expr :=
+  fix visit (fuel : Nat) (scope : List (Pair Nat Expr)) (term : Expr) : Expr := match fuel with
+    | Z => EHole (Nothing Nat)
+    | S next =>
+      let child (item : Expr) : Expr := visit next scope item in
+      let bind : Nat -> List (Pair Nat Expr) := handler_bind rename scope in
+      let bind_all (names : List Nat) : List (Pair Nat Expr) :=
+        foldl Nat (List (Pair Nat Expr)) (handler_bind rename) scope names in
+      let annotation : Maybe Expr -> Maybe Expr := mapMaybe Expr Expr child in
+      let named (row : Pair Nat Expr) : Pair Nat Expr :=
+        let (MkPair label value) := row in MkPair Nat Expr label (child value) in
+      match term with
+      | EVar name => fromMaybe Expr term (lookup Nat Expr eqNat name scope)
+      | EHole _ => term | ESort _ => term | ENat _ => term | ERange _ _ _ => term | EStr _ => term
+      | EOperator _ _ => term | ENumeric _ _ _ => term
+      | EApp fn arg => EApp (child fn) (child arg)
+      | ELam name ann body => ELam (rename name) (annotation ann) (visit next (bind name) body)
+      | EPi name domain body => EPi (rename name) (child domain) (visit next (bind name) body)
+      | ELet name ann value body =>
+          ELet (rename name) (annotation ann) (child value) (visit next (bind name) body)
+      | EAscribe value typ => EAscribe (child value) (child typ)
+      | EMatch subject branches => EMatch (child subject) (child branches)
+      | EBranch packed body rest => EBranch (handler_pattern is_ctor rename packed)
+          (visit next (bind_all (handler_pattern_binders is_ctor packed)) body) (child rest)
+      | ENoBranch => term | ENoBinder => term
+      | EIf test yes no => EIf (child test) (child yes) (child no)
+      | EIfLet pattern subject yes no => match pattern with | Nil => EIfLet [] (child subject) (child yes) (child no)
+          | Cons ctor fields => EIfLet (Cons Nat ctor (map Nat Nat rename fields))
+              (child subject) (visit next (bind_all fields) yes) (child no) end
+      | EFix name binders ret body =>
+          let body_scope : List (Pair Nat Expr) := bind_all (Cons Nat name (binderIds binders)) in
+          EFix (rename name) (child binders) (visit next body_scope ret) (visit next body_scope body)
+      | EBinder name typ rest => EBinder (rename name) (child typ) (visit next (bind name) rest)
+      | EEffectRow typ operations => EEffectRow (child typ) operations
+      | EPerform op args => EPerform op (map Expr Expr child args)
+      | EDo statements => EDo ((fix walk (items : List Expr) (active : List (Pair Nat Expr)) : List Expr :=
+          match items with | Nil => Nil Expr | Cons item rest =>
+            let following : List (Pair Nat Expr) := match do_bind_of item with | Nothing => active
+              | Just binding => let (MkPair name _) := binding in handler_bind rename active name end in
+            Cons Expr (visit next active item) (walk rest following) end) statements scope)
+      | EDoBind name action => EDoBind (rename name) (child action)
+      | EList values => EList (map Expr Expr child values)
+      | EListSpread values rest => EListSpread (map Expr Expr child values) (child rest)
+      | EHandle comp clauses => EHandle (child comp)
+          (map (Pair Nat (Pair (List Nat) Expr)) (Pair Nat (Pair (List Nat) Expr))
+            (fun (clause : Pair Nat (Pair (List Nat) Expr)) => let (MkPair op payload) := clause in
+              let (MkPair binders rhs) := payload in MkPair Nat (Pair (List Nat) Expr) op
+                (MkPair (List Nat) Expr (map Nat Nat rename binders) (visit next (bind_all binders) rhs))) clauses)
+      | EMultiMatch subjects rows => EMultiMatch (map Expr Expr child subjects)
+          (map (Pair (List (Pair Nat (List Nat))) Expr) (Pair (List (Pair Nat (List Nat))) Expr)
+            (fun (row : Pair (List (Pair Nat (List Nat))) Expr) => let (MkPair patterns rhs) := row in
+              let change (pattern : Pair Nat (List Nat)) : Pair Nat (List Nat) :=
+                let (MkPair head fields) := pattern in
+                MkPair Nat (List Nat) (if is_ctor head then head else rename head) (map Nat Nat rename fields) in
+              MkPair (List (Pair Nat (List Nat))) Expr (map (Pair Nat (List Nat)) (Pair Nat (List Nat)) change patterns)
+                (visit next (bind_all (handler_row_binders is_ctor patterns)) rhs)) rows)
+      | EInterpolate yes no pieces => EInterpolate yes no (map Expr Expr child pieces)
+      | ECoalesce lhs rhs => ECoalesce (child lhs) (child rhs)
+      | ESpan first past inner => ESpan first past (child inner)
+      | EFallible container failure success body => EFallible (child container) failure success (child body)
+      | EOpen alias inner => EOpen alias (child inner)
+      | ENamedCall fn args => ENamedCall (child fn) (map (Pair Nat Expr) (Pair Nat Expr) named args)
+      end
     end;
 
-def subst_expr_list (fuel : Nat) (name : Nat) (replacement : Expr) : List Expr -> List Expr :=
-  fix subst_expr_list (xs : List Expr) : List Expr := match xs with | Nil => Nil Expr
-    | Cons x xs' => Cons Expr (subst_expr fuel name replacement x) (subst_expr_list xs') end;
+private def handler_rename (largest : Nat) (clashes : Nat -> Bool) (name : Nat) : Nat :=
+    if eqNat name Z then name else if clashes name then add (S largest) name else name;
 
 def same_nat_expr_length (xs : List Nat) (ys : List Expr) : Bool := eqNat(length Nat xs, length Expr ys);
 
-def subst_handler_args (fuel : Nat) (names : List Nat) (args : List Expr) (body : Expr) : Expr :=
-  (fix go (ns : List Nat) (as : List Expr) (b : Expr) : Expr := match ns, as with
-    | Nil, Nil => b
-    | Cons n ns', Cons a as' => go ns' as' (subst_expr fuel n a b)
-    | Nil, Cons _ _ => b | Cons _ _, Nil => b
-    end) names args body;
+def subst_handler_args_scoped (is_ctor : Nat -> Bool) (reserved fuel : Nat) (names : List Nat) (args : List Expr)
+    (body : Expr) : Expr :=
+    if same_nat_expr_length names args then match names with | Nil => body | Cons _ _ =>
+      match spread_max_exprs (spread_max_expr fuel) (Cons Expr body args) with
+      | Nothing => EHole (Nothing Nat)
+      | Just largest =>
+          let clashes (name : Nat) : Bool := expr_uses_var_list (expr_uses_var_scoped is_ctor fuel name) args in
+          handler_substitute is_ctor (handler_rename (maxNat reserved (maxNat largest (spread_max_names names))) clashes)
+            fuel (zip Nat Expr names args) body
+      end end
+    else EHole (Nothing Nat);
+
+def subst_handler_args : Nat -> List Nat -> List Expr -> Expr -> Expr :=
+    subst_handler_args_scoped (fun (_ : Nat) => True) Z;
+
+def subst_expr (fuel name : Nat) (replacement body : Expr) : Expr :=
+    subst_handler_args fuel [name] [replacement] body;
+
+def subst_do_statements (is_ctor : Nat -> Bool) (reserved fuel name : Nat) (replacement : Expr)
+    (statements : List Expr) : List Expr :=
+    if let EDo rewritten := subst_handler_args_scoped is_ctor reserved (S fuel) [name] [replacement] (EDo statements)
+    then rewritten else [EHole (Nothing Nat)];
+
+def subst_expr_list : Nat -> Nat -> Expr -> List Expr -> List Expr :=
+    subst_do_statements (fun (_ : Nat) => True) Z;
+
+def protect_handler_computation (is_ctor : Nat -> Bool) (reserved fuel : Nat)
+    (stack : List (List (Pair Nat (Pair (List Nat) Expr)))) (comp : Expr) : Expr :=
+    let clauses : List (Pair Nat (Pair (List Nat) Expr)) := flatten (Pair Nat (Pair (List Nat) Expr)) stack in
+    match clauses with | Nil => comp | Cons _ _ =>
+      let scan : Expr -> Maybe Nat := spread_max_expr fuel in
+      match spread_max_join (scan comp) (spread_max_clauses scan clauses) with
+      | Nothing => EHole (Nothing Nat)
+      | Just largest =>
+          let clashes (name : Nat) : Bool := expr_uses_var_handle (expr_uses_var_scoped is_ctor fuel name) name clauses in
+          handler_substitute is_ctor (handler_rename (maxNat reserved largest) clashes) fuel [] comp
+      end end;

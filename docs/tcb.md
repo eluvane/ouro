@@ -102,6 +102,15 @@ Preprocessors and tools preserve or skip the original quoted bytes at an
 identifier boundary. Literal validation remains with the decoder. This
 syntax adds no Core form, primitive type, runtime role or bootstrap ABI.
 
+Machine literals use the registered type and constructor keys in the
+import closure. A name alone grants no binding. Integer literal syntax
+checks the range before constructing a word. Explicit calls to an integer
+`ouro.<word>.literal` intrinsic preserve the low bits of a `Nat` of any size.
+The [registry](../compiler/primitive_registry.ouro) checks the nominal
+argument and result types. The [floating-point converter](../compiler/literal_float.ouro)
+computes the bit pattern using integers before the existing reinterpretation.
+These operations are pure and give no authority to run IO during checking.
+
 ### Diagnostic metadata
 
 The [frontend](architecture.md#source-and-frontend) attaches diagnostic
@@ -191,6 +200,12 @@ a program. It looks up each requested body in an index of accepted
 definitions and axioms. Lookup preserves the requested order and uses the
 first matching entry. A missing or bodyless item returns `ErrCode 46` with
 the requested name.
+
+For a [static definition](../compiler/static_eval.ouro), the compiler first
+checks the original program. It normalizes the body in the environment of
+accepted predecessors and checks the resulting value against the declared
+type. Only closed constructor data and string values can replace the body.
+An unsupported result or an exhausted evaluation budget rejects the definition.
 
 ### Native replay
 

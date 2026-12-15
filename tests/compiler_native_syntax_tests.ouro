@@ -39,6 +39,10 @@ def native_syntax_expr : Expr -> InternState -> String :=
     | EHole _ => "hole"
     | ESort level => concat("Type", prim_string_of_nat level)
     | ENat value => prim_string_of_nat value
+    | EOperator code name => concat (concat "operator" (prim_string_of_nat code))
+        (concat "/" (prim_string_of_nat name))
+    | ENumeric _ _ _ => "machine literal"
+    | EInterpolate _ _ _ => "interpolation"
     | EApp fn arg => concat (native_syntax_expr fn st)
         (concat("(", concat(native_syntax_expr arg st, ")")))
     | ELam _ _ _ => "lambda"
@@ -455,6 +459,78 @@ private def native_syntax_do_prefix_order : Bool :=
       (eqNat (number (parse_b_do_prefix [] (ENat 3))) 3)
   else False;
 
+private def handler_test_var (expr : Expr) : Nat := fromMaybe Nat Z (expr_as_var expr);
+
+private def handler_test_pair (fn arg : Nat) (expr : Expr) : Bool :=
+    if let EApp left right := (expr : Expr) then
+      andb (eqNat fn (handler_test_var left)) (eqNat arg (handler_test_var right))
+    else False;
+
+private def handler_test_match_scope : Bool :=
+    let branches : Expr := EBranch [10, 11] (EApp (EVar 7) (EVar 11))
+      (EBranch [12, 7] (EVar 7) ENoBranch) in
+    if let EMatch subject arms := subst_expr 40 7 (EVar 11) (EMatch (EVar 7) branches) then
+      if let EBranch fields body rest := (arms : Expr) then
+        let fresh : Nat := nth_nat_or_zero fields 1 in
+        if let EBranch other value _ := (rest : Expr) then
+          andb (eqNat (handler_test_var subject) 11)
+            (andb (source_bytes_equal fields [10, fresh])
+              (andb (notb (eqNat fresh 11)) (andb (handler_test_pair 11 fresh body)
+                (andb (source_bytes_equal other [12, 7]) (eqNat (handler_test_var value) 7)))))
+        else False
+      else False
+    else False;
+
+private def handler_test_multiple_subjects : Bool :=
+    let field (ctor name : Nat) : Pair Nat (List Nat) := MkPair Nat (List Nat) ctor [name] in
+    let arm (patterns : List (Pair Nat (List Nat))) (body : Expr) : Pair (List (Pair Nat (List Nat))) Expr :=
+      MkPair (List (Pair Nat (List Nat))) Expr patterns body in
+    let original : Expr := EMultiMatch [EVar 7, EVar 9]
+      [arm [field 10 11, field 12 7] (EApp (EVar 7) (EVar 11)), arm [] (EVar 7)] in
+    if let EMultiMatch inputs rows := subst_expr 40 7 (EVar 11) original then
+      if let Cons first more := rows then
+        let (MkPair patterns first_body) := first in
+        if let Cons second tail := more then
+          let (MkPair _ second_body) := second in
+          let vars : List Nat := rowBound patterns in
+          let fresh : Nat := nth_nat_or_zero vars 0 in
+          andb (source_bytes_equal (map Expr Nat handler_test_var inputs) [11, 9])
+            (andb (source_bytes_equal vars [fresh, 7])
+              (andb (notb (eqNat fresh 11)) (andb (handler_test_pair 7 fresh first_body)
+                (andb (eqNat (handler_test_var second_body) 11)
+                  (nullb (Pair (List (Pair Nat (List Nat))) Expr) tail)))))
+        else False
+      else False
+    else False;
+
+private def handler_test_clause (op : Nat) (binders : List Nat) (body : Expr) : Pair Nat (Pair (List Nat) Expr) :=
+    MkPair Nat (Pair (List Nat) Expr) op (MkPair (List Nat) Expr binders body);
+
+private def handler_test_outer_name : Bool :=
+    let env : LowerEnv := MkLowerEnv [] [] [] [0, 0, 0, 0, 30] [] [] [] in
+    let operation := handler_test_clause 20 [7, 11] (EApp (EVar 11) (EApp (EVar 4) (EVar 7))) in
+    let source : Expr := EHandle (ELet 4 (Nothing Expr) (ENat 9) (EPerform 20 [EVar 4]))
+      [operation, handler_test_clause 30 [31] (EVar 31)] in
+    if let EHandle computation _ := rewrite_handlers 60 env [] source then
+      if let ELet fresh _ _ body := (computation : Expr) then
+        andb (notb (eqNat fresh 4)) (handler_test_pair 4 fresh body)
+      else False
+    else False;
+
+private def handler_test_do_scope : Bool :=
+    let statements : List Expr := [EDoBind 11 (EVar 7), EDoBind 7 (EVar 11), EVar 7] in
+    if let Cons first rest := subst_expr_list 40 7 (EVar 11) statements then
+      if let EDoBind fresh value := (first : Expr) then
+        if let Cons second tail := rest then
+          if let EDoBind next action := (second : Expr) then
+            andb (notb (eqNat fresh 11)) (andb (eqNat (handler_test_var value) 11)
+              (andb (eqNat next 7) (andb (eqNat (handler_test_var action) fresh)
+                (source_bytes_equal (map Expr Nat handler_test_var tail) [7]))))
+          else False
+        else False
+      else False
+    else False;
+
 def native_syntax_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-keyword/intrinsic-id-17" (native_syntax_keyword "intrinsic" 17)
     , MkPair String Bool "native-keyword/extern-id-18" (native_syntax_keyword "extern" 18)
@@ -491,6 +567,33 @@ def native_syntax_laws : List (Pair String Bool) :=
         "def:chosen:Nat=if;"
     , MkPair String Bool "native-parse/pattern-binders-stop-at-named-hole" native_syntax_pattern_binder_tail
     , MkPair String Bool "native-parse/do-prefix-preserves-order" native_syntax_do_prefix_order
+    , MkPair String Bool "handler/match-subject-and-branch-scopes" handler_test_match_scope
+    , MkPair String Bool "handler/multi-match-subjects-and-row-scopes" handler_test_multiple_subjects
+    , MkPair String Bool "handler/free-clause-name-survives-a-shadowing-perform-site" handler_test_outer_name
+    , MkPair String Bool "handler/do-binder-scope-starts-after-its-action" handler_test_do_scope
+    , MkPair String Bool "handler/arguments-are-substituted-simultaneously"
+        (handler_test_pair 5 4 (rewrite_perform_parts empty_env 40 [EVar 5, EVar 4]
+          (EApp (EVar 9) (EApp (EVar 4) (EVar 5))) (MkPair (List Nat) Nat [4, 5] 9)))
+    , MkPair String Bool "handler/continuation-name-in-caller-argument-is-free"
+        (eqNat 9 (handler_test_var (rewrite_perform_parts empty_env 40 [EVar 9]
+          (EApp (EVar 9) (EVar 7)) (MkPair (List Nat) Nat [7] 9))))
+    , MkPair String Bool "handler/constructor-head-does-not-shadow-a-second-resume"
+        (match resume_value_expr 40 9 (EApp (EVar 9) (EMatch (ENat 0) (EBranch [9] (EVar 9) ENoBranch))) with
+         | Nothing => True | Just _ => False end)
+    , MkPair String Bool "handler/operator-and-loop-binds-keep-their-actions"
+        (let clause := handler_test_clause 20 [11] (EApp (EVar 11) (ENat 1)) in
+         let kept (action : Expr) : Bool :=
+           if let EDo statements := rewrite_handlers 80 empty_env [[clause]] (EDo [EDoBind 7 action, EVar 9]) then
+             if let Cons first rest := statements then
+               if let Just binder := do_bind_of first then
+                 let (MkPair name _) := binder in andb (eqNat name 7) (eqNat (length Expr rest) 1)
+               else False
+             else False
+           else False in
+         let step : Expr := ELam 5 (Nothing Expr) (ELam 6 (Nothing Expr) (EVar 6)) in
+         let loop : Expr := EApp (EApp (EApp (EApp (EOperator opFor Z) (ENat 0)) (ENat 3)) (EVar 4)) step in
+         andb (kept loop) (andb (kept (EApp (ESpan 0 2 (EApp (EOperator opAdd 4) (EVar 5))) (ENat 1)))
+           (andb (kept (EApp (EVar 4) (ENat 1))) (andb (kept (EPerform 19 [])) (notb (kept (EPerform 20 [])))))))
     , native_syntax_expect "native-parse/if-let-shape"
         "def chosen : Nat := if let Just value := input then value else fallback;"
         "def:chosen:Nat=if-let;"

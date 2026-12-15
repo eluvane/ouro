@@ -25,6 +25,7 @@ def token_spans_eof (total : Nat) (marks : List (Pair (List Nat) (List Nat))) : 
 -- The lexer step returns only the end suffix. Repeat its whitespace and
 -- comment scan with the same fuel to recover the start suffix.
 def lex_spanned_walk (State : Type) (finish : State -> InternState)
+    (intern_name : State -> List Nat -> Pair Nat State)
     (next : Nat -> List Nat -> State -> LexerStep State) (total : Nat)
     : Nat -> List Nat -> State -> List Token -> List (Pair (List Nat) (List Nat)) -> LexSpanned :=
   fix go (fuel : Nat) (src : List Nat) (st : State) (acc : List Token)
@@ -32,27 +33,30 @@ def lex_spanned_walk (State : Type) (finish : State -> InternState)
     | Z => match src with
         | Nil => MkLexSpanned(LexOk(reverse_lin(Token, Cons Token TEof acc), finish st), token_spans_eof total marks)
         | Cons _ _ => MkLexSpanned(LexExhausted (finish st), token_spans_none total) end
-    | S fuel' => match next fuel' src st with
+    | S fuel' => match lexer_next_after State intern_name next fuel' src st acc with
         | LexerEnd st' =>
             MkLexSpanned(LexOk(reverse_lin(Token, Cons Token TEof acc), finish st'), token_spans_eof total marks)
         | LexerMalformed st' => MkLexSpanned(LexMalformed (finish st'), token_spans_none total)
         | LexerExhausted st' => MkLexSpanned(LexExhausted (finish st'), token_spans_none total)
         | LexerToken tok rest st' =>
             let start : List Nat := match fuel' with | Z => src | S skip => skip_ws skip src end in
-            go fuel' rest st' (Cons Token tok acc)
-              (Cons(Pair(List Nat, List Nat), MkPair(List Nat, List Nat, start, rest), marks))
+            let spans := Cons (Pair (List Nat) (List Nat)) (MkPair (List Nat) (List Nat) start rest) marks in
+            if static_identifier_here tok acc then
+              let (MkPair id updated) := intern_name st' token_kw_chars_static in
+              go fuel' rest updated (Cons Token (TIdent id) acc) spans
+            else go fuel' rest st' (Cons Token tok acc) spans
         end
     end;
 
 def lex_spanned_go (total : Nat) (fuel : Nat) (src : List Nat) (st : InternState)
     : List Token -> List (Pair (List Nat) (List Nat)) -> LexSpanned :=
-    lex_spanned_walk LexerIntern lexer_intern_state next_token_indexed total fuel src (lexer_intern_from st);
+    lex_spanned_walk LexerIntern lexer_intern_state lexer_intern_ident next_token_indexed total fuel src (lexer_intern_from st);
 
 def lex_spanned (fuel : Nat) (src : List Nat) (st : InternState) : LexSpanned :=
     lex_spanned_go(length Nat src, fuel, src, st, Nil Token, Nil (Pair(List Nat, List Nat)));
 
 def lex_spanned_import (fuel : Nat) (src : List Nat) (st : InternState) : LexSpanned :=
-    lex_spanned_walk LexerIntern lexer_intern_state next_import_token_indexed
+    lex_spanned_walk LexerIntern lexer_intern_state lexer_intern_ident next_import_token_indexed
       (length Nat src) fuel src (lexer_intern_from st) (Nil Token) (Nil (Pair(List Nat, List Nat)));
 
 def lex_import_observed (fuel : Nat) (src : List Nat) (state : InternState)
@@ -151,6 +155,11 @@ def strip_spans : Expr -> Expr :=
     | EMatch scrut branches => EMatch(strip_spans scrut, strip_spans branches)
     | EIf condition yes no => EIf(strip_spans condition, strip_spans yes, strip_spans no)
     | EIfLet pattern subject yes no => EIfLet(pattern, strip_spans subject, strip_spans yes, strip_spans no)
+    | EOperator _ _ => e
+    | ENumeric _ _ _ => e
+    | EInterpolate yes no pieces => EInterpolate yes no
+        ((fix go (xs : List Expr) : List Expr := match xs with | Nil => Nil Expr
+          | Cons x rest => Cons Expr (strip_spans x) (go rest) end) pieces)
     | ECoalesce operand fallback => ECoalesce(strip_spans operand, strip_spans fallback)
     | EFix n binders ret body => EFix(n, strip_spans binders, strip_spans ret, strip_spans body)
     | EEffectRow ty ops => EEffectRow(strip_spans ty, ops)
@@ -213,12 +222,14 @@ def strip_decl_spans (d : Decl) : Decl := match d with
         DDef(n, strip_spans ty, strip_spans body, marked,
           (fix go (items : List DefParam) : List DefParam := match items with
             | Nil => Nil DefParam
-            | Cons param rest => let (DefParamOf label binder default) := param in
-                Cons DefParam
+            | Cons param rest => match param with
+              | DefStaticEvaluation _ => Cons DefParam param (go rest)
+              | DefParamOf label binder default => Cons DefParam
                   (DefParamOf label binder
                     (match default with | Nothing => Nothing Expr
                      | Just value => Just Expr (strip_spans value)
                      end)) (go rest)
+              end
             end) params)
     | DAxiom n ty => DAxiom(n, strip_spans ty)
     | DInductive n params ty ctors marked =>

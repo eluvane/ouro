@@ -18,17 +18,22 @@ def managed_string_load_byte (value : MirValue) (index : MirValue) (state : Mana
     managed_then (managed_binary MirUSize MirAdd index (managed_bits MirUSize 40) state) (fun offset next =>
       managed_fresh MirU8 (fun (local : Nat) => MirLoadAt local value offset) next);
 
-def managed_string_byte_at_value (compiler : ManagedCompiler) (value : MirValue) (index : MirValue) (state : ManagedState)
+def managed_byte_at_length (compiler : ManagedCompiler) (length index : MirValue)
+    (load : MirValue -> ManagedState -> Either NativeLowerError ManagedResult) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    managed_then (managed_string_size compiler value state) (fun length next =>
-      lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler PrimitiveWordUSize index next)
+    lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler PrimitiveWordUSize index state)
         (fun (converted : ManagedNatWordResult) => match converted with | ManagedNatWordOf fits offset after =>
           managed_then (managed_compare MirLess offset length after) (fun within after_test =>
             managed_then (managed_binary MirU8 MirAnd fits within after_test) (fun valid after_condition =>
-              managed_then (managed_string_choose MirU8 valid
-                (managed_string_load_byte value offset) (managed_string_value (managed_bits MirU8 0)) after_condition)
+              managed_then (managed_string_choose MirU8 valid (load offset)
+                (managed_string_value (managed_bits MirU8 0)) after_condition)
                 (fun bits finish =>
-                  managed_nat_from_word compiler PrimitiveWordU8 bits finish))) end));
+                  managed_nat_from_word compiler PrimitiveWordU8 bits finish))) end);
+
+def managed_string_byte_at_value (compiler : ManagedCompiler) (value : MirValue) (index : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    managed_then (managed_string_size compiler value state) (fun length next =>
+      managed_byte_at_length compiler length index (managed_string_load_byte value) next);
 
 -- Clamp an arbitrary Nat to a machine-sized bound without wrapping it.
 def managed_string_clamp_nat (compiler : ManagedCompiler) (value : MirValue) (maximum : MirValue) (state : ManagedState)

@@ -10,9 +10,8 @@ def st_skip_indent (s : String) : Nat := qt_skip_ws s 0;
 def st_at_top (line : String) (word : String) : Bool := qt_at_word line (st_skip_indent line) word;
 
 private def st_definition_at (line : String) (start : Nat) : Bool :=
-    if qt_at_word line start "def" then True
-    else if qt_at_word line start "private" then qt_at_word line (qt_skip_ws line (add start 7)) "def"
-    else False;
+    qt_at_word line start "def" ||
+      (qt_at_word line start "private" && qt_at_word line (qt_skip_ws line (start + 7)) "def");
 
 def st_top_definition (line : String) : Bool := st_definition_at line (st_skip_indent line);
 
@@ -26,7 +25,7 @@ def st_is_export_line (line : String) : Bool :=
     let low : String := qt_to_lower line in
     let i : Nat := st_skip_indent low in
     let after_comment : Nat :=
-      if qt_starts_at low i "--" then qt_skip_ws(low, add i 2) else i in
+      if qt_starts_at low i "--" then qt_skip_ws(low, i + 2) else i in
     orb (qt_starts_at low after_comment "@export")
       (orb (qt_starts_at low after_comment "@api") (qt_starts_at low after_comment "public-api"));
 
@@ -35,23 +34,23 @@ def st_word_search (s : String) (word : String) : Maybe Nat :=
     let wlen : Nat := prim_string_length word in
     (fix go (fuel : Nat) (i : Nat) : Maybe Nat := match fuel with
       | Z => Nothing Nat
-      | S fuel2 => if leb_nat(add i wlen, slen) then
-          if qt_at_word s i word then Just Nat i else go(fuel2, add i 1)
+      | S fuel2 => if i + wlen <= slen then
+          if qt_at_word s i word then Just Nat i else go(fuel2, i + 1)
         else Nothing Nat
-      end) (add slen 1) 0;
+      end) (slen + 1) 0;
 
 def st_old_do_col (line : String) : Maybe Nat :=
     match st_word_search line "do" with | Nothing => Nothing Nat | Just dpos =>
         (fix go (fuel : Nat) (i : Nat) : Maybe Nat := match fuel with
           | Z => Nothing Nat
-          | S fuel2 => if ltb_nat(i, prim_string_length line) then
+          | S fuel2 => if i < prim_string_length line then
               let c : Nat := prim_string_byte_at line i in
-              if eq_nat c 59 then Nothing Nat
+              if c == 59 then Nothing Nat
               else if qt_is_ident_start c then
-                let stop : Nat := qt_ident_end(line, add i 1) in
+                let stop : Nat := qt_ident_end(line, i + 1) in
                 let j : Nat := qt_skip_ws line stop in
                 if qt_starts_at line j "<-" then Just Nat dpos else go fuel2 stop
-              else go(fuel2, add i 1)
+              else go(fuel2, i + 1)
             else Nothing Nat
           end) (add(prim_string_length line, 1)) (add dpos 2)
     end;
@@ -66,9 +65,9 @@ def st_pascal_ident (name : String) : Bool := match prim_string_length name with
 def st_last_colon (s : String) : Maybe Nat :=
     (fix go (fuel : Nat) (i : Nat) (found : Maybe Nat) : Maybe Nat := match fuel with
       | Z => found
-      | S fuel2 => if ltb_nat(i, prim_string_length s) then
-          if eq_nat(prim_string_byte_at s i, 58) then go(fuel2, add i 1, Just Nat i)
-          else go fuel2 (add i 1) found
+      | S fuel2 => if i < prim_string_length s then
+          if eq_nat(prim_string_byte_at s i, 58) then go(fuel2, i + 1, Just Nat i)
+          else go fuel2 (i + 1) found
         else found
       end) (add(prim_string_length s, 1)) 0 (Nothing Nat);
 

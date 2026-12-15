@@ -12,7 +12,8 @@ import "source_text.ouro", "lexer_intern.ouro", "../std/data.ouro", "../std/list
   "token.ouro", "core.ouro", "pipeline_abi.ouro", "pipeline_surface.ouro",
   "pipeline_check.ouro", "file_check_model.ouro", "file_check_environment.ouro", "path.ouro",
   "import_paths.ouro", "lower_env.ouro", "lower_decl_types.ouro", "checked_program.ouro",
-  "execution_erasure.ouro", "repeated_work.ouro", "core_literals.ouro";
+  "execution_erasure.ouro", "repeated_work.ouro", "core_literals.ouro", "primitive_contracts.ouro",
+  "static_eval.ouro";
 
 def pipeline_thousand : Nat := fuel1k;
 
@@ -48,6 +49,7 @@ def name_pure : List Nat := lexer_legacy_pure_name;
 def name_List : List Nat := ([76, 105, 115, 116] : List Nat);
 def name_Nil : List Nat := ([78, 105, 108] : List Nat);
 def name_Cons : List Nat := ([67, 111, 110, 115] : List Nat);
+def name_array_bytes : List Nat := [97, 114, 114, 97, 121, 95, 98, 121, 116, 101, 115];
 
 inductive PipelineRoleChoice : Type :=
   | PipelineNoRole : PipelineRoleChoice
@@ -191,11 +193,90 @@ private def pipeline_nominal_special_ids_with_roles (st : InternState)
 def pipeline_nominal_special_ids (st : InternState) (decls : List Decl) : List Nat :=
     pipeline_nominal_special_ids_with_roles st decls decls;
 
+private def pipeline_literal_aliases (decls : List Decl) : List Nat :=
+    let is_type : Expr -> Bool := fix test (typ : Expr) : Bool :=
+      if let ESpan _ _ inner := typ then test inner
+      else if let ESort _ := typ then True else False in
+    foldl Decl (List Nat) (fun (acc : List Nat) (decl : Decl) =>
+      if let DDef name annotation body _ _ := decl then
+        if is_type annotation then match expr_as_var body with
+        | Nothing => acc
+        | Just target => Cons Nat name (Cons Nat target acc)
+        end else acc
+      else acc) [] decls;
+
+-- Operation keys can have several bindings with the same checked contract.
+-- Insert from the tail of the reversed list to keep the first source binding.
+private def pipeline_operator_ids (st : InternState) (intrinsics : List Decl)
+    (words : List Nat) : List Nat :=
+    let (MkIntern _ _ strings _) := st in
+    let labels : SourceNameIndex := source_name_index_from strings in
+    let names : SourceNameIndex := foldr Decl SourceNameIndex
+      (fun (decl : Decl) (index : SourceNameIndex) =>
+        if let DIntrinsic name _ label _ := decl then source_name_index_insert [label] name index
+        else index) SourceNameIndexEmpty intrinsics in
+    let primitive (id : PrimitiveId) : Nat :=
+      match source_name_index_lookup (primitive_key id) labels with
+      | Nothing => Z
+      | Just key => fromMaybe Nat Z (source_name_index_lookup [key] names)
+      end in
+    let binding (word : PrimitiveWord) (op : PrimitiveWordOp) : Nat :=
+      primitive (PrimitiveWordOperation word op) in
+    let readers : List Nat := match id_of_name st name_array_bytes with
+      | Z => Nil Nat
+      | S id => [S id, primitive (PrimitiveStringOperation PrimitiveStringByteAt),
+          binding PrimitiveWordU16 PrimitiveBitOr, binding PrimitiveWordU16 PrimitiveShiftLeft,
+          binding PrimitiveWordU32 PrimitiveBitOr, binding PrimitiveWordU32 PrimitiveShiftLeft,
+          binding PrimitiveWordU64 PrimitiveBitOr, binding PrimitiveWordU64 PrimitiveShiftLeft]
+      end in
+    foldr PrimitiveWord (List Nat)
+      (fun (word : PrimitiveWord) (tail : List Nat) =>
+        let row : List Nat :=
+          if eqNat (nth_nat_or_zero words (mul 2 (primitive_word_code word))) Z then
+            [Z, Z, Z, Z, Z, Z, Z]
+          else
+            let select : PrimitiveWordOp -> Nat := binding word in
+            let floating : Bool := primitive_word_float word in
+            [select PrimitiveAddWrap, select PrimitiveSubWrap, select PrimitiveMulWrap,
+             select (if floating then PrimitiveFloatDiv else PrimitiveDivChecked),
+             if floating then Z else select PrimitiveRemChecked,
+             select PrimitiveWordLess, select PrimitiveWordEqual] in
+        append Nat row tail) readers primitive_words;
+
+private def pipeline_literal_ids (st : InternState) (intrinsics decls : List Decl) : List Nat :=
+    match intrinsics with | Nil => Nil Nat
+    | Cons _ _ =>
+        let binding (id : PrimitiveId) : Nat :=
+          pipeline_role_id (pipeline_role_choice st (primitive_key id) True intrinsics) in
+        let strings : List Nat :=
+          [binding (PrimitiveStringOperation PrimitiveStringConcat),
+           binding (PrimitiveStringOperation PrimitiveStringOfNat)] in
+        let words : List Nat := foldr PrimitiveWord (List Nat)
+          (fun (word : PrimitiveWord) (rest : List Nat) =>
+            let constructor : PrimitiveId :=
+              if primitive_word_float word then
+                let carrier : PrimitiveWord := if primitive_word_equal word PrimitiveWordF32
+                  then PrimitiveWordU32 else PrimitiveWordU64 in
+                PrimitiveWordConversion carrier word PrimitiveReinterpret
+              else PrimitiveWordLiteral word in
+            Cons Nat (binding (primitive_word_type word)) (Cons Nat (binding constructor) rest))
+          [] primitive_words in
+        let present (id : Nat) : Bool := notb (eqNat id Z) in
+        if orb (any Nat present words) (any Nat present strings) then
+          let aliases : List Nat := pipeline_literal_aliases decls in
+          let extra : List Nat := if any Nat present words then
+            append Nat aliases (Cons Nat Z (pipeline_operator_ids st intrinsics words))
+            else aliases in
+          append Nat words (append Nat strings extra)
+        else Nil Nat
+    end;
+
 def collect_lower_env_from (st : InternState) (decls : List Decl) : LowerEnv :=
     let (MkPair intrinsics representations) := pipeline_role_declarations decls in
     pipeline_declared_lower_env
       (append Nat (pipeline_standard_special_ids_with_roles st intrinsics representations decls)
-        (pipeline_nominal_special_ids_with_roles st representations decls)) decls;
+        (append Nat (pipeline_nominal_special_ids_with_roles st representations decls)
+          (pipeline_literal_ids st intrinsics decls))) decls;
 
 inductive LoweredDecl : Type :=
   | LoweredDeclOf : Nat -> Pair (Maybe Nat) LoweredSurface -> LoweredDecl;
@@ -633,10 +714,13 @@ private def lower_definitions
           end in
         let (MkPair unit next) := slot in
         match decl with
-        | DDef name typ body _ _ =>
-            let annotation : Surface := lowered_surface_value (lower_expr env (Nothing Surface) typ) in
-            Cons A (make_definition name unit annotation (lower_expr env (Just Surface annotation) body))
-              (go tail next)
+        | DDef name typ body _ metadata =>
+            let definition : A := if static_def_infers_type metadata then
+              let value : LoweredSurface := lower_expr env (Nothing Surface) body in
+              make_definition name unit (static_inferred_annotation env fuel1k (lowered_surface_value value)) value
+            else let annotation : Surface := lowered_surface_value (lower_expr env (Nothing Surface) typ) in
+              make_definition name unit annotation (lower_expr env (Just Surface annotation) body) in
+            Cons A definition (go tail next)
         | DAxiom _ _ => go tail next | DIntrinsic _ _ _ _ => go tail next
         | DExtern _ _ _ => go tail next | DRepresentation _ _ => go tail next
         | DInductive _ _ _ _ _ => go tail next | DEffect _ _ _ => go tail next | DImport _ => go tail next
@@ -716,11 +800,14 @@ def collect_io_payloads (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> 
 def populate_decl_types (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (env : LowerEnv) (decls : List Decl) : LowerEnv :=
   let (MkLowerEnv constants inductives ctors specials payloads _ defs) := env in
+  let with_types (known : List (Pair Nat Surface)) : LowerEnv :=
+    MkLowerEnv constants inductives ctors specials payloads known defs in
   MkLowerEnv constants inductives ctors specials payloads
     (collect_decl_types (fun (known : List (Pair Nat Surface)) (ty : Expr) =>
-        rewrite_dummy_anns
-          (lower_expr_env2 (MkLowerEnv constants inductives ctors specials payloads known defs)
-            (Nothing Surface) ty))
+        rewrite_dummy_anns (lower_expr_env2 (with_types known) (Nothing Surface) ty))
+      (fun (known : List (Pair Nat Surface)) (body : Expr) =>
+        let prior : LowerEnv := with_types known in
+        static_inferred_annotation prior fuel1k (lower_expr_env2 prior (Nothing Surface) body))
       decls) defs;
 
 def populate_io_payloads (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
@@ -952,28 +1039,45 @@ def checked_emitted_comp_result (result : CheckedEmittedResult) : CompResult Che
   | CheckedRepeatedWork _ callee => CErr CheckedProgram (ErrCode repeated_work_code callee)
   end;
 
-private def check_emitted_plan_result (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
-  (selected : List Nat) (fuel : Nat) (st : InternState)
-  (cores : List (Pair Nat CoreTerm)) (plan : CheckPlan) : CheckedEmittedResult :=
-    match plan with | CheckPlanErr detail => CheckedEmittedError (ErrCode 46 detail)
-    | CheckPlanOk items => match resolve_literal_plan fuel st items with
-        | CErr error => CheckedEmittedError error
-        | COk resolved => match check_module fuel selected resolved with
+private def materialize_static_emissions (names : List Nat) (fuel : Nat) (st : InternState)
+    (checked : List Entry) (emitted : List (Pair Nat CoreTerm)) (resolved : List FileItem) : CheckedEmittedResult :=
+    match names with
+    | Nil => CheckedEmittedOk (CheckedProgramOf st checked emitted)
+    | Cons _ _ => match static_eval_declarations fuel names checked with
+        | IndexedDeclarationsErr name phase error => CheckedEmittedDeclarationError resolved name phase error
+        | IndexedDeclarationsOk updated => match checked_emitted_cores_in updated emitted with
+            | CErr error => CheckedEmittedError error
+            | COk values => CheckedEmittedOk (CheckedProgramOf st (check_environment_entries updated) values)
+            end
+        end
+    end;
+
+def finish_emitted_declarations (static_names : List Nat) (fuel : Nat) (st : InternState)
+    (cores : List (Pair Nat CoreTerm)) (resolved : List FileItem) (result : DeclarationResult) : CheckedEmittedResult :=
+    match result with
         | DeclarationsOk checked => match execution_erasure_check_entries fuel checked with
             | Just failure => let (MkPair name error) := failure in
                 CheckedEmittedDeclarationError resolved name CheckDeclarationBody error
             | Nothing => let env : CheckEnvironment := check_environment_from_entries checked in
                 match checked_emitted_cores_in env cores with | CErr failure => CheckedEmittedError failure
                 | COk emitted => match first_repeated_work env emitted with
-                    | Nothing => CheckedEmittedOk (CheckedProgramOf st checked emitted)
+                    | Nothing => materialize_static_emissions static_names fuel st checked emitted resolved
                     | Just repeated => let (MkPair owner callee) := repeated in
                         CheckedRepeatedWork owner callee
                     end
                 end
             end
         | DeclarationsErr name phase failure => CheckedEmittedDeclarationError resolved name phase failure
-        end
-        end
+    end;
+
+private def check_emitted_plan_result (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
+  (selected static_names : List Nat) (fuel : Nat) (st : InternState)
+  (cores : List (Pair Nat CoreTerm)) (plan : CheckPlan) : CheckedEmittedResult :=
+    match plan with | CheckPlanErr detail => CheckedEmittedError (ErrCode 46 detail)
+    | CheckPlanOk items => match resolve_literal_plan fuel st items with
+        | CErr error => CheckedEmittedError error
+        | COk resolved => finish_emitted_declarations static_names fuel st cores resolved
+            (check_module fuel selected resolved) end
     end;
 
 def check_emitted_decls_result (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
@@ -981,7 +1085,7 @@ def check_emitted_decls_result (check_module : Nat -> List Nat -> List FileItem 
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (selected : List Nat) (fuel : Nat) (st : InternState) (env : LowerEnv) (decls : List Decl)
   (cores : List (Pair Nat CoreTerm)) : CheckedEmittedResult :=
-    check_emitted_plan_result check_module selected fuel st cores
+    check_emitted_plan_result check_module selected (static_decl_names decls) fuel st cores
       (build_check_plan lower_expr_env2 elaborate fuel env st decls cores);
 
 def check_emitted_decls (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
@@ -1113,6 +1217,12 @@ def first_residual_open_expr : Expr -> Maybe Nat :=
     | EMatch scrutinee branches => first_residual_open (go scrutinee) (go branches)
     | EIf condition yes no => first_residual_open (go condition) (first_residual_open (go yes) (go no))
     | EIfLet _ subject yes no => first_residual_open (go subject) (first_residual_open (go yes) (go no))
+    | EOperator _ _ => Nothing Nat
+    | ENumeric _ _ _ => Nothing Nat
+    | EInterpolate _ _ pieces => (fix scan (pending : List Expr) : Maybe Nat :=
+          match pending with | Nil => Nothing Nat
+          | Cons item rest => first_residual_open (go item) (scan rest)
+          end) pieces
     | ECoalesce operand fallback => first_residual_open (go operand) (go fallback)
     | EFix _ binders result body =>
         first_residual_open (go binders) (first_residual_open (go result) (go body))
@@ -1190,6 +1300,7 @@ def lowered_root_cause (lowered : LoweredSurface) : Maybe LowerRootCause :=
     | SHole name => match cause with | Nothing => Nothing LowerRootCause
         | Just root => match root with
           | LowerRootList _ => if eqNat name Z then cause else Nothing LowerRootCause
+          | LowerRootNumeric => if eqNat name Z then cause else Nothing LowerRootCause
           | LowerRootNamedHole expected =>
               if andb(eqNat name expected, notb(eqNat name Z)) then cause else Nothing LowerRootCause
           end
@@ -1265,9 +1376,9 @@ def source_failure_diagnostic (failure : SourceFailure) : Maybe SourceDiagnostic
       end
     end end;
 
--- This is the common acceptance path; compatibility adapters erase metadata.
-private def compile_checked_decls_with_result_using
-  (A : Type) (finish : List SourceDecl -> List Decl -> CheckedEmittedResult -> SourceResult A)
+-- Batch and edit checks lower the same ordered declaration plan.
+def prepare_source_check_plan
+  (A : Type) (finish : List SourceDecl -> List Decl -> List (Pair Nat CoreTerm) -> CheckPlan -> SourceResult A)
   (prepare_env : (LowerEnv -> Maybe Surface -> Expr -> Surface) -> LowerEnv -> List Decl -> LowerEnv)
   (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
@@ -1275,8 +1386,7 @@ private def compile_checked_decls_with_result_using
     Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
-  (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
-  (selected : List Nat) (fuel : Nat) (st : InternState) (sources : List SourceDecl) : SourceResult A :=
+  (fuel : Nat) (st : InternState) (sources : List SourceDecl) : SourceResult A :=
   let ds : List Decl := source_decl_values sources in
   let lower_value (env : LowerEnv) (expected : Maybe Surface) (expr : Expr) : Surface :=
     lowered_surface_value (lower_expr env expected expr) in
@@ -1313,14 +1423,29 @@ private def compile_checked_decls_with_result_using
                     let (LoweredDeclOf name _payload) := lowered in
                     MkPair Nat Surface name annotation)
                   prepared in
-              finish sources ds2
-                (check_emitted_plan_result check_module selected fuel st cores
-                  (build_check_plan_with_annotations lower_value elaborate fuel env st ds2 cores
-                    (Just (List (Pair Nat Surface)) annotations)))
+              finish sources ds2 cores (build_check_plan_with_annotations lower_value elaborate fuel env st ds2 cores
+                (Just (List (Pair Nat Surface)) annotations))
           end
         end
     end
   end;
+
+private def compile_checked_decls_with_result_using
+  (A : Type) (finish : List SourceDecl -> List Decl -> CheckedEmittedResult -> SourceResult A)
+  (prepare_env : (LowerEnv -> Maybe Surface -> Expr -> Surface) -> LowerEnv -> List Decl -> LowerEnv)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
+  (compile_program : List (Pair Nat Surface) ->
+    Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation))
+  (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
+  (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
+  (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
+  (selected : List Nat) (fuel : Nat) (st : InternState) (sources : List SourceDecl) : SourceResult A :=
+  prepare_source_check_plan A
+    (fun (original : List SourceDecl) (rewritten : List Decl) (cores : List (Pair Nat CoreTerm)) (plan : CheckPlan) =>
+      finish original rewritten (check_emitted_plan_result check_module selected (static_decl_names rewritten) fuel st cores plan))
+    prepare_env desugar_file rewrite_declarations lower_expr compile_program elaborate_surfaces elaborate
+    fuel st sources;
 
 def compile_checked_decls_with_result
   (A : Type) (finish : List SourceDecl -> List Decl -> CheckedEmittedResult -> SourceResult A)

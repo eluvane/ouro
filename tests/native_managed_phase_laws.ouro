@@ -4,6 +4,8 @@ import "../compiler/native/managed_terms.ouro",
   "../compiler/driver.ouro",
   "../std/word.ouro";
 import "native_binary_nat_literal_fixtures.ouro",
+  "native_for_fixtures.ouro",
+  "native_array_fold_fixtures.ouro",
   "native_join_fixtures.ouro",
   "native_noescape_closure_fixtures.ouro",
   "native_word_checked_fixtures.ouro",
@@ -206,7 +208,7 @@ def managed_reach_tests (_ : Unit) : List StartupTest :=
 
 def managed_raw_selection_type (entry : Entry) : CoreTerm :=
     match entry with | MkEntry _ typ _ => typ | MkBoundEntry _ typ _ => typ
-    | MkIndEntry _ _ => CSort 0 | MkRoleEntry _ => CSort 0 end;
+    | MkIndEntry _ _ | MkRoleEntry _ => CSort 0 end;
 
 def managed_raw_selection_same (entries : List Entry) (ids : List Nat) : Bool :=
     let selected : List Entry := managed_raw_entries entries ids in
@@ -256,22 +258,23 @@ def managed_lookup_error (A : Type) (kind : Nat) (id : Nat) (result : Either Nat
     | LowerResourceExhausted => eqNat kind 0
     | LowerUnknownGlobal actual => andb(eqNat kind 1, eqNat id actual)
     | LowerDeclarationFailure actual phase failure => andb (eqNat id actual)
-        (andb (match phase with | CheckDeclarationBody => True | CheckDeclarationPlan => False
-          | CheckDeclarationType => False | CheckInductiveDeclaration => False end)
+        (andb (match phase with | CheckDeclarationBody => True
+          | CheckDeclarationPlan | CheckDeclarationType | CheckInductiveDeclaration => False end)
           (match failure with
           | CheckMalformedCore fault => if let CheckUnknownConstructor family index := (fault : CheckCoreFault) then
               andb(eqNat kind 2, andb(eqNat family id, eqNat index 1))
             else False
           | CheckTypeFailure fault => match fault with
-            | CheckTypeMismatch => eqNat kind 3 | CheckExpectedSort => False | CheckExpectedFunction => False
-            | CheckCaseMotive => False | CheckNonPositive => False | CheckNonTerminating => False | CheckUniverseBound => False end
-          | CheckReductionFailure _ => False | CheckResourceLimit => False | CheckUnsupported _ => False
-          | CheckCancelled => False | CheckInternalFailure _ => False | CheckPrimitiveFailure _ => False end))
+            | CheckTypeMismatch => eqNat kind 3
+            | CheckExpectedSort | CheckExpectedFunction | CheckCaseMotive => False
+            | CheckNonPositive | CheckNonTerminating | CheckUniverseBound => False end
+          | CheckReductionFailure _ | CheckResourceLimit | CheckUnsupported _ => False
+          | CheckCancelled | CheckInternalFailure _ | CheckPrimitiveFailure _ => False end))
     | LowerUnsupportedType term => andb (eqNat kind 4)
         (match lower_core_equal 1000 0 (CSort 0) term with | Left _ => False | Right _ => True end)
-    | LowerMetadataMismatch _ => False | LowerBodyMismatch _ => False | LowerUnsupportedTerm _ => False
-    | LowerUnsupportedPrimitive _ => False | LowerUnboundLocal _ => False | LowerInvalidCall _ => False
-    | LowerEffectMismatch => False | LowerInvalidEntry _ => False | LowerMirFailure _ => False | LowerBackendFailure _ => False end end;
+    | LowerMetadataMismatch _ | LowerBodyMismatch _ | LowerUnsupportedTerm _ => False
+    | LowerUnsupportedPrimitive _ | LowerUnboundLocal _ | LowerInvalidCall _ => False
+    | LowerEffectMismatch | LowerInvalidEntry _ | LowerMirFailure _ | LowerBackendFailure _ => False end end;
 
 def managed_lookup_duplicates (_ : Unit) : Bool :=
     let entries : List Entry := [MkEntry(7, CSort 0, Nothing CoreTerm), MkEntry(7, CSort 1, Just CoreTerm (CSort 0))] in
@@ -402,10 +405,10 @@ def managed_entry_dispatch_rejected (kind : Nat) (result : Either NativeLowerErr
     match result with | Right _ => False | Left error => match error with
     | LowerUnsupportedTerm tag => andb(eqNat kind 1, eqNat tag 7)
     | LowerUnsupportedPrimitive primitive => andb(eqNat kind 2, primitive_id_equal primitive PrimitiveU32Type)
-    | LowerResourceExhausted => False | LowerDeclarationFailure _ _ _ => False | LowerMetadataMismatch _ => False
-    | LowerBodyMismatch _ => False | LowerUnsupportedType _ => False | LowerUnknownGlobal _ => False
-    | LowerUnboundLocal _ => False | LowerInvalidCall _ => False | LowerEffectMismatch => False
-    | LowerInvalidEntry _ => False | LowerMirFailure _ => False | LowerBackendFailure _ => False end end;
+    | LowerResourceExhausted | LowerDeclarationFailure _ _ _ | LowerMetadataMismatch _ => False
+    | LowerBodyMismatch _ | LowerUnsupportedType _ | LowerUnknownGlobal _ => False
+    | LowerUnboundLocal _ | LowerInvalidCall _ | LowerEffectMismatch => False
+    | LowerInvalidEntry _ | LowerMirFailure _ | LowerBackendFailure _ => False end end;
 
 def managed_entry_dispatch_step (_ : ManagedScope) (_ : CoreTerm) (_ : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -454,7 +457,7 @@ def managed_entry_dispatch_called (id : Nat) : Bool :=
 def managed_entry_dispatch_family_payload (entries : List Entry) : Bool :=
     match check_environment_lookup 10 (managed_compiler_environment (managed_lookup_raw entries)) with
     | Nothing => False | Just entry => match entry with
-      | MkEntry _ _ _ => False | MkBoundEntry _ _ _ => False | MkRoleEntry _ => False
+      | MkEntry _ _ _ | MkBoundEntry _ _ _ | MkRoleEntry _ => False
       | MkIndEntry id declaration => match declaration with | MkIndDecl family params indices sort constructors =>
           andb (pe_bytes_equal [id, family, length Param params, length CoreTerm indices, sort] [10, 10, 0, 0, 0])
             (match constructors with | Nil => False | Cons first rest => match rest with
@@ -554,6 +557,7 @@ def managed_entry_dispatch_tests (_ : Unit) : List StartupTest :=
      startup_test_assert "both dispatch callers preserve Peano and wider-than-word ID payloads" (managed_entry_dispatch_numeric MkUnit)];
 
 def managed_phase_tests (split_tests : List StartupTest) : List StartupTest :=
+    let loops : List StartupTest := append StartupTest (native_for_tests MkUnit) (native_array_fold_tests MkUnit) in
     append StartupTest [
       startup_test_eq "rename remains partial only below its two-argument boundary"
         (prim_string_concat
@@ -573,7 +577,7 @@ def managed_phase_tests (split_tests : List StartupTest) : List StartupTest :=
       startup_test_eq "callback failure is preserved before global body evaluation" (managed_phase_probe 3) "callback",
       startup_test_eq "forcing callback preserves first pending metadata failure" (managed_phase_probe 4) "first",
       startup_test_eq "ordinary wrapper preserves first pending metadata failure" (managed_phase_probe 5) "first"]
-      (append StartupTest (append StartupTest split_tests (native_join_tests MkUnit))
+      (append StartupTest (append StartupTest (append StartupTest split_tests loops) (native_join_tests MkUnit))
         (append StartupTest (native_string_sum_tests MkUnit)
           (append StartupTest (checked_word_tests MkUnit)
             (append StartupTest (native_u32_worker_tests MkUnit)

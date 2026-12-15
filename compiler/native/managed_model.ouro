@@ -132,9 +132,8 @@ def managed_runtime_definition (compiler : ManagedCompiler) (fuel : Nat) (name :
               lower_bind CoreTerm Nat (lower_normalize fuel environment annotation) (fun (normal : CoreTerm) =>
                 lower_bind CoreTerm Nat (lower_normalize fuel environment expected) (fun (wanted : CoreTerm) =>
                   lower_map(Unit, Nat, fun (_ : Unit) => id, lower_core_equal fuel id normal wanted))) end
-        | MkBoundEntry _ _ _ => Left NativeLowerError Nat (LowerBodyMismatch id)
-        | MkIndEntry _ _ => Left NativeLowerError Nat (LowerBodyMismatch id)
-        | MkRoleEntry _ => Left NativeLowerError Nat (LowerBodyMismatch id) end end);
+        | MkBoundEntry _ _ _ | MkIndEntry _ _ | MkRoleEntry _ =>
+            Left NativeLowerError Nat (LowerBodyMismatch id) end end);
 
 -- The raw dependency pass must already have compiled the same definition.
 def managed_runtime_contract (compiler : ManagedCompiler) (fuel : Nat) (name : List Nat)
@@ -152,7 +151,7 @@ def managed_runtime_contract (compiler : ManagedCompiler) (fuel : Nat) (name : L
 -- A pure helper may be needed through both ABIs. Its generic value accessor
 -- has a disjoint symbol instead of reusing the typed machine function symbol.
 def managed_global_symbol (compiler : ManagedCompiler) (source_id : Nat) : Nat :=
-    managed_descriptor(compiler, add 32 source_id);
+    managed_descriptor(compiler, 32 + source_id);
 
 def managed_word_kind (word : PrimitiveWord) : Nat :=
     match word with | PrimitiveWordU8 => 9 | PrimitiveWordU32 => 10 | PrimitiveWordU64 => 11
@@ -280,7 +279,7 @@ def managed_values (scope : ManagedScope) : List MirValue :=
 
 def managed_store_fields (base : MirValue) : List MirValue -> Nat -> ManagedState -> ManagedState :=
   fix store_fields (values : List MirValue) (offset : Nat) (state : ManagedState) : ManagedState :=
-    match values with | Nil => state | Cons value rest => store_fields rest (add offset 8)
+    match values with | Nil => state | Cons value rest => store_fields rest (offset + 8)
       (managed_emit(MirStore base (codegen_disp offset) value, state)) end;
 
 -- Dynamic sizes are checked and rounded by their representation owner before
@@ -307,7 +306,7 @@ def managed_expect_descriptor (compiler : ManagedCompiler) (kind : Nat) (value :
             managed_require_equal descriptor wanted after end) end);
 
 private def managed_word_descriptor (compiler : ManagedCompiler) (kind : Nat) (state : ManagedState) : ManagedState :=
-    if ltb_nat kind 18 then state else
+    if kind < 18 then state else
       let id : Nat := managed_descriptor compiler kind in
       match state with | ManagedStateOf _ _ data _ _ _ _ =>
         if any MirData (fun (item : MirData) => eqNat (mir_data_id item) id) data then state
@@ -334,7 +333,7 @@ def managed_constructor (compiler : ManagedCompiler) (family : Nat) (tag : MirVa
           (managed_emit_all ([MirStore(base, codegen_disp 32, managed_bits MirUSize family),
             MirStore base (codegen_disp 40) tag,
             MirStore(base, codegen_disp 48, managed_bits MirUSize field_count)] : List MirInstruction) next)) end)
-      (managed_allocate_value compiler 1 (add(56, mul 8 field_count)) state);
+      (managed_allocate_value compiler 1 (56 + 8 * field_count) state);
 
 def managed_boolean (compiler : ManagedCompiler) (condition : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -378,7 +377,7 @@ def managed_capture_scope : ManagedScope -> Nat -> ManagedState
             MkPair ManagedScope ManagedState (Cons(Maybe MirValue, Nothing MirValue, values)) after end)
           (capture rest index state)
       | Just _ => lower_bind ManagedResult (Pair ManagedScope ManagedState)
-          (managed_load(MirManagedPtr, MirUse 0, add(40, mul 8 index), state))
+          (managed_load(MirManagedPtr, MirUse 0, 40 + 8 * index, state))
           (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf value next =>
             lower_map (Pair ManagedScope ManagedState) (Pair ManagedScope ManagedState)
               (fun (tail : Pair ManagedScope ManagedState) => match tail with | MkPair values after =>
@@ -388,7 +387,7 @@ def managed_capture_scope : ManagedScope -> Nat -> ManagedState
 def managed_emit_callable (compiler : ManagedCompiler) (kind : Nat) (code : Nat) (recursive : Bool)
     (captures : List MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let capture_count : Nat := length MirValue captures in
-    managed_then (managed_allocate_value compiler 2 (add(40, mul 8 capture_count)) state)
+    managed_then (managed_allocate_value compiler 2 (40 + 8 * capture_count) state)
       (fun environment next =>
         let saved : ManagedState := managed_store_fields environment captures 40
           (managed_emit(MirStore(environment, codegen_disp 32, managed_bits MirUSize capture_count), next)) in

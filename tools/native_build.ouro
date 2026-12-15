@@ -5,7 +5,7 @@
 import "../compiler/native/lower_source.ouro", "../compiler/native/diagnostics.ouro",
   "../compiler/native/managed_stdio_compile.ouro", "native_build_core.ouro", "native_cli_args.ouro",
   "../compiler/native/mir_model.ouro", "../compiler/pipeline_abi.ouro", "../compiler/checked_program.ouro",
-  "../std/process.ouro", "native_build_programs.ouro", "native_build_workspace.ouro";
+  "../std/process.ouro", "native_build_programs.ouro", "native_build_workspace.ouro", "native_build_execution_contracts.ouro";
 
 def native_build_usage : String := "usage: ouro-native-build ROOT.ouro OUT.exe [UNIT.ouro ...]";
 
@@ -16,7 +16,7 @@ def native_build_die (code : Nat) (message : String) : IO Unit :=
 -- selecting the public CLI's default filename.
 def native_build_positional_request (source : String) (output : String) : NativeBuildRequest :=
     MkNativeBuildRequest native_build_backend_native native_build_default_target
-      source output native_build_default_entry native_build_fuel;
+      source output native_build_default_entry native_build_fuel native_build_default_contracts;
 
 def native_build_finish (output : String) (result : Either NativeBuildFailure Unit) : IO Unit :=
     match result with
@@ -31,11 +31,7 @@ private def native_build_image (request : NativeBuildRequest) (root : String)
     | Right _ => let fuel : Nat := native_build_request_fuel request in
       match native_build_check_files_with_origin fuel root files with
       | Left error => Left NativeBuildFailure NativeImage error
-      | Right checked => match native_compile_checked_auto fuel native_build_limits
-          (prim_string_to_char_codes (native_build_request_entry request)) checked with
-        | Left error => Left NativeBuildFailure NativeImage (NativeBuildSource error)
-        | Right image => Right NativeBuildFailure NativeImage image
-        end
+      | Right checked => native_build_checked_image request checked
       end
     end;
 
@@ -138,8 +134,8 @@ def coil_execute (command : NativeCliCommand) : IO Unit := match command with
     | NativeCliRun request arguments => coil_run request arguments
     | NativeCliProgramCheck name fuel artifact => coil_with_program name
         (fun (source : String) => coil_check_file source fuel artifact)
-    | NativeCliProgramBuild name output => coil_with_program name
-        (fun (source : String) => coil_build (native_build_positional_request source output))
+    | NativeCliProgramBuild name request => coil_with_program name
+        (fun (source : String) => coil_build (native_build_at_source request source (native_build_request_contracts request)))
     | NativeCliProgramRun name output arguments => coil_with_program name
         (fun (source : String) => coil_run (native_build_positional_request source output) arguments)
     end;

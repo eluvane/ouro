@@ -10,17 +10,17 @@ import "../quality/order.ouro", "../quality/input_error.ouro", "../../compiler/a
 -- Named budgets used by the structural/semantic companion. Products of
 -- small literals keep C emit below clang's compound-literal nest limit;
 -- a whole-body 4096 Peano tower is 4098 nested `(ouro_v *[]){` braces.
-def cg_s_lex_fuel_pad : Nat := mul 32 32;
+def cg_s_lex_fuel_pad : Nat := 32 * 32;
 def cg_s_k : Nat := 1000;
-def cg_s_build_fuel : Nat := mul 100 cg_s_k;
+def cg_s_build_fuel : Nat := 100 * cg_s_k;
 def cm_type_alias_fuel : Nat := 256;
-def cm_visit_fuel : Nat := mul 64 64;
+def cm_visit_fuel : Nat := 64 * 64;
 def cm_analyze_depth : Nat := 16;
-def cm_node_inventory_limit : Nat := mul(mul 5 100, cg_s_k);
+def cm_node_inventory_limit : Nat := 5 * 100 * cg_s_k;
 def cm_body_tag : Nat := 300;
-def cm_import_graph_fuel : Nat := mul cg_s_k cg_s_k;
-def cm_load_queue_fuel : Nat := mul 100 cg_s_k;
-def cm_file_budget : Nat := mul 64 64;
+def cm_import_graph_fuel : Nat := cg_s_k * cg_s_k;
+def cm_load_queue_fuel : Nat := 100 * cg_s_k;
+def cm_file_budget : Nat := 64 * 64;
 
 inductive CgSAtom : Type :=
   | CgSLocal : Nat -> Nat -> CgSAtom
@@ -125,16 +125,13 @@ def cg_s_var_atom (c : CgSCatalog) (env : List CgSBinding) (n : Nat) : Maybe CgS
 def cg_s_peel_span_open : Expr -> Expr :=
   fix peel (term : Expr) : Expr := match term with
     | ESpan _ _ inner => peel inner | EFallible _ _ _ _ => term | EOpen _ inner => peel inner
-    | ENamedCall _ _ => term | EVar _ => term | EHole _ => term
-    | ESort _ => term | ENat _ => term | ERange _ _ _ => term
-    | EApp _ _ => term | ELam _ _ _ => term | EPi _ _ _ => term
-    | ELet _ _ _ _ => term | EAscribe _ _ => term | EMatch _ _ => term
-    | EIf _ _ _ => term | EIfLet _ _ _ _ => term | ECoalesce _ _ => term
-    | EFix _ _ _ _ => term | EEffectRow _ _ => term | EPerform _ _ => term
-    | EDo _ => term | EHandle _ _ => term | EBranch _ _ _ => term
-    | ENoBranch => term | EBinder _ _ _ => term | ENoBinder => term
-    | EMultiMatch _ _ => term | EStr _ => term | EDoBind _ _ => term
-    | EList _ => term | EListSpread _ _ => term
+    | ENamedCall _ _ | EVar _ | EHole _ | ESort _ | ENat _ => term
+    | ERange _ _ _ | EOperator _ _ | ENumeric _ _ _ | EInterpolate _ _ _ => term
+    | EApp _ _ | ELam _ _ _ | EPi _ _ _ | ELet _ _ _ _ | EAscribe _ _ => term
+    | EMatch _ _ | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ => term
+    | EFix _ _ _ _ | EEffectRow _ _ | EPerform _ _ | EDo _ | EHandle _ _ => term
+    | EBranch _ _ _ | ENoBranch | EBinder _ _ _ | ENoBinder => term
+    | EMultiMatch _ _ | EStr _ | EDoBind _ _ | EList _ | EListSpread _ _ => term
     end;
 
 -- No application, effect, ascription, or unknown global is called pure.
@@ -143,18 +140,15 @@ def cg_s_atom (c : CgSCatalog) (env : List CgSBinding) : Expr -> Maybe CgSAtom :
     | ESpan _ _ inner => cg_s_atom inner | EFallible _ _ _ _ => Nothing CgSAtom
     | EOpen _ inner => cg_s_atom inner | ENamedCall _ _ => Nothing CgSAtom
     | EVar n => cg_s_var_atom c env n
-    | EHole _ => Nothing CgSAtom | ESort _ => Nothing CgSAtom
+    | EHole _ | ESort _ => Nothing CgSAtom
     | ENat n => Just(CgSAtom, CgSNat n)
-    | ERange _ _ _ => Nothing CgSAtom | EApp _ _ => Nothing CgSAtom | ELam _ _ _ => Nothing CgSAtom
-    | EPi _ _ _ => Nothing CgSAtom | ELet _ _ _ _ => Nothing CgSAtom | EAscribe _ _ => Nothing CgSAtom
-    | EMatch _ _ => Nothing CgSAtom | EIf _ _ _ => Nothing CgSAtom | EIfLet _ _ _ _ => Nothing CgSAtom
-    | ECoalesce _ _ => Nothing CgSAtom | EFix _ _ _ _ => Nothing CgSAtom
-    | EEffectRow _ _ => Nothing CgSAtom | EPerform _ _ => Nothing CgSAtom | EDo _ => Nothing CgSAtom
-    | EHandle _ _ => Nothing CgSAtom | EBranch _ _ _ => Nothing CgSAtom | ENoBranch => Nothing CgSAtom
-    | EBinder _ _ _ => Nothing CgSAtom | ENoBinder => Nothing CgSAtom
-    | EMultiMatch _ _ => Nothing CgSAtom
+    | EOperator _ _ | ENumeric _ _ _ | EInterpolate _ _ _ | ERange _ _ _ => Nothing CgSAtom
+    | EApp _ _ | ELam _ _ _ | EPi _ _ _ | ELet _ _ _ _ | EAscribe _ _ => Nothing CgSAtom
+    | EMatch _ _ | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ | EFix _ _ _ _ => Nothing CgSAtom
+    | EEffectRow _ _ | EPerform _ _ | EDo _ | EHandle _ _ | EBranch _ _ _ => Nothing CgSAtom
+    | ENoBranch | EBinder _ _ _ | ENoBinder | EMultiMatch _ _ => Nothing CgSAtom
     | EStr n => Just(CgSAtom, CgSString n)
-    | EDoBind _ _ => Nothing CgSAtom | EList _ => Nothing CgSAtom | EListSpread _ _ => Nothing CgSAtom
+    | EDoBind _ _ | EList _ | EListSpread _ _ => Nothing CgSAtom
     end;
 
 def cg_s_type_name (c : CgSCatalog) (env : List CgSBinding) (n : Nat) : Maybe Nat :=
@@ -183,7 +177,7 @@ def cg_s_returns (name : Nat) : Expr -> Bool :=
 
 def cg_s_nullary_constructor_parent (decl : ScDecl) : Bool :=
     let (ScDeclOf _ _ kind parent signature _ _) := decl in
-    if eq_nat kind 3 then andb (eq_nat (sc_pi_arity signature) 0) (cg_s_returns parent signature) else False;
+    eq_nat kind 3 && andb (eq_nat (sc_pi_arity signature) 0) (cg_s_returns parent signature);
 
 def cg_s_nullary_ctor (name : Nat) (p : Pair Nat Expr) : Bool := cg_s_returns(name, snd Nat Expr p);
 
@@ -231,7 +225,7 @@ def cg_s_catalog (ds : List Decl) : CgSCatalog :=
           | Nil => candidates
           | Cons _ _ => let unique (id : Nat) : Bool := notb (elem Nat eq_nat id ambiguous) in
               filter (Pair(Nat, List Nat)) (fun (p : Pair Nat (List Nat)) => let (MkPair name ctors) := p in
-                if unique name then all Nat unique ctors else False) candidates
+                unique name && all Nat unique ctors) candidates
           end in
         MkCgSCatalog enums (concat_map (Pair(Nat, List Nat)) (Pair Nat Nat)
             (fun (p : Pair Nat (List Nat)) => let (MkPair name ctors) := p in

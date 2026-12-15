@@ -65,6 +65,9 @@ def ast_trees(seed):
     yield Node("AList", (many,))
     yield Node("AListSpread", (many, leaf))
     yield Node("ARange", (seed % 7, seed % 11, "True"))
+    yield Node("ANumeric", ("True", seed % 11, 2))
+    yield Node("AInterpolate", ((Node("AStr", (2,)), leaf),))
+    yield Node("AOperator", (seed % 10 + 1,))
     yield Node("ANamedCall", (leaf, ((seed % 7 + 1, pair), (seed % 7 + 2, leaf))))
 
 
@@ -114,10 +117,18 @@ def rows(seed):
         ("EIf (EVar 1) (ENat 2) (ENat 3)", 4, 4),
         ("EIfLet ([4, 5] : List Nat) (EVar 1) (ENat 2) (ENat 3)", 4, 4),
         ("ECoalesce (EVar 1) (ENat 2)", 3, 3),
+        ("ENumeric True 25 0", 1, 1),
+        ("EInterpolate 2 3 ([EStr 7, EVar 8] : List Expr)", 3, 3),
+        ("EOperator 3 32", 1, 1),
     ):
         yield f"show_nat (adapt_size ({expression}))", str(size)
         yield f"show_nat (ast_size (adapt ({expression})))", str(adapted_size)
     yield "show_bool (alpha_eq (ANamedCall (AVar 1) ([MkPair Nat Ast 2 (ANatLit 3)] : List (Pair Nat Ast))) (ANamedCall (AVar 1) ([MkPair Nat Ast 4 (ANatLit 3)] : List (Pair Nat Ast))))", "false"
+    for other in ("ANumeric False 25 1", "ANumeric True 26 1", "ANumeric True 25 2"):
+        yield f"show_bool (alpha_eq (ANumeric True 25 1) ({other}))", "false"
+    yield "show_bool (ast_occurs 8 (AInterpolate ([AStr 7, AVar 8] : List Ast)))", "true"
+    yield "show_bool (alpha_eq (AOperator 1) (AOperator 2))", "false"
+    yield "show_bool (alpha_eq (AInterpolate ([AStr 7, AVar 8] : List Ast)) (AInterpolate ([AStr 7, AVar 9] : List Ast)))", "false"
 
     # Conditions and both branches keep their enclosing binder scope.
     yield "show_bool (alpha_eq (ALam 11 ANoBinder (AIf (AVar 11) (ANatLit 2) (AVar 12))) (ALam 21 ANoBinder (AIf (AVar 21) (ANatLit 2) (AVar 12))))", "true"

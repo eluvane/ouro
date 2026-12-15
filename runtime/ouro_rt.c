@@ -2300,6 +2300,12 @@ uint32_t ouro_nat_low32(ouro_v *value)
 	return nat_limb(nat_pack(value), 0);
 }
 
+uint64_t ouro_nat_low64(ouro_v *value)
+{
+	value = nat_pack(value);
+	return (uint64_t)nat_limb(value, 1) << 32 | nat_limb(value, 0);
+}
+
 ouro_v *ouro_nat_decimal(ouro_v *value)
 {
 	int count, i;

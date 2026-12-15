@@ -134,7 +134,7 @@ private def buffer_with_owner (state : BufferCheckState) (name : Nat)
 private def buffer_with_fresh (state : BufferCheckState) (name : Nat)
     (next : Unit -> Either SystemsBufferIssue BufferCheckStep) : Either SystemsBufferIssue BufferCheckStep :=
     let expected : Nat := BufferCheckState_next_binding state in
-    if eq_nat expected name then next MkUnit
+    if expected == name then next MkUnit
     else buffer_check_error (SystemsBufferBindingOutOfSequence expected name);
 
 private def buffer_with_access (state : BufferCheckState) (name : Nat) (writing : Bool)
@@ -175,7 +175,7 @@ private def buffer_check_shared_loan (state : BufferCheckState) (name : Nat) (lo
 
 private def buffer_check_close (state : BufferCheckState) (name : Nat) (active : Nat)
     (remaining : BufferLoans) : Either SystemsBufferIssue BufferCheckStep :=
-    if eq_nat name active then
+    if name == active then
       buffer_check_continue (buffer_update_bindings state (BufferCheckState_next_binding state)
         (BufferCheckState_owner state) remaining)
     else buffer_check_error (SystemsBufferLoanCloseOrder active name);
@@ -201,21 +201,21 @@ private def buffer_check_scalar (layout : SystemsBufferLayout) (scalar : Systems
 
 def systems_buffer_check_extent (layout : SystemsBufferLayout) (count : Nat) : Either SystemsBufferIssue Nat :=
     let stride : Nat := systems_buffer_stride layout in
-    if eq_nat count Z then Left SystemsBufferIssue Nat SystemsBufferEmptyExtent
-    else if leb_nat count (div_nat systems_buffer_max_bytes stride) then Right SystemsBufferIssue Nat (mul count stride)
+    if count == Z then Left SystemsBufferIssue Nat SystemsBufferEmptyExtent
+    else if count <= systems_buffer_max_bytes / stride then Right SystemsBufferIssue Nat (count * stride)
     else Left SystemsBufferIssue Nat SystemsBufferExtentLimit;
 
 def systems_buffer_check_write (layout : SystemsBufferLayout) (count : Nat) (initialized : Nat) (index : Nat)
     (scalar : SystemsBufferScalar) : Either SystemsBufferIssue Nat :=
-    if notb (ltb_nat index count) then Left SystemsBufferIssue Nat (SystemsBufferIndexOutOfBounds index)
-    else if notb (leb_nat index initialized) then
+    if notb (index < count) then Left SystemsBufferIssue Nat (SystemsBufferIndexOutOfBounds index)
+    else if notb (index <= initialized) then
       Left SystemsBufferIssue Nat (SystemsBufferInitializationGap initialized index)
     else if notb (buffer_check_scalar layout scalar) then Left SystemsBufferIssue Nat SystemsBufferLayoutMismatch
     else Right SystemsBufferIssue Nat (maxNat initialized (S index));
 
 def systems_buffer_check_read (count : Nat) (initialized : Nat) (index : Nat) : Either SystemsBufferIssue Unit :=
-    if notb (ltb_nat index count) then Left SystemsBufferIssue Unit (SystemsBufferIndexOutOfBounds index)
-    else if notb (ltb_nat index initialized) then Left SystemsBufferIssue Unit (SystemsBufferUninitializedRead index)
+    if notb (index < count) then Left SystemsBufferIssue Unit (SystemsBufferIndexOutOfBounds index)
+    else if notb (index < initialized) then Left SystemsBufferIssue Unit (SystemsBufferUninitializedRead index)
     else Right SystemsBufferIssue Unit MkUnit;
 
 private def buffer_with_write (layout : SystemsBufferLayout) (count : Nat) (state : BufferCheckState)

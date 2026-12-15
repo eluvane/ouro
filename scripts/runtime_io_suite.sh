@@ -42,6 +42,7 @@ fi
 	--driver "$IO_SELFTEST" --inputs "$STDIN_INPUTS" --out "$STDIN_OUT"
 if ! "$PYTHON" -c '
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,12 @@ with tempfile.TemporaryDirectory(prefix="ouro-io-selftest-") as directory:
     if invalid_word.returncode != 70:
         raise SystemExit("OURO_IO_SELFTEST: FAIL malformed U32 payload returned " +
                          str(invalid_word.returncode))
+    with open(os.devnull, "wb") as write_only:
+        for flag, code in (("--stdin-read-error", 73), ("--stdin-over-limit", 70)):
+            result = subprocess.run([str(program), flag], cwd=directory, stdin=write_only,
+                                    capture_output=True, timeout=10)
+            if result.returncode != code or result.stdout or b"stdin_read_bytes" not in result.stderr:
+                raise SystemExit(f"OURO_IO_SELFTEST: FAIL {flag} returned {result.returncode}: {result.stderr!r}")
     raise SystemExit(subprocess.run([str(program)], cwd=directory).returncode)
 ' "$IO_SELFTEST" >"$OUT/io-selftest.out" 2>"$OUT/io-selftest.err"; then
 	cat "$OUT/io-selftest.out" >&2

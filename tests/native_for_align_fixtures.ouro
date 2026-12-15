@@ -1,0 +1,38 @@
+import "../compiler/native/managed_for_align.ouro", "compiler_program_lookup.ouro";
+
+private def fixture_align_head : CoreTerm -> Maybe CoreTerm :=
+  fix search (term : CoreTerm) : Maybe CoreTerm :=
+    if let CLam _ body := term then search body else
+    if let CLetIn _ _ body := term then search body else
+    if let CApp partial _ := term then
+      if let CApp head _ := (partial : CoreTerm) then Just CoreTerm head else Nothing CoreTerm
+    else Nothing CoreTerm;
+
+private def fixture_align_wrong_distance (term : CoreTerm) : Maybe CoreTerm :=
+    if let CFix name rec_arg arity ty function := (term : CoreTerm) then
+      if let CLam left second := (function : CoreTerm) then
+        if let CLam right cases := (second : CoreTerm) then
+          if let CCase info motive subject branches := (cases : CoreTerm) then
+            if let Cons first rest := branches then
+              if let CApp dispatch _ := (first : CoreTerm) then
+                Just CoreTerm (CFix name rec_arg arity ty (CLam left (CLam right
+                  (CCase info motive subject (Cons CoreTerm (CApp dispatch (CRel 1)) rest)))))
+              else Nothing CoreTerm
+            else Nothing CoreTerm
+          else Nothing CoreTerm
+        else Nothing CoreTerm
+      else Nothing CoreTerm
+    else Nothing CoreTerm;
+
+def native_for_align_check (program : CheckedProgram) : Bool :=
+    if let Just name := compiler_test_name program "dynamic" then
+      if let Just body := lookup_const name (checked_program_entries program) then
+        if let Just head := fixture_align_head body then
+          if let Just _ := managed_for_align_family 100 head then
+            if let Just changed := fixture_align_wrong_distance head then
+              if let Just _ := managed_for_align_family 100 changed then False else True
+            else False
+          else False
+        else False
+      else False
+    else False;

@@ -1,0 +1,41 @@
+import "ast.ouro", "base.ouro", "core.ouro", "lower_env.ouro", "lower_support.ouro", "pipeline_abi.ouro",
+  "../std/data.ouro", "../std/prelude.ouro", "../std/types.ouro";
+
+private def interpolation_render (env : LowerEnv) (value : Surface) (ty : Surface)
+    (yes : Nat) (no : Nat) : Maybe Surface :=
+    let string : Nat := env_stringTyId env in
+    let actual : Nat := if let SInd name := ty then name
+      else if let SConst name := ty then if eqNat name string then name else env_literal_type_id env name
+      else Z in
+    match actual with | Z => Nothing Surface
+    | S _ => if eqNat string actual then Just Surface value
+      else if eqNat (env_natRoleId env) actual then
+        let render : Nat := env_stringOfNatId env in
+        match render with | Z => Nothing Surface | S _ => Just Surface (SApp (SConst render) value) end
+      else if eqNat (env_boolRoleId env) actual then
+        let arities : List Nat := [0, 0] in
+        if andb(eqNat (nparams_of_ind actual (env_ctors env)) Z, arities_match_ind actual arities (env_ctors env)) then
+          Just Surface (SCase (MkCaseInfo actual 0 arities)
+            (mk_match_motive actual 0 (Nil Surface) (SConst string)) value
+            ([SStr yes string, SStr no string] : List Surface))
+        else Nothing Surface
+      else Nothing Surface
+    end;
+
+def lower_interpolate
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (yes : Nat) (no : Nat) (pieces : List Expr) : Surface :=
+    let concat : Nat := env_concatId env in
+    match concat with | Z => SConst Z
+    | S _ => (fix go (parts : List Expr) (acc : Maybe Surface) : Surface := match parts with
+        | Nil => fromMaybe Surface (SConst Z) acc
+        | Cons part tail => let value : Surface := vsurf_or_hole
+              (lower_run fuel env (Nothing Surface) self locals (LExpr part)) in
+            match surface_type_hint env locals fuel value with | Nothing => SConst Z
+            | Just ty => match interpolation_render env value ty yes no with | Nothing => SConst Z
+              | Just rendered => go tail (Just Surface (match acc with | Nothing => rendered
+                  | Just prefix => SApp (SApp (SConst concat) prefix) rendered end)) end
+            end
+        end) pieces (Nothing Surface)
+    end;

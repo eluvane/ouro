@@ -160,7 +160,10 @@ inductive X64Instruction : Type :=
   | X64SignExtend16 : X64Register -> X64Register -> X64Instruction
   | X64FloatBinary : X64Width -> X64FloatOperation -> X64XmmRegister -> X64XmmRegister -> X64Instruction
   | X64FloatCompare : X64Width -> X64XmmRegister -> X64XmmRegister -> X64Instruction
-  | X64I32ToFloat : X64Width -> X64XmmRegister -> X64Register -> X64Instruction;
+  | X64I32ToFloat : X64Width -> X64XmmRegister -> X64Register -> X64Instruction
+  | X64Pand : X64XmmRegister -> X64XmmRegister -> X64Instruction
+  | X64Por : X64XmmRegister -> X64XmmRegister -> X64Instruction
+  | X64Pcmpeqd : X64XmmRegister -> X64XmmRegister -> X64Instruction;
 
 inductive X64EncodeError : Type :=
   | X64ByteOutOfRange : Nat -> X64EncodeError
@@ -186,10 +189,8 @@ def x64_register_low (reg : X64Register) : Nat :=
 
 def x64_register_high (reg : X64Register) : Nat :=
     match reg with
-    | X64Rax => 0 | X64Rcx => 0 | X64Rdx => 0 | X64Rbx => 0
-    | X64Rsp => 0 | X64Rbp => 0 | X64Rsi => 0 | X64Rdi => 0
-    | X64R8 => 1 | X64R9 => 1 | X64R10 => 1 | X64R11 => 1
-    | X64R12 => 1 | X64R13 => 1 | X64R14 => 1 | X64R15 => 1
+    | X64Rax | X64Rcx | X64Rdx | X64Rbx | X64Rsp | X64Rbp | X64Rsi | X64Rdi => 0
+    | X64R8 | X64R9 | X64R10 | X64R11 | X64R12 | X64R13 | X64R14 | X64R15 => 1
     end;
 
 private def x64_xmm_register_code (reg : X64XmmRegister) : Nat :=
@@ -201,9 +202,9 @@ private def x64_xmm_register_code (reg : X64XmmRegister) : Nat :=
 def x64_width_bit (width : X64Width) : Nat := match width with | X64Bits32 => 0 | X64Bits64 => 8 end;
 
 def x64_rex (width : X64Width) (reg : Nat) (index : Nat) (base : Nat) : List Nat :=
-    let index_bits : Nat := add(mul 2 index, base) in
-    let reg_bits : Nat := add(mul 4 reg, index_bits) in
-    let bits : Nat := add(x64_width_bit width, reg_bits) in
+    let index_bits : Nat := 2 * index + base in
+    let reg_bits : Nat := 4 * reg + index_bits in
+    let bits : Nat := x64_width_bit width + reg_bits in
     match bits with | Z => ([] : List Nat) | S _ => ([add 64 bits] : List Nat) end;
 
 def x64_validate_bytes : List Nat -> Either X64EncodeError (List Nat) :=
@@ -292,7 +293,7 @@ def x64_address_bytes (reg_field : Nat) (address : X64Address) : Either X64Encod
         (x64_displacement_bytes disp) end;
 
 private def x64_register_modrm (reg_field : Nat) (base_field : Nat) : Nat :=
-    add(192, add(mul 8 reg_field, base_field));
+    192 + (8 * reg_field + base_field);
 
 def x64_operand_bytes (reg_field : Nat) (operand : X64Operand) : Either X64EncodeError X64AddressEncoding :=
     match operand with
@@ -430,6 +431,9 @@ def x64_encode (instruction : X64Instruction) : Either X64EncodeError (List Nat)
     | X64MovdquLoad dest address => x64_sse_modrm X64Bits32 243 111 dest (X64MemoryOperand address)
     | X64Paddd dest source => x64_sse_registers 102 254 dest source
     | X64Pxor dest source => x64_sse_registers 102 239 dest source
+    | X64Pand dest source => x64_sse_registers 102 219 dest source
+    | X64Por dest source => x64_sse_registers 102 235 dest source
+    | X64Pcmpeqd dest source => x64_sse_registers 102 118 dest source
     | X64Pshufd dest source control => x64_with_immediate
         (x64_sse_registers 102 112 dest source) (x64_validate_bytes ([control] : List Nat))
     | X64MovToXmm width dest source => x64_sse_modrm width 102 110 dest (X64RegisterOperand source)

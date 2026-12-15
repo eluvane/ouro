@@ -36,17 +36,43 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
         | EHole _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "unresolved expression hole in semantic input")
         | ESort level => cm_return(CmValueOf 13 level 0 False False True, cm_tag(level, cm_tag 103 s))
         | ENat literal => cm_return(CmValueOf 3 literal 0 False False True, cm_tag(literal, cm_tag 104 s))
+        | ENumeric sign magnitude places => cm_return (CmValueOf 0 node 0 False False True)
+            (cm_tag places (cm_tag magnitude (cm_tag (if sign then 1 else 0) (cm_tag 125 s))))
+        | EOperator op _ => cm_return (CmValueOf 0 node 0 False False True) (cm_tag op (cm_tag 127 s))
+        | EInterpolate _ _ parts =>
+            match cm_visit_args visit ctx parts (cm_tag (length Expr parts) (cm_tag 126 s)) [] with
+            | Left error => Left QualityInputError (Pair CmValue CmState) error
+            | Right step => let (MkPair values updated) := step in
+                cm_return (CmValueOf 0 node 0 False (any CmValue cm_value_taint values)
+                    (all CmValue cm_value_constant values))
+                  (foldl CmValue CmState (fun (next : CmState) (value : CmValue) =>
+                    cm_observe 4 node value next) updated values)
+            end
         | ERange start stop inclusive => cm_return(cm_unknown node, cm_tag(start, cm_tag(stop, cm_tag((match inclusive with | False => 0 | True => 1 end), cm_tag(117, s)))))
         | EStr literal => cm_return(CmValueOf 4 literal 0 False False True, cm_tag(literal, cm_tag 105 s))
         | EApp _ _ => let (MkPair head args) := sc_spine term [] in
           match visit ctx False head (cm_tag(length Expr args, cm_tag 106 s)) with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
           | Right head_step => let (MkPair callee s2) := head_step in
-            match cm_visit_args visit ctx args s2 [] with
-            | Left error => Left QualityInputError (Pair CmValue CmState) error
-            | Right arg_step => let (MkPair values s3) := arg_step in
-              if type_only then cm_return(cm_unknown node, s3)
-              else cm_apply_call unit apis ctx node callee values s3
+            match cm_boolean_operands head args with
+            | Just operands => let (MkPair left right) := operands in
+                match visit ctx False left s2 with
+                | Left error => Left QualityInputError (Pair CmValue CmState) error
+                | Right lhs => let (MkPair condition s3) := lhs in
+                    match visit ctx terminal right (cm_barrier (cm_observe 3 node condition s3)) with
+                    | Left error => Left QualityInputError (Pair CmValue CmState) error
+                    | Right rhs => let (MkPair fallback s4) := rhs in
+                        let tainted : Bool := orb (cm_value_taint condition) (cm_value_taint fallback) in
+                        cm_return (CmValueOf 0 node 0 False tainted False)
+                          (cm_barrier (cm_observe 4 node fallback s4))
+                    end
+                end
+            | Nothing => match cm_visit_args visit ctx args s2 [] with
+                | Left error => Left QualityInputError (Pair CmValue CmState) error
+                | Right arg_step => let (MkPair values s3) := arg_step in
+                    if type_only then cm_return(cm_unknown node, s3)
+                    else cm_apply_call unit apis ctx node callee values s3
+                end
             end
           end
         | ENamedCall head rows =>
@@ -191,32 +217,20 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
                       (cm_barrier (cm_tag(214, cm_observe 4 node returned t2)))
                     end
                   end
-                | EVar _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EHole _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | ESort _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | ENat _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | ERange _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EApp _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | ELam _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EPi _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | ELet _ _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EAscribe _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EMatch _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EIf _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EIfLet _ _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | ECoalesce _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EFix _ _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EEffectRow _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EPerform _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EDo _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EHandle _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EBranch _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | ENoBranch => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EMultiMatch _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EStr _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EDoBind _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EList _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
-                | EListSpread _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
+                | EVar _ | EHole _ | ESort _ | ENat _ | EOperator _ _ =>
+                    Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
+                | ENumeric _ _ _ | EInterpolate _ _ _ | ERange _ _ _ =>
+                    Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
+                | EApp _ _ | ELam _ _ _ | EPi _ _ _ | ELet _ _ _ _ | EAscribe _ _ =>
+                    Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
+                | EMatch _ _ | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ | EFix _ _ _ _ =>
+                    Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
+                | EEffectRow _ _ | EPerform _ _ | EDo _ | EHandle _ _ =>
+                    Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
+                | EBranch _ _ _ | ENoBranch | EMultiMatch _ _ =>
+                    Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
+                | EStr _ | EDoBind _ _ | EList _ | EListSpread _ _ =>
+                    Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
                 | ESpan _ _ inner => telescope less inner scope next
                 | EFallible _ _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "invalid semantic telescope")
                 | EOpen _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "unresolved module open in semantic telescope")
@@ -274,8 +288,8 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
             end
           end
         | ENoBranch => cm_return(cm_unknown node, cm_tag 118 s)
-        | EBinder _ _ _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "telescope outside semantic fixpoint")
-        | ENoBinder => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "telescope outside semantic fixpoint")
+        | EBinder _ _ _ | ENoBinder =>
+            Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "telescope outside semantic fixpoint")
         | EMultiMatch scruts rows => match cm_visit_args visit ctx scruts (cm_tag(length Expr scruts, cm_tag 119 s)) [] with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
           | Right step => let (MkPair values s2) := step in

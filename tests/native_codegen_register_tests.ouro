@@ -190,8 +190,81 @@ private def register_test_unordered_branch (name : String) (operation : MirCompa
             else False
           else False) atoms));
 
+private def register_loop_hot (block : Nat) (atom : CodegenAtom) : Bool :=
+    if let CodegenMark label := (atom : CodegenAtom) then codegen_label_equal label (CodegenSiteLabel block 0 34)
+    else False;
+
+private def register_loop_header (limit : MirValue) : MirBlock :=
+    MirBlockDef 1 [MirCompare 2 MirLess (MirUse 1) limit] (MirBranch (MirUse 2) 2 3);
+
+private def register_loop_body (one : MirValue) : MirBlock :=
+    MirBlockDef 2 [MirBinaryOp 0 MirXor (MirUse 0) (MirUse 1), MirBinaryOp 1 MirAdd (MirUse 1) one] (MirJump 1);
+
+private def register_loop_locals (ty : MirType) : List MirLocal :=
+    [MirLocalDef 0 ty, MirLocalDef 1 ty, MirLocalDef 2 MirU8];
+
+private def register_loop_copy_body : MirBlock :=
+    MirBlockDef 2 [MirBinaryOp 0 MirAdd (MirUse 1) (register_test_bits 1), MirMove 1 (MirUse 0)] (MirJump 1);
+
+private def register_loop_copy_test : Test :=
+    register_test_atoms "A scalar loop keeps its state and invariant bound between iterations" (register_loop_locals MirU32)
+      (register_loop_header (register_test_bits 11)) [register_loop_copy_body, MirBlockDef 3 [] (MirReturn (Just MirValue (MirUse 1)))]
+      (fun (atoms : List CodegenAtom) => all Bool (fun (ok : Bool) => ok)
+        [any CodegenAtom (register_loop_hot 1) atoms,
+         any CodegenAtom (register_test_instruction (X64MovImm32 X64R9 (pe_word32 11))) atoms,
+         any CodegenAtom (register_test_instruction (X64ArithmeticReg X64Bits32 X64Compare X64R8 X64R9)) atoms,
+         any CodegenAtom (register_test_store X64Bits32 36 X64R8) atoms,
+         notb (any CodegenAtom (register_test_slot_access 32) atoms)]);
+
+private def register_loop_body_test (name : String) (ty : MirType) : Test :=
+    let bits (v : Nat) : MirValue := MirBits ty (X64Words64 (pe_word32 v) codegen_zero) in
+    let width : X64Width := codegen_width ty in
+    let second : Nat := add 32 (mir_type_bytes ty) in
+    register_test_atoms name (register_loop_locals ty) (register_loop_body (bits 1))
+      [register_loop_header (bits 11), MirBlockDef 3 [] (MirReturn (Just MirValue (MirUse 0)))]
+      (fun (atoms : List CodegenAtom) =>
+        let hot : List CodegenAtom := drop_while CodegenAtom (fun (atom : CodegenAtom) => notb (register_loop_hot 2 atom)) atoms in
+        let back : CodegenAtom -> Bool := fun (atom : CodegenAtom) =>
+          if let CodegenJump label := (atom : CodegenAtom) then codegen_label_equal label (CodegenSiteLabel 1 0 34)
+          else False in
+        all Bool (fun (ok : Bool) => ok)
+          [any CodegenAtom (register_test_load width 32) atoms, any CodegenAtom (register_test_load width second) atoms,
+           any CodegenAtom (register_test_instruction (X64ArithmeticReg width X64Xor X64R8 X64R9)) hot,
+           any CodegenAtom (register_test_instruction (X64ArithmeticReg width X64Add X64R9 X64R10)) hot,
+           any CodegenAtom back hot, notb (any CodegenAtom (register_test_slot_access 32) hot),
+           notb (any CodegenAtom (register_test_slot_access second) hot)]);
+
+private def register_loop_exit_test : Test :=
+    let header : MirBlock := register_loop_header (register_test_bits 11) in
+    register_test_atoms "Loop exit restores both U32 values before leaving the register region" (register_loop_locals MirU32) header
+      [register_loop_body (register_test_bits 1), MirBlockDef 3 [] (MirReturn (Just MirValue (MirUse 0)))]
+      (fun (atoms : List CodegenAtom) =>
+        let after_test : List CodegenAtom := drop_while CodegenAtom (fun (atom : CodegenAtom) =>
+          if let CodegenJumpIf condition label := (atom : CodegenAtom) then
+            if let X64Below := (condition : X64Condition) then notb (codegen_label_equal label (CodegenSiteLabel 2 0 34))
+            else True
+          else True) atoms in
+        all Bool (fun (ok : Bool) => ok) [any CodegenAtom (register_loop_hot 1) atoms,
+          any CodegenAtom (register_test_instruction (X64ArithmeticReg X64Bits32 X64Compare X64R9 X64R10)) atoms,
+          any CodegenAtom (register_test_store X64Bits32 32 X64R8) after_test,
+          any CodegenAtom (register_test_store X64Bits32 36 X64R9) after_test]);
+
+private def register_loop_fallback (name : String) (body : MirBlock) (result : Nat) : Test :=
+    register_test_atoms name (register_loop_locals MirU32) (register_loop_header (register_test_bits 11))
+      [body, MirBlockDef 3 [] (MirReturn (Just MirValue (MirUse result)))]
+      (fun (atoms : List CodegenAtom) => notb (any CodegenAtom (register_loop_hot 1) atoms));
+
 def native_codegen_register_tests : List Test :=
     [register_test_chain, register_test_right_alias, register_test_pressure, register_test_edge,
+      register_loop_body_test "U32 recurrence carries both values across the backedge" MirU32,
+      register_loop_body_test "U64 recurrence carries both values across the backedge" MirU64,
+      register_loop_exit_test, register_loop_copy_test,
+      register_loop_fallback "A temporary read after the loop must keep its stack value" register_loop_copy_body 0,
+      register_loop_fallback "A loop with an observable comparison result keeps its result slot"
+        (register_loop_body (register_test_bits 1)) 2,
+      register_loop_fallback "A loop with a call uses the ordinary block entries"
+        (MirBlockDef 2 [MirBinaryOp 0 MirXor (MirUse 0) (MirUse 1),
+          MirCall MirMayGc (Nothing Nat) (MirDirect 99) []] (MirJump 1)) 0,
       register_test_literal "U64 zero loads through EAX" X64Rax (X64Words64 codegen_zero codegen_zero)
         (register_test_bytes [184,0,0,0,0]),
       register_test_literal "U64 with all low bits set loads through R10D" X64R10

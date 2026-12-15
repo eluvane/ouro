@@ -1,0 +1,41 @@
+import "../../runtime/array.ouro", "../../runtime/operators.ouro", "source_values.ouro", "source_checks.ouro";
+
+private def generate_table (size : Nat) : Array U16 size := array_repeat_u16 size 0x0102;
+static def table : Array U16 256 := generate_table 256;
+
+private def ascending (index : Nat) : Nat := add index 255;
+private static def octets : Array U8 3 := array_generate_u8 3 ascending;
+private static def halves : Array U16 3 := array_generate_u16 3 ascending;
+private static def words : Array U32 3 := array_generate_u32 3 ascending;
+private static def doubles : Array U64 3 := array_generate_u64 3 ascending;
+private static def empty : Array U32 0 := array_repeat_u32 0 42;
+private def table_sum : U16 := for value in table with total := 0 do total + value end;
+private def octet_sum : U8 := for value in octets with total := 0 do total + value end;
+private def ordered : U32 := for value in words with total := 0 do total * 2 + value end;
+private def wide_sum : U64 := for value in doubles with total := 0 do total + value end;
+private def unchanged : U32 := for value in empty with total := 42 do total + value end;
+private def add_bias (bias : U16) (values : Array U16 3) : U16 :=
+    for value in values with total := 0 do total + value + bias end;
+private def within_limit (limit : U16) : Bool :=
+    for value in halves with ok := True do ok && value <= limit end;
+
+private def static_array_probe (index : Nat) : Bool :=
+    let second : Nat := S index in
+    let third : Nat := S second in
+    source_all [
+      table_sum == 512, octet_sum == 0, ordered == 1789, wide_sum == 768, unchanged == 42,
+      within_limit 257, notb (within_limit 256),
+      add_bias 1 halves == 771, add_bias 0 (array_repeat_u16 3 256) == 768,
+      if let Just first := array_get_u16 256 table index then u16_equal first 0x0102 else False,
+      if let Just last := array_get_u16 256 table (add index 255) then u16_equal last 0x0102 else False,
+      source_absent U16 (array_get_u16 256 table (add index 256)),
+      if let Just wrapped := array_get_u8 3 octets second then u8_equal wrapped 0 else False,
+      if let Just half := array_get_u16 3 halves third then u16_equal half 257 else False,
+      if let Just word := array_get_u32 3 words second then u32_equal word 256 else False,
+      if let Just wide := array_get_u64 3 doubles index then i64_equal (u64_to_i64 wide) 255 else False,
+      if let Just wide := array_get_u64 3 doubles third then i64_equal (u64_to_i64 wide) 257 else False,
+      source_absent U32 (array_get_u32 0 empty index)];
+
+def main : Runtime U32 := runtime_bind U32 U32 source_zero (fun (zero : U32) =>
+    let index : Nat := if u32_equal zero 0 then Z else 1 in
+    runtime_pure U32 (source_answer zero (static_array_probe index)));

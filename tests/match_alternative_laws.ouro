@@ -1,0 +1,82 @@
+import "../compiler/parser.ouro", "../compiler/source_spans.ouro", "../std/collections.ouro",
+  "../std/string_prims.ouro", "language_ergonomics/parser_test_budget.ouro";
+
+private def alternative_example : String :=
+    "match x with | One | Two _ | Three _ _ => 7 | Last n => 9 end";
+
+private def alternative_parse (frontend : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (tokens : List Token) : Maybe Expr :=
+    match frontend fuel MExpr tokens 0 (VExpr (ESort 0)) with
+    | PErr _ => Nothing Expr
+    | POk result rest past =>
+        if andb (is_eof (peek rest)) (eqNat past (pred (length Token tokens))) then asExpr result
+        else Nothing Expr
+    end;
+
+private def alternative_rows (spans : Bool) : List (List Nat) -> Expr -> Bool :=
+  fix check (expected : List (List Nat)) (rows : Expr) : Bool := match expected with
+    | Nil => if let ENoBranch := rows then True else False
+    | Cons head tail => if let EBranch actual body rest := rows then
+        let last : Bool := match tail with | Nil => True | Cons _ _ => False end in
+        let expected_num : Nat := if last then 9 else 7 in
+        let start : Nat := if last then 18 else 13 in
+        let range_ok : Bool := if spans then expr_span_is start (S start) body else True in
+        if let ENat value := strip_spans body then
+          andb range_ok (andb (eqNat expected_num value) (andb (list_eq Nat eqNat head actual) (check tail rest)))
+        else False
+      else False
+    end;
+
+private def alternative_shape (frontend : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (spans : Bool) : Bool :=
+    match lex_all parser_test_fuel (prim_string_to_char_codes alternative_example) with
+    | LexMalformed _ => False | LexExhausted _ => False
+    | LexOk tokens _ => match alternative_parse frontend parser_test_fuel tokens with
+        | Nothing => False
+        | Just whole => let (MkPair _ term) := span_peel parser_test_fuel (Nothing (Pair Nat Nat)) whole in
+            if let EMatch subject branches := (term : Expr) then
+              if let EVar name := strip_spans subject then
+                andb (eqNat name 1) (alternative_rows spans [[2], [3, 0], [4, 0, 0], [5, 6]] branches)
+              else False
+            else False
+        end
+    end;
+
+private def alternative_rejected (source : String) : Bool :=
+    match lex_all parser_test_fuel (prim_string_to_char_codes source) with
+    | LexMalformed _ => False | LexExhausted _ => False
+    | LexOk tokens _ => match parse parser_test_fuel MExpr tokens 0 (VExpr (ESort 0)) with
+        | PErr _ => True | POk _ _ _ => False end
+    end;
+
+private def alternative_nested : List Token :=
+    let header : List Token := [TKeyword kwMatch, TIdent 1, TKeyword kwWith, TBar, TIdent 2, TBar, TIdent 3, TFatArrow] in
+    (fix nest (depth : Nat) (suffix : List Token) : List Token := match depth with
+      | Z => Cons Token (TNat 1) suffix
+      | S next => append Token header (nest next (Cons Token (TKeyword kwEnd) suffix))
+      end) 7 [TEof];
+
+private def alternative_budget : Bool :=
+    match alternative_parse parse parser_test_fuel alternative_nested with | Nothing => False
+    | Just _ => match parse (div_nat parser_test_fuel 12) MExpr alternative_nested 0 (VExpr (ESort 0)) with
+        | PErr _ => True | POk _ _ _ => False end end;
+
+def match_alternative_laws : List (Pair String Bool) :=
+    [ MkPair String Bool "match-alternatives/source-order-and-arities" (alternative_shape parse False)
+    , MkPair String Bool "match-alternatives/packed" (alternative_shape (close_parse parse_a parse_b) False)
+    , MkPair String Bool "match-alternatives/shared-source-range" (alternative_shape parse_spanned True)
+    , MkPair String Bool "match-alternatives/nested-expansion-budget" alternative_budget
+    , MkPair String Bool "match-alternatives/named-first-field" (alternative_rejected "match x with | A field | B => 0 end")
+    , MkPair String Bool "match-alternatives/named-later-field" (alternative_rejected "match x with | A | B field => 0 end")
+    , MkPair String Bool "match-alternatives/duplicate-in-group" (alternative_rejected "match x with | A | A => 0 end")
+    , MkPair String Bool "match-alternatives/duplicate-across-rows"
+        (alternative_rejected "match x with | A => 0 | B | A => 1 end")
+    , MkPair String Bool "match-alternatives/duplicate-after-group"
+        (alternative_rejected "match x with | A | B => 0 | C | B => 1 end")
+    , MkPair String Bool "match-alternatives/several-subjects"
+        (alternative_rejected "match x, y with | A | B => 0 end")
+    , MkPair String Bool "match-alternatives/several-columns"
+        (alternative_rejected "match x with | A, B | C => 0 end")
+    , MkPair String Bool "match-alternatives/several-columns-after-group"
+        (alternative_rejected "match x with | A | B => 0 | C, D => 1 end")
+    ];

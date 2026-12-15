@@ -7,7 +7,8 @@
 
 import "lower_support.ouro", "lower_fallible.ouro", "lower_spread.ouro", "lower_implicit.ouro",
   "lower_implicit_function.ouro", "lower_named.ouro", "lower_iflet.ouro", "lower_nat.ouro",
-  "../std/types.ouro", "pipeline_abi.ouro", "lower_env.ouro";
+  "../std/types.ouro", "pipeline_abi.ouro", "lower_env.ouro", "lower_numeric.ouro", "lower_interpolation.ouro",
+  "lower_operator.ouro";
 
 -- @bound(cyclo <= 94)
 def lower_xvvar
@@ -56,6 +57,17 @@ def lower_xvhole_with_cause (name : Maybe Nat) : LowerTraceVal :=
          | False => Just LowerRootCause (LowerRootNamedHole selected) end
      end);
 
+private def lower_numeric_trace (negative : Bool) (places : Nat) (env : LowerEnv)
+    (expected : Maybe Surface) (value : LowerVal) : LowerTraceVal :=
+    let cause : Maybe LowerRootCause :=
+      if let SHole marker := vsurf_or_hole value then
+        let typed : Bool := if orb negative (notb (eqNat places Z)) then True else
+          match literal_expected_word env expected with | Nothing => False | Just _ => True end in
+        if andb (eqNat marker Z) typed then Just LowerRootCause LowerRootNumeric
+        else Nothing LowerRootCause
+      else Nothing LowerRootCause in
+    LowerTraceValOf value cause;
+
 def lower_xvsort
   (_lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
   (_fuel' : Nat)
@@ -66,19 +78,19 @@ def lower_xvnat
   (_lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
   (fuel : Nat)
   (env : LowerEnv)
-  (_er : Maybe Surface)
+  (er : Maybe Surface)
   (fixSelf : Maybe Nat)
   (locals : List (Pair Nat Surface))
   (n : Nat) : LowerVal :=
-VSurf (lower_nat_literal fuel env fixSelf locals n);
+  VSurf (lower_numeric_literal fuel env er fixSelf locals False n Z);
 
 private def lower_role_shape (ctors : List CtorInfo) (family : Nat) (arities : List Nat) : Bool :=
     if eqNat family Z then False
     else if eqNat (nparams_of_ind family ctors) Z then arities_match_ind family arities ctors
     else False;
 
-def lower_xvrange (env : LowerEnv) (start : Nat) (stop : Nat)
-    (inclusive : Bool) : LowerVal :=
+def lower_xvrange (fuel : Nat) (env : LowerEnv) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (start stop : Nat) (inclusive : Bool) : LowerVal :=
     let nat_id : Nat := env_natRoleId env in
     let bound_id : Nat := env_rangeBoundId env in
     let range_id : Nat := env_rangeId env in
@@ -95,12 +107,9 @@ def lower_xvrange (env : LowerEnv) (start : Nat) (stop : Nat)
     match valid with
     | False => VSurf (SConst Z)
     | True =>
-        let numeral : Nat -> Surface :=
-          fix numeral (n : Nat) : Surface :=
-            match n with
-            | Z => SConstruct nat_id 0 0
-            | S previous => SApp (SConstruct nat_id 1 0) (numeral previous)
-            end in
+        let fresh : Nat := if andb (compiler_le_nat start 255) (compiler_le_nat stop 255)
+          then Z else literal_nat_fresh env self locals in
+        let numeral : Nat -> Surface := literal_nat_in_family fuel nat_id fresh in
         let bound : Surface := match inclusive with
           | False => SConstruct bound_id 0 0
           | True => SConstruct bound_id 1 0
@@ -175,8 +184,11 @@ def lower_xvapp
           (lower_run fuel' env (lower_argument_expected env locals function a) fixSelf locals (LExpr a)) in
       VSurf (SApp function argument) in
     match implicit_app_head_with_arg fuel' f a with
-    | Nothing => ordinary_app (match er with
-          | Nothing => Nothing Surface | Just _ => app_function_expected f er end)
+    | Nothing => match lower_operator_application lower_run fuel' env er fixSelf locals f a with
+        | Just term => VSurf term
+        | Nothing => ordinary_app (match er with
+            | Nothing => Nothing Surface | Just _ => app_function_expected f er end)
+        end
     | Just spine =>
         -- A successful probe reaches a variable through applications and spans.
         match spine with
@@ -494,8 +506,14 @@ def lower_run_with_cause : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List
             | XVVar n => lower_without_cause (lower_xvvar recur fuel' env er fixSelf locals n)
             | XVHole m => lower_xvhole_with_cause m
             | XVSort u => lower_without_cause (lower_xvsort recur fuel' env er fixSelf locals u)
-            | XVNat n => lower_without_cause (lower_xvnat recur fuel' env er fixSelf locals n)
-            | XVRange start stop inclusive => lower_without_cause (lower_xvrange env start stop inclusive)
+            | XVNat n => lower_numeric_trace False Z env er (lower_xvnat recur fuel' env er fixSelf locals n)
+            | XVNumeric negative magnitude places =>
+                lower_numeric_trace negative places env er
+                  (VSurf (lower_numeric_literal fuel' env er fixSelf locals negative magnitude places))
+            | XVInterpolate yes no pieces =>
+                lower_without_cause (VSurf (lower_interpolate recur fuel' env fixSelf locals yes no pieces))
+            | XVRange start stop inclusive =>
+                lower_without_cause (lower_xvrange fuel' env fixSelf locals start stop inclusive)
             | XVStr n => lower_without_cause (lower_xvstr recur fuel' env er fixSelf locals n)
             | XVList elems => lower_xvlist_with_cause recur fuel' env er fixSelf locals elems
             | XVListSpread elems tail =>

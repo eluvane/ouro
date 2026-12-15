@@ -36,9 +36,9 @@ def native_skeleton_original (plan : NativeSkeletonPlan) : String :=
     match plan with | MkNativeSkeletonPlan _ _ source _ _ _ => source end;
 
 def native_skeleton_mode_eq (a : NativeSkeletonMode) (b : NativeSkeletonMode) : Bool := match a with
-    | SkeletonLocal => match b with | SkeletonLocal => True | SkeletonFormat => False | SkeletonArchitecture => False end
+    | SkeletonLocal => match b with | SkeletonLocal => True | SkeletonFormat | SkeletonArchitecture => False end
     | SkeletonFormat => match b with | SkeletonLocal => False | SkeletonFormat => True | SkeletonArchitecture => False end
-    | SkeletonArchitecture => match b with | SkeletonLocal => False | SkeletonFormat => False | SkeletonArchitecture => True end
+    | SkeletonArchitecture => match b with | SkeletonLocal | SkeletonFormat => False | SkeletonArchitecture => True end
     end;
 
 -- Rebinding checks labels and exact input bytes, not physical path authority.
@@ -120,18 +120,14 @@ def native_skeleton_rows : List String -> List String -> Maybe (List NativeSkele
       end;
 
 private def native_skeleton_has_marker (local : Bool) (text : String) : Bool :=
-    if str_contains text "ouro-analyze:" then True
-    else if str_contains text "ouro-lint:" then True
-    else if local then
-      if str_contains text "@entry" then True else str_contains text "@export"
-    else False;
+    str_contains text "ouro-analyze:" || str_contains text "ouro-lint:" ||
+      (local && (str_contains text "@entry" || str_contains text "@export"));
 
 def native_skeleton_marker (local : Bool) (raw : String) (code : String) : Bool :=
-    if native_skeleton_has_marker local raw then str_starts (qt_strip code) "--" else False;
+    native_skeleton_has_marker local raw && str_starts (qt_strip code) "--";
 
 def native_skeleton_dirty (raw : String) : Bool :=
-    if str_contains raw "\r" then True
-    else if str_contains raw "\t" then True else str_ends raw " ";
+    str_contains raw "\r" || str_contains raw "\t" || str_ends raw " ";
 
 -- The existing line owners only classify ASCII indentation. Keep ambiguous
 -- Unicode policy prefixes in an original-preserving refusal.
@@ -194,9 +190,7 @@ private def native_skeleton_any_kept_from (mode : NativeSkeletonMode)
     (rows : List NativeSkeletonRow) (first : Nat) (last : Nat) : Bool :=
     (fix any_kept (remaining : List NativeSkeletonRow) (line : Nat) : Bool := match remaining with
       | Nil => False
-      | Cons row rest => if leb_nat line last then
-          if native_skeleton_keep mode row then True else any_kept rest (S line)
-        else False
+      | Cons row rest => line <= last && (native_skeleton_keep mode row || any_kept rest (S line))
       end) rows first;
 
 def native_skeleton_any_kept (mode : NativeSkeletonMode)
@@ -239,8 +233,7 @@ private def native_skeleton_choose_region_from (mode : NativeSkeletonMode)
     let (MkNativeSkeletonRegion kind first last) := region in
     if str_eq kind "import" then match mode with
       | SkeletonFormat => Nothing NativeSkeletonRegion
-      | SkeletonLocal => Just NativeSkeletonRegion region
-      | SkeletonArchitecture => Just NativeSkeletonRegion region
+      | SkeletonLocal | SkeletonArchitecture => Just NativeSkeletonRegion region
       end
     else
       if native_skeleton_mode_eq mode SkeletonArchitecture then
@@ -257,7 +250,7 @@ private def native_skeleton_choose_region_from (mode : NativeSkeletonMode)
           if orb(previous_on_line, next_on_line) then Just NativeSkeletonRegion
               (MkNativeSkeletonRegion "def-malformed" first last)
           else let skip : Nat := sub first 1 in
-            let from_first : List NativeSkeletonRow := drop NativeSkeletonRow (sub skip rows_skipped) rows in
+            let from_first : List NativeSkeletonRow := drop NativeSkeletonRow (skip - rows_skipped) rows in
             match native_skeleton_header_last_from from_first first with
             | Nothing => Just NativeSkeletonRegion (MkNativeSkeletonRegion "def-malformed" first last)
             | Just finish => if native_skeleton_any_kept_from mode from_first (S skip) finish then
@@ -268,7 +261,7 @@ private def native_skeleton_choose_region_from (mode : NativeSkeletonMode)
           if elem String str_eq kind ["axiom", "inductive", "record", "effect"] then
             let finish : Nat := native_skeleton_nondef_last last after in
             let skip : Nat := sub first 1 in
-            let from_first : List NativeSkeletonRow := drop NativeSkeletonRow (sub skip rows_skipped) rows in
+            let from_first : List NativeSkeletonRow := drop NativeSkeletonRow (skip - rows_skipped) rows in
             if native_skeleton_any_kept_from mode from_first (S skip) finish then
               Just NativeSkeletonRegion (MkNativeSkeletonRegion kind first finish)
             else Nothing NativeSkeletonRegion
@@ -289,7 +282,7 @@ def native_skeleton_regions (mode : NativeSkeletonMode)
             else rows_skipped in
           -- Lexer order advances the suffix. Explicit out-of-order forms use the full rows.
           let from_first : List NativeSkeletonRow := if eq_nat rows_skipped skip then pending_rows
-            else if leb_nat rows_skipped skip then drop NativeSkeletonRow (sub skip rows_skipped) pending_rows
+            else if rows_skipped <= skip then drop NativeSkeletonRow (skip - rows_skipped) pending_rows
             else drop NativeSkeletonRow skip rows in
           match native_skeleton_choose_region_from mode from_first skip previous_start region rest with
           | Nothing => select rest current_start from_first skip
@@ -326,8 +319,8 @@ private def native_skeleton_selected_literals (mode : NativeSkeletonMode)
           end) literals (Nothing NativeSkeletonRegion) []) in
     let selected : List NativeSkeletonRegion :=
       filter NativeSkeletonRegion (fun (component : NativeSkeletonRegion) =>
-        if native_skeleton_any_kept mode rows component then True
-        else any NativeSkeletonRegion (native_skeleton_overlap component) regions) components in
+        native_skeleton_any_kept mode rows component ||
+          any NativeSkeletonRegion (native_skeleton_overlap component) regions) components in
     filter NativeSkeletonRegion (fun (literal : NativeSkeletonRegion) =>
       any NativeSkeletonRegion (native_skeleton_overlap literal) selected) literals;
 
@@ -351,10 +344,10 @@ private def native_skeleton_render_ordered (mode : NativeSkeletonMode)
         | Cons row rest => let (MkNativeSkeletonRow raw _) := row in
           let candidates : List NativeSkeletonRegion := unexpired line pending in
           -- If the first unexpired region starts after this line, so do all later regions.
-          let retained : Bool := if native_skeleton_keep mode row then True else
-            match candidates with
+          let retained : Bool := native_skeleton_keep mode row ||
+            (match candidates with
             | Nil => False | Cons region _ => native_skeleton_contains line region
-            end in
+            end) in
           let contents : String := if retained then raw
             else match str_ends raw "\r" with | True => "\r" | False => "" end in
           Cons String contents (render rest (S line) candidates)

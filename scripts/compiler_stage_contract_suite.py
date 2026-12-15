@@ -88,6 +88,25 @@ CHECKED_BYTES_CASES = (
      "tests/native_managed/reject/source_indexed_byte_view_extent.ouro"),
 )
 
+NUMERIC_LITERAL_CASES = (
+    ("u8-positive-overflow", 2, "invalid_byte",
+     "tests/native_managed/reject_literal_unsigned_overflow.ouro"),
+    ("i8-negative-overflow", 2, "invalid_temperature",
+     "tests/native_managed/reject_literal_signed_underflow.ouro"),
+    ("unregistered-literal-type", 41, "invalid_byte",
+     "tests/native_managed/reject_literal_nominal_type.ouro"),
+)
+
+OPERATOR_AND_RANGE_CASES = (
+    ("mixed-word-width", 41, "mixed_sum", "tests/native_managed/reject_operator_width.ouro"),
+    ("unchecked-division", 41, "unchecked_quotient", "tests/native_managed/reject_operator_unchecked_division.ouro"),
+    ("packed-array-extent", 41, "invalid_extent", "tests/native_managed/reject_static_array_extent.ouro"),
+    ("for-bound", 41, "bad_bound", "tests/language_ergonomics/reject_for_bound.ouro"),
+    ("for-update", 41, "bad_update", "tests/language_ergonomics/reject_for_update.ouro"),
+    ("array-update", 41, "bad_element", "tests/language_ergonomics/reject_array_update.ouro"),
+    ("logical-rhs", 41, "bad_boolean", "tests/language_ergonomics/reject_short_circuit.ouro"),
+)
+
 
 def check_cases(compiler: Path) -> None:
     output = ROOT / "_build"
@@ -98,14 +117,18 @@ def check_cases(compiler: Path) -> None:
             fixture = Path(temporary) / f"{name}.ouro"
             fixture.write_text(source, encoding="utf-8")
             cases.append((name, code, declaration, fixture.relative_to(ROOT).as_posix()))
-        for name, code, declaration, entry in (*cases, *IMMUTABLE_INDEX_CASES, *BOUNDED_NAT_CASES, *CHECKED_BYTES_CASES):
+        for name, code, declaration, entry in (
+            *cases, *IMMUTABLE_INDEX_CASES, *BOUNDED_NAT_CASES, *CHECKED_BYTES_CASES, *NUMERIC_LITERAL_CASES,
+            *OPERATOR_AND_RANGE_CASES,
+        ):
             command = [*ouro1_cmd(compiler), "check", entry, "60000"]
             for unit in collect_units(entry):
                 command.extend(("--unit", unit))
             result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300)
             marker = f"ouro1: CErr code={code} "
+            diagnostic = "OURO-NUM-001: numeric literal does not fit the expected type" if code == 2 else "type mismatch"
             if (result.returncode != 1 or marker not in result.stderr
-                    or (declaration and f"type mismatch in {declaration}" not in result.stderr)):
+                    or (declaration and f"{diagnostic} in {declaration}" not in result.stderr)):
                 raise SystemExit(
                     f"COMPILER_STAGE_CONTRACTS: FAIL {name} wanted compiler error {code}\n"
                     f"{result.stdout}{result.stderr}"

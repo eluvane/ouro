@@ -5,7 +5,7 @@
 
 import "../../compiler/source_name_index.ouro", "../../compiler/source_text.ouro", "../../std/data.ouro",
   "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro", "perf_work.ouro",
-  "perf_path.ouro", "perf_tail.ouro";
+  "perf_path.ouro", "perf_tail.ouro", "short_circuit.ouro";
 
 -- length, Z, S, comparison heads, append heads, conversion arities, strict
 -- boolean operators, constructors the unit declares; a missing name is Z or
@@ -154,14 +154,13 @@ def perf_small_const (ids : PerfIds) (bound : List Nat) (a : Ast) : Bool :=
         (andb (eq_nat(ast_var_or_zero f, perf_succ ids))
           (andb (notb (eq_nat(perf_succ ids, Z)))
             (andb(eq_nat(ast_var_or_zero x, perf_zero ids), notb (eq_nat(perf_zero ids, Z))))))
-    | AHole _ => False | ASort _ => False | AStr _ => False
-    | ALam _ _ _ => False | APi _ _ _ => False | ALet _ _ _ _ => False
-    | AAscribe _ _ => False | ABinder _ _ _ => False | ANoBinder => False
-    | AFix _ _ _ _ => False | ABranch _ _ _ _ => False | ANoBranch => False
-    | AMatch _ _ => False | AIf _ _ _ => False | AIfLet _ _ _ _ _ => False
-    | ACoalesce _ _ => False | APerform _ _ => False | AHandle _ _ => False
-    | AClause _ _ _ _ => False | ANoClause => False | ADo _ => False
-    | AList _ => False | AListSpread _ _ => False | ANamedCall _ _ => False
+    | AHole _ | ASort _ | AStr _ | AOperator _ | ANumeric _ _ _ => False
+    | ALam _ _ _ | APi _ _ _ | ALet _ _ _ _ | AAscribe _ _ => False
+    | ABinder _ _ _ | ANoBinder | AFix _ _ _ _ => False
+    | ABranch _ _ _ _ | ANoBranch | AMatch _ _ => False
+    | AIf _ _ _ | AIfLet _ _ _ _ _ | ACoalesce _ _ => False
+    | APerform _ _ | AHandle _ _ | AClause _ _ _ _ | ANoClause | ADo _ => False
+    | AList _ | AListSpread _ _ | ANamedCall _ _ | AInterpolate _ => False
     end;
 
 -- `eq_nat (length T xs) Z` and friends: the whole list is walked to learn
@@ -286,7 +285,7 @@ private def perf_key_for (ctor_like : List Nat) (scope : PerfScope) (callee : Na
               let kind : Nat := if conversion then Z else S Z in
               Just PerfKey (MkPerfKey (Cons Nat callee (Cons Nat kind rev)) last_name level captured evidence)
           end
-      | Cons arg rest => if (if conversion then True else ast_is tag_var arg) then
+      | Cons arg rest => if conversion || ast_is tag_var arg then
             let name : Nat := ast_var_or_zero arg in
             if eq_nat name Z then Nothing PerfKey
             else match lookup Nat PerfBinding eq_nat name bindings with
@@ -380,7 +379,16 @@ private def perf_prepare (include_locals : Bool) (ids : PerfIds) (ctor_like : Li
           let either : PerfEval -> PerfEval -> PerfEval := perf_eval_branch PerfEither in
           let empty : Pair PerfSites PerfEval := MkPair PerfSites PerfEval sites PerfEmpty in
           match node with
-          | AApp _ _ => let (MkPair head args) := perf_call_spine node [] in
+          | AApp function argument => match ast_short_circuit_guard function with
+            | Just guard => let (MkPair on_true condition) := guard in
+              let (MkPair next checked) := prepare remaining scope False Z True sites condition in
+              let calls : Maybe (List Nat) := perf_profile_choice ctor_like bindings active condition in
+              let (MkPair final evaluated) := prepare remaining (MkPerfScope bindings loop_context calls)
+                False Z observed next argument in
+              let guarded : PerfEval := if on_true then perf_eval_if scope condition evaluated PerfEmpty
+                else perf_eval_if scope condition PerfEmpty evaluated in
+              MkPair PerfSites PerfEval final (perf_eval_seq checked guarded)
+            | Nothing => let (MkPair head args) := perf_call_spine node [] in
               let callee : Ast := ast_peel_ascribe head in
               if let AVar name := (callee : Ast) then
                   let candidate_evidence : Maybe PerfCallEvidence := match lookup Nat Nat eq_nat name conversions with
@@ -410,6 +418,7 @@ private def perf_prepare (include_locals : Bool) (ids : PerfIds) (ctor_like : Li
                 let (MkPair next callee_eval) := prepare remaining scope False arity False sites callee in
                 let (MkPair final arg_eval) := terms args next in
                 MkPair PerfSites PerfEval final (perf_eval_seq arg_eval callee_eval)
+            end
           | ALet name annotation value body =>
               -- The adapter encodes a wildcard match row as a zero-binder let.
               if andb rows (eq_nat name Z) then alternatives active either [] value body True sites
@@ -432,7 +441,7 @@ private def perf_prepare (include_locals : Bool) (ids : PerfIds) (ctor_like : Li
               let (MkPerfSites ordinal _) := sites in
               let loop_params : List Nat := ast_binder_ids binders in
               -- The definition's root telescope also belongs to the parameter-only mode.
-              let track_params : Bool := if include_locals then True else eq_nat fuel root_fuel in
+              let track_params : Bool := include_locals || eq_nat fuel root_fuel in
               let (MkPair next inner) :=
                 perf_bind track_params loop_level (Cons Nat name loop_params) sites bindings in
               let loop : Nat := if eq_nat name Z then Z else ordinal in
@@ -485,10 +494,10 @@ private def perf_prepare (include_locals : Bool) (ids : PerfIds) (ctor_like : Li
               MkPair PerfSites PerfEval final (perf_eval_seq operand_eval (perf_eval_defer fallback_eval))
           | APerform _ args => terms args sites | ADo statements => terms statements sites
           | AList elements => terms elements sites | AListSpread _ _ => terms (ast_children node) sites
-          | APi _ _ _ => empty | ABinder _ _ _ => empty | AVar _ => empty
-          | AHole _ => empty | ASort _ => empty | ANatLit _ => empty
-          | AStr _ => empty | ARange _ _ _ => empty | ANoBinder => empty
-          | ANoBranch => empty | ANoClause => empty
+          | AInterpolate elements => terms elements sites
+          | APi _ _ _ | ABinder _ _ _ | AVar _ | AHole _ | ASort _ => empty
+          | ANatLit _ | AStr _ | ARange _ _ _ | ANoBinder => empty
+          | AOperator _ | ANumeric _ _ _ | ANoBranch | ANoClause => empty
           end
       end) root_fuel (MkPerfScope outer (MkPair Nat Nat Z Z) profile) False Z False initial root;
 
@@ -523,15 +532,15 @@ private def perf_call_issues (include_locals : Bool) (ids : PerfIds) (ctor_like 
         let repeated : List PerfKey := perf_repeated_keys keys in
         let review : Bool := match definitions with
           | Nothing => False
-          | Just _ => if any PerfKey
+          | Just _ => any PerfKey
               (fun (key : PerfKey) => let (MkPerfKey _ _ _ _ evidence) := key in notb (perf_is_conversion evidence))
-              repeated then notb (perf_profile_has_effects fuel core) else False
+              repeated && notb (perf_profile_has_effects fuel core)
           end in
         foldr PerfKey (List PerfIssue) (fun (key : PerfKey) (rest : List PerfIssue) =>
           let (MkPerfKey code name level _ evidence) := key in
           let conversion : Bool := perf_is_conversion evidence in
           if orb conversion review then let count : Nat := perf_path_count code level conversion eval in
-            if leb_nat perf_two count then
+            if perf_two <= count then
               let callee : Nat := head Nat Z code in
               let issue : PerfIssue := if conversion then IRepeatedConversion callee name count
                 else IRepeatedCall callee count in
@@ -554,7 +563,7 @@ def perf_byte_max : Nat := 255;
 def perf_literal_issue (thresh : Nat) (recs : List Nat) (n : Nat) : List PerfIssue := match recs with
     | Nil => perf_inil
     | Cons r _ =>
-        if andb(leb_nat thresh n, ltb_nat perf_byte_max n) then perf_one (ILiteralInLoop r n) else perf_inil
+        if andb(thresh <= n, perf_byte_max < n) then perf_one (ILiteralInLoop r n) else perf_inil
     end;
 
 private def perf_node_issues (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat) (cons_head : Nat)
@@ -570,13 +579,12 @@ private def perf_node_issues (ids : PerfIds) (ctor_like : List Nat) (thresh : Na
           end in
         perf_append (perf_accum_issues ids ctor_like r binders body) repeated_length
     | AMatch scrut branches => perf_length_scrut ids bound scrut branches
-    | AVar _ => perf_inil | AHole _ => perf_inil | ASort _ => perf_inil | AStr _ => perf_inil
-    | ALam _ _ _ => perf_inil | APi _ _ _ => perf_inil | ALet _ _ _ _ => perf_inil
-    | AAscribe _ _ => perf_inil | ABinder _ _ _ => perf_inil | ANoBinder => perf_inil
-    | ABranch _ _ _ _ => perf_inil | ANoBranch => perf_inil | AIf _ _ _ => perf_inil
-    | AIfLet _ _ _ _ _ => perf_inil | ACoalesce _ _ => perf_inil | APerform _ _ => perf_inil
-    | AHandle _ _ => perf_inil | AClause _ _ _ _ => perf_inil | ANoClause => perf_inil
-    | ADo _ => perf_inil | AList _ => perf_inil | AListSpread _ _ => perf_inil | ANamedCall _ _ => perf_inil
+    | AVar _ | AHole _ | ASort _ | AStr _ => perf_inil
+    | AOperator _ | ANumeric _ _ _ | ALam _ _ _ | APi _ _ _ => perf_inil
+    | ALet _ _ _ _ | AAscribe _ _ | ABinder _ _ _ | ANoBinder => perf_inil
+    | ABranch _ _ _ _ | ANoBranch | AIf _ _ _ | AIfLet _ _ _ _ _ => perf_inil
+    | ACoalesce _ _ | APerform _ _ | AHandle _ _ | AClause _ _ _ _ | ANoClause => perf_inil
+    | ADo _ | AList _ | AListSpread _ _ | ANamedCall _ _ | AInterpolate _ => perf_inil
     end;
 
 -- Value-position walk with the enclosing fixes innermost first. Types and

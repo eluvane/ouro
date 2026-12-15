@@ -44,6 +44,11 @@ def checked_process_value (r : Either ProcessError ProcResult) : String :=
   end;
 def argv_value (args : List String) : String :=
   match args with | Nil => "missing argv0" | Cons _ rest => str_join "|" rest end;
+def stdin_result_matches (expected : String) (result : StdinReadResult) : String :=
+  match result with
+  | StdinReadEnd bytes => if str_eq bytes expected then "end" else "wrong end bytes"
+  | StdinReadLimit bytes => if str_eq bytes expected then "limit" else "wrong limit bytes"
+  end;
 """
 
 CHILD = r"""#include <stdio.h>
@@ -63,6 +68,10 @@ int main(int argc, char **argv) {
     return atoi(argv[1]);
 }
 """
+
+
+def stdin_read_count(seed):
+    return 257 if seed % 16 == 1 else 2
 
 
 def program(seed):
@@ -139,6 +148,15 @@ def program(seed):
     observe("args", "argv", "argv_value", "alpha|space arg|")
     observe("line", "readLine", "", f"line-{seed}")
     observe("bytes", "prim_stdin_read_bytes 3", "", "xyz")
+    observe("zero_budget", "read_all_bounded 0", 'stdin_result_matches ""', "limit")
+    lines.append('let! stdin_expected := fs_read_checked "stdin-expected.bin";')
+    read_count = stdin_read_count(seed)
+    observe("bounded", f"read_all_bounded {read_count}",
+            f"stdin_result_matches (str_slice (text_value stdin_expected) 0 (mul {read_count} read_chunk))", "limit")
+    observe("seeded", 'read_all_go 0 "seed"', "", "seed")
+    lines.append("let! remaining := read_all;")
+    output("remaining", "json_print (JStr remaining)", json.dumps(f"tail-{seed}\x00END"))
+    observe("stdin_end", "read_all_bounded 1", 'stdin_result_matches ""', "end")
     child_args = ["", f"arg-{seed}", "with spaces", "'quoted'", '"double"', ";$`&<>|()"]
     for code in (0, 7):
         args = string_list([str(code), *child_args])
@@ -166,7 +184,9 @@ def run_checks(run, directory, saved=None):
         arguments = saved["arguments"]
     else:
         source, expected, expected_files = program(run.seed)
-        child_source, env_value, stdin = CHILD, f"env-{run.seed}", f"line-{run.seed}\nxyz"
+        child_source, env_value = CHILD, f"env-{run.seed}"
+        blocks = "".join(chr(65 + i % 26) * 4095 + "\0" for i in range(stdin_read_count(run.seed)))
+        stdin = f"line-{run.seed}\nxyz{blocks}tail-{run.seed}\0END"
         arguments = ["alpha", "space arg", ""]
     run.input = {"recipe": "runtime_io", "source": source, "expected_values": expected,
                  "expected_files": {name: data.hex() for name, data in expected_files.items()},
@@ -174,6 +194,8 @@ def run_checks(run, directory, saved=None):
     imports = "".join(f'import {quote(os.path.relpath(ROOT / "std" / (name + ".ouro"), directory).replace(chr(92), "/"))};\n'
                       for name in ("workspace", "fs_walk", "processx", "json", "async"))
     path = directory / "main.ouro"
+    if "bounded" in expected:
+        (directory / "stdin-expected.bin").write_bytes(stdin.split("\n", 1)[1][3:].encode())
     path.write_text(imports + source, encoding="utf-8", newline="\n")
     child = directory / "child.c"
     child.write_text(child_source, encoding="utf-8", newline="\n")

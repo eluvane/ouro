@@ -1,0 +1,91 @@
+import "../std/listx.ouro", "ast.ouro", "core.ouro", "file_check_environment.ouro", "file_check_model.ouro",
+  "file_check_result.ouro", "file_elab_core.ouro", "file_elab_infer.ouro", "file_elab_lookup.ouro",
+  "primitive_model.ouro", "proof_dependencies.ouro";
+
+def static_decl_names : List Decl -> List Nat :=
+  fix collect (decls : List Decl) : List Nat := match decls with
+    | Nil => Nil Nat
+    | Cons declaration rest =>
+        if let DDef name _ _ _ metadata := declaration then
+          if let Just _ := static_def_marker metadata then Cons Nat name (collect rest) else collect rest
+        else collect rest
+    end;
+
+private def static_type_constant (environment : CheckEnvironment) (name : Nat) : Bool :=
+    if let Just entry := check_environment_lookup name environment then
+      if let MkBoundEntry _ _ binding := (entry : Entry) then
+        if let PrimitiveIntrinsicBinding _ mode _ _ := (binding : PrimitiveBinding) then
+          if let PrimitiveTypeOnly := (mode : PrimitiveExecution) then True else False
+        else False
+      else False
+    else False;
+
+private def static_value_tree (environment : CheckEnvironment) : CoreTerm -> Bool :=
+  fix visit (term : CoreTerm) : Bool := match term with
+    | CConstruct _ _ _ => True | CStrBytes _ _ => True | CInd _ => True | CSort _ => True
+    | CApp head argument => if visit head then visit argument else False
+    | CRel _ => False | CPi _ _ => False | CLam _ _ => False | CLetIn _ _ _ => False
+    | CConst name => static_type_constant environment name
+    | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False | CStrLit _ _ => False
+    end;
+
+private def static_data_type (fuel : Nat) (environment : CheckEnvironment) (typ : CoreTerm) : CheckResult Bool :=
+    check_bind CoreTerm Bool (check_from_normalize CoreTerm (whnf_checked_indexed fuel environment typ))
+      (fun (normal : CoreTerm) => check_map Spine Bool
+        (fun (spine : Spine) => let (MkSpine head _) := spine in if let CInd _ := (head : CoreTerm) then True else False)
+        (check_from_normalize Spine (app_spine_checked fuel normal)));
+
+private def static_data_value (fuel : Nat) (environment : CheckEnvironment) (typ normal : CoreTerm)
+    : CheckResult Bool :=
+    if let CStrBytes _ _ := normal then CheckOk Bool True
+    else check_bind Bool Bool (static_data_type fuel environment typ) (fun (data : Bool) =>
+      if data then check_map Spine Bool (fun (spine : Spine) =>
+        let (MkSpine head _) := spine in
+        if let CConstruct _ _ _ := (head : CoreTerm) then static_value_tree environment normal else False)
+        (check_from_normalize Spine (app_spine_checked fuel normal))
+      else CheckOk Bool False);
+
+def static_eval_body (fuel : Nat) (environment : CheckEnvironment) (typ body : CoreTerm) : CheckResult CoreTerm :=
+    match check_strict_proof_dependencies fuel environment body with
+    | Left reason => match reason with
+        | StrictProofCheckFailure failure => CheckErr CoreTerm failure
+        | StrictProofAxiom _ => CheckErr CoreTerm (CheckUnsupported 27)
+        | StrictProofRuntime _ => CheckErr CoreTerm (CheckUnsupported 27)
+        | StrictProofExtern _ => CheckErr CoreTerm (CheckUnsupported 27)
+        end
+    | Right _ => check_bind CoreTerm CoreTerm
+        (check_from_normalize CoreTerm (normalize_checked_limited_indexed fuel fuel environment body))
+        (fun (normal : CoreTerm) => check_bind Unit CoreTerm
+          (check_term_checked_indexed fuel environment (Nil CoreTerm) normal typ)
+          (fun (_checked : Unit) => check_map Unit CoreTerm (fun (_data : Unit) => normal)
+            (check_require_result (static_data_value fuel environment typ normal) (CheckUnsupported 27))))
+    end;
+
+private def static_eval_entry (fuel wanted : Nat) (environment : CheckEnvironment) (entry : Entry)
+    : CheckResult (Maybe Entry) :=
+    if let MkEntry name typ value := entry then
+      if eqNat name wanted then match value with
+        | Nothing => CheckErr (Maybe Entry) (CheckUnsupported 27)
+        | Just body => check_map CoreTerm (Maybe Entry)
+            (fun (normal : CoreTerm) => Just Entry (MkEntry name typ (Just CoreTerm normal)))
+            (static_eval_body fuel environment typ body)
+        end
+      else CheckOk (Maybe Entry) (Nothing Entry)
+    else CheckOk (Maybe Entry) (Nothing Entry);
+
+-- Normalization can unfold only declarations that precede the current binding.
+def static_eval_declarations (fuel : Nat) (names : List Nat) (checked : List Entry) : IndexedDeclarationResult :=
+    (fix visit (entries : List Entry) (pending : List Nat) (environment : CheckEnvironment)
+        : IndexedDeclarationResult := match entries with
+      | Nil => match pending with | Nil => IndexedDeclarationsOk environment
+          | Cons missing _ => IndexedDeclarationsErr missing CheckDeclarationPlan (CheckMalformedCore (CheckUnboundGlobal missing))
+          end
+      | Cons entry rest => match pending with
+          | Nil => visit rest pending (check_environment_cons entry environment)
+          | Cons wanted more => match static_eval_entry fuel wanted environment entry with
+              | CheckErr failure => IndexedDeclarationsErr wanted CheckDeclarationBody failure
+              | CheckOk replacement => match replacement with
+                  | Nothing => visit rest pending (check_environment_cons entry environment)
+                  | Just updated => visit rest more (check_environment_cons updated environment)
+                  end end end
+      end) (reverse_lin Entry checked) names check_environment_empty;

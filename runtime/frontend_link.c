@@ -950,6 +950,13 @@ static void print_source_result_diag(ouro_v *source_result, ouro_v *raw_result,
 			fputs("  hint: Replace the named hole before release/profile checking.\n", stderr);
 			goto excerpt;
 		}
+		if (root != 0 && root->tag == 2 && root->n == 0 &&
+		    phase->tag == 3 && code == 2 && cerr_det(raw_result) == 0) {
+			fprintf(stderr, "%s: OURO-NUM-001: numeric literal does not fit the expected type in %s (%s)\n",
+				pathbuf, namebuf, phase_name);
+			fputs("  hint: Use a value in range and specify a compatible numeric type.\n", stderr);
+			goto excerpt;
+		}
 	}
 	if (phase->tag == 4 && code == 66) {
 		char callee[256];
@@ -6582,6 +6589,11 @@ static int cgb_may_select(ouro_v **instructions, int count, ouro_v *term)
 	last = instructions[count - 1];
 	if (last != 0 && last->tag == 2 && last->n == 4
 	    && term != 0 && term->tag == 1 && term->n == 3)
+		return 1;
+	if (count == 2 && term != 0 && term->tag == 0 && term->n == 1
+	    && instructions[0] != 0 && instructions[0]->tag == 1
+	    && cgb_register_candidate(instructions[0]) && cgb_register_candidate(last)
+	    && (last->tag == 0 || last->tag == 1))
 		return 1;
 	for (i = 0; i < count; i++) {
 		ouro_v *load = i == 0 ? 0 : instructions[i - 1];

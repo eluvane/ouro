@@ -1,0 +1,122 @@
+import "native_mir_optimize_support.ouro", "../compiler/native/mir_inline.ouro", "native_mir_fixtures.ouro", "../std/test.ouro";
+
+private def inline_test_params : List MirLocal := [MirLocalDef 31 MirU32, MirLocalDef 7 MirU32];
+private def inline_test_args : List MirValue := [MirUse 12, MirUse 8];
+
+private def inline_test_leaf (instructions : List MirInstruction) (value : MirValue) : MirFunction :=
+    MirFunctionDef 2 (str_codes "delta") inline_test_params [MirLocalDef 8 MirU32] (Just MirType MirU32) 3
+      [MirBlockDef 3 instructions (MirReturn (Just MirValue value))];
+
+private def inline_test_call_program (leaf : MirFunction) (gc : MirGc) (target : MirCallTarget) (addressed : Bool)
+    : MirProgram :=
+    let dest : Nat := 8 in
+    let call : MirInstruction := MirCall gc (Just Nat dest) target inline_test_args in
+    let prefix : List MirInstruction := [MirMove 8 (mir_fixture_nat MirU32 50), MirMove 12 (mir_fixture_nat MirU32 8)] in
+    let body : List MirInstruction := append MirInstruction prefix
+      (append MirInstruction (if addressed then [MirAddress 10 2] else [])
+        (mir_fixture_assert_ops call dest (mir_fixture_nat MirU32 42))) in
+    let caller : MirFunction := mir_fixture_assert_function
+      [MirLocalDef 8 MirU32, MirLocalDef 12 MirU32, MirLocalDef 10 MirRawPtr] body in
+    MirProgramDef [caller, leaf] [] [mir_fixture_kernel []] 1;
+
+private def inline_test_program (leaf : MirFunction) (gc : MirGc) : Bool -> MirProgram :=
+    inline_test_call_program leaf gc (MirDirect 2);
+
+private def inline_test_delta (op : MirBinary) : MirInstruction :=
+    MirBinaryOp 8 op (MirUse 7) (MirUse 31);
+
+private def inline_test_input : MirProgram :=
+    inline_test_program (inline_test_leaf [inline_test_delta MirSub] (MirUse 8)) MirNoGc False;
+
+private def inline_test_changed (name : String) (program : MirProgram)
+    (expected : MirInstruction -> Bool) (kept : Bool) : Test :=
+    match mir_test_optimize program with
+    | Left _ => test_fail name "MIR validation failed"
+    | Right rewritten => let (MirProgramDef functions _ _ _) := rewritten in
+      match mir_find_function 1 functions with | Nothing => test_fail name "caller missing"
+      | Just caller => let (MirFunctionDef _ _ _ _ _ _ blocks) := caller in
+        let wanted (block : MirBlock) : Bool := let (MirBlockDef _ body _) := block in
+          any MirInstruction expected body in
+        let retained : Bool := match mir_find_function 2 functions with | Nothing => False | Just _ => True end in
+        assert_true name (andb (compiler_bool_equal kept retained) (any MirBlock wanted blocks)) end end;
+
+private def inline_test_sub (instruction : MirInstruction) : Bool :=
+    if let MirBinaryOp dest op left right := (instruction : MirInstruction) then
+      if let MirSub := (op : MirBinary) then match left, right with
+        | MirUse first, MirUse second => andb (eq_nat dest 8) (andb (eq_nat first 8) (eq_nat second 12))
+        | MirUse _, MirBits _ _ => False | MirBits _ _, MirUse _ => False | MirBits _ _, MirBits _ _ => False end
+      else False
+    else False;
+
+private def inline_test_indirect (instruction : MirInstruction) : Bool :=
+    if let MirCall _ _ target _ := (instruction : MirInstruction) then
+      if let MirIndirect _ _ := (target : MirCallTarget) then True else False
+    else False;
+
+private def inline_test_unchanged (name : String) (leaf : MirFunction) (gc : MirGc) : Test :=
+    let program : MirProgram := inline_test_program leaf gc False in
+    match mir_validate mir_default_limits program with | Left _ => test_fail name "original MIR validation failed"
+    | Right checked => match mir_inline_program mir_default_limits checked with
+      | Left _ => test_fail name "inline failed"
+      | Right candidate => match candidate with
+        | Nothing => assert_true name True | Just _ => test_fail name "unexpected inline" end end end;
+
+private def inline_test_image (optimize : Bool) : Either NativeCodegenError NativeImage :=
+    if optimize then codegen_program mir_default_limits inline_test_input else
+      match mir_validate mir_default_limits inline_test_input with
+      | Left error => Left NativeCodegenError NativeImage (NativeMirError error)
+      | Right checked => let (MirChecked original) := checked in codegen_checked original end;
+
+private def inline_test_code_bytes (image : NativeImage) : Nat :=
+    let (NativeImageOf pe _) := image in
+    let (PeImageFile _ functions) := pe in
+    foldl PeFunctionAddress Nat (fun (total : Nat) (function : PeFunctionAddress) =>
+      let (PeFunctionAt _ first last _) := function in add total (sub last first)) 0 functions;
+
+private def inline_test_size : Test :=
+    let name : String := "Inlining the integer leaf reduces emitted function bytes" in
+    match inline_test_image False, inline_test_image True with
+    | Right before, Right after => assert_true name (ltb_nat (inline_test_code_bytes after) (inline_test_code_bytes before))
+    | Left _, Right _ => test_fail name "baseline emission failed"
+    | Right _, Left _ => test_fail name "optimized emission failed"
+    | Left _, Left _ => test_fail name "both emissions failed" end;
+
+def native_mir_inline_tests : List Test :=
+    let sub_op : MirInstruction := inline_test_delta MirSub in
+    let sub_leaf : MirFunction := inline_test_leaf [sub_op] (MirUse 8) in
+    let (MirFunctionDef id label params locals result entry blocks) := sub_leaf in
+    let extra_slot : MirFunction := MirFunctionDef id label params (Cons MirLocal (MirLocalDef 44 MirU64) locals) result entry blocks in
+    let indirect : MirCallTarget := MirIndirect (mir_function_signature sub_leaf) (MirUse 10) in
+    let moved (instruction : MirInstruction) : Bool :=
+      if let MirMove dest source := (instruction : MirInstruction) then
+        if let MirUse id := (source : MirValue) then andb (eq_nat dest 8) (eq_nat id 12) else False
+      else False in
+    [inline_test_changed "Inlining reads actual arguments before overwriting an aliased result" inline_test_input inline_test_sub False,
+     inline_test_changed "An address-taken leaf retains its callable body"
+       (inline_test_program sub_leaf MirNoGc True) inline_test_sub True,
+     inline_test_changed "An indirect call uses its original signature and target"
+       (inline_test_call_program sub_leaf MirMayGc indirect True) inline_test_indirect True,
+     inline_test_changed "A parameter is selected by its declared ID and argument position"
+       (inline_test_program (inline_test_leaf [] (MirUse 31)) MirNoGc False) moved False,
+     inline_test_unchanged "A MayGc site retains its call" sub_leaf MirMayGc,
+     inline_test_unchanged "An integer divide retains its trap site"
+       (inline_test_leaf [inline_test_delta MirDiv] (MirUse 8)) MirNoGc,
+     inline_test_unchanged "A store remains in a leaf that returns an argument"
+       (inline_test_leaf [MirStore (mir_fixture_nat MirRawPtr 0) (codegen_disp 0) (MirUse 7)] (MirUse 31)) MirNoGc,
+     inline_test_unchanged "Two instructions exceed the per-call size budget"
+       (inline_test_leaf [sub_op, sub_op] (MirUse 8)) MirNoGc,
+     inline_test_unchanged "An extra stack local exceeds the leaf frame budget" extra_slot MirNoGc,
+     inline_test_size];
+
+-- @entry main
+def main : IO Unit :=
+    do let! arguments := argv;
+       match drop String 1 arguments with
+       | Nil => test_run native_mir_inline_tests
+       | Cons mode rest =>
+         if andb (nullb String rest) (orb (str_eq mode "--baseline") (str_eq mode "--inlined")) then
+           match inline_test_image (str_eq mode "--inlined") with
+           | Left _ => do eprintln "inline fixture PE generation failed"; exit 2
+           | Right image => let (NativeImageOf pe _) := image in
+             let (PeImageFile bytes _) := pe in println (str_join "," (map Nat String str_of_nat bytes)) end
+         else do eprintln "expected --baseline or --inlined"; exit 2 end;

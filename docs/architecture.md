@@ -119,15 +119,17 @@ If preflight returns code 2 for a sufficiently deep set of bodies with no
 holes, the pipeline can elaborate them directly. This clears the preliminary
 failure and still requires full declaration checking.
 
-The [lowering diagnostics](../compiler/pipeline_abi.ouro) distinguish two
+The [lowering diagnostics](../compiler/pipeline_abi.ouro) distinguish three
 causes at the root of a lowered expression.
 
 - `OURO-LIST-001` covers an empty list without an expected type, a first
   element with no type hint or a placeholder in its hint, and an expected
   type that cannot be resolved to a list.
 - `OURO-HOLE-001` identifies a direct named hole.
+- `OURO-NUM-001` reports a numeric literal that does not fit the expected
+  type or needs a compatible type annotation.
 
-The renderer cannot infer either cause from an earlier list, a nested
+The renderer cannot infer these causes from an earlier list, a nested
 failure, a discarded inference result or a later checker failure. A generic
 lowering failure retains code 2 and its original detail.
 
@@ -170,6 +172,15 @@ and looks up each requested body in the accepted definitions. A missing or
 bodyless definition stops emission. See [compiler checking](kernel_design.md)
 for the rules and typed failures and the [TCB](tcb.md#compiler-checking-boundary)
 for the checker's pure dependencies.
+
+When `fmt` or `fix` checks an edit, its worker checks the original and the
+candidate in one process. It resolves each import closure and declaration
+plan separately. With the same fuel, the [checker](../compiler/file_elab.ouro)
+can resume after identical consecutive declarations at the start of the plans.
+It checks the rest from the accepted prefix and verifies the required names
+for the candidate. An extern ends prefix reuse. Both programs pass the usual
+checks after declaration checking. The worker discards the saved entries
+when it exits.
 
 Before returning a checked program, the pipeline checks the selected bodies
 for [repeated work](../compiler/repeated_work.ouro). The check follows
@@ -263,13 +274,21 @@ collection effects and checks call annotations. The
 [validation contract](tcb.md#mir-budgets-and-validation-order) defines the
 limits and failure order.
 
-After validating the entire program, the Windows backend follows
-[symbol references](../compiler/native/mir_reachable.ouro) from the entry
-function. It follows direct calls, addresses taken for indirect calls and
-the allocator and collector used by managed allocations. It drops unreachable
-functions, unused imports and empty libraries. Retained symbols keep their
-original order. All data objects stay in place because raw code can use
-offsets from a base symbol.
+After validating the entire program, the Windows backend can inline a direct
+`MirNoGc` call with up to four integer arguments and an integer result.
+The callee must have one block and at most one local besides its parameters.
+It can return a literal, a parameter or the result of one move, conversion,
+comparison or supported integer operation. Division and remainder keep their
+calls. Each replacement writes the original call destination with one
+instruction. [MIR inlining](../compiler/native/mir_inline.ouro)
+
+The backend follows symbol references from the entry function and any
+functions named by execution checks. It follows direct calls, addresses
+taken for indirect calls and the allocator and collector used by managed
+allocations. It drops unreachable functions, unused imports and empty
+libraries. Retained symbols keep their original order. All data objects
+stay in place because raw code can use offsets from a base symbol.
+[Reachability](../compiler/native/mir_reachable.ouro)
 
 The backend can also reuse a dominating comparison when the same operands
 reach a repeated branch without modification and replace a checked scalar
@@ -277,6 +296,12 @@ self-tail call with a loop backedge. The
 [Windows code generator](../compiler/native/codegen.ouro) validates each
 changed program. If an optional rewrite or its validation exhausts the
 budget, it keeps the last validated version. Other errors stop emission.
+
+Win64 builds can check a named scalar function and its transitive callees
+in the optimized MIR used for emission. `--noalloc` rejects managed
+allocation. `--tailrec` rejects any cycle of calls that survives optimization.
+A loop backedge within a function satisfies the recursion check. Both checks
+require local bodies for all calls and reject indirect calls. [Build options](tooling.md#native-program-compile)
 
 On x86-64, each argument and local has a [stack slot](../compiler/native/codegen_model.ouro)
 of 1, 2, 4 or 8 bytes according to its MIR type. The frame groups slots by
@@ -286,13 +311,26 @@ slots. The root map keeps the MIR declaration order. Stack arguments at
 call boundaries keep the eight-byte ABI stride.
 Win64 and System V round the complete frame to align the stack before calls.
 
-Register reuse stays within a block. The code generator stores required
-values before leaving the sequence. A spill writes only the slot width.
-Reloads clear the high bits. Signed operations extend the sign as needed.
+Register reuse normally stays within a block. In a two-block scalar loop
+with a comparison header, the generator can keep one or two `U32` or `U64`
+values in R8 and R9 across the backedge. The body must update these values
+with addition, subtraction, multiplication or bitwise AND, OR or XOR.
+External entries load the values from their stack slots. Loop exit writes
+them back. [Register selection](../compiler/native/codegen_registers.ouro)
+
+A spill writes only the slot width. Reloads clear the high bits. Signed
+operations extend the sign as needed.
 When a 64-bit literal fits in 32 unsigned bits, a 32-bit register write
 sets the upper half to zero.
-The dense U32 sum selector consumes complete SSE2 groups and retains the
-scalar loop for the tail and for unrecognized shapes.
+
+For a recognized loop over consecutive `U32` words in managed storage, the
+Win64 backend can reduce four lanes at a time with SSE2 wrapping addition,
+XOR, OR or AND. It combines the lanes with the original accumulator and
+leaves the remaining words to the scalar loop. The C-hosted Win64 builder
+uses the same selector. The C runtime primitive for dense `U32` sums has
+its own SSE2 implementation.
+[Reduction selector](../compiler/native/codegen_u32_sum.ouro)
+
 The [x86-64 encoder](../compiler/native/x64.ouro) and
 [PE writer](../compiler/native/pe.ouro) produce the executable with its
 imports, fixups and unwind information. Each function has its own entry
@@ -606,7 +644,49 @@ types. The following widths apply to the x86-64 backends.
 | 64 | `I64` | `U64`, `USize` | `F64` |
 
 Each type has a lowercase `PrimitiveTypeOnly` key such as `ouro.i16` or
-`ouro.f64`. Source numeric literals produce mathematical `Nat` values.
+`ouro.f64`. Integer literals default to `Nat`. With an expected machine
+type the [lowerer](../compiler/lower_numeric.ouro) checks integer bounds
+or computes the [rounded IEEE bits](../compiler/literal_float.ouro).
+
+[Infix operators](syntax.md#arithmetic-and-comparisons) enter the frontend
+as applications with an operator head. For `Nat` the module resolver maps
+the source operation to its visible global definition. For machine types
+the [operator lowerer](../compiler/lower_operator.ouro) selects the existing
+intrinsic by type and operation key. Both paths produce ordinary checked
+applications. Non-strict machine comparisons bind each operand once and
+combine ordered less-than with equality to preserve unordered NaN behavior.
+
+The logical operators lower to a case on the registered `Bool` family.
+Only one branch contains the right operand. For a single subject the
+[match parser](../compiler/parse_match_alternatives.ouro) expands grouped
+patterns into individual rows before constructor ordering and coverage
+checks. It parses the shared result once and bounds expansion by parser fuel.
+
+[Range loops](syntax.md#ranges-and-loops) lower to a structural fixpoint
+on the number of remaining iterations. The [managed Win64 path](../compiler/native/managed_for.ouro)
+recognizes the checked tail call and emits a loop backedge. For computed
+endpoints, [distance selection](../compiler/native/managed_for_align.ouro)
+recognizes the matching two-argument recursion and uses the existing
+multiword comparison and subtraction. Other shapes use ordinary lowering.
+
+[Packed static arrays](syntax.md#packed-static-arrays) store little-endian
+bytes in a private one-field constructor. Static evaluation normalizes and
+rechecks the value. The [managed reader](../compiler/native/managed_static_array.ouro)
+can substitute the checked byte literal for a direct projection of a
+constant table. A recognized byte read uses a bounds check and read-only
+MIR data shared by equal payloads. Escaping tables and other uses retain
+the ordinary managed representation.
+
+[Array loops](../compiler/lower_array.ouro) project the bytes once and
+advance a byte offset by the element width. The [Win64 loop](../compiler/native/managed_array_fold.ouro)
+requires a checked static projection, a matching reader and stride, and
+an exact payload size. It uses a single word load per iteration. A wrapping
+sum keeps the accumulator unboxed across iterations. Other arrays use the
+ordinary byte reads and structural loop.
+
+An integer `.literal` intrinsic takes a `Nat` and retains its low bits.
+Signed types interpret these bits in two's complement. The floating-point
+path applies `from_bits` to an unsigned carrier of the same width.
 [Shared vocabulary](../runtime/native_types.ouro) ·
 [Checked machine arithmetic](../runtime/checked_words.ouro) ·
 [Signature templates](../compiler/primitive_registry_base.ouro) ·

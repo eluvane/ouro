@@ -116,7 +116,7 @@ def checker_test_sort_level (fuel : Nat) (sig : CheckEnvironment)
     match check_sort_indexed fuel sig term with
     | CheckErr _ => False
     | CheckOk level => match compareNat level expected with
-        | EQ => True | LT => False | GT => False end
+        | EQ => True | LT | GT => False end
     end;
 
 def checker_test_sort_fallback (malformed : Bool) (result : CheckResult Nat) : Bool :=
@@ -125,9 +125,8 @@ def checker_test_sort_fallback (malformed : Bool) (result : CheckResult Nat) : B
     | CheckErr failure => match failure with
         | CheckTypeFailure fault => if let CheckExpectedSort := (fault : CheckTypeFault) then notb malformed else False
         | CheckReductionFailure fault => if let NormalizeNonFunction := (fault : NormalizeFault) then malformed else False
-        | CheckMalformedCore _ => False | CheckResourceLimit => False
-        | CheckUnsupported _ => False | CheckCancelled => False
-        | CheckInternalFailure _ => False | CheckPrimitiveFailure _ => False
+        | CheckMalformedCore _ | CheckResourceLimit | CheckUnsupported _ => False
+        | CheckCancelled | CheckInternalFailure _ | CheckPrimitiveFailure _ => False
         end
     end;
 
@@ -156,9 +155,8 @@ def checker_test_pi_fallback (malformed : Bool) (result : CheckResult PiParts) :
     | CheckErr failure => match failure with
         | CheckTypeFailure fault => if let CheckExpectedFunction := (fault : CheckTypeFault) then notb malformed else False
         | CheckReductionFailure fault => if let NormalizeNonFunction := (fault : NormalizeFault) then malformed else False
-        | CheckMalformedCore _ => False | CheckResourceLimit => False
-        | CheckUnsupported _ => False | CheckCancelled => False
-        | CheckInternalFailure _ => False | CheckPrimitiveFailure _ => False
+        | CheckMalformedCore _ | CheckResourceLimit | CheckUnsupported _ => False
+        | CheckCancelled | CheckInternalFailure _ | CheckPrimitiveFailure _ => False
         end
     end;
 
@@ -479,6 +477,51 @@ def checker_test_eta_argument : Bool :=
             (CLam(checker_test_nat, CApp(CConst 90, CRel 0))))
     end;
 
+private def checker_test_eta_substitution (mode : CheckMode) (label : String) : List CheckerTest :=
+    let function_type : CoreTerm := CPi checker_test_nat checker_test_nat in
+    let family_type : CoreTerm := CPi function_type (CSort 0) in
+    let successor : CoreTerm := CConstruct 10 1 0 in
+    let expanded : CoreTerm := CLam checker_test_nat (CApp successor (CRel 0)) in
+    let family : CoreTerm := CFix 90 0 1 family_type (CLam function_type checker_test_nat) in
+    -- For each P the identity has type P S -> P (fun x => S x). Substitute the fixpoint for P.
+    let domain : CoreTerm := CApp (CRel 0) successor in
+    let transport_type : CoreTerm := CPi family_type (CPi domain (CApp (CRel 1) expanded)) in
+    let transport : CoreTerm := CLam family_type (CLam domain (CRel 0)) in
+    let input : CoreTerm := CApp (CConst 90) successor in
+    let output : CoreTerm := CApp (CConst 90) expanded in
+    let specialized : CoreTerm := CApp (CConst 91) (CConst 90) in
+    let redex : CoreTerm := CLam input (CApp specialized (CRel 0)) in
+    let reduct : CoreTerm := CLam input (CRel 0) in
+    let result : DeclarationResult := check_declarations mode keep_checking checker_test_fuel
+      (append FileItem checker_test_base
+        [FDef 90 family_type family, FDef 91 transport_type transport,
+         FDef 92 (CPi input output) redex, FDef 93 (CPi input output) reduct]) in
+    match result with
+    | DeclarationsErr _ _ _ => [CheckerLaw (prim_string_concat label "checks the redex and its reduct")
+        False (checker_test_verdict (declaration_file_result mode result))]
+    | DeclarationsOk entries =>
+        let law (description : String) : Bool -> CheckerTest :=
+          checker_test_assert (prim_string_concat label description) in
+        let equal : CoreTerm -> CoreTerm -> Bool := checker_test_conversion True 200 entries in
+        let mismatch (term typ : CoreTerm) : Bool :=
+          match check_declaration mode checker_test_fuel entries (FDef 94 typ term) with
+          | DeclarationsOk _ => False
+          | DeclarationsErr failed phase failure =>
+              if let CheckDeclarationBody := (phase : CheckPhase) then
+                if let CheckTypeFailure fault := (failure : CheckFailure) then
+                  if let CheckTypeMismatch := (fault : CheckTypeFault) then eqNat failed 94 else False
+                else False
+              else False
+          end in
+        [law "preserves constructor eta under a family binder"
+           (equal (CLam family_type domain) (CLam family_type (CApp (CRel 0) expanded))),
+         law "preserves constructor eta after substituting a fixpoint" (equal input output),
+         law "checks the redex and its reduct at the same dependent type" (equal (CConst 92) (CConst 93)),
+         law "rejects zero at the family applied to a partial constructor" (mismatch checker_test_zero input),
+         law "rejects applying the specialized transport to zero" (mismatch (CApp specialized checker_test_zero) output),
+         law "rejects zero at the family applied to a lambda" (mismatch checker_test_zero output)]
+    end;
+
 def checker_test_preserve_lift_branches : Bool :=
     eqTerm 100
       (lift 1
@@ -603,11 +646,9 @@ def checker_core_tests : List CheckerTest :=
       match whnf_checked_indexed fuel check_environment_empty term with
       | NormalizeExhausted => match whnf_checked_indexed (S fuel) check_environment_empty term with
           | Normalized actual => eqTerm 10 actual expected
-          | NormalizeExhausted => False
-          | NormalizeMalformed _ => False
+          | NormalizeExhausted | NormalizeMalformed _ => False
           end
-      | Normalized _ => False
-      | NormalizeMalformed _ => False
+      | Normalized _ | NormalizeMalformed _ => False
       end in
     let whnf_neutral_spine (head : CoreTerm) : Bool :=
       let term : CoreTerm := CApp(CApp(head, CSort 0), CRel 1) in
@@ -620,7 +661,10 @@ def checker_core_tests : List CheckerTest :=
       | CheckOk _ => False
       | CheckErr failure => if let CheckMalformedCore fault := (failure : CheckFailure) then accept fault else False
       end in
-    [ checker_test_assert "fix names do not affect conversion" checker_test_fix_alpha
+    append CheckerTest
+      (append CheckerTest (checker_test_eta_substitution CheckExactCore "exact Core ")
+        (checker_test_eta_substitution CheckSourceCore "source Core "))
+      [ checker_test_assert "fix names do not affect conversion" checker_test_fix_alpha
     , checker_test_accept "accept fix with first recursive argument"
         (checker_test_with (FDef 50 checker_test_fix_pair_type (checker_test_fix_pair 50 0 2)))
     , checker_test_accept "accept fix with second recursive argument"

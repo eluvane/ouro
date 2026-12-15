@@ -13,16 +13,16 @@ inductive ElfDataLayout : Type :=
 def elf_data_from_pe (A : Type) (result : Either PeError A) : Either ElfDataError A :=
     mapLeft PeError A ElfDataError ElfDataLinkError result;
 
-def elf_data_capacity : Nat := sub pe_max_rva elf_image_base;
+def elf_data_capacity : Nat := pe_max_rva - elf_image_base;
 
 def elf_data_segment_count (readonly_size : Nat) (writable_size : Nat) : Nat :=
     add 2 (add (match readonly_size with | Z => 0 | S _ => 1 end)
       (match writable_size with | Z => 0 | S _ => 1 end));
 
 def elf_data_advance (offset : Nat) (size : Nat) : Either ElfDataError Nat :=
-    match andb (leb_nat offset elf_data_capacity) (leb_nat size (sub elf_data_capacity offset)) with
+    match andb (offset <= elf_data_capacity) (size <= elf_data_capacity - offset) with
     | False => Left ElfDataError Nat (ElfDataLayoutError ElfImageTooLarge)
-    | True => Right ElfDataError Nat (add offset size) end;
+    | True => Right ElfDataError Nat (offset + size) end;
 
 def elf_data_check_layout (text_size : Nat) (readonly_size : Nat)
     (writable_size : Nat) (entry_offset : Nat) : Either ElfDataError ElfDataLayout :=
@@ -30,7 +30,7 @@ def elf_data_check_layout (text_size : Nat) (readonly_size : Nat)
       let _legacy_bounds : Nat := mapLeft ElfError Nat ElfDataError ElfDataLayoutError
         (elf_check_layout text_size entry_offset)?;
       let headers : Nat := elf_data_segment_count readonly_size writable_size;
-      let text_offset : Nat := add 64 (mul 56 headers);
+      let text_offset : Nat := 64 + 56 * headers;
       let text_end : Nat := elf_data_advance text_offset text_size?;
       let readonly_offset : Nat := match readonly_size with
         | Z => text_end | S _ => pe_align elf_page_alignment text_end end;

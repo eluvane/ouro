@@ -62,6 +62,7 @@ def inventory():
     ast = constructor_reader("compiler/ast.ouro")
     rows = {
         "expr": ast("Expr"),
+        "def_param": ast("DefParam"),
         "analyzer_ast": constructors("tools/analyze/ast.ouro", "Ast"),
         "decl": ast("Decl"),
     }
@@ -93,7 +94,11 @@ EXPR = {
     "EIf": "feature:form:if-expression",
     "EIfLet": "feature:form:if-let-expression",
     "ECoalesce": "feature:form:coalesce-value",
+    "ENumeric": "feature:form:machine-literals",
+    "EInterpolate": "feature:form:interpolated-string",
+    "EOperator": "feature:form:infix-arithmetic",
 }
+DEF_PARAM = {"DefParamOf": "feature:form:named-call", "DefStaticEvaluation": "feature:form:static-definition"}
 DECL = {"DDef": "feature:prelude", "DAxiom": "negative:effect-root-assumption-type", "DInductive": "feature:prelude",
         "DEffect": "feature:form:handler", "DImport": "property:import-dependency-order",
         "DIntrinsic": "feature:prelude", "DRepresentation": "feature:prelude", "DExtern": "feature:form:extern-declaration"}
@@ -103,7 +108,8 @@ TOKEN.update({"THole": "negative:named-hole", "TString": "feature:string-length"
               "TBraceL": "feature:form:record", "TBraceR": "feature:form:record", "TBind": "property:test-known-counts",
               "TPipe": "feature:pipe", "TBracketL": "feature:form:list", "TBracketR": "feature:form:list",
               "TDotDot": "feature:form:list-spread", "TDotDotEq": "feature:form:range-literal",
-              "TCoalesce": "feature:form:coalesce-value"})
+              "TCoalesce": "feature:form:coalesce-value", "TNumeric": "feature:form:machine-literals",
+              "TInterpolated": "feature:form:interpolated-string", "TOperator": "feature:form:infix-arithmetic"})
 KEYWORD = dict.fromkeys(("kwDef", "kwInductive", "kwFun", "kwMatch", "kwWith", "kwEnd", "kwLet", "kwIn", "kwFix",
                         "kwIntrinsic", "kwRepresentation"), "feature:prelude")
 KEYWORD.update({"kwImport": "property:import-dependency-order", "kwEffect": "feature:form:handler",
@@ -112,8 +118,8 @@ KEYWORD.update({"kwImport": "property:import-dependency-order", "kwEffect": "fea
                 "kwAxiom": "negative:effect-root-assumption-type", "kwExtern": "feature:form:extern-declaration",
                 "kwOpen": "feature:parity:imports-open-local",
                 "kwIf": "feature:form:if-expression", "kwThen": "feature:form:if-expression",
-                "kwElse": "feature:form:if-expression",
-                "kwPrivate": "feature:parity:imports-private"})
+                "kwElse": "feature:form:if-expression", "kwFor": "feature:form:range-fold",
+                "kwPrivate": "feature:parity:imports-private", "kwStatic": "feature:form:static-definition"})
 
 # Each exception names an actual missing oracle, rather than accepting new
 # source inventory items automatically. Migration checks treat these as gaps.
@@ -153,7 +159,7 @@ def strategies():
                     diagnostics[f"CErr code={numeric[match[1]] + int(match[2])}"] = "negative:" + name
     diagnostics["CErr code=97"] = "feature:module-resolution-fuel"
     return {"items": {"expr": EXPR, "analyzer_ast": {tag: "feature:analyzer:" + tag for tag in AST_TAGS},
-                       "decl": DECL, "token": TOKEN, "keyword": KEYWORD,
+                       "decl": DECL, "def_param": DEF_PARAM, "token": TOKEN, "keyword": KEYWORD,
                        "diagnostic": diagnostics, "lint": lint},
             "exceptions": EXCEPTIONS,
             "generator_features": ["prelude", *gen.FEATURES, *("form:" + name for name in forms.FEATURES),

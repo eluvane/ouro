@@ -1,0 +1,142 @@
+import "lower_nat.ouro", "desugar_match.ouro";
+
+private def for_case (family motive_name pred_name : Nat) (result scrutinee zero successor : Surface) : Surface :=
+    let nat_type : Surface := SInd family in
+    SCase (MkCaseInfo family 0 ([0, 1] : List Nat))
+      (SLam motive_name nat_type result) scrutinee [zero, SLam pred_name nat_type successor];
+
+def for_fold (family fresh : Nat) (result body next_index : Surface)
+    (inclusive : Bool) (distance start initial : Surface) : Surface :=
+    let index : Nat := fresh in
+    let state : Nat := S fresh in
+    let loop : Nat := add 2 fresh in
+    let remaining : Nat := add 3 fresh in
+    let previous : Nat := add 4 fresh in
+    let nat_type : Surface := SInd family in
+    let annotation : Surface := SPi remaining nat_type (SPi index nat_type (SPi state result result)) in
+    let recur : Surface := SApp (SApp (SApp (SVar loop) (SVar previous)) next_index) body in
+    let branches : Surface := for_case family (add 5 fresh) previous result
+      (SVar remaining) (SVar state) recur in
+    let function : Surface := SFix loop 0 3 annotation
+      (SLam remaining nat_type (SLam index nat_type (SLam state result branches))) in
+    let count : Surface := if inclusive then SApp (SConstruct family 1 0) distance else distance in
+    SApp (SApp (SApp function count) start) initial;
+
+private def for_predecessor (family fresh : Nat) (index : Surface) : Surface :=
+    let previous : Nat := S fresh in
+    for_case family fresh previous (SInd family) index (SConstruct family 0 0) (SVar previous);
+
+-- Removing one successor from both bounds leaves their distance unchanged.
+-- Both exits call the same fold so nested loops keep a single copy of the update.
+private def for_dynamic (family fresh : Nat) (result body : Surface) (inclusive : Bool)
+    (start stop initial : Surface) : Surface :=
+    let start_name : Nat := add 6 fresh in
+    let stop_name : Nat := S start_name in
+    let seed_name : Nat := S stop_name in
+    let dispatch : Nat := S seed_name in
+    let direction : Nat := S dispatch in
+    let distance : Nat := S direction in
+    let align_name : Nat := S distance in
+    let left : Nat := S align_name in
+    let right : Nat := S left in
+    let left_prev : Nat := S right in
+    let right_prev : Nat := S left_prev in
+    let motive : Nat := S right_prev in
+    let nat_type : Surface := SInd family in
+    let zero : Surface := SConstruct family 0 0 in
+    let successor : Surface := SConstruct family 1 0 in
+    let next_index : Surface := for_case family motive left_prev nat_type (SVar direction)
+      (SApp successor (SVar fresh)) (for_predecessor family motive (SVar fresh)) in
+    let run : Surface := SLam direction nat_type (SLam distance nat_type
+      (for_fold family fresh result body next_index inclusive (SVar distance) (SVar start_name) (SVar seed_name))) in
+    let ascending : Surface := SApp (SApp (SVar dispatch) zero) (SVar right) in
+    let descending : Surface := SApp (SApp (SVar dispatch) (SApp successor zero)) (SVar left) in
+    let shorter : Surface := SApp (SApp (SVar align_name) (SVar left_prev)) (SVar right_prev) in
+    let align_body : Surface := for_case family motive left_prev result (SVar left) ascending
+      (for_case family motive right_prev result (SVar right) descending shorter) in
+    let align : Surface := SFix align_name 0 2 (SPi left nat_type (SPi right nat_type result))
+      (SLam left nat_type (SLam right nat_type align_body)) in
+    SLet start_name start nat_type (SLet stop_name stop nat_type (SLet seed_name initial result
+      (SLet dispatch run (SPi direction nat_type (SPi distance nat_type result))
+        (SApp (SApp align (SVar start_name)) (SVar stop_name)))));
+
+private def for_range_terms (family fresh fuel : Nat) (result body : Surface) (inclusive : Bool)
+    (start_expr stop_expr : Expr) (bound : Expr -> Surface) (initial : Surface) : Surface :=
+    let zero : Surface := SConstruct family 0 0 in
+    let up : Surface := SApp (SConstruct family 1 0) (SVar fresh) in
+    let down : Surface := for_predecessor family (add 5 fresh) (SVar fresh) in
+    let run (next distance start : Surface) : Surface :=
+      for_fold family fresh result body next inclusive distance start initial in
+    let literal : Nat -> Surface := literal_nat_in_family fuel family fresh in
+    let endpoint (expr : Expr) : Maybe Nat :=
+      if let ENat value := lower_unspan expr then Just Nat value else Nothing Nat in
+    match endpoint start_expr, endpoint stop_expr with
+    | Just left, Just right =>
+        if compiler_le_nat left right then run up (literal (sub right left)) (literal left)
+        else run down (literal (sub left right)) (literal left)
+    | Just left, Nothing =>
+        if eqNat left Z then run up (bound stop_expr) zero
+        else for_dynamic family fresh result body inclusive (literal left) (bound stop_expr) initial
+    | Nothing, Just right =>
+      if eqNat right Z then
+        let name : Nat := add 6 fresh in
+        SLet name (bound start_expr) (SInd family) (run down (SVar name) (SVar name))
+      else for_dynamic family fresh result body inclusive (bound start_expr) (literal right) initial
+    | Nothing, Nothing => for_dynamic family fresh result body inclusive (bound start_expr) (bound stop_expr) initial
+    end;
+
+private def for_with_result
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (sources : List Expr) (callback : Expr) (initial result item_type : Surface)
+    (item_slot : Nat -> Nat) (finish : Nat -> Surface -> Surface) : Surface :=
+    if let ELam index index_ann inner := lower_unspan callback then
+      if let ELam state state_ann expr := lower_unspan inner then
+        if let Just _ := index_ann then SConst Z else if let Just _ := state_ann then SConst Z else
+        if let Just source_max := spread_max_exprs (spread_max_expr fuel) (Cons Expr callback sources) then
+          let fresh : Nat := S (maxNat (literal_nat_fresh env self locals)
+            (maxNat source_max (maxNat (fallible_max_var initial) (fallible_max_var result)))) in
+          let item : Nat := item_slot fresh in
+          let names : List (Pair Nat Nat) :=
+            [MkPair Nat Nat state (S fresh), MkPair Nat Nat index item] in
+          let context : List (Pair Nat Surface) := cons_local (S fresh) result
+            (cons_local item item_type locals) in
+          let body : Surface := vsurf_or_hole (lower_run fuel env (Just Surface result) self context
+            (LExpr (rename_expr fuel names expr))) in
+          finish fresh body
+        else SConst Z
+      else SConst Z
+    else SConst Z;
+
+def lower_for_each
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (expected : Maybe Surface) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (sources : List Expr) (initial callback : Expr) (item_type : Surface) (item_slot : Nat -> Nat)
+    (finish : Nat -> Nat -> Surface -> Surface -> Surface -> Surface) : Surface :=
+    let family : Nat := env_natRoleId env in
+    let ctors : List CtorInfo := env_ctors env in
+    if eqNat family Z then SConst Z else
+    if eqNat (nparams_of_ind family ctors) Z then
+      if arities_match_ind family ([0, 1] : List Nat) ctors then
+        let seed : Surface := vsurf_or_hole (lower_run fuel env expected self locals (LExpr initial)) in
+        let hint : Maybe Surface := match expected with | Just ty => Just Surface ty
+          | Nothing => surface_type_hint env locals fuel seed end in
+        if let Just result := hint then
+          if surface_hint_has_placeholder locals fuel result then SConst Z else
+          for_with_result lower_run fuel env self locals sources callback seed result item_type item_slot
+            (fun (fresh : Nat) (body : Surface) => finish family fresh result body seed)
+        else SConst Z
+      else SConst Z
+    else SConst Z;
+
+def lower_for
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (expected : Maybe Surface) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (inclusive : Bool) (start stop initial callback : Expr) : Surface :=
+    let natural : Surface := SInd (env_natRoleId env) in
+    let bound (part : Expr) : Surface := vsurf_or_hole
+      (lower_run fuel env (Just Surface natural) self locals (LExpr part)) in
+    lower_for_each lower_run fuel env expected self locals [start, stop] initial callback natural
+      (fun (fresh : Nat) => fresh)
+      (fun (family : Nat) (fresh : Nat) (result : Surface) (body : Surface) (seed : Surface) =>
+        for_range_terms family fresh fuel result body inclusive start stop bound seed);

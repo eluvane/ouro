@@ -111,10 +111,8 @@ def fx_whitespace_gap (src : String) (start : Nat) (stop : Nat) : Bool :=
 def fx_plain_until (src : String) (stop : Nat) (previous : FxTok) (remaining : List FxTok) : Bool :=
   (fix go (tokens : List FxTok) (prev : FxTok) : Bool := match tokens with
     | Nil => False
-    | Cons next rest => if fx_whitespace_gap(src, fx_tok_end prev, fx_tok_start next) then
-        if eqNat(fx_tok_start next, stop) then True
-        else if ltb_nat(fx_tok_start next, stop) then go rest next else False
-      else False
+    | Cons next rest => fx_whitespace_gap(src, fx_tok_end prev, fx_tok_start next)
+        && (eqNat(fx_tok_start next, stop) || (ltb_nat(fx_tok_start next, stop) && go rest next))
     end) remaining previous;
 
 -- Do not mistake a returned function's next argument, an annotation or a
@@ -227,7 +225,8 @@ def fx_take_pattern : Nat -> List FxTok -> List FxTok -> Maybe (Pair (List FxTok
       | Cons t rest => if fx_is_word t "=>" then
           Just (Pair(List FxTok, Pair(FxTok, List FxTok))) (MkPair (List FxTok) (Pair(FxTok, List FxTok))
             (reverse_lin FxTok acc) (MkPair FxTok (List FxTok) t rest))
-        else if orb(fx_is_ident t, fx_is_word t ",") then go fuel2 rest (Cons FxTok t acc)
+        else if orb (fx_is_ident t) (orb (fx_has_code t fx_c_comma) (fx_has_code t fx_c_bar)) then
+          go fuel2 rest (Cons FxTok t acc)
         else Nothing (Pair(List FxTok, Pair(FxTok, List FxTok)))
       end
     end;
@@ -235,16 +234,26 @@ def fx_take_pattern : Nat -> List FxTok -> List FxTok -> Maybe (Pair (List FxTok
 def fx_is_slot (ctors : List String) (t : FxTok) : Bool :=
     andb(fx_is_ident t, notb (fx_ctor_like(ctors, fx_tok_text t)));
 
--- Split pattern tokens into comma-separated columns.
-def fx_columns_go : List FxTok -> List FxTok -> List (List FxTok) -> List (List FxTok) :=
+private def fx_split_pattern (separator : Nat) : List FxTok -> List FxTok -> List (List FxTok) -> List (List FxTok) :=
   fix go (ts : List FxTok) (cur : List FxTok) (acc : List (List FxTok)) : List (List FxTok) := match ts with
     | Nil => reverse_lin(List FxTok, Cons(List FxTok, reverse_lin FxTok cur, acc))
     | Cons t rest =>
-        if fx_is_word t "," then go(rest, Nil FxTok, Cons(List FxTok, reverse_lin FxTok cur, acc))
+        if fx_has_code t separator then go(rest, Nil FxTok, Cons(List FxTok, reverse_lin FxTok cur, acc))
         else go rest (Cons FxTok t cur) acc
     end;
 
-def fx_columns (pat : List FxTok) : List (List FxTok) := fx_columns_go(pat, Nil FxTok, Nil (List FxTok));
+def fx_columns_go : List FxTok -> List FxTok -> List (List FxTok) -> List (List FxTok) :=
+    fx_split_pattern fx_c_comma;
+
+def fx_columns (pat : List FxTok) : List (List FxTok) := fx_columns_go pat [] [];
+
+private def fx_grouped_pattern : List FxTok -> Bool := any FxTok (fun (t : FxTok) => fx_has_code t fx_c_bar);
+
+private def fx_alternative (tokens : List FxTok) : Bool := match tokens with
+    | Nil => False
+    | Cons head fields => andb (fx_is_ident head) (andb (notb (fx_is_word head "_"))
+        (all FxTok (fun (field : FxTok) => fx_is_word field "_") fields))
+    end;
 
 -- Binder slots of one column: a lone non-constructor identifier, or every
 -- non-constructor identifier after the constructor head.
@@ -258,6 +267,7 @@ def fx_arm_slot_edits (ctors : List String) (seg : List FxTok) (rest : List FxTo
     match fx_take_pattern fx_fuel_small rest (Nil FxTok) with
     | Nothing => Nil FxEdit
     | Just found => let (MkPair pat arrow_rest) := found in
+        if fx_grouped_pattern pat then Nil FxEdit else
         let (MkPair _ body) := arrow_rest in
         concat_map FxTok FxEdit (fun (slot : FxTok) => fx_rename_edit seg slot body Z)
           (concat_map(List FxTok, FxTok, fx_column_slots ctors, fx_columns pat))
@@ -323,9 +333,7 @@ def fx_col_general (ctors : List String) (body : List FxTok) (col : List FxTok) 
     | Nil => False
     | Cons h rest => match rest with
       | Cons _ _ => False
-      | Nil => if fx_is_slot ctors h then
-          if fx_is_discard (fx_tok_text h) then True else fx_uses_name (fx_tok_text h) body Z
-        else False
+      | Nil => fx_is_slot ctors h && (fx_is_discard (fx_tok_text h) || fx_uses_name (fx_tok_text h) body Z)
       end
     end;
 
@@ -337,9 +345,8 @@ def fx_col_covers (ctors : List String) (body_a : List FxTok) (a : List FxTok) (
       | Nil => False
       | Cons ha slots => match b with
         | Nil => False
-        | Cons hb _ => if fx_is_ident ha then
-            if str_eq(fx_tok_text ha, fx_tok_text hb) then all FxTok (fx_is_slot ctors) slots else False
-          else False
+        | Cons hb _ => fx_is_ident ha
+            && (str_eq(fx_tok_text ha, fx_tok_text hb) && all FxTok (fx_is_slot ctors) slots)
         end
       end;
 
@@ -348,31 +355,53 @@ def fx_cols_cover (ctors : List String) (body_a : List FxTok) : List (List FxTok
     | Nil => match ys with | Nil => True | Cons _ _ => False end
     | Cons a xrest => match ys with
       | Nil => False
-      | Cons b yrest => if fx_col_covers ctors body_a a b then go xrest yrest else False
+      | Cons b yrest => fx_col_covers ctors body_a a b && go xrest yrest
       end
     end;
 
-def fx_arm_covers (ctors : List String) (a : FxArm) (b : FxArm) : Bool :=
-    fx_cols_cover(ctors, fx_arm_body a, fx_columns (fx_arm_pat a), fx_columns (fx_arm_pat b));
+private def fx_arm_alternatives (arm : FxArm) : List (List FxTok) :=
+    let pattern : List FxTok := fx_arm_pat arm in
+    if fx_grouped_pattern pattern then
+      let choices : List (List FxTok) := fx_split_pattern fx_c_bar pattern [] [] in
+      if all (List FxTok) fx_alternative choices then choices else Nil (List FxTok)
+    else [pattern];
+
+private def fx_same_constructor_case (row : List FxTok) (alternative : List FxTok) : Bool :=
+    match alternative with | Nil => False | Cons ctor slots =>
+      match row with | Nil => False | Cons other fields =>
+        andb (fx_is_word other (fx_tok_text ctor))
+          (andb (all FxTok fx_is_ident fields) (eqNat (length FxTok fields) (length FxTok slots)))
+      end end;
+
+private def fx_arm_covers_row (ctors : List String) (row : List FxTok) (arm : FxArm) : Bool :=
+    match fx_arm_alternatives arm with | Nil => False | Cons first rest => match rest with
+      | Nil => fx_cols_cover ctors (fx_arm_body arm) (fx_columns first) (fx_columns row)
+      | Cons _ _ => any (List FxTok) (fx_same_constructor_case row) (Cons (List FxTok) first rest)
+      end end;
+
+private def fx_arm_covered (ctors : List String) (earlier : List FxArm) (arm : FxArm) : Bool :=
+    let covered (row : List FxTok) : Bool := any FxArm (fx_arm_covers_row ctors row) earlier in
+    match fx_arm_alternatives arm with | Nil => False | Cons choice more =>
+      covered choice && all (List FxTok) covered more
+    end;
 
 def fx_pattern_text (src : String) (pat : List FxTok) : String :=
     match pat with | Nil => "" | Cons _ _ => fx_toks_text src pat end;
 
--- Delete every arm covered by an earlier arm of the same match.
+-- A shared body can be removed only when earlier arms cover every alternative.
 def fx_arm_deletes (src : String) (ctors : List String) (end_tok : FxTok)
     : List FxArm -> List FxArm -> List FxEdit -> List FxEdit :=
   fix go (arms : List FxArm) (earlier : List FxArm) (acc : List FxEdit) : List FxEdit := match arms with
     | Nil => reverse_lin FxEdit acc
     | Cons a rest =>
         let next : FxTok := match rest with | Nil => end_tok | Cons n _ => fx_arm_bar n end in
-        if any FxArm (fun (e : FxArm) => fx_arm_covers ctors e a) earlier then go rest (Cons FxArm a earlier)
+        if fx_arm_covered ctors earlier a then go rest (Cons FxArm a earlier)
             (Cons FxEdit (fx_delete_edit src fx_rule_arm
               (str_cat3 "unreachable arm " (fx_quote (fx_pattern_text(src, fx_arm_pat a))) " removed")
               (fx_arm_bar a) (fx_arm_last a) (Just FxTok next)) acc)
         else go rest (Cons FxArm a earlier) acc
     end;
 
--- match scrutinee with | arms end: remove arms an earlier arm already covers.
 def fx_match_edits (src : String) (ctors : List String) (rest : List FxTok) : List FxEdit :=
     if let Just after_with := fx_find_with fx_fuel_stmt rest Z then
       if let Just parsed := fx_arms fx_fuel_arms after_with (Nil FxArm) then
@@ -414,9 +443,7 @@ def fx_same_tok (a : FxTok) (b : FxTok) : Bool := eqNat(fx_tok_start a, fx_tok_s
 def fx_nonrec_fix_edits (seg : List FxTok) (t : FxTok) (rest : List FxTok) : List FxEdit :=
     match rest with | Nil => Nil FxEdit | Cons name after_name =>
         let head_ok : Bool := if let Just h := fx_def_rhs_head seg then fx_same_tok h t else False in
-        let shape_ok : Bool := if head_ok then
-            andb(fx_is_ident name, fx_is_word(fx_first_tok after_name, "("))
-          else False in
+        let shape_ok : Bool := head_ok && andb(fx_is_ident name, fx_is_word(fx_first_tok after_name, "(")) in
         let recursive : Bool := if shape_ok then fx_uses_name (fx_tok_text name) after_name Z else True in
         if recursive then Nil FxEdit
         else match fx_fix_header fx_fuel_small after_name with
@@ -445,15 +472,17 @@ def fx_binder_at (src : String) (ctors : List String) (seg : List FxTok) (c : Na
         fx_param_edits(seg, fx_params(fx_fuel_small, False, fx_after_name rest, Nil (Pair(FxTok, List FxTok))))
       else Nil FxEdit;
 
-def fx_binders_go (src : String) (ctors : List String) (seg : List FxTok) : List FxTok -> List FxEdit -> List FxEdit :=
-  fix go (ts : List FxTok) (acc : List FxEdit) : List FxEdit := match ts with
+-- Each arm has one binder scope through its arrow, including all alternatives.
+def fx_binders_go (src : String) (ctors : List String) (seg : List FxTok) (tokens : List FxTok)
+    (edits : List FxEdit) : List FxEdit :=
+  (fix go (ts : List FxTok) (acc : List FxEdit) (in_pattern : Bool) : List FxEdit := match ts with
     | Nil => acc
     | Cons t rest => let c : Nat := fx_tok_code t in
-        match c with
-        | Z => go rest acc
-        | S _ => go(rest, append FxEdit (fx_binder_at src ctors seg c t rest) acc)
+        if in_pattern then go rest acc (notb (fx_is_word t "=>")) else match c with
+        | Z => go rest acc False
+        | S _ => go rest (append FxEdit (fx_binder_at src ctors seg c t rest) acc) (eqNat c fx_c_bar)
         end
-    end;
+    end) tokens edits False;
 
 -- Scope-aware rules run per def declaration.
 def fx_segment_rules (src : String) (ctors : List String) (seg : List FxTok) : List FxEdit := match seg with
@@ -497,4 +526,4 @@ def fx_literal_edit (edit : FxEdit) : Bool :=
 def fx_ambiguous_lexed_literal (source : FxLexedSource) : Bool :=
     let src : String := fx_lexed_text source in
     let tokens : List FxTok := fx_lexed_tokens source in
-    if fx_literal_binding tokens then any FxEdit fx_literal_edit (fx_simple_rules src tokens) else False;
+    fx_literal_binding tokens && any FxEdit fx_literal_edit (fx_simple_rules src tokens);

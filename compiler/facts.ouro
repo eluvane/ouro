@@ -55,7 +55,11 @@ inductive Norm : Type :=
   | NBytes : List Nat -> Norm
   | NIf : Norm -> Norm -> Norm -> Norm
   | NIfLet : Nat -> Nat -> Norm -> Norm -> Norm -> Norm
-  | NCoalesce : Norm -> Norm -> Norm;
+  | NCoalesce : Norm -> Norm -> Norm
+  | NNumeric : Bool -> Nat -> Nat -> Norm
+  | NInterpolation : Norm -> Norm
+  -- The operand type determines whether lowering uses the Nat implementation.
+  | NOperator : Nat -> Nat -> Norm;
 
 inductive TypedAst : Type :=
   | MkTypedAst : Nat -> Norm -> TypedAst;
@@ -160,6 +164,10 @@ def normalize_expr : Nat -> List Nat -> Expr -> Norm :=
                   (normalize_expr fuel' env subject) (normalize_expr fuel' (append Nat binders env) yes)
                   (normalize_expr fuel' env no)
             end
+        | EOperator code name => NOperator code name
+        | ENumeric negative magnitude places => NNumeric negative magnitude places
+        | EInterpolate _ _ pieces => NInterpolation
+              (norm_of_args (fun (item : Expr) => normalize_expr fuel' env item) pieces)
         | ECoalesce operand fallback =>
             NCoalesce (normalize_expr fuel' env operand) (normalize_expr fuel' env fallback)
         | EFix n _binders ret body =>
@@ -257,8 +265,7 @@ def refs_in_norm : Nat -> Nat -> Norm -> List Fact :=
     | Z => Nil Fact
     | S fuel' => match n with | NBound _ => Nil Fact
         | NGlobal dst => fact_list1 (MkFact FReference src dst flagNone Z)
-        | NHole _ => Nil Fact | NSort _ => Nil Fact | NNat _ => Nil Fact
-        | NRange _ _ _ => Nil Fact | NBytes _ => Nil Fact
+        | NHole _ | NSort _ | NNat _ | NRange _ _ _ | NBytes _ => Nil Fact
         | NApp f x => fappend(refs_in_norm fuel' src f, refs_in_norm fuel' src x)
         | NLam a b => fappend(refs_in_norm fuel' src a, refs_in_norm fuel' src b)
         | NPi a b => fappend(refs_in_norm fuel' src a, refs_in_norm fuel' src b)
@@ -271,6 +278,8 @@ def refs_in_norm : Nat -> Nat -> Norm -> List Fact :=
         | NIfLet ctor _ subject yes no => fcons (MkFact FReference src ctor flagNone Z)
               (fappend (refs_in_norm fuel' src subject)
                 (fappend (refs_in_norm fuel' src yes) (refs_in_norm fuel' src no)))
+        | NOperator _ _ | NNumeric _ _ _ => Nil Fact
+        | NInterpolation pieces => refs_in_norm fuel' src pieces
         | NCoalesce operand fallback =>
             fappend (refs_in_norm fuel' src operand) (refs_in_norm fuel' src fallback)
         | NFix a b => fappend(refs_in_norm fuel' src a, refs_in_norm fuel' src b)
@@ -293,9 +302,7 @@ def branches_in_norm : Nat -> Nat -> Nat -> Norm -> List Fact :=
   fix branches_in_norm (fuel : Nat) (owner : Nat) (span : Nat) (n : Norm) : List Fact := match fuel with
     | Z => Nil Fact
     | S fuel' => match n with
-        | NBound _ => Nil Fact | NGlobal _ => Nil Fact | NHole _ => Nil Fact
-        | NSort _ => Nil Fact | NNat _ => Nil Fact | NRange _ _ _ => Nil Fact
-        | NBytes _ => Nil Fact
+        | NBound _ | NGlobal _ | NHole _ | NSort _ | NNat _ | NRange _ _ _ | NBytes _ => Nil Fact
         | NApp f x => fappend (branches_in_norm fuel' owner span f) (branches_in_norm fuel' owner span x)
         | NLam a b => fappend (branches_in_norm fuel' owner span a) (branches_in_norm fuel' owner span b)
         | NPi a b => fappend (branches_in_norm fuel' owner span a) (branches_in_norm fuel' owner span b)
@@ -308,13 +315,14 @@ def branches_in_norm : Nat -> Nat -> Nat -> Norm -> List Fact :=
         | NIfLet ctor _ subject yes no => fcons (MkFact FBranch owner ctor flagNone span)
               (fappend (branches_in_norm fuel' owner span subject)
                 (fappend (branches_in_norm fuel' owner span yes) (branches_in_norm fuel' owner span no)))
+        | NOperator _ _ | NNumeric _ _ _ => Nil Fact
+        | NInterpolation pieces => branches_in_norm fuel' owner span pieces
         | NCoalesce operand fallback =>
             fappend (branches_in_norm fuel' owner span operand) (branches_in_norm fuel' owner span fallback)
         | NFix a b => fappend (branches_in_norm fuel' owner span a) (branches_in_norm fuel' owner span b)
         | NBranch ctor a b => fcons (MkFact FBranch owner ctor flagNone span)
               (fappend (branches_in_norm fuel' owner span a) (branches_in_norm fuel' owner span b))
-        | NNoBranch => Nil Fact | NConst _ => Nil Fact | NConstruct _ _ => Nil Fact
-        | NInd _ => Nil Fact
+        | NNoBranch | NConst _ | NConstruct _ _ | NInd _ => Nil Fact
         | NPerform _ args => branches_in_norm fuel' owner span args
         | NHandle inner cls =>
             fappend (branches_in_norm fuel' owner span inner) (branches_in_norm fuel' owner span cls)
@@ -403,10 +411,8 @@ def collect_typed_asts : List Decl -> List TypedAst :=
     | Cons d rest => match d with
         | DDef n _ body _ _ => Cons TypedAst
               (MkTypedAst(n, normalize_expr fuelFacts (Nil Nat) body)) (collect_typed_asts rest)
-        | DAxiom _ _ => collect_typed_asts rest | DInductive _ _ _ _ _ => collect_typed_asts rest
-        | DEffect _ _ _ => collect_typed_asts rest | DImport _ => collect_typed_asts rest
-        | DIntrinsic _ _ _ _ => collect_typed_asts rest | DExtern _ _ _ => collect_typed_asts rest
-        | DRepresentation _ _ => collect_typed_asts rest end
+        | DAxiom _ _ | DInductive _ _ _ _ _ | DEffect _ _ _ | DImport _
+        | DIntrinsic _ _ _ _ | DExtern _ _ _ | DRepresentation _ _ => collect_typed_asts rest end
     end;
 
 def collect_surface_asts : List (Pair Nat Surface) -> List TypedAst :=

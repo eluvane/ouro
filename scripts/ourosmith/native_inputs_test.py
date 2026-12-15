@@ -38,12 +38,12 @@ class ManifestBatchesTests(unittest.TestCase):
         self.assertEqual(len(masters), 1)
         master = masters[0]
         ids = [line.split("\t", 1)[0] for line in master.splitlines()]
-        self.assertEqual(len(ids), 545)
+        self.assertEqual(len(ids), 572)
         self.assertEqual(len(set(ids)), len(ids))
         self.assertTrue(row_costs)
         self.assertLessEqual(row_costs.keys(), set(ids))
-        for prefix, count in (("ERGO.,REC.", 457), ("IMP.", 37), ("CHECK.", 51),
-                              ("ERGO.,REC.,IMP.,CHECK.", 545), ("ERGO.,REC.,IMP.", 494)):
+        for prefix, count in (("ERGO.,REC.", 482), ("IMP.", 37), ("CHECK.", 53),
+                              ("ERGO.,REC.,IMP.,CHECK.", 572), ("ERGO.,REC.,IMP.", 519)):
             with self.subTest(prefix=prefix):
                 expected = {name for name in ids if name.startswith(tuple(prefix.split(",")))}
                 self.assertEqual(len(expected), count)
@@ -76,7 +76,7 @@ class ManifestBatchesTests(unittest.TestCase):
         master_path = Path("manifest.tsv")
         complete, complete_costs = generated()
         master = complete.pop(master_path)
-        for prefixes, count in ((("ERGO.", "REC."), 457), (("IMP.",), 37), ((), 0)):
+        for prefixes, count in ((("ERGO.", "REC."), 482), (("IMP.",), 37), ((), 0)):
             with self.subTest(prefixes=prefixes):
                 files, costs = generated(prefixes)
                 self.assertEqual(files.pop(master_path), master)
@@ -121,6 +121,12 @@ class ManifestBatchesTests(unittest.TestCase):
         text = "ERGO.expansion-small\tkeep\nERGO.expansion-sibling\tkeep\n"
         with self.assertRaisesRegex(ValueError, "unexpected rows"):
             native_inputs.manifest_batches(text, "ERGO.expansion-small")
+
+    def test_batch_boundary_keeps_an_id_with_all_its_extensions(self):
+        first = [f"ERGO.case-{index:02d}" for index in range(26)]
+        last = ["ERGO.list", "ERGO.list-context", "ERGO.list-double-comma", "ERGO.list-spread"]
+        text = "\n".join([*first, *last])
+        self.assertEqual(native_inputs.manifest_batches(text, "ERGO."), [(first, first), (last, last)])
 
     def test_full_id_prefix_collision_between_chunks_is_rejected(self):
         ids = ["ERGO.case", *[f"ERGO.case-{index:03d}" for index in range(51)]]

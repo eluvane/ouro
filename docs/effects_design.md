@@ -87,9 +87,10 @@ result can mean an empty line or EOF.
 `prim_stdin_read_bytes n` waits for `n` bytes or EOF. A short result means EOF.
 Neither action reads ahead, and `prim_stdin_read_bytes 0` returns an empty
 string without inspecting stdin. Native input preserves NUL and other byte
-values. [`read_all`](practical_stdlib.md#linedata-processors) uses the byte
-reader with a fixed budget. It can reach that budget without reporting
-truncation.
+values. [`read_all`](practical_stdlib.md#linedata-processors) checks for EOF
+at its read limit and exits with status 73 if more input remains.
+`read_all_bounded` returns the collected bytes with an explicit end or limit
+status and leaves the stream positioned after those bytes.
 
 Native count overflow, invalid handles, OS errors, allocation failure,
 and failed staging cleanup terminate with status 73.
@@ -97,8 +98,9 @@ and failed staging cleanup terminate with status 73.
 The [C stream adapter](../runtime/ouro_io.c) uses `fgets` and `strlen`
 for lines and `fputs` for output. An embedded NUL can truncate the text.
 The byte reader packs the actual count from `fread`, including embedded
-NUL. It does not distinguish an input error from EOF, and failure to
-allocate the temporary read buffer also returns an empty string.
+NUL. A read error exits with status 73, even after a partial read. A
+request above `INT_MAX` or failure to allocate the read buffer exits with
+status 70. A zero-byte request does not touch the stream.
 
 ### Clock, arguments, and environment
 
@@ -490,9 +492,12 @@ The supported rewrite has these limits.
   `perform write (perform read (S Z))`. The clause `| write (n) k => k n`
   names the operation argument in parentheses and the continuation last.
 - For a matched operation, the clause needs one binder per supplied
-  argument and a direct call `k value`. The resumed value cannot use `k`
-  again. Nesting the call in a larger expression such as
-  `add n (k value)` falls outside the rewrite.
+  argument and a direct call `k value`. The continuation name must differ
+  from every argument name. The resumed value cannot use `k` again.
+  Nesting the call in a larger expression such as
+  `add n (k value)` falls outside the rewrite. The compiler substitutes
+  arguments simultaneously. Pattern variables shadow names only in their
+  own branch. Free names in the clause keep their scope at the handler.
 - The [nested example](../samples/examples/effect_nested_ask.ouro) uses
   the nearest handler with a matching clause. Its inner `Ask` supplies
   `"inner"`.

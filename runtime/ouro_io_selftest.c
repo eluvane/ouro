@@ -178,6 +178,23 @@ static int scalar_operations_check(void)
 		enum scalar_expectation shape;
 		uint64_t expected;
 	} binary[] = {
+		{"ouro.u8.add.wrap", UINT8_MAX, 1, SCALAR_BITS, 0},
+		{"ouro.u8.mul.wrap", 17, 16, SCALAR_BITS, 16},
+		{"ouro.u8.lt", 0x80, 0x7f, SCALAR_FALSE, 0},
+		{"ouro.u32.mul.wrap", UINT32_MAX, UINT32_MAX, SCALAR_BITS, 1},
+		{"ouro.i32.add.wrap", INT32_MAX, 1, SCALAR_BITS, UINT32_C(0x80000000)},
+		{"ouro.i32.div.checked", UINT32_C(0x80000000), UINT32_MAX, SCALAR_NOTHING, 0},
+		{"ouro.i32.rem.checked", UINT32_C(0x80000000), UINT32_MAX, SCALAR_NOTHING, 0},
+		{"ouro.u64.lt", UINT64_C(1) << 63, UINT64_MAX, SCALAR_TRUE, 0},
+		{"ouro.usize.add.wrap", UINT64_MAX, 1, SCALAR_BITS, 0},
+		{"ouro.usize.sub.wrap", 0, 1, SCALAR_BITS, UINT64_MAX},
+		{"ouro.usize.mul.wrap", UINT64_MAX, UINT64_MAX, SCALAR_BITS, 1},
+		{"ouro.usize.div.checked", UINT64_MAX, 2, SCALAR_JUST, UINT64_MAX / 2},
+		{"ouro.usize.rem.checked", UINT64_MAX, 2, SCALAR_JUST, 1},
+		{"ouro.usize.div.checked", 1, 0, SCALAR_NOTHING, 0},
+		{"ouro.usize.rem.checked", 1, 0, SCALAR_NOTHING, 0},
+		{"ouro.usize.eq", UINT64_MAX, UINT64_MAX, SCALAR_TRUE, 0},
+		{"ouro.usize.lt", UINT64_MAX, 0, SCALAR_FALSE, 0},
 		{"ouro.i8.add.wrap", 127, 1, SCALAR_BITS, 128},
 		{"ouro.i8.mul.wrap", 128, 2, SCALAR_BITS, 0},
 		{"ouro.i8.shr", 0x80, 9, SCALAR_BITS, 0xc0},
@@ -226,6 +243,15 @@ static int scalar_operations_check(void)
 		enum scalar_expectation shape;
 		uint64_t expected;
 	} unary[] = {
+		{"ouro.u8.literal", UINT64_C(0x1234), SCALAR_BITS, 0x34},
+		{"ouro.i8.literal", 0x1ff, SCALAR_BITS, 0xff},
+		{"ouro.u16.literal", UINT64_C(0x10000), SCALAR_BITS, 0},
+		{"ouro.i16.literal", UINT16_MAX, SCALAR_BITS, UINT16_MAX},
+		{"ouro.u32.literal", UINT64_C(0x100000001), SCALAR_BITS, 1},
+		{"ouro.i32.literal", UINT64_MAX, SCALAR_BITS, UINT32_MAX},
+		{"ouro.usize.literal", UINT64_MAX, SCALAR_BITS, UINT64_MAX},
+		{"ouro.u64.literal", UINT64_MAX, SCALAR_BITS, UINT64_MAX},
+		{"ouro.i64.literal", UINT64_C(1) << 63, SCALAR_BITS, UINT64_C(1) << 63},
 		{"ouro.i8.from_nat.checked", 127, SCALAR_JUST, 127},
 		{"ouro.i8.from_nat.checked", 128, SCALAR_NOTHING, 0},
 		{"ouro.i16.from_nat.checked", 32768, SCALAR_NOTHING, 0},
@@ -260,6 +286,7 @@ static int scalar_operations_check(void)
 			return fail(unary[i].key);
 	}
 	if (ouro_io_prim("ouro.f32.add.wrap") || ouro_io_prim("ouro.f64.to_nat.bits") ||
+	    ouro_io_prim("ouro.f32.literal") || ouro_io_prim("ouro.f64.literal") ||
 	    ouro_io_prim("ouro.i64.div") || ouro_io_prim("ouro.convert.f32.i32.float"))
 		return fail("invalid numeric operation accepted");
 	return 0;
@@ -313,6 +340,13 @@ static int runtime_operations_check(void)
 	result = ouro_apply(ouro_io_prim_req("ouro.u64.from_nat.checked"), successor);
 	if (result->tag != 0 || result->n != 0)
 		return fail("checked U64 overflow accepted");
+	result = ouro_apply(ouro_io_prim_req("ouro.u64.literal"), successor);
+	if (!ouro_nat_to_u64(result, &wide) || wide != 0)
+		return fail("U64 literal did not wrap a Peano successor of UINT64_MAX");
+	result = ouro_apply(ouro_apply(ouro_fast("add"), value), ouro_nat_u64(UINT32_MAX));
+	result = ouro_apply(ouro_io_prim_req("ouro.i64.literal"), result);
+	if (!ouro_nat_to_u64(result, &wide) || wide != UINT32_MAX - 1)
+		return fail("I64 literal did not keep the low bits of a large Nat");
 	result = ouro_apply(ouro_io_prim_req("ouro.u64.from_nat.checked"), ouro_str("invalid Nat"));
 	if (result->tag != 0 || result->n != 0)
 		return fail("malformed checked U64 conversion accepted");
@@ -1002,6 +1036,59 @@ static int binary_string_operations_check(void)
 	return 0;
 }
 
+static int string_search_matches(ouro_v *input, ouro_v *pattern, int expected)
+{
+	ouro_v *index = ouro_apply(ouro_apply(ouro_io_prim_req("prim_string_index"), input), pattern);
+	ouro_v *contains = ouro_apply(ouro_apply(ouro_io_prim_req("prim_string_contains"), input), pattern);
+	unsigned long offset;
+	int present = expected >= 0;
+	if (contains == 0 || contains->tag != !present || contains->n != 0 ||
+	    index == 0 || index->tag != present || index->n != present)
+		return 0;
+	return !present || (ouro_nat_to_ulong(OURO_F(index, 0), &offset) &&
+			    offset == (unsigned long)expected);
+}
+
+static size_t string_search_sample(unsigned int code, unsigned char *bytes)
+{
+	static const unsigned char alphabet[] = { 0, 'a', 255 };
+	size_t length = 0;
+	while (code != 0) {
+		code--;
+		bytes[length++] = alphabet[code % 3];
+		code /= 3;
+	}
+	return length;
+}
+
+static int string_search_corpus(void)
+{
+	unsigned char bytes[4];
+	unsigned char pattern[3];
+	unsigned int i;
+	unsigned int j;
+	for (i = 0; i < 121; i++) {
+		size_t size = string_search_sample(i, bytes);
+		ouro_v *input = ouro_packed(bytes, (unsigned long)size);
+		for (j = 0; j < 40; j++) {
+			size_t width = string_search_sample(j, pattern);
+			size_t offset;
+			int expected = -1;
+			for (offset = 0; offset + width <= size; offset++) {
+				if (memcmp(bytes + offset, pattern, width) == 0) {
+					expected = (int)offset;
+					break;
+				}
+			}
+			if (!string_search_matches(input, ouro_bytes(pattern, (unsigned long)width), expected)) {
+				fprintf(stderr, "search input %u, pattern %u, expected index %d\n", i, j, expected);
+				return fail("byte search corpus");
+			}
+		}
+	}
+	return 0;
+}
+
 static int string_text_search_check(void)
 {
 	const unsigned char payload[] = { '!', 'a', 'b', 0, 255 };
@@ -1009,16 +1096,11 @@ static int string_text_search_check(void)
 		const char *primitive;
 		const char *pattern;
 		int tag;
-		int index;
 	} cases[] = {
-		{ "prim_string_starts", "ab", 0, -1 },
-		{ "prim_string_starts", "abc", 1, -1 },
-		{ "prim_string_starts", "", 0, -1 },
-		{ "prim_string_ends", "b", 0, -1 },
-		{ "prim_string_ends", "\xff", 1, -1 },
-		{ "prim_string_index", "b", 1, 1 },
-		{ "prim_string_index", "", 1, 0 },
-		{ "prim_string_index", "\xff", 0, -1 },
+		{ "prim_string_starts", "ab", 0 },
+		{ "prim_string_starts", "abc", 1 },
+		{ "prim_string_starts", "", 0 },
+		{ "prim_string_ends", "", 0 },
 	};
 	ouro_v *inputs[5];
 	ouro_v *chunks[2];
@@ -1037,34 +1119,41 @@ static int string_text_search_check(void)
 	inputs[4] = ouro_case(ouro_packed(payload, sizeof payload), 2, branches);
 
 	for (i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+		ouro_v *suffix = ouro_apply(ouro_io_prim_req("prim_string_ends"), inputs[i]);
+		ouro_v *prefix = ouro_apply(ouro_io_prim_req("prim_string_starts"), inputs[i]);
 		for (j = 0; j < sizeof cases / sizeof cases[0]; j++) {
-			unsigned long index;
 			ouro_v *result = ouro_apply(ouro_apply(ouro_io_prim_req(cases[j].primitive),
 				inputs[i]), ouro_str(cases[j].pattern));
-			if (result == 0 || result->tag != cases[j].tag ||
-			    result->n != (cases[j].index >= 0))
+			if (result == 0 || result->tag != cases[j].tag || result->n != 0)
 				return fail(cases[j].primitive);
-			if (cases[j].index >= 0 &&
-			    (!ouro_nat_to_ulong(OURO_F(result, 0), &index) ||
-			     index != (unsigned long)cases[j].index))
-				return fail("string search returned the wrong byte index");
 		}
-		if (i > 0) {
-			ouro_v *result = ouro_apply(ouro_apply(ouro_io_prim_req("prim_string_contains"),
-				inputs[i]), ouro_packed(payload + 4, 1));
-			if (result == 0 || result->tag != 0 || result->n != 0)
-				return fail("single-byte search skipped a byte after NUL");
-		}
+		if (!string_search_matches(inputs[i], ouro_str("b"), 1) ||
+		    !string_search_matches(inputs[i], ouro_str(""), 0) ||
+		    !string_search_matches(inputs[i], ouro_packed(payload + 4, 1), i == 0 ? -1 : 3) ||
+		    !string_search_matches(inputs[i], ouro_packed(payload + 3, 2), i == 0 ? -1 : 2))
+			return fail("string search changed byte offsets across representations");
+		if (ouro_apply(suffix, ouro_str("b"))->tag != (i != 0) ||
+		    ouro_apply(suffix, ouro_str("\xff"))->tag != (i == 0) ||
+		    ouro_apply(suffix, ouro_packed(payload + 3, 2))->tag != (i == 0) ||
+		    ouro_apply(prefix, ouro_packed(payload + 1, 3))->tag != (i == 0))
+			return fail("string prefix or suffix lost an embedded NUL");
 	}
-	return 0;
+	return string_search_corpus();
 }
 
-static int string_segments_equal(ouro_v *list, const char *const *items, size_t count)
+struct expected_string {
+	const char *bytes;
+	size_t length;
+};
+
+#define EXPECTED_STRING(literal) { "" literal "", sizeof(literal) - 1U }
+
+static int string_segments_equal(ouro_v *list, const struct expected_string *items, size_t count)
 {
 	size_t i;
 	for (i = 0; i < count; i++) {
 		if (list == 0 || list->tag != 1 || list->n != 2 ||
-		    !host_bytes_eq(OURO_F(list, 0), items[i], strlen(items[i])) ||
+		    !host_bytes_eq(OURO_F(list, 0), items[i].bytes, items[i].length) ||
 		    OURO_F(list, 0)->tag != OURO_TAG_STR)
 			return 0;
 		list = OURO_F(list, 1);
@@ -1074,36 +1163,63 @@ static int string_segments_equal(ouro_v *list, const char *const *items, size_t 
 
 static int string_segments_check(void)
 {
-	const unsigned char text[] = "\nalpha\n\nbeta\r\n\0ignored\n";
-	const char *const lines[] = { "", "alpha", "", "beta\r", "" };
-	const char *const words[] = { "alpha", "beta" };
-	const char *const whole[] = { "\nalpha\n\nbeta\r\n" };
+	static const unsigned char text[] = "\nalpha\n\nbeta\r\n\0suffix\n";
+	const struct expected_string prefix_lines[] = {
+		EXPECTED_STRING(""), EXPECTED_STRING("alpha"), EXPECTED_STRING(""), EXPECTED_STRING("beta\r"),
+		EXPECTED_STRING("")
+	};
+	const struct expected_string full_lines[] = {
+		EXPECTED_STRING(""), EXPECTED_STRING("alpha"), EXPECTED_STRING(""), EXPECTED_STRING("beta\r"),
+		EXPECTED_STRING("\0suffix"), EXPECTED_STRING("")
+	};
+	const struct expected_string words[] = {
+		EXPECTED_STRING("alpha"), EXPECTED_STRING("beta"), EXPECTED_STRING("\0suffix")
+	};
+	const struct expected_string nul_fields[] = {
+		EXPECTED_STRING("\nalpha\n\nbeta\r\n"), EXPECTED_STRING("suffix\n")
+	};
+	const struct expected_string full[] = { { (const char *)text, sizeof text - 1U } };
+	const struct expected_string empty[] = { EXPECTED_STRING("") };
 	char borrowed_text[] = "alpha\nbeta";
+	ouro_v *chunks[] = { ouro_str("\nalpha\n\nbeta\r\n"), OURO_STR_LITERAL("\0suffix\n") };
 	ouro_v *inputs[] = {
 		ouro_str((const char *)text),
 		ouro_packed(text, sizeof text - 1U),
-		ouro_bytes(text, sizeof text - 1U)
+		ouro_bytes(text, sizeof text - 1U),
+		ouro_str_literal((const char *)text, sizeof text - 1U),
+		ouro_ctor(OURO_TAG_CAT, 2, chunks)
 	};
+	ouro_v *max_nat = ouro_nat_u64(UINT64_MAX);
+	ouro_v *huge_sep = ouro_ctor(1, 1, &max_nat);
 	ouro_v *borrowed_split;
 	size_t i;
 	for (i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
 		ouro_v *split = ouro_apply(ouro_io_prim_req("prim_string_split"), inputs[i]);
-		if (!string_segments_equal(ouro_apply(split, ouro_nat('\n')), lines,
-		    sizeof lines / sizeof lines[0]))
-			return fail("string split changed empty lines or NUL truncation");
+		const struct expected_string *whole = i == 0 ? nul_fields : full;
+		size_t line_count = i == 0 ? sizeof prefix_lines / sizeof prefix_lines[0] :
+			sizeof full_lines / sizeof full_lines[0];
+		if (!string_segments_equal(ouro_apply(split, ouro_nat('\n')),
+		    i == 0 ? prefix_lines : full_lines, line_count))
+			return fail("string split changed empty fields or bytes after NUL");
+		if (!string_segments_equal(ouro_apply(split, ouro_nat(0)), nul_fields, i == 0 ? 1U : 2U))
+			return fail("string split at a NUL separator");
 		if (!string_segments_equal(ouro_apply(split, ouro_nat(256)), whole, 1) ||
-		    !string_segments_equal(ouro_apply(split, ouro_nat(0)), whole, 1))
+		    !string_segments_equal(ouro_apply(split, huge_sep), whole, 1))
 			return fail("string split changed an absent separator");
 		if (!string_segments_equal(ouro_apply(ouro_io_prim_req("prim_string_tokens"),
-		    inputs[i]), words, sizeof words / sizeof words[0]))
-			return fail("string tokens changed whitespace or NUL truncation");
+		    inputs[i]), words, i == 0 ? 2U : 3U))
+			return fail("string tokens changed whitespace or bytes after NUL");
 	}
+	if (!string_segments_equal(ouro_apply(ouro_apply(ouro_io_prim_req("prim_string_split"), ouro_str("")),
+	    ouro_nat(0)), empty, 1) ||
+	    !string_segments_equal(ouro_apply(ouro_io_prim_req("prim_string_tokens"), ouro_str("")), empty, 0))
+		return fail("empty string returned the wrong number of segments");
 	if (!host_bytes_eq(inputs[1], (const char *)text, sizeof text - 1U))
 		return fail("string segmentation changed the packed input");
 	borrowed_split = ouro_apply(ouro_apply(ouro_io_prim_req("prim_string_split"),
 		ouro_str(borrowed_text)), ouro_nat('\n'));
 	borrowed_text[0] = 'z';
-	if (!string_segments_equal(borrowed_split, words, sizeof words / sizeof words[0]))
+	if (!string_segments_equal(borrowed_split, words, 2))
 		return fail("string split did not own its result bytes");
 	return 0;
 }
@@ -1116,19 +1232,28 @@ static int string_replace_check(void)
 	const struct {
 		ouro_v *pattern;
 		ouro_v *replacement;
-		const char *expected;
+		struct expected_string prefix;
+		struct expected_string full;
 	} cases[] = {
-		{ ouro_str("aa"), ouro_str("XYZ"), "XYZXYZb" },
-		{ ouro_str("aaa"), ouro_str("x"), "xab" },
-		{ ouro_str("aa"), ouro_str(""), "b" },
-		{ ouro_str("z"), ouro_str("x"), "aaaab" },
-		{ ouro_str(""), ouro_str("x"), "aaaab" },
-		{ ouro_packed(pattern, sizeof pattern), ouro_bytes(replacement, sizeof replacement), "xxb" }
+		{ ouro_str("aa"), ouro_str("XYZ"), EXPECTED_STRING("XYZXYZb"), EXPECTED_STRING("XYZXYZb\0a") },
+		{ ouro_str("aaa"), ouro_str("x"), EXPECTED_STRING("xab"), EXPECTED_STRING("xab\0a") },
+		{ ouro_str("aa"), ouro_str(""), EXPECTED_STRING("b"), EXPECTED_STRING("b\0a") },
+		{ ouro_str("z"), ouro_str("x"), EXPECTED_STRING("aaaab"), EXPECTED_STRING("aaaab\0a") },
+		{ ouro_str(""), ouro_str("x"), EXPECTED_STRING("aaaab"), EXPECTED_STRING("aaaab\0a") },
+		{ ouro_packed(pattern, sizeof pattern), ouro_bytes(replacement, sizeof replacement),
+		  EXPECTED_STRING("aaaab"), EXPECTED_STRING("aaaab\0a") },
+		{ OURO_STR_LITERAL("b\0a"), ouro_bytes(replacement, sizeof replacement),
+		  EXPECTED_STRING("aaaab"), EXPECTED_STRING("aaaax\0y") },
+		{ OURO_STR_LITERAL("\0"), OURO_STR_LITERAL("\xff"),
+		  EXPECTED_STRING("aaaab"), EXPECTED_STRING("aaaab\xff" "a") }
 	};
+	ouro_v *chunks[] = { ouro_str("aaaab"), OURO_STR_LITERAL("\0a") };
 	ouro_v *inputs[] = {
 		ouro_str("aaaab"),
 		ouro_packed(text, sizeof text),
-		ouro_bytes(text, sizeof text)
+		ouro_bytes(text, sizeof text),
+		OURO_STR_LITERAL("aaaab\0a"),
+		ouro_ctor(OURO_TAG_CAT, 2, chunks)
 	};
 	size_t i;
 	size_t j;
@@ -1136,7 +1261,8 @@ static int string_replace_check(void)
 		for (j = 0; j < sizeof cases / sizeof cases[0]; j++) {
 			ouro_v *replace = ouro_apply(ouro_io_prim_req("prim_string_replace"), inputs[i]);
 			ouro_v *result = ouro_apply(ouro_apply(replace, cases[j].pattern), cases[j].replacement);
-			if (!host_bytes_eq(result, cases[j].expected, strlen(cases[j].expected)) ||
+			const struct expected_string *expected = i == 0 ? &cases[j].prefix : &cases[j].full;
+			if (!host_bytes_eq(result, expected->bytes, expected->length) ||
 			    result->tag != OURO_TAG_STR)
 				return fail("text replacement changed bytes or representation");
 		}
@@ -1145,6 +1271,8 @@ static int string_replace_check(void)
 		return fail("text replacement changed the packed input");
 	return 0;
 }
+
+#undef EXPECTED_STRING
 
 static int private_temp_check(void)
 {
@@ -2186,6 +2314,13 @@ int main(int argc, char **argv)
 		return fail("symlink writer returned");
 	}
 #endif
+	if (argc == 2 && (strcmp(argv[1], "--stdin-over-limit") == 0 ||
+	                  strcmp(argv[1], "--stdin-read-error") == 0)) {
+		unsigned long want = strcmp(argv[1], "--stdin-over-limit") == 0 ? (unsigned long)INT_MAX + 1UL : 1UL;
+		ouro_v *action = ouro_apply(ouro_io_prim_req("prim_stdin_read_bytes"), ouro_nat(want));
+		ouro_apply(action, ouro_ctor(0, 0, 0));
+		return fail("invalid stdin read returned a value");
+	}
 	if (argc == 2 && strcmp(argv[1], "--stdin-bytes") == 0) {
 		static const unsigned char header_bytes[] = {0, 13, 10, 255};
 		ouro_v *action;

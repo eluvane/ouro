@@ -39,6 +39,13 @@ def ss_expr : Expr -> List Nat -> List Nat :=
     | EHole h => Cons Nat 2 (ss_maybe_nat h acc)
     | ESort u => Cons Nat 3 (Cons Nat u acc)
     | ENat n => Cons Nat 4 (Cons Nat n acc)
+    | EOperator code name => Cons Nat 35 (Cons Nat code (Cons Nat name acc))
+    | ENumeric sign magnitude places => Cons Nat 33 (Cons Nat (if sign then 1 else 0)
+        (Cons Nat magnitude (Cons Nat places acc)))
+    | EInterpolate yes no parts => Cons Nat 34 (Cons Nat yes (Cons Nat no
+        ((fix go (xs : List Expr) (tail : List Nat) : List Nat := match xs with
+          | Nil => Cons Nat 0 tail | Cons x rest => Cons Nat 1 (ss_expr x (go rest tail))
+          end) parts acc)))
     | EApp f a => Cons Nat 5 (ss_expr(f, ss_expr a acc))
     | ELam n ann body =>
         Cons Nat 6 (Cons Nat n
@@ -188,26 +195,17 @@ def ss_token (t : Token) (acc : List Nat) : List Nat :=
        | THole h => ss_maybe_nat h acc
        | TString n => Cons Nat n acc
        | TByteString bytes => ss_nats bytes acc
-       | TColon => acc
-       | TColonEq => acc
-       | TArrow => acc
-       | TFatArrow => acc
-       | TBar => acc
-       | TLparen => acc
-       | TRparen => acc
-       | TSemi => acc
-       | TComma => acc
-       | TBraceL => acc
-       | TBraceR => acc
-       | TExclam => acc
-       | TEof => acc
-       | TBind => acc
-       | TPipe => acc
-       | TBracketL => acc
-       | TBracketR => acc
-       | TDotDot => acc
-       | TDotDotEq => acc
-       | TCoalesce => acc
+       | TOperator code name => Cons Nat code (Cons Nat name acc)
+       | TNumeric negative magnitude scale => Cons Nat (if negative then 1 else 0)
+           (Cons Nat magnitude (Cons Nat scale acc))
+       | TInterpolated yes no pieces => Cons Nat yes (Cons Nat no
+           (foldr (Either Nat Nat) (List Nat) (fun (piece : Either Nat Nat) (rest : List Nat) =>
+              match piece with | Left text => Cons Nat 1 (Cons Nat text rest)
+              | Right name => Cons Nat 2 (Cons Nat name rest) end) (Cons Nat 0 acc) pieces))
+       | TColon | TColonEq | TArrow | TFatArrow | TBar => acc
+       | TLparen | TRparen | TSemi | TComma | TBraceL | TBraceR => acc
+       | TExclam | TEof | TBind | TPipe => acc
+       | TBracketL | TBracketR | TDotDot | TDotDotEq | TCoalesce => acc
        end);
 
 def ss_tokens : List Token -> List Nat -> List Nat :=
@@ -302,8 +300,10 @@ private def ss_agrees_lexed (codes : List Nat) (fuel : Nat) (lexed : LexSpanned)
                 (ss_interned(unit_intern_ids st2, Nil Nat))))
             (ss_parse_agrees fuel tokens)
         else False
-    | LexMalformed _ => match spanned with | LexMalformed _ => True | LexOk _ _ => False | LexExhausted _ => False end
-    | LexExhausted _ => match spanned with | LexExhausted _ => True | LexOk _ _ => False | LexMalformed _ => False end
+    | LexMalformed _ =>
+        match spanned with | LexMalformed _ => True | LexOk _ _ | LexExhausted _ => False end
+    | LexExhausted _ =>
+        match spanned with | LexExhausted _ => True | LexOk _ _ | LexMalformed _ => False end
     end;
 
 def ss_agrees_codes (codes : List Nat) : Bool :=
@@ -337,14 +337,11 @@ def ss_ranges : Expr -> Nat -> Nat -> List SsRange -> List SsRange :=
                 let (MkPair _ value) := row in
                 ss_ranges value outer_first outer_past (go rest remaining)
             end) rows acc)
-    | EVar _ => acc
-    | EHole _ => acc
-    | ESort _ => acc
-    | ENat _ => acc
-    | ERange _ _ _ => acc
-    | EStr _ => acc
-    | ENoBranch => acc
-    | ENoBinder => acc
+    | EVar _ | EHole _ | ESort _ | ENat _ | EOperator _ _ | ENumeric _ _ _ => acc
+    | EInterpolate _ _ parts => (fix go (xs : List Expr) (tail : List SsRange) : List SsRange :=
+        match xs with | Nil => tail
+        | Cons x rest => ss_ranges x outer_first outer_past (go rest tail) end) parts acc
+    | ERange _ _ _ | EStr _ | ENoBranch | ENoBinder => acc
     | EApp f a => ss_ranges f outer_first outer_past (ss_ranges a outer_first outer_past acc)
     | ELam _ ann body =>
         (match ann with
@@ -1023,6 +1020,16 @@ def ss_laws_rest : List (Pair String Bool) :=
           ["0..=10", "NatRange"] [])
     , MkPair String Bool "spans/range-token-stream-agreement"
         (ss_stream_agrees_with_slices "def interval : NatRange := 0..=10;")
+    , MkPair String Bool "spans/infix-operands-and-expression"
+        (let source : String := "def result : Nat := left + right * size;" in
+          andb (ss_agrees source)
+            (ss_spans_expect source ["left + right * size", "left", "right", "size"] []))
+    , MkPair String Bool "spans/infix-precedence-and-operator-codes"
+        (ss_reparses 100 [TIdent 7, TOperator opAdd 32, TIdent 8, TOperator opMul 25, TIdent 9, TEof] 0 5
+          (EApp (EApp (EOperator opAdd 32) (EVar 7)) (EApp (EApp (EOperator opMul 25) (EVar 8)) (EVar 9))))
+    , MkPair String Bool "spans/range-fold-bounds-seed-and-body"
+        (ss_spans_expect "def result : Nat := for i in lo + 1..=hi with total := seed do step total i end;"
+          ["for i in lo + 1..=hi with total := seed do step total i end", "lo + 1", "hi", "seed", "step total i"] [])
     , MkPair String Bool "spans/hex-numeric-raw-bytes"
         (ss_spans_expect "def mask : Nat := 0xF_F;" ["0xF_F", "Nat"] [])
     , MkPair String Bool "spans/binary-numeric-raw-bytes"
@@ -1277,6 +1284,17 @@ def ss_token_index_bytes_equal (left : Maybe (Pair Nat Nat)) (right : Maybe (Pai
   | Just _, Nothing => False
   end;
 
+private def ss_subtraction_offsets : Bool :=
+    let (MkPair _ lexed) := ss_lex_spans (prim_string_to_char_codes "value-25") in
+    let spans : TokenSpans := lex_spanned_tokens lexed in
+    let offsets (index : Nat) (first : Nat) (past : Nat) : Bool :=
+      ss_token_index_bytes_equal (token_span_bytes spans index (S index))
+        (Just (Pair Nat Nat) (MkPair Nat Nat first past)) in
+    if let LexOk tokens _ := lex_spanned_result lexed then
+      andb (source_bytes_equal (ss_tokens tokens []) (ss_tokens [TIdent 1, TOperator opSub 2, TNat 25, TEof] []))
+        (andb (offsets 0 0 5) (andb (offsets 1 5 6) (offsets 2 6 8)))
+    else False;
+
 def ss_token_index_bytes_agree (text : String) : Bool :=
   ss_check_token_index text (fun (tree : SsTokenIndex) (_ : List Token) (spans : TokenSpans) (positions : List Nat) =>
     let (MkTokenSpans total _) := spans in
@@ -1380,6 +1398,7 @@ def ss_laws : List (Pair String Bool) :=
                         (append (Pair String Bool) ss_laws_private
                           (append (Pair String Bool) ss_laws_character
                             [ MkPair String Bool "slices/native-byte-list-equation" ss_slice_byte_codes_law
+                            , MkPair String Bool "slices/subtraction-adjacent-to-digits" ss_subtraction_offsets
                             , MkPair String Bool "slices/packed-source-offsets" ss_packed_source_offsets
                             , MkPair String Bool "slices/packed-source-errors" ss_packed_source_errors
                             , MkPair String Bool "index/token-suffix-equation"

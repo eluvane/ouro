@@ -29,18 +29,14 @@ def cs_local_origin : Nat -> Nat -> Nat -> List (Pair Nat Nat) -> Expr -> CsOrig
       | S remaining => match term with
         | ELam name _ body => go less remaining (add position 1)
             (Cons(Pair Nat Nat, MkPair Nat Nat name position, env)) body
-        | EVar _ => CsUnknownOrigin | EHole _ => CsUnknownOrigin | ESort _ => CsUnknownOrigin
-        | ENat _ => CsUnknownOrigin | ERange _ _ _ => CsUnknownOrigin | EApp _ _ => CsUnknownOrigin
-        | EPi _ _ _ => CsUnknownOrigin | ELet _ _ _ _ => CsUnknownOrigin
-        | EAscribe _ _ => CsUnknownOrigin | EMatch _ _ => CsUnknownOrigin | EIf _ _ _ => CsUnknownOrigin
-        | EIfLet _ _ _ _ => CsUnknownOrigin | ECoalesce _ _ => CsUnknownOrigin
-        | EFix _ _ _ _ => CsUnknownOrigin | EEffectRow _ _ => CsUnknownOrigin
-        | EPerform _ _ => CsUnknownOrigin | EDo _ => CsUnknownOrigin | EHandle _ _ => CsUnknownOrigin
-        | EBranch _ _ _ => CsUnknownOrigin | ENoBranch  => CsUnknownOrigin
-        | EBinder _ _ _ => CsUnknownOrigin | ENoBinder  => CsUnknownOrigin
-        | EMultiMatch _ _ => CsUnknownOrigin | EStr _ => CsUnknownOrigin
-        | EDoBind _ _ => CsUnknownOrigin | EList _ => CsUnknownOrigin
-        | EListSpread _ _ => CsUnknownOrigin
+        | EVar _ | EHole _ | ESort _ | ENat _ | ERange _ _ _ | EApp _ _ => CsUnknownOrigin
+        | EOperator _ _ | ENumeric _ _ _ | EInterpolate _ _ _ => CsUnknownOrigin
+        | EPi _ _ _ | ELet _ _ _ _ | EAscribe _ _ => CsUnknownOrigin
+        | EMatch _ _ | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ => CsUnknownOrigin
+        | EFix _ _ _ _ | EEffectRow _ _ | EPerform _ _ | EDo _ => CsUnknownOrigin
+        | EHandle _ _ | EBranch _ _ _ | ENoBranch => CsUnknownOrigin
+        | EBinder _ _ _ | ENoBinder | EMultiMatch _ _ => CsUnknownOrigin
+        | EStr _ | EDoBind _ _ | EList _ | EListSpread _ _ => CsUnknownOrigin
         | ESpan _ _ inner => go less parameters position env inner
         | EFallible _ _ _ _ => CsUnknownOrigin
         | EOpen _ inner => go less parameters position env inner
@@ -49,7 +45,8 @@ def cs_local_origin : Nat -> Nat -> Nat -> List (Pair Nat Nat) -> Expr -> CsOrig
       | Z => match term with
         | EVar name => match sc_lookup_local name env with
           | Nothing => CsGlobalValueOrigin name | Just arg => CsArgumentOrigin arg end
-        | ENat value => CsLiteralOrigin 1 value | ERange _ _ _ => CsUnknownOrigin
+        | ENat value => CsLiteralOrigin 1 value
+        | ERange _ _ _ | EOperator _ _ | ENumeric _ _ _ | EInterpolate _ _ _ => CsUnknownOrigin
         | EStr value => CsLiteralOrigin 2 value
         | ELet name annotation value body => match annotation with
           | Just _ => CsUnknownOrigin
@@ -71,16 +68,11 @@ def cs_local_origin : Nat -> Nat -> Nat -> List (Pair Nat Nat) -> Expr -> CsOrig
           | Cons action rest => match rest with
             | Nil => go less 0 position env action | Cons _ _ => CsUnknownOrigin end
           | Nil => CsUnknownOrigin end
-        | EHole _ => CsUnknownOrigin | ESort _ => CsUnknownOrigin | ELam _ _ _ => CsUnknownOrigin
-        | EPi _ _ _ => CsUnknownOrigin | EAscribe _ _ => CsUnknownOrigin | EMatch _ _ => CsUnknownOrigin
-        | EIf _ _ _ => CsUnknownOrigin | EIfLet _ _ _ _ => CsUnknownOrigin
-        | ECoalesce _ _ => CsUnknownOrigin | EFix _ _ _ _ => CsUnknownOrigin
-        | EEffectRow _ _ => CsUnknownOrigin | EPerform _ _ => CsUnknownOrigin
-        | EHandle _ _ => CsUnknownOrigin | EBranch _ _ _ => CsUnknownOrigin
-        | ENoBranch  => CsUnknownOrigin | EBinder _ _ _ => CsUnknownOrigin
-        | ENoBinder  => CsUnknownOrigin | EMultiMatch _ _ => CsUnknownOrigin
-        | EDoBind _ _ => CsUnknownOrigin | EList _ => CsUnknownOrigin
-        | EListSpread _ _ => CsUnknownOrigin
+        | EHole _ | ESort _ | ELam _ _ _ | EPi _ _ _ | EAscribe _ _ => CsUnknownOrigin
+        | EMatch _ _ | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ => CsUnknownOrigin
+        | EFix _ _ _ _ | EEffectRow _ _ | EPerform _ _ | EHandle _ _ => CsUnknownOrigin
+        | EBranch _ _ _ | ENoBranch | EBinder _ _ _ | ENoBinder => CsUnknownOrigin
+        | EMultiMatch _ _ | EDoBind _ _ | EList _ | EListSpread _ _ => CsUnknownOrigin
         | ESpan _ _ inner => go less 0 position env inner
         | EFallible _ _ _ _ => CsUnknownOrigin
         | EOpen _ inner => go less 0 position env inner
@@ -105,9 +97,8 @@ def cs_capture_origins (decls : List ScDecl) : List CsOriginFact :=
               (sc_pi_arity (sc_decl_type decl)) 0 [] body in
             match origin with
             | CsUnknownOrigin => []
-            | CsArgumentOrigin _ => [CsOriginOf(sc_decl_module decl, sc_decl_name decl, origin)]
-            | CsLiteralOrigin _ _ => [CsOriginOf(sc_decl_module decl, sc_decl_name decl, origin)]
-            | CsGlobalValueOrigin _ => [CsOriginOf(sc_decl_module decl, sc_decl_name decl, origin)]
+            | CsArgumentOrigin _ | CsLiteralOrigin _ _ | CsGlobalValueOrigin _ =>
+                [CsOriginOf(sc_decl_module decl, sc_decl_name decl, origin)]
             | CsDelegateOrigin _ positions => match andb
                 (eq_nat(length Nat positions, sc_pi_arity (sc_decl_type decl)))
                 (cs_ordered_arguments positions 0) with

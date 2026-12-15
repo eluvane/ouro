@@ -37,7 +37,7 @@ typechecking the source.
 - [std/http_request.ouro](std_http_request.md) — 4 declarations
 - [std/http_server.ouro](std_http_server.md) — 2 declarations
 - [std/import_alias_demo.ouro](std_import_alias_demo.md) — 2 declarations
-- [std/io.ouro](std_io.md) — 26 declarations
+- [std/io.ouro](std_io.md) — 28 declarations
 - [std/io_hype_inline.ouro](std_io_hype_inline.md) — 2 declarations
 - [std/iter.ouro](std_iter.md) — 9 declarations
 - [std/json.ouro](std_json.md) — 40 declarations

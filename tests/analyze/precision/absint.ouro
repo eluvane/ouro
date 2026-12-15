@@ -5,6 +5,7 @@
 -- @entry main
 
 import "../../../tools/analyze/absint.ouro",
+  "../../../tools/analyze/dataflow.ouro",
   "../../../tools/analyze/expr_adapt.ouro",
   "../../../std/stringx.ouro",
   "assertions.ouro";
@@ -143,6 +144,26 @@ def precision_abs_cases : List (Pair String Bool) :=
     , MkPair String Bool "adapter/list-spread-keeps-distinct-tag"
         (eq_nat (ast_tag (adapt (EListSpread (Nil Expr) (EList (Nil Expr)))))
           tag_list_spread)
+    , MkPair String Bool "adapter/machine-number-preserves-sign-and-scale"
+        (if let ANumeric sign n scale := (adapt (ENumeric True 25 2) : Ast) then
+            andb sign (andb (eq_nat n 25) (eq_nat scale 2))
+          else False)
+    , MkPair String Bool "adapter/interpolation-retains-referenced-variable"
+        (let value : Ast := adapt (EInterpolate 5 6 [EStr 11, EVar 23]) in
+         andb (eq_nat (ast_tag value) tag_interpolate)
+           (andb (ast_occurs 23 value) (eq_nat (ast_size value) 3)))
+    , MkPair String Bool "adapter/operator-retains-code-and-both-operands"
+        (let value : Ast := adapt (EApp (EApp (EOperator 3 33) (EVar 31)) (EVar 32)) in
+         andb (eq_nat (ast_size value) 5)
+           (andb (ast_exists (fun (node : Ast) => andb (ast_is tag_operator node)
+                 (eq_nat (ast_payload node) 3)) value)
+             (andb (ast_occurs 31 value) (andb (ast_occurs 32 value) (notb (ast_occurs 3 value))))))
+    , MkPair String Bool "adapter/array-fold-scopes-both-binders"
+        (let step : Expr := ELam 31 (Nothing Expr) (ELam 32 (Nothing Expr)
+           (EApp (EApp (EVar 33) (EVar 31)) (EVar 32))) in
+         let value : Ast := adapt (EApp (EApp (EApp (EOperator opForArray Z) (EVar 31)) (EVar 32)) step) in
+         andb (eq_nat (df_count_uses 31 value) 1)
+           (andb (eq_nat (df_count_uses 32 value) 1) (eq_nat (df_count_uses 33 value) 1)))
     , MkPair String Bool "adapter/coalesce-retains-both-operands"
         (if let ACoalesce operand fallback := (adapt (ECoalesce (EVar 81) (EVar 82)) : Ast) then
             match ast_var_id operand with

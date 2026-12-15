@@ -1,0 +1,70 @@
+import "../compiler/driver.ouro", "../compiler/static_eval.ouro", "compiler_program_lookup.ouro",
+  "../std/test.ouro";
+
+private def static_test_fuel : Nat := mul 100 50;
+
+private def static_test_compile (source : String) : CompResult CheckedProgram :=
+    compile_checked_source static_test_fuel (prim_string_to_char_codes source);
+
+private def static_test_body (program : CheckedProgram) (label : String) (expected : CoreTerm) : Bool :=
+    if let Just id := compiler_test_name program label then
+      if let Just body := lookup_const id (checked_program_entries program) then
+        andb (eqTerm static_test_fuel body expected)
+          (any (Pair Nat CoreTerm) (fun (item : Pair Nat CoreTerm) =>
+            let (MkPair name emitted) := item in
+            andb (eqNat name id) (eqTerm static_test_fuel emitted expected)) (checked_program_cores program))
+      else False
+    else False;
+
+private def static_test_tables : Bool :=
+    let source : String := "inductive Bit : Type := | Off : Bit | On : Bit; inductive Box (A : Type) : Type := | Wrap : A -> Box A; def flip (bit : Bit) : Bit := match bit with | Off => On | On => Off end; def static : Bit := Off; private static def first : Bit := flip static; static def next := flip first; static def second := next; static def boxed : Box Bit := Wrap Bit second;" in
+    match static_test_compile source with | CErr _ => False
+    | COk program => match compiler_test_name program "Bit", compiler_test_name program "Box" with
+        | Just bit, Just box =>
+            let off : CoreTerm := CConstruct bit Z Z in
+            andb (static_test_body program "second" off)
+              (static_test_body program "boxed" (CApp (CApp (CConstruct box Z 1) (CInd bit)) off))
+        | Nothing, Nothing => False | Just _, Nothing => False | Nothing, Just _ => False
+        end end;
+
+private def static_test_string : Bool :=
+    let source : String := "intrinsic String : Type := \"ouro.string\"; inductive Box (A : Type) : Type := | Wrap : A -> Box A; static def label : String := \"Ouro\"; static def boxed := Wrap String label;" in
+    match static_test_compile source with
+    | CErr _ => False
+    | COk program => match compiler_test_name program "String", compiler_test_name program "Box" with
+        | Just typ, Just box =>
+            let bytes : CoreTerm := CStrBytes [79, 117, 114, 111] typ in
+            andb (static_test_body program "label" bytes)
+              (static_test_body program "boxed" (CApp (CApp (CConstruct box Z 1) (CConst typ)) bytes))
+        | Nothing, Nothing => False | Just _, Nothing => False | Nothing, Just _ => False
+        end end;
+
+private def static_test_rejection (source : String) (code : Nat) : Bool :=
+    match static_test_compile source with | COk _ => False
+    | CErr failure => let (ErrCode actual _) := failure in eqNat actual code end;
+
+private def static_test_budget : Bool :=
+    match static_eval_body Z check_environment_empty (CInd 1) (CConstruct 1 Z Z) with
+    | CheckOk _ => False
+    | CheckErr failure => if let CheckResourceLimit := (failure : CheckFailure) then True else False end;
+
+def main : IO Unit := test_run [
+    assert_true "Static definitions replace calls in checked and emitted constructor data" static_test_tables,
+    assert_true "Static strings preserve their exact bytes" static_test_string,
+    assert_true "A final static identifier remains valid before an ordinary def"
+      (match static_test_compile "inductive Bit : Type := | On : Bit; def static : Bit := On; def last : Bit := static def next : Bit := last;" with
+       | COk _ => True | CErr _ => False end),
+    assert_true "An opaque source cannot supply a static value"
+      (static_test_rejection "axiom Payload : Type; axiom read : Payload; static def sample : Payload := read;" 47),
+    assert_true "A nested opaque field cannot enter a static value"
+      (static_test_rejection "inductive Bit : Type := | On : Bit; inductive Box : Type := | Wrap : Bit -> Box; axiom field : Bit; static def sample : Box := Wrap field;" 47),
+    assert_true "An unused binding cannot hide an opaque dependency"
+      (static_test_rejection "inductive Bit : Type := | On : Bit; axiom read : Bit; static def sample : Bit := let unused : Bit := read in On;" 47),
+    assert_true "An unused runtime action cannot enter static evaluation"
+      (static_test_rejection "inductive Flag : Type := | On : Flag; intrinsic String : Type := \"ouro.string\"; intrinsic Runtime : Type -> Type := \"ouro.runtime\"; intrinsic now : Runtime String := \"ouro.time.now\"; static def flag : Flag := let unused : Runtime String := now in On;" 47),
+    assert_true "A function value cannot enter static data"
+      (static_test_rejection "inductive Bit : Type := | On : Bit; static def sample : Bit -> Bit := fun (bit : Bit) => bit;" 47),
+    assert_true "Static evaluation preserves source type failures"
+      (static_test_rejection "inductive Bit : Type := | On : Bit; static def sample : Bit := Bit;" 41),
+    assert_true "Static evaluation reports its exhausted budget" static_test_budget
+  ];

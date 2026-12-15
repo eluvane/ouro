@@ -84,6 +84,25 @@ sh scripts/ouro1.sh build samples/demo/01_hello.ouro --backend native --out _bui
 
 The first build writes `_build/native/01_hello.exe`. The second selects a
 different output path. Each option requires a value and may appear once.
+
+Win64 builds can check execution contracts on named scalar functions. The
+same options work with a source path or `--program NAME`.
+
+```sh
+sh scripts/coil.sh build tests/native_execution_contracts/scalar.ouro --noalloc double_word --tailrec double_word
+```
+
+`--noalloc NAME` checks the function and its direct callees for managed
+allocation. It follows calls transitively, including recursive calls. Stack
+storage and writes through existing pointers are permitted. `--tailrec NAME`
+requires an acyclic call graph after optimization. A self-call converted to
+a loop satisfies the contract, as does a function with no calls. A remaining
+direct or mutual recursion fails. The check also follows allocation runtime calls.
+Both checks require a local body for every call and reject indirect and foreign
+calls, including foreign functions marked `nogc`. They preserve the named
+function even if it is inlined elsewhere. The builder checks the optimized MIR
+before writing the executable and reports the failed option and function.
+
 With a source path, the hosted wrapper resolves relative input and output
 paths from the checkout root. `run FILE.ouro [PROGRAM_ARG ...]` builds
 `_build/native/run/<stem>.exe`, prints its path on stdout and executes it

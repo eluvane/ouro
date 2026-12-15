@@ -204,6 +204,7 @@ def _scoped_host_export_plan(
     *,
     export_index: ScopedExportIndex | None = None,
     private_getters: bool = False,
+    optional: frozenset[str] = frozenset(),
 ):
     paths = _paths(units)
     if paths != _paths(canonical_units) or paths[-1] != entry or set(sources) != set(paths):
@@ -234,6 +235,8 @@ def _scoped_host_export_plan(
                 or not owners or owners != _paths(owners) or alias in seen_aliases):
             raise RuntimeError("invalid closed export route")
         seen_aliases.add(alias)
+        if alias in optional and alias not in labels and source_name not in inventory.scoped_ordinals:
+            continue
         present = [owner for owner in owners if owner in ordinals]
         if len(present) > 1:
             raise RuntimeError(f"ambiguous source owner {alias}")
@@ -347,9 +350,10 @@ def scoped_host_export_aliases(
     *,
     installed: bool = False,
     export_index: ScopedExportIndex | None = None,
+    optional: frozenset[str] = frozenset(),
 ) -> str:
     plan = _scoped_host_export_plan(text, units, canonical_units, entry, sources, routes, module,
-                                    export_index=export_index)
+                                    export_index=export_index, optional=optional)
     return _apply_scoped_host_export_plan(text, plan, installed=installed)
 
 

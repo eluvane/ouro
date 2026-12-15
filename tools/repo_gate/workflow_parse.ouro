@@ -40,7 +40,7 @@ def workflow_entry_path (entry : WorkflowEntry) : String :=
 def workflow_entry_key (entry : WorkflowEntry) : String :=
     match entry with
     | WorkflowField _ key _ => key
-    | WorkflowSequenceItem _ _ => "" | WorkflowBody _ _ => ""
+    | WorkflowSequenceItem _ _ | WorkflowBody _ _ => ""
     end;
 
 
@@ -53,7 +53,7 @@ def workflow_entry_value (entry : WorkflowEntry) : String :=
 def workflow_entry_is_field (entry : WorkflowEntry) : Bool :=
     match entry with
     | WorkflowField _ _ _ => True
-    | WorkflowSequenceItem _ _ => False | WorkflowBody _ _ => False
+    | WorkflowSequenceItem _ _ | WorkflowBody _ _ => False
     end;
 
 
@@ -75,7 +75,7 @@ def workflow_frames_pop (indent : Nat) : List WorkflowFrame -> List WorkflowFram
     match frames with
     | Nil => Nil WorkflowFrame
     | Cons frame rest =>
-        if leb_nat(indent, workflow_frame_indent frame) then workflow_frames_pop rest else frames
+        if indent <= workflow_frame_indent frame then workflow_frames_pop rest else frames
     end;
 
 
@@ -95,7 +95,7 @@ def workflow_line_reason (reason : String) (line_no : Nat) : String :=
     str_cat3 reason " at line " (show_nat line_no);
 
 
-def workflow_key_char (c : Nat) : Bool := orb(is_alnum c, orb(eq_nat c ch_minus, eq_nat c ch_under));
+def workflow_key_char (c : Nat) : Bool := orb(is_alnum c, orb(c == ch_minus, c == ch_under));
 
 
 def workflow_key_valid (key : String) : Bool := andb(notb (str_null key), str_char_all workflow_key_char key);
@@ -158,10 +158,10 @@ def workflow_block_scalar (value : String) : Bool :=
 def workflow_scalar_unquote (value : String) : String :=
     let cleaned : String := str_trim value in
     let n : Nat := str_len cleaned in
-    if ltb_nat n 2 then cleaned
+    if n < 2 then cleaned
     else if orb (andb(str_starts cleaned "\"", str_ends cleaned "\""))
         (andb(str_starts cleaned "'", str_ends cleaned "'")) then
-      str_slice cleaned 1 (sub n 2)
+      str_slice cleaned 1 (n - 2)
     else cleaned;
 
 
@@ -184,7 +184,7 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
     (sequence : Bool) (content : String) (state : WorkflowParseState) : WorkflowParseState :=
     let (MkWorkflowParseState frames seen entries issues _) := state in
     let parents : List WorkflowFrame := workflow_frames_pop indent frames in
-    let issues0 : List GateIssue := if eq_nat(indent, workflow_expected_indent parents) then issues
+    let issues0 : List GateIssue := if indent == workflow_expected_indent parents then issues
       else workflow_issue_add (workflow_line_reason "unsupported YAML indentation" line_no) path issues in
     match str_split_first content ":" with
     | Nothing => MkWorkflowParseState parents seen entries
@@ -212,14 +212,14 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
             if str_null value then
               -- The key starts two columns after the list marker. A sibling field belongs to the item.
               if elem String str_eq key ["parallel", "wait"] then
-                Cons WorkflowFrame (MkWorkflowFrame (add indent 2) field_path)
+                Cons WorkflowFrame (MkWorkflowFrame (indent + 2) field_path)
                   (Cons WorkflowFrame (MkWorkflowFrame indent item_path) parents)
               else Cons WorkflowFrame (MkWorkflowFrame indent field_path) parents
             else Cons WorkflowFrame (MkWorkflowFrame indent item_path) parents
           else if str_null value then Cons WorkflowFrame (MkWorkflowFrame indent field_path) parents
           else parents in
         let next_block : WorkflowBlock := if workflow_block_scalar value then
-            WorkflowInBlock (if sequence then add indent 2 else indent) field_path
+            WorkflowInBlock (if sequence then indent + 2 else indent) field_path
           else WorkflowNoBlock in
         MkWorkflowParseState next_frames (Cons String field_path seen)
           (Cons WorkflowEntry (WorkflowField field_path key value) entries) issues3 next_block
@@ -230,7 +230,7 @@ def workflow_parse_sequence_scalar (path : String) (line_no : Nat)
     (indent : Nat) (value : String) (state : WorkflowParseState) : WorkflowParseState :=
     let (MkWorkflowParseState frames seen entries issues _) := state in
     let parents : List WorkflowFrame := workflow_frames_pop indent frames in
-    let issues0 : List GateIssue := if eq_nat(indent, workflow_expected_indent parents) then issues
+    let issues0 : List GateIssue := if indent == workflow_expected_indent parents then issues
       else workflow_issue_add (workflow_line_reason "unsupported YAML indentation" line_no) path issues in
     let cleaned : String := str_trim value in
     let ambiguous : Bool := orb (str_starts cleaned "{")
@@ -312,7 +312,7 @@ def workflow_field_equals (entries : List WorkflowEntry) (path : String) (expect
 
 def workflow_step_field (steps : String) (key : String) (entry : WorkflowEntry) : Bool :=
     match entry with
-    | WorkflowBody _ _ => False | WorkflowSequenceItem _ _ => False
+    | WorkflowBody _ _ | WorkflowSequenceItem _ _ => False
     | WorkflowField path field _ => if str_eq field key then
         let step : String := path_dirname path in
         andb (str_starts (path_basename step) "[") (str_eq (path_dirname step) steps)
@@ -329,5 +329,5 @@ def workflow_step_paths (entries : List WorkflowEntry) (steps : String) : List S
 def workflow_run_lines (entries : List WorkflowEntry) (run : String) : List String :=
     filter_map WorkflowEntry String (fun (entry : WorkflowEntry) => match entry with
       | WorkflowBody path line => if str_eq path run then Just String line else Nothing String
-      | WorkflowField _ _ _ => Nothing String | WorkflowSequenceItem _ _ => Nothing String
+      | WorkflowField _ _ _ | WorkflowSequenceItem _ _ => Nothing String
       end) entries;

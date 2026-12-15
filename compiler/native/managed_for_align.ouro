@@ -1,0 +1,90 @@
+import "managed_nat_binary.ouro", "managed_closures.ouro", "lower_types.ouro",
+  "../file_elab_core.ouro", "../file_elab_lookup.ouro";
+
+private def managed_for_align_body (family : Nat) (result : CoreTerm) : CoreTerm :=
+    let natural : CoreTerm := CInd family in
+    let zero : CoreTerm := CConstruct family 0 0 in
+    let successor : CoreTerm := CConstruct family 1 0 in
+    let one : CoreTerm := CApp successor zero in
+    let info : CaseInfo := MkCaseInfo family 0 ([0, 1] : List Nat) in
+    let ascending : CoreTerm := CApp (CApp (CRel 3) zero) (CRel 0) in
+    let descending : CoreTerm := CApp (CApp (CRel 4) one) (CRel 2) in
+    let recur : CoreTerm := CApp (CApp (CRel 4) (CRel 1)) (CRel 0) in
+    let motive : CoreTerm := CLam natural (lift 2 result) in
+    -- The checked inner motive retains the outer motive applied to S predecessor.
+    -- Both the predecessor and the inner scrutinee are in scope.
+    let expected : CoreTerm := CApp (lift 2 motive) (CApp successor (CRel 1)) in
+    let right : CoreTerm := CCase info (CLam natural expected) (CRel 1)
+      [descending, CLam natural recur] in
+    CLam natural (CLam natural (CCase info motive (CRel 1)
+      [ascending, CLam natural right]));
+
+private def managed_for_align_candidate (fuel family : Nat) (body : CoreTerm) : Bool :=
+    if let CLam _ inner := (body : CoreTerm) then
+      if let CLam _ cases := (inner : CoreTerm) then
+        if let CCase _ _ _ branches := (cases : CoreTerm) then
+          if let Cons first _ := branches then
+            eqTerm fuel first (CApp (CApp (CRel 3) (CConstruct family 0 0)) (CRel 0))
+          else False
+        else False
+      else False
+    else False;
+
+def managed_for_align_family (fuel : Nat) (head : CoreTerm) : Maybe Nat :=
+    if let CFix _ decreasing arity annotation body := (head : CoreTerm) then
+      if andb (eqNat decreasing 0) (eqNat arity 2) then
+        if let CPi first rest := (annotation : CoreTerm) then
+          if let CInd family := (first : CoreTerm) then
+            if let CPi second result := (rest : CoreTerm) then
+              if is_sort_ann result then Nothing Nat else
+              if andb (eqTerm fuel first second) (managed_for_align_candidate fuel family body) then
+                if eqTerm fuel body (managed_for_align_body family result) then Just Nat family else Nothing Nat
+              else Nothing Nat
+            else Nothing Nat
+          else Nothing Nat
+        else Nothing Nat
+      else Nothing Nat
+    else Nothing Nat;
+
+private def managed_for_align_distance (compiler : ManagedCompiler) (left right descending : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr state)
+      (fun (large : Pair Nat ManagedState) => let (MkPair high next) := large in
+        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr next)
+          (fun (small : Pair Nat ManagedState) => let (MkPair low after) := small in
+            let select (big little : MirValue) (ready : ManagedState) : ManagedState :=
+              managed_emit_all [MirMove high big, MirMove low little] ready in
+            lower_bind ManagedState ManagedResult
+              (managed_nat_when descending (fun (entered : ManagedState) =>
+                 Right NativeLowerError ManagedState (select left right entered)) (select right left after))
+              (managed_nat_binary_body compiler True (MirUse high) (MirUse low))));
+
+private def managed_for_align_call (compiler : ManagedCompiler) (dispatch left right : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_then (managed_nat_compare_body compiler left right state) (fun order compared =>
+      managed_then (managed_compare MirEqual order (managed_bits MirUSize 2) compared) (fun descending ready =>
+        managed_then (managed_nat_from_word compiler PrimitiveWordU8 descending ready) (fun direction flagged =>
+          managed_then (managed_for_align_distance compiler left right descending flagged) (fun distance measured =>
+            managed_then (managed_call compiler dispatch direction measured) (fun partial entered =>
+              managed_call compiler partial distance entered)))));
+
+def managed_for_align (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
+    (head : CoreTerm) (arguments : List CoreTerm) (state : ManagedState)
+    : Maybe (Either NativeLowerError ManagedResult) :=
+    let absent : Maybe (Either NativeLowerError ManagedResult) := Nothing (Either NativeLowerError ManagedResult) in
+    if let Cons binding _ := (scope : List (Maybe MirValue)) then
+      if let Just dispatch := binding then
+        if let Right bounds := lower_pair CoreTerm arguments then
+          let (MkPair left right) := bounds in
+          if let Just family := managed_for_align_family fuel head then
+            if lower_is_role (managed_compiler_entries compiler) (CInd family) PrimitiveNatRole then
+              if orb (managed_erased_argument compiler scope left) (managed_erased_argument compiler scope right) then absent
+              else Just (Either NativeLowerError ManagedResult)
+                (managed_then (step scope left state) (fun first next =>
+                   managed_then (step scope right next) (fun last ready =>
+                     managed_for_align_call compiler dispatch first last ready)))
+            else absent
+          else absent
+        else absent
+      else absent
+    else absent;

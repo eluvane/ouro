@@ -63,6 +63,7 @@ def native_build_check_cause (cause : Maybe LowerRootCause) : String := match ca
         | LowerListExpectedNotList => "expected-not-list"
         end)
       | LowerRootNamedHole name => prim_string_concat "hole:" (prim_string_of_nat name)
+      | LowerRootNumeric => "numeric:expected-type-or-range"
       end
     end;
 
@@ -75,13 +76,14 @@ def native_build_check_diagnostic_code (failure : SourceFailure) : Maybe Nat :=
       | Just selected => let (SourceFailureOwnerOf declaration _) := selected in
         let (MkPair _ phase) := declaration in
         match phase with
-        | CompileFutureSlotPhase => Nothing Nat | CompileDuplicatePhase => Nothing Nat
-        | CompileFutureGlobalPhase => Nothing Nat | CompileCorePhase => Nothing Nat
+        | CompileFutureSlotPhase | CompileDuplicatePhase
+        | CompileFutureGlobalPhase | CompileCorePhase => Nothing Nat
         | CompileSurfacePhase => match cause with
           | Nothing => Nothing Nat
           | Just root => match root with
             | LowerRootList _ => Just Nat ergo_list1_code
             | LowerRootNamedHole name => if eq_nat name 0 then Nothing Nat else Just Nat ergo_hole_code
+            | LowerRootNumeric => Just Nat code
             end
           end
         end
@@ -93,7 +95,9 @@ def native_build_check_prefix (failure : SourceFailure) : String :=
     let original : String := managed_driver_source_error (NativeSourceCheckError error) in
     match native_build_check_diagnostic_code failure with
     | Nothing => original
-    | Just code => managed_driver_join("", [original, " diagnostic=", prim_string_of_nat code] : List String)
+    | Just code => if eq_nat code 2 then prim_string_concat original
+        " OURO-NUM-001: numeric literal does not fit the expected type. hint: Use a value in range and specify a compatible numeric type."
+      else managed_driver_join("", [original, " diagnostic=", prim_string_of_nat code] : List String)
     end;
 
 def native_build_check_message (failure : SourceFailure) (state : InternState) : String :=

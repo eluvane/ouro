@@ -99,7 +99,7 @@ def cm_global_name (unit : ClippySemanticUnit) (name : Nat) : Maybe Nat :=
     | Nothing => Just Nat name
     | Just parts => let (CmResolvedImportsOf aliases members) := cm_resolved_imports unit in
         match module_qualified_decision aliases st (cm_entry unit) parts members with
-          | ModuleAbsent => Nothing Nat | ModuleAmbiguous => Nothing Nat
+          | ModuleAbsent | ModuleAmbiguous => Nothing Nat
           | ModuleFound resolved => Just Nat resolved
         end
     end;
@@ -108,7 +108,7 @@ def cm_global_name (unit : ClippySemanticUnit) (name : Nat) : Maybe Nat :=
 -- the full declaration index, including a public alias's private target type.
 def cm_decl_visible (owner : Nat) (decl : ScDecl) (units : List SrcUnit) : Bool :=
     let target : Nat := sc_decl_module decl in
-    if eq_nat owner target then True else notb (module_is_private target (sc_decl_name decl) units);
+    owner == target || notb (module_is_private target (sc_decl_name decl) units);
 
 def cm_global_decl (unit : ClippySemanticUnit) (name : Nat) : Maybe ScDecl :=
     match cm_global_name unit name with
@@ -134,14 +134,12 @@ private def cm_compact_signature (keep_result : Bool) : Nat -> Expr -> Expr :=
       | EVar name => if keep_result then EVar name else ESort 0
       | EHole hole => if keep_result then EHole hole else ESort 0
       | ESort level => ESort level
-      | ENat _ => ESort 0 | ERange _ _ _ => ESort 0 | ELet _ _ _ _ => ESort 0
-      | EMatch _ _ => ESort 0 | EFix _ _ _ _ => ESort 0 | EPerform _ _ => ESort 0
-      | EDo _ => ESort 0 | EHandle _ _ => ESort 0 | EBranch _ _ _ => ESort 0
-      | ENoBranch => ESort 0 | EBinder _ _ _ => ESort 0 | ENoBinder => ESort 0
-      | EMultiMatch _ _ => ESort 0 | EStr _ => ESort 0 | EDoBind _ _ => ESort 0
-      | EList _ => ESort 0 | EListSpread _ _ => ESort 0 | EFallible _ _ _ _ => ESort 0
-      | ENamedCall _ _ => ESort 0 | EIf _ _ _ => ESort 0 | EIfLet _ _ _ _ => ESort 0
-      | ECoalesce _ _ => ESort 0
+      | ENat _ | ERange _ _ _ | ELet _ _ _ _ => ESort 0
+      | EOperator _ _ | ENumeric _ _ _ | EInterpolate _ _ _ => ESort 0
+      | EMatch _ _ | EFix _ _ _ _ | EPerform _ _ | EDo _ | EHandle _ _ => ESort 0
+      | EBranch _ _ _ | ENoBranch | EBinder _ _ _ | ENoBinder => ESort 0
+      | EMultiMatch _ _ | EStr _ | EDoBind _ _ | EList _ | EListSpread _ _ => ESort 0
+      | EFallible _ _ _ _ | ENamedCall _ _ | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ => ESort 0
       end
     end;
 
@@ -389,7 +387,7 @@ def cm_load_file_cached_flat (req : Pair String String) (intern : InternState)
 def cm_path_in (path : String) (rows : List String) : Bool :=
     (fix go (rest : List String) : Bool := match rest with
       | Nil => False
-      | Cons row more => if prim_string_eq path row then True else go more
+      | Cons row more => prim_string_eq path row || go more
       end) rows;
 
 def cm_keep_import_paths : List String :=

@@ -1,0 +1,101 @@
+import "../compiler/lexer.ouro", "../compiler/parser_min.ouro", "../compiler/canonical_source.ouro",
+  "../compiler/canonical_model.ouro", "../std/listx.ouro", "../std/string_prims.ouro";
+
+private def operator_lexes (text : String) (check : List Token -> InternState -> Bool) : Bool :=
+    let bytes : List Nat := prim_string_to_char_codes text in
+    let verify (result : LexResult) : Bool :=
+      if let LexOk tokens state := result then check tokens state else False in
+    andb (verify (lex_all 140 bytes)) (verify (lex_all_import 140 bytes));
+
+private def operator_spelling (spelling : String) (code : Nat) (target : String) : Bool :=
+    operator_lexes (prim_string_concat spelling (prim_string_concat " " target))
+      (fun (tokens : List Token) (_ : InternState) =>
+        let token : Token := nth Token TEof Z tokens in
+        if let TOperator op resolved := token then
+          if let TIdent named := (nth Token TEof 1 tokens : Token) then
+            match cs_token_codes [] [] token with | CanonicalBytesErr _ _ => False
+            | CanonicalBytesOk bytes => andb (eqNat (length Token tokens) 3)
+                (andb (eqNat op code) (andb (eqNat resolved named)
+                  (source_bytes_equal bytes (prim_string_to_char_codes spelling)))) end
+          else False
+        else False);
+
+private def operator_tag_roundtrip (text : String) (expected : List Nat) : Bool :=
+    let tags_match (tokens : List Token) : Bool := source_bytes_equal (map Token Nat token_tag tokens) expected in
+    operator_lexes text (fun (tokens : List Token) (state : InternState) =>
+      let (MkIntern ids _ strings _) := state in
+      let unit := canonical_from_lexed (prim_string_to_char_codes text) tokens in
+      if tags_match tokens then match canonical_bytes_from ids strings unit with
+        | CanonicalBytesErr _ _ => False | CanonicalBytesOk compact =>
+            if let LexOk output _ := (lex_all_import 140 compact : LexResult) then tags_match output else False end
+      else False);
+
+private def logical_operator_spelling (spelling : String) (expected : Nat) : Bool :=
+    operator_lexes spelling (fun (tokens : List Token) (_ : InternState) =>
+      let first : Token := nth Token TEof Z tokens in
+      if let TOperator op name := first then
+        match cs_token_codes [] [] first with
+        | CanonicalBytesOk bytes => andb (eqNat (length Token tokens) 2)
+            (andb (eqNat op expected) (andb (eqNat name Z)
+              (source_bytes_equal bytes (prim_string_to_char_codes spelling))))
+        | CanonicalBytesErr _ _ => False end
+      else False);
+
+private def operator_compact_subtraction : Bool :=
+    let text : String := "value-25 sub -25" in
+    let bytes : List Nat := prim_string_to_char_codes text in
+    operator_lexes text (fun (tokens : List Token) (state : InternState) =>
+      let (MkIntern ids _ strings _) := state in
+      if let TOperator op resolved := (nth Token TEof 1 tokens : Token) then
+        if let TIdent named := (nth Token TEof 3 tokens : Token) then
+          match canonical_bytes_from ids strings (canonical_from_lexed bytes tokens) with
+          | CanonicalBytesOk compact => andb (eqNat op opSub) (andb (eqNat resolved named) (source_bytes_equal bytes compact))
+          | CanonicalBytesErr _ _ => False end
+        else False else False);
+
+def operator_source_laws : List (Pair String Bool) :=
+    [ MkPair String Bool "operator/spellings-and-interned-targets"
+        (all Bool (fun (ok : Bool) => ok)
+          [operator_spelling "+" opAdd "add", operator_spelling "-" opSub "sub", operator_spelling "*" opMul "mul",
+           operator_spelling "/" opDiv "div_nat", operator_spelling "%" opRem "mod_nat",
+           operator_spelling "<" opLt "ltb_nat", operator_spelling ">" opGt "ltb_nat",
+           operator_spelling "<=" opLe "leb_nat", operator_spelling ">=" opGe "leb_nat",
+           operator_spelling "==" opEq "eq_nat"])
+    , MkPair String Bool "operator/logical-spellings"
+        (andb (logical_operator_spelling "&&" opAnd) (logical_operator_spelling "||" opOr))
+    , MkPair String Bool "operator/bar-boundaries"
+        (operator_tag_roundtrip "| | || | |> |||> a&&b||c"
+          [tagBar, tagBar, tagOperator, tagBar, tagPipe, tagOperator, tagPipe,
+           tagIdent, tagOperator, tagIdent, tagOperator, tagIdent, tagEof])
+    , MkPair String Bool "operator/single-ampersand-rejected"
+        (let malformed (result : LexResult) : Bool := if let LexMalformed _ := result then True else False in
+         let bytes : List Nat := [38] in
+         andb (malformed (lex_all 140 bytes)) (malformed (lex_all_import 140 bytes)))
+    , MkPair String Bool "operator/compact-subtraction-and-signed-call" operator_compact_subtraction
+    , MkPair String Bool "operator/subtraction-and-signed-arguments"
+        (operator_tag_roundtrip "x-25 x -25 x - 25 f(-0xA) x*-2.5 3..=-1"
+          [tagIdent, tagOperator, tagNat, tagIdent, tagNumeric, tagIdent, tagOperator, tagNat,
+           tagIdent, tagLparen, tagNumeric, tagRparen, tagIdent, tagOperator, tagNumeric,
+           tagNat, tagDotDotEq, tagNumeric, tagEof])
+    , MkPair String Bool "operator/punctuation-and-comments"
+        (operator_tag_roundtrip "-> => <- |> .. ..= x < -1 x - -2 | > : == .. == -- ignored\n+"
+          [tagArrow, tagFatArrow, tagBind, tagPipe, tagDotDot, tagDotDotEq, tagIdent, tagOperator, tagNumeric,
+           tagIdent, tagOperator, tagNumeric, tagBar, tagOperator, tagColon, tagOperator,
+           tagDotDot, tagOperator, tagOperator, tagEof])
+    , MkPair String Bool "operator/subtraction-after-literals-and-end"
+        (operator_tag_roundtrip "'-'-1 ?name-2 f\"x\"-3 end-4"
+          [tagNat, tagOperator, tagNat, tagHole, tagOperator, tagNat,
+           tagInterpolated, tagOperator, tagNat, tagKeyword, tagOperator, tagNat, tagEof])
+    , MkPair String Bool "for/contextual-keyword"
+        (operator_tag_roundtrip "for i -- comment\n in xs; for(x); for k inside; for a' in rows"
+          [tagKeyword, tagIdent, tagKeyword, tagIdent, tagSemi, tagIdent, tagLparen, tagIdent, tagRparen, tagSemi,
+           tagIdent, tagIdent, tagIdent, tagSemi, tagKeyword, tagIdent, tagKeyword, tagIdent, tagEof])
+    , MkPair String Bool "operator/accessor-returns-code-only-for-operators"
+        (if let Just code := tokenIsOperator (TOperator opMul 42) then
+           if let Nothing := tokenIsOperator (TIdent opMul) then eqNat code opMul else False
+         else False)
+    , MkPair String Bool "operator/unknown-code-rejected"
+        (match cs_token_codes [] [] (TOperator 11 Z) with
+         | CanonicalBytesErr code detail => andb (eqNat code cs_err_operator) (eqNat detail 11)
+         | CanonicalBytesOk _ => False end)
+    ];

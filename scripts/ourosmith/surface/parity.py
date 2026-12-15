@@ -190,4 +190,10 @@ def run_checks(run, directory, saved=None):
         run.require(result.returncode == code and diagnostic in result.stderr and not result.stdout,
                     "eval-negative", {"exit_code": code, "diagnostic": diagnostic}, run.output(result))
 
+    search_cases = run.overrides.get("source-root", ROOT) / "tests/string_search_cases.ouro"
+    result = run.command([*wrapper, "eval", search_cases, "--eval", "if string_search_runtime_cases then 1 else 0",
+                          "--type", "Nat", "--fuel", "999999"], directory, "eval-byte-search",
+                         env=_eval_environment(run, sh), timeout=60)
+    run.require(result.ok and result.stdout == nat_output(1), "eval-byte-search", nat_output(1), run.output(result))
+
     eval_pair(run, directory, wrapper, path, first)

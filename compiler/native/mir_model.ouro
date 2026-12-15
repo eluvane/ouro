@@ -143,34 +143,36 @@ def mir_type_code (ty : MirType) : Nat :=
 def mir_type_equal (a : MirType) (b : MirType) : Bool := eq_nat(mir_type_code a, mir_type_code b);
 def mir_type_signed (ty : MirType) : Bool :=
     match ty with
-    | MirI8 => True | MirI16 => True | MirI32 => True | MirI64 => True
-    | MirU8 => False | MirU16 => False | MirU32 => False | MirU64 => False | MirUSize => False
-    | MirF32 => False | MirF64 => False | MirRawPtr => False | MirManagedPtr => False end;
+    | MirI8 | MirI16 | MirI32 | MirI64 => True
+    | MirU8 | MirU16 | MirU32 | MirU64 | MirUSize => False
+    | MirF32 | MirF64 | MirRawPtr | MirManagedPtr => False end;
 def mir_type_float (ty : MirType) : Bool :=
     orb (mir_type_equal ty MirF32) (mir_type_equal ty MirF64);
 def mir_pointer (ty : MirType) : Bool :=
     if let MirRawPtr := ty then True else if let MirManagedPtr := ty then True else False;
 def mir_integer (ty : MirType) : Bool :=
     match ty with
-    | MirI8 => True | MirU8 => True | MirI16 => True | MirU16 => True
-    | MirI32 => True | MirU32 => True | MirI64 => True | MirU64 => True | MirUSize => True
-    | MirF32 => False | MirF64 => False | MirRawPtr => False | MirManagedPtr => False end;
+    | MirI8 | MirU8 | MirI16 | MirU16 => True
+    | MirI32 | MirU32 | MirI64 | MirU64 | MirUSize => True
+    | MirF32 | MirF64 | MirRawPtr | MirManagedPtr => False end;
 def mir_type_bits (ty : MirType) : Nat :=
-    match ty with | MirI8 => 8 | MirU8 => 8 | MirI16 => 16 | MirU16 => 16
-    | MirU32 => 32 | MirI32 => 32 | MirF32 => 32
-    | MirU64 => 64 | MirI64 => 64 | MirF64 => 64 | MirUSize => 64
-    | MirRawPtr => 64 | MirManagedPtr => 64 end;
+    match ty with
+    | MirI8 | MirU8 => 8
+    | MirI16 | MirU16 => 16
+    | MirU32 | MirI32 | MirF32 => 32
+    | MirU64 | MirI64 | MirF64 | MirUSize | MirRawPtr | MirManagedPtr => 64 end;
 
 def mir_type_bytes (ty : MirType) : Nat :=
-    match ty with | MirI8 => 1 | MirU8 => 1 | MirI16 => 2 | MirU16 => 2
-    | MirU32 => 4 | MirI32 => 4 | MirF32 => 4
-    | MirU64 => 8 | MirI64 => 8 | MirF64 => 8 | MirUSize => 8
-    | MirRawPtr => 8 | MirManagedPtr => 8 end;
+    match ty with
+    | MirI8 | MirU8 => 1
+    | MirI16 | MirU16 => 2
+    | MirU32 | MirI32 | MirF32 => 4
+    | MirU64 | MirI64 | MirF64 | MirUSize | MirRawPtr | MirManagedPtr => 8 end;
 
 def mir_signature_uses_float (signature : MirSignature) : Bool :=
     let (MirSignatureOf args result) := signature in
-    if any MirType mir_type_float args then True else
-      match result with | Nothing => False | Just ty => mir_type_float ty end;
+    any MirType mir_type_float args ||
+      (match result with | Nothing => False | Just ty => mir_type_float ty end);
 
 def mir_local_id (local : MirLocal) : Nat := match local with | MirLocalDef id _ => id end;
 def mir_local_type (local : MirLocal) : MirType := match local with | MirLocalDef _ ty => ty end;
@@ -251,10 +253,10 @@ private def mir_ids_covered (a : List Nat) (b : List Nat) : Bool :=
       (fix dense (ids : List Nat) (next : Nat) : Nat :=
         match ids with | Nil => next
         | Cons id rest => match eqNat next id with
-          | True => dense rest (add next 1) | False => next end
+          | True => dense rest (next + 1) | False => next end
         end) b 0 in
     match limit with | Z => mir_id_subsequence b a
-    | S _ => all Nat (fun (id : Nat) => ltb_nat id limit) a end;
+    | S _ => all Nat (fun (id : Nat) => id < limit) a end;
 
 private def mir_indexed_intersection (a : List Nat) (b : List Nat) : List Nat :=
     let index : EntryIndex :=
@@ -277,7 +279,7 @@ def mir_set_equal (a : List Nat) (b : List Nat) : Bool :=
 def mir_successors (block : MirBlock) : List Nat :=
     match block with | MirBlockDef _ _ term => match term with
     | MirJump target => ([target] : List Nat) | MirBranch _ yes no => ([yes, no] : List Nat)
-    | MirReturn _ => ([] : List Nat) | MirTrap => ([] : List Nat) end end;
+    | MirReturn _ | MirTrap => ([] : List Nat) end end;
 
 def mir_destination (instruction : MirInstruction) : Maybe Nat :=
     match instruction with
@@ -286,7 +288,7 @@ def mir_destination (instruction : MirInstruction) : Maybe Nat :=
     | MirLoad id _ _ => Just Nat id | MirLoadAt id _ _ => Just Nat id | MirAddress id _ => Just Nat id
     | MirPointerAdd id _ _ => Just Nat id | MirCall _ id _ _ => id
     | MirManagedAlloc id _ _ _ _ => Just Nat id | MirManagedContext id => Just Nat id
-    | MirStore _ _ _ => Nothing Nat | MirStoreAt _ _ _ => Nothing Nat end;
+    | MirStore _ _ _ | MirStoreAt _ _ _ => Nothing Nat end;
 
 def mir_reads (instruction : MirInstruction) : List MirValue :=
     match instruction with
@@ -302,24 +304,24 @@ def mir_reads (instruction : MirInstruction) : List MirValue :=
 def mir_terminator_reads (term : MirTerminator) : List MirValue :=
     match term with | MirBranch value _ _ => ([value] : List MirValue)
     | MirReturn value => match value with | Nothing => ([] : List MirValue) | Just result => ([result] : List MirValue) end
-    | MirJump _ => ([] : List MirValue) | MirTrap => ([] : List MirValue) end;
+    | MirJump _ | MirTrap => ([] : List MirValue) end;
 
 def codegen_disp (offset : Nat) : X64Displacement := X64Forward (pe_word32 offset);
 
 def mir_managed_prefix (kind : Nat) : Nat :=
-    match eq_nat kind 1 with | True => 56 | False =>
-      match andb(leb_nat 3 kind, leb_nat kind 5) with | True => 48 | False => 40 end end;
+    match kind == 1 with | True => 56 | False =>
+      match andb (3 <= kind) (kind <= 5) with | True => 48 | False => 40 end end;
 
 def mir_managed_descriptor_bytes (kind : Nat) : List Nat :=
-    let valid : Bool := if leb_nat kind 15 then leb_nat 1 kind
-      else andb (leb_nat 18 kind) (leb_nat kind 23) in
+    let valid : Bool := if kind <= 15 then 1 <= kind
+      else andb (18 <= kind) (kind <= 23) in
     match valid with | False => ([] : List Nat) | True =>
-      let start : Nat := match eq_nat kind 1 with | True => 56 | False =>
-        match leb_nat kind 5 with | True => 40 | False => 0 end end in
-      let mode : Nat := match leb_nat kind 2 with | True => 2 | False =>
-        match leb_nat kind 5 with | True => 1 | False => 0 end end in
-      let count : Nat := match eq_nat kind 1 with | True => 48 | False =>
-        match eq_nat kind 2 with | True => 32 | False =>
-          match leb_nat kind 5 with | True => 1 | False => 0 end end end in
+      let start : Nat := match kind == 1 with | True => 56 | False =>
+        match kind <= 5 with | True => 40 | False => 0 end end in
+      let mode : Nat := match kind <= 2 with | True => 2 | False =>
+        match kind <= 5 with | True => 1 | False => 0 end end in
+      let count : Nat := match kind == 1 with | True => 48 | False =>
+        match kind == 2 with | True => 32 | False =>
+          match kind <= 5 with | True => 1 | False => 0 end end end in
       pe_join ([pe_le32 1, pe_le32 kind, pe_le64_rva (mir_managed_prefix kind),
         pe_le64_rva start, pe_le64_rva mode, pe_le64_rva count] : List (List Nat)) end;

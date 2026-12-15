@@ -23,11 +23,8 @@ def managed_core_globals : Nat -> CoreTerm -> Either NativeLowerError (List Nat)
               match pending with | Nil => Right(NativeLowerError, List Nat, [] : List Nat)
               | Cons branch rest => lower_bind (List Nat) (List Nat) (references next branch)
                   (fun (ids : List Nat) => lower_map(List Nat, List Nat, append Nat ids, arms rest)) end) branches))
-      | CRel _ => Right(NativeLowerError, List Nat, [] : List Nat) | CSort _ => Right(NativeLowerError, List Nat, [] : List Nat)
-      | CPi _ _ => Right(NativeLowerError, List Nat, [] : List Nat) | CInd _ => Right(NativeLowerError, List Nat, [] : List Nat)
-      | CConstruct _ _ _ => Right(NativeLowerError, List Nat, [] : List Nat)
-      | CStrLit _ _ => Right(NativeLowerError, List Nat, [] : List Nat)
-      | CStrBytes _ _ => Right(NativeLowerError, List Nat, [] : List Nat) end end;
+      | CRel _ | CSort _ | CPi _ _ | CInd _ => Right(NativeLowerError, List Nat, [] : List Nat)
+      | CConstruct _ _ _ | CStrLit _ _ | CStrBytes _ _ => Right(NativeLowerError, List Nat, [] : List Nat) end end;
 
 def managed_path_intrinsic_value (compiler : ManagedCompiler) (primitive : PrimitiveId)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -66,8 +63,8 @@ def managed_string_primitive_arity (primitive : PrimitiveId) : Maybe Nat :=
 def managed_partial_string_application (primitive : PrimitiveId) (arguments : List CoreTerm) : Bool :=
     match managed_string_primitive_arity primitive with
     | Nothing => let count : Nat := length CoreTerm arguments in
-        orb (andb(primitive_id_equal primitive PrimitiveFileRename, ltb_nat count 2))
-          (andb(primitive_id_equal primitive PrimitiveFileReplace, ltb_nat count 3))
+        orb (andb(primitive_id_equal primitive PrimitiveFileRename, count < 2))
+          (andb(primitive_id_equal primitive PrimitiveFileReplace, count < 3))
     | Just arity => ltb_nat(length CoreTerm arguments, arity) end;
 
 def managed_contract_saturated (contract : LowerContract) (arguments : List CoreTerm) : Bool :=
@@ -117,7 +114,7 @@ private def managed_forwarded_arguments : List CoreTerm -> Nat -> Bool :=
     match args with | Nil => eqNat arity Z
     | Cons arg rest => match arity with | Z => False | S index =>
       if let CRel actual := (arg : CoreTerm) then
-        if eqNat actual index then forwarded rest index else False
+        eqNat actual index && forwarded rest index
       else False end end;
 
 private def managed_leaf_target (compiler : ManagedCompiler) (arity : Nat) (body : CoreTerm) : ManagedCallTarget :=
@@ -189,7 +186,7 @@ private def managed_string_equality_condition (compiler : ManagedCompiler) (step
       (fun (pair : Pair CoreTerm CoreTerm) => let (MkPair left right) := pair in
         let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
           managed_string_operands step scope (managed_string_equal_condition compiler) left right state in
-        match managed_known_call compiler (sub fuel 1) 3 left with
+        match managed_known_call compiler (fuel - 1) 3 left with
         | Nothing => ordinary MkUnit
         | Just call => let (MkPair entry args) := call in
             if managed_string_call_is compiler scope fuel entry args PrimitiveStringSlice then

@@ -144,18 +144,20 @@ private def string_sum_fixture_result (_ : Unit) : String :=
 private def string_sum_fixture_stride (stride : Nat) : MirInstruction :=
     MirBinaryOp 1 MirAdd (MirUse 1) (MirBits MirUSize (X64Words64 (pe_word32 stride) codegen_zero));
 
-private def string_sum_fixture_prefix (owner : MirType) (suffix : List MirInstruction) : List CodegenAtom :=
+private def string_sum_fixture_prefix (owner : MirType) (operation : MirBinary) (suffix : List MirInstruction)
+    : List CodegenAtom :=
     let (CodegenFrameOf _ slots) := codegen_slot_layout [MirLocalDef 0 owner, MirLocalDef 1 MirUSize,
       MirLocalDef 2 MirUSize, MirLocalDef 3 MirU32, MirLocalDef 5 MirU8, MirLocalDef 4 MirU32] 32 in
     let header : MirBlock := MirBlockDef 0 [MirCompare 5 MirLess (MirUse 1) (MirUse 2)] (MirBranch (MirUse 5) 1 2) in
     let body : MirBlock := MirBlockDef 1
       (Cons MirInstruction (MirLoadAt 4 (MirUse 0) (MirUse 1))
-        (Cons MirInstruction (MirBinaryOp 3 MirAdd (MirUse 3) (MirUse 4)) suffix)) (MirJump 0) in
+        (Cons MirInstruction (MirBinaryOp 3 operation (MirUse 3) (MirUse 4)) suffix)) (MirJump 0) in
     let blocks : List MirBlock := [header, body, MirBlockDef 2 (Nil MirInstruction) MirTrap] in
     codegen_u32_sum_prefix slots blocks header;
 
 private def string_sum_fixture_rejects (owner : MirType) (suffix : List MirInstruction) : Bool :=
-    nullb CodegenAtom (string_sum_fixture_prefix owner suffix);
+    all MirBinary (fun (op : MirBinary) => nullb CodegenAtom (string_sum_fixture_prefix owner op suffix))
+      [MirAdd, MirXor, MirOr, MirAnd];
 
 private def string_sum_fixture_slot_access (atom : CodegenAtom) : Bool :=
     if let CodegenInstruction instruction := atom then
@@ -164,7 +166,7 @@ private def string_sum_fixture_slot_access (atom : CodegenAtom) : Bool :=
     else False;
 
 private def string_sum_fixture_packed_slots : Bool :=
-    let atoms : List CodegenAtom := string_sum_fixture_prefix MirManagedPtr [string_sum_fixture_stride 4] in
+    let atoms : List CodegenAtom := string_sum_fixture_prefix MirManagedPtr MirAdd [string_sum_fixture_stride 4] in
     match codegen_assemble (filter CodegenAtom string_sum_fixture_slot_access atoms) 0 0 with
     | Left _ => False
     | Right assembled => let (CodegenEncodedParts bytes _ _) := assembled in
@@ -172,11 +174,39 @@ private def string_sum_fixture_packed_slots : Bool :=
           139,76,36,56, 137,68,36,56, 137,68,36,60, 72,137,84,36,40]
     end;
 
+private def string_sum_fixture_reduce_instruction (atom : CodegenAtom) : Bool :=
+    if let CodegenInstruction instruction := atom then
+      let scalar : Bool := if let X64ArithmeticReg width _ _ _ := instruction then
+        if let X64Bits32 := width then True else False else False in
+      any Bool (fun (matches : Bool) => matches)
+        [scalar, if let X64Pxor _ _ := instruction then True else False,
+          if let X64Pand _ _ := instruction then True else False,
+          if let X64Por _ _ := instruction then True else False,
+          if let X64Pcmpeqd _ _ := instruction then True else False]
+    else False;
+
+private def string_sum_fixture_reduction_bytes (operation : MirBinary) (identity opcode scalar : Nat) : Bool :=
+    let atoms : List CodegenAtom := string_sum_fixture_prefix MirManagedPtr operation [string_sum_fixture_stride 4] in
+    match codegen_assemble (filter CodegenAtom string_sum_fixture_reduce_instruction atoms) 0 0 with
+    | Left _ => False
+    | Right assembled => let (CodegenEncodedParts bytes _ _) := assembled in
+        pe_bytes_equal bytes [102,15,identity,192, 102,15,opcode,193, 102,15,opcode,194,
+          102,15,opcode,194, scalar,200]
+    end;
+
 def native_string_sum_tests (_ : Unit) : List StartupTest :=
     [startup_test_eq "Dense U32 sum selects bounded, call-free SSE2 from the checked scalar loop"
         (string_sum_fixture_result MkUnit) "bounded loop",
       startup_test_assert "U32 vector sum accesses adjacent words and full-width pointers and offsets"
         string_sum_fixture_packed_slots,
+      startup_test_assert "U32 XOR combines lanes and the scalar seed with XOR"
+        (string_sum_fixture_reduction_bytes MirXor 239 239 49),
+      startup_test_assert "U32 OR combines lanes and the scalar seed with OR"
+        (string_sum_fixture_reduction_bytes MirOr 239 235 9),
+      startup_test_assert "U32 AND starts with all bits set and combines the scalar seed"
+        (string_sum_fixture_reduction_bytes MirAnd 118 219 33),
+      startup_test_assert "U32 subtraction retains its ordered scalar loop"
+        (nullb CodegenAtom (string_sum_fixture_prefix MirManagedPtr MirSub [string_sum_fixture_stride 4])),
       startup_test_assert "U32 vector selection excludes raw pointer loads"
         (string_sum_fixture_rejects MirRawPtr [string_sum_fixture_stride 4]),
       startup_test_assert "U32 vector selection excludes nonconsecutive words"

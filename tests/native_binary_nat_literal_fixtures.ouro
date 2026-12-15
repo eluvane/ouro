@@ -1,10 +1,14 @@
-import "../compiler/native/lower_binary_nat.ouro",
+import "../compiler/native/lower_binary_nat.ouro", "../compiler/extract.ouro", "../compiler/checked_program_output.ouro",
+  "../compiler/native/lower_terms.ouro", "../compiler/native/lower_types.ouro",
+  "../compiler/native/lower_model.ouro", "../compiler/native/mir_model.ouro",
   "../compiler/native/managed_terms.ouro",
   "compiler_startup_test_support.ouro",
   "native_nat_test_support.ouro";
 
 private def binary_nat_literal_fixture : String :=
-    "inductive Nat : Type := | Z : Nat | S : Nat -> Nat; representation Nat := \"ouro.nat\"; def first_large : Nat := 256; def max_u32 : Nat := 4294967295; def above_u32 : Nat := 4294967296; def max_u64 : Nat := 18446744073709551615; def above_u64 : Nat := 18446744073709551616;";
+    prim_string_concat
+      "inductive Nat : Type := | Z : Nat | S : Nat -> Nat; representation Nat := \"ouro.nat\"; def first_large : Nat := 256; def max_u32 : Nat := 4294967295; def above_u32 : Nat := 4294967296; def max_u64 : Nat := 18446744073709551615; def above_u64 : Nat := 18446744073709551616;"
+      " intrinsic Word : Type := \"ouro.u32\"; intrinsic bits : Nat -> Word := \"ouro.u32.literal\"; def wrapped : Word := bits 18446744078004518913;";
 
 private def binary_nat_literal_fuel : Nat := mul 100 160;
 
@@ -28,9 +32,38 @@ private def binary_nat_literal_wider (program : CheckedProgram) : Bool :=
     nat_test_with_body binary_nat_literal_fuel program "above_u64" (fun (_ : Nat) (_ : CoreTerm) (body : CoreTerm) =>
       binary_nat_literal_not_recognized (binary_nat_literal_read (checked_program_entries program) body));
 
+private def binary_nat_literal_scalar_result (result : LowerResult) : Bool :=
+    let (LowerResultOf _ value state) := result in
+    let (LowerStateOf _ locals instructions _) := state in
+    match value with | Nothing => False | Just literal => match literal with
+      | MirUse _ => False
+      | MirBits typ bits => andb (andb (nullb MirLocal locals) (nullb MirInstruction instructions))
+          (andb (mir_type_equal typ MirU32) (match x64_word64_bytes bits with | Left _ => False
+           | Right bytes => pe_bytes_equal bytes [1,0,0,0,0,0,0,0] end)) end end;
+
+private def binary_nat_literal_scalar_word (program : CheckedProgram) : Bool :=
+    let fuel : Nat := binary_nat_literal_fuel in
+    let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+    nat_test_with_body fuel program "wrapped" (fun (_ : Nat) (annotation : CoreTerm) (body : CoreTerm) =>
+      match lower_classify_type fuel sig annotation with
+      | Left _ => False
+      | Right expected => match lower_expression sig ([] : List LowerContract) fuel
+          ([] : List LowerBinding) body expected (lower_empty_state 0) with
+        | Left _ => False
+        | Right result => binary_nat_literal_scalar_result result end end);
+
 private def binary_nat_literal_unregistered (program : CheckedProgram) : Bool :=
     nat_test_with_body binary_nat_literal_fuel program "first_large" (fun (_ : Nat) (_ : CoreTerm) (body : CoreTerm) =>
       binary_nat_literal_not_recognized (binary_nat_literal_read ([] : List Entry) body));
+
+private def binary_nat_literal_c_word (program : CheckedProgram) : Bool :=
+    nat_test_with_body binary_nat_literal_fuel program "wrapped" (fun (_ : Nat) (_ : CoreTerm) (body : CoreTerm) =>
+      let word : JsIR := extract_term_with_bindings (checked_program_c_shims program) (Nil Nat) body in
+      if let JApp _ literal := word then if let JNat64 bytes := literal then
+        let ordinary : JsIR := extract_term_with (Nil Nat) body in
+        if let JApp _ argument := ordinary then if let JApp _ _ := argument then
+          pe_bytes_equal bytes [1,0,0,0,1,0,0,0] else False else False
+      else False else False);
 
 private def binary_nat_literal_near_shape (program : CheckedProgram) : Bool :=
     nat_test_with_body binary_nat_literal_fuel program "first_large" (fun (_ : Nat) (typ : CoreTerm) (body : CoreTerm) =>
@@ -51,18 +84,18 @@ private def binary_nat_literal_budget (program : CheckedProgram) : Bool :=
         binary_nat_literal_not_recognized (lower_binary_nat_literal (checked_program_entries program) 1 function argument)
       else False);
 
-private def binary_nat_literal_one_allocation (compiler : ManagedCompiler) (function : MirFunction) : Bool :=
+private def binary_nat_literal_one_allocation (descriptor_id : Nat) (function : MirFunction) : Bool :=
     match function with | MirFunctionDef _ _ _ _ _ _ blocks =>
       let allocations : List Nat := concat_map MirBlock Nat (fun (block : MirBlock) =>
         match block with | MirBlockDef _ instructions _ =>
           concat_map MirInstruction Nat (fun (instruction : MirInstruction) =>
             if let MirManagedAlloc _ _ _ descriptor _ := (instruction : MirInstruction) then [descriptor]
             else []) instructions end) blocks in
-      pe_bytes_equal allocations [managed_descriptor compiler 8]
+      pe_bytes_equal allocations [descriptor_id]
     end;
 
-private def binary_nat_literal_managed (program : CheckedProgram) : Bool :=
-    match compiler_test_name program "above_u32" with
+private def binary_nat_literal_managed (program : CheckedProgram) (name : String) (kind : Nat) : Bool :=
+    match compiler_test_name program name with
     | Nothing => False
     | Just id =>
       let compiler : ManagedCompiler := nat_test_compiler program in
@@ -71,7 +104,7 @@ private def binary_nat_literal_managed (program : CheckedProgram) : Bool :=
       | Left _ => False
       | Right after => match after with | ManagedStateOf _ functions _ _ _ _ _ =>
         andb (eqNat (length MirFunction functions) 1)
-          (any MirFunction (binary_nat_literal_one_allocation compiler) functions) end end
+          (any MirFunction (binary_nat_literal_one_allocation (managed_descriptor compiler kind)) functions) end end
     end;
 
 def native_binary_nat_literal_tests (_ : Unit) : List StartupTest :=
@@ -86,5 +119,9 @@ def native_binary_nat_literal_tests (_ : Unit) : List StartupTest :=
        startup_test_assert "unregistered family falls back" (binary_nat_literal_unregistered program),
        startup_test_assert "checked near shape falls back" (binary_nat_literal_near_shape program),
        startup_test_assert "exhausted probe falls back" (binary_nat_literal_budget program),
-       startup_test_assert "checked managed literal allocates one Nat and no closures" (binary_nat_literal_managed program)]
+       startup_test_assert "checked managed literal allocates one Nat and no closures" (binary_nat_literal_managed program "above_u32" 8),
+       startup_test_assert "scalar literal keeps low bits of a 65-bit Nat" (binary_nat_literal_scalar_word program),
+       startup_test_assert "C extraction packs only the registered word literal" (binary_nat_literal_c_word program),
+       startup_test_assert "managed word literal allocates only its result box"
+         (binary_nat_literal_managed program "wrapped" (managed_word_kind PrimitiveWordU32))]
     end;

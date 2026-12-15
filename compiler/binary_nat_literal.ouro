@@ -1,0 +1,50 @@
+import "core.ouro", "base.ouro";
+
+-- Only the six forms in the closed digit lambdas from lower_nat.ouro can match.
+def binary_nat_same_shape : CoreTerm -> CoreTerm -> Bool :=
+  fix same (shape term : CoreTerm) : Bool := match shape with
+    | CRel i => if let CRel j := term then eqNat i j else False
+    | CInd i => if let CInd j := term then eqNat i j else False
+    | CConstruct i j p => if let CConstruct a b c := term then
+        andb (eqNat i a) (andb (eqNat j b) (eqNat p c)) else False
+    | CPi a b => if let CPi c d := term then andb (same a c) (same b d) else False
+    | CLam a b => if let CLam c d := term then andb (same a c) (same b d) else False
+    | CApp a b => if let CApp c d := term then andb (same a c) (same b d) else False
+    | CSort _ => False | CLetIn _ _ _ => False | CConst _ => False
+    | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False | CStrLit _ _ => False | CStrBytes _ _ => False end;
+
+def binary_nat_digits (family fuel : Nat) (wide : Bool) (term : CoreTerm) : Maybe (Pair (List Nat) Bool) :=
+    let natural : CoreTerm := CInd family in
+    let identity : CoreTerm := CLam natural (CRel 0) in
+    let twice : CoreTerm := CApp (CRel 1) (CApp (CRel 1) (CRel 0)) in
+    let digit (body : CoreTerm) : CoreTerm := CLam (CPi natural natural) (CLam natural body) in
+    let even : CoreTerm := digit twice in
+    let odd : CoreTerm := digit (CApp (CConstruct family 1 0) twice) in
+    let miss : Maybe (Pair (List Nat) Bool) := Nothing (Pair (List Nat) Bool) in
+    -- The outer digit is least significant. Validate high digits even when the caller discards them.
+    (fix decode (budget remaining : Nat) (current : CoreTerm) (highest overflow : Bool)
+        (place byte : Nat) (packed : List Nat) : Maybe (Pair (List Nat) Bool) :=
+      match budget with | Z => miss
+      | S next => if let CApp operator previous := (current : CoreTerm) then
+        let push (bit : Bool) : Maybe (Pair (List Nat) Bool) := match remaining with
+          | Z => if wide then decode next 0 previous bit True place byte packed else miss
+          | S width => let updated : Nat := if bit then add byte place else byte in
+            if eqNat place 128 then decode next width previous bit overflow 1 0 (Cons Nat updated packed)
+            else decode next width previous bit overflow (add place place) updated packed end in
+        if binary_nat_same_shape even operator then push False
+        else if binary_nat_same_shape odd operator then push True else miss
+        else if andb (andb highest (compiler_lt_nat remaining 56)) (binary_nat_same_shape identity current) then
+          let bytes : List Nat := if eqNat place 1 then packed else Cons Nat byte packed in
+          Just (Pair (List Nat) Bool) (MkPair (List Nat) Bool (reverse Nat bytes) overflow)
+        else miss end) fuel 64 term False False 1 0 [];
+
+def binary_nat_low_bytes (fuel : Nat) (wide : Bool) (function argument : CoreTerm)
+    : Maybe (Pair (List Nat) Bool) :=
+    let miss : Maybe (Pair (List Nat) Bool) := Nothing (Pair (List Nat) Bool) in
+    if let CApp _ _ := function then
+      if let CConstruct family index parameters := argument then
+        if andb (eqNat index 0) (eqNat parameters 0) then
+          binary_nat_digits family fuel wide function
+        else miss
+      else miss
+    else miss;

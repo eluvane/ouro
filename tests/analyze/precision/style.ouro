@@ -4,6 +4,7 @@
 -- @entry main
 
 import "../../../tools/analyze/naming.ouro",
+  "../../../tools/analyze/complexity.ouro",
   "../../../std/stringx.ouro",
   "../../../tools/analyze/simplify.ouro",
   "../../../tools/analyze/perf.ouro",
@@ -229,6 +230,9 @@ def precision_style_length : Ast := AApp(AApp(AVar 30, AVar 32), AVar 10);
 def precision_style_compare (value : Ast) : Ast :=
     AApp(AApp(AVar 31, precision_style_length), value);
 
+private def precision_style_boolean (op : Nat) (left right : Ast) : Ast :=
+    AApp (AApp (AOperator op) left) right;
+
 def precision_style_perf (a : Ast) : List String :=
     map PerfIssue String
       (fun (issue : PerfIssue) => match issue with
@@ -244,10 +248,22 @@ def precision_style_perf (a : Ast) : List String :=
 
 def precision_style_length_scopes : List (Pair String Bool) :=
     let compare : Ast := precision_style_compare precision_style_zero in
+    let tail_measure (left right : Ast) : Bool :=
+      let arm : Ast := AList [precision_style_boolean opOr left right, AApp (AVar 90) (AVar 13)] in
+      let body : Ast := AMatch (AVar 10) (ABranch 20 [] precision_style_zero
+        (ABranch 21 [12, 13] arm ANoBranch)) in
+      if let Just id := perf_remeasured_tail 30 21 [] 90 (ABinder 10 precision_style_type ANoBinder) body then
+        eq_nat id 10 else False in
     let length_match : Ast := AMatch precision_style_length
       (ABranch 1 [] (AVar 20) (ABranch 2 [10] (AVar 21) ANoBranch)) in
     [ precision_style_case "PERF003/bad/unshadowed-length-comparison"
         (precision_style_perf compare) ["OURO-PERF003"]
+    , MkPair String Bool "PERF006/bad/required-boolean-condition" (tail_measure compare (AVar 19))
+    , MkPair String Bool "PERF006/fp/optional-boolean-operand" (notb (tail_measure (AVar 19) compare))
+    , MkPair String Bool "complexity/nested-short-circuit-operands"
+        (let metrics : CxMetrics := complexity_metrics (precision_style_boolean opAnd (AVar 1)
+           (precision_style_boolean opOr (AVar 2) (AVar 3))) in
+         andb (eq_nat (cx_cyclomatic metrics) 3) (eq_nat (cx_cognitive metrics) 3))
     , precision_style_case "PERF003/bad/unshadowed-length-match"
         (precision_style_perf length_match) ["OURO-PERF003"]
     , precision_style_case "PERF003/fp/leading-length-parameter"
@@ -322,6 +338,8 @@ def precision_style_conversion_scopes : List (Pair String Bool) :=
     let recur : Ast := AApp (AVar 90) (AVar 13) in
     let true_use : Ast := AIf (AVar 19) first precision_style_zero in
     let false_use : Ast := AIf (AVar 19) precision_style_zero first in
+    let guarded (op : Nat) : Ast := precision_style_boolean op (AVar 19)
+      (AApp (AApp (AVar 31) first) precision_style_zero) in
     let parameter_conversions (params : List Nat) (body : Ast) : List String :=
       precision_style_conversion_messages
         (perf_conversion_issues_with_locals False precision_style_conversion_ids [32] params body) in
@@ -374,6 +392,10 @@ def precision_style_conversion_scopes : List (Pair String Bool) :=
     , precision_style_case "PERF004/bad/two-uses-under-the-same-boolean"
         (precision_style_conversions [10, 19]
           (AApp (AApp (AVar 40) true_use) true_use)) ["30:10:2"]
+    , precision_style_case "PERF004/fp/mutually-exclusive-short-circuit-operands"
+        (precision_style_conversions [10, 19] (AList [guarded opAnd, guarded opOr])) []
+    , precision_style_case "PERF004/bad/repeated-short-circuit-operand"
+        (precision_style_conversions [10, 19] (AList [guarded opAnd, guarded opAnd])) ["30:10:2"]
     , precision_style_case "PERF004/fp/opposite-uses-separated-by-another-conversion"
         (precision_style_conversions [10, 14, 19]
           (AList [true_use, local_codes, false_use])) []

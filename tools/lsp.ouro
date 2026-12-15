@@ -16,7 +16,7 @@ def lsp_header_fuel : Nat := mul 64 64;
 -- Full-sync messages may be larger than one retained source document because
 -- JSON escaping and envelope fields add bytes.  Reject before asking the host
 -- reader to allocate the body.
-def lsp_max_frame_bytes : Nat := mul lsp_kib lsp_kib;
+def lsp_max_frame_bytes : Nat := lsp_kib * lsp_kib;
 
 private def lsp_header_chunk_bytes : Nat := 64;
 
@@ -37,16 +37,13 @@ def lsp_read_header (fuel : Nat) (prefix : String) : IO (Maybe String) :=
             end
           else
             do let! byte := prim_stdin_read_bytes (S Z);
-               if str_null byte then io_pure (Maybe String) (Nothing String)
+               if str_null byte || str_eq byte lsp_header_nul then io_pure (Maybe String) (Nothing String)
                else match room with
                  | S spare => read rest (str_concat tail byte) spare pieces
                  | Z =>
-                     -- The C host stops suffix matching at NUL. Keep that byte in the tail.
-                     if str_contains tail lsp_header_nul then read rest (str_concat tail byte) Z pieces
-                     else
-                       let cut : Nat := sub (str_len tail) overlap in
-                       read rest (str_concat (str_drop tail cut) byte) chunk_room
-                         (Cons String (str_take tail cut) pieces)
+                     let cut : Nat := sub (str_len tail) overlap in
+                     read rest (str_concat (str_drop tail cut) byte) chunk_room
+                       (Cons String (str_take tail cut) pieces)
                end
       end) fuel prefix (sub lsp_header_chunk_bytes (str_len prefix)) [];
 
@@ -194,7 +191,7 @@ private def lsp_publish_native_snapshot (publish : List Json -> IO Unit) (path :
     (documents : Map (Maybe String)) : IO Unit :=
     let packet : String := lsp_snapshot_packet documents in
     let size : Nat := str_len packet in
-    if leb_nat size lsp_snapshot_byte_limit then
+    if size <= lsp_snapshot_byte_limit then
       do let! result := native_sibling_capture lsp_check_process_limits "ouro-native-build.exe"
            ["--workspace-snapshot-v1", path, prim_string_of_nat size] packet;
          lsp_publish_checked publish path text result
@@ -299,8 +296,8 @@ private def lsp_rewrite_import_tokens (root : String) (origin : String) (text : 
     | Cons token rest =>
         do let! rewritten := lsp_rewrite_import_path root origin token;
            let width : Nat := sub(fx_tok_start token, start) in
-           let rewritten_start : Nat := add scratch width in
-           let rewritten_end : Nat := add rewritten_start (str_len rewritten) in
+           let rewritten_start : Nat := scratch + width in
+           let rewritten_end : Nat := rewritten_start + str_len rewritten in
            let next_edits : List LspImportRewrite := if str_eq rewritten (fx_tok_text token) then edits
              else Cons LspImportRewrite
                (LspImportRewriteOf (fx_tok_start token) (fx_tok_end token) rewritten_start rewritten_end)
@@ -414,10 +411,8 @@ def lsp_index_fuel : Nat := mul 64 64;
 
 def lsp_read_text (path : String) : IO (Maybe String) := match! fs_read_checked path with
     | Left e => match e with
-        | FsMissing _ => io_pure(Maybe String, Nothing String)
-        | FsEmptyPath => io_pure(Maybe String, Nothing String)
-        | FsExpectedFile _ => io_pure(Maybe String, Nothing String)
-        | FsExpectedDirectory _ => io_pure(Maybe String, Nothing String)
+        | FsMissing _ | FsEmptyPath | FsExpectedFile _ | FsExpectedDirectory _ =>
+            io_pure(Maybe String, Nothing String)
         | FsOperationFailed _ _ =>
             do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure(Maybe String, Nothing String)
         end

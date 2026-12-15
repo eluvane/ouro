@@ -22,7 +22,7 @@ def st_scan_lines (mp : List (Pair String QrDiag)) (profile : String)
       | Nil => out
       | Cons raw rest => match codes with
         | Nil => out
-        | Cons code remaining => go rest remaining (add n 1) (st_scan_old_do mp profile path n raw code out)
+        | Cons code remaining => go rest remaining (n + 1) (st_scan_old_do mp profile path n raw code out)
         end
       end) lines code_lines 1 acc;
 
@@ -38,10 +38,10 @@ def st_scan_opens (mp : List (Pair String QrDiag)) (profile : String)
       | Cons raw rest => match codes with
         | Nil => out
         | Cons code_line remaining => match st_open_alias code_line with
-          | Nothing => go rest remaining (add n 1) out
+          | Nothing => go rest remaining (n + 1) out
           | Just name =>
               let col : Nat := match qt_find raw "open" with | Nothing => 1 | Just i => add i 1 end in
-              go rest remaining (add n 1)
+              go rest remaining (n + 1)
                 (st_add out (qr_mk_finding mp profile "OURO-LINT044" (st_place path n col)
                   (qt_cat3 "top-level open of alias '" name "' leaks names across the file") (qt_strip raw)))
           end
@@ -124,7 +124,7 @@ def st_top_starts (lines : List String) : List Nat :=
           | Nil => acc
           | Cons raw rest =>
               let acc2 : List Nat := if st_is_top_form raw then Cons Nat i acc else acc in
-              go fuel2 rest (add i 1) acc2
+              go fuel2 rest (i + 1) acc2
           end
         end) (add(length String lines, 1)) lines 0 []);
 
@@ -138,15 +138,15 @@ def st_def_spans (lines : List String) : List (Pair Nat Nat) :=
           | Nil => match pending with
             | Nothing => acc | Just start => Cons (Pair Nat Nat) (MkPair Nat Nat start nlines) acc end
           | Cons raw rest => match st_is_top_form raw with
-            | False => go fuel2 rest (add i 1) pending acc
+            | False => go fuel2 rest (i + 1) pending acc
             | True =>
                 let acc2 : List (Pair Nat Nat) := match pending with
                   | Nothing => acc | Just start => Cons (Pair Nat Nat) (MkPair Nat Nat start i) acc end in
                 let next : Maybe Nat := if st_top_definition raw then Just Nat i else Nothing Nat in
-                go fuel2 rest (add i 1) next acc2
+                go fuel2 rest (i + 1) next acc2
             end
           end
-        end) (add(nlines, 1)) lines 0 (Nothing Nat) []);
+        end) (nlines + 1) lines 0 (Nothing Nat) []);
 
 def st_split_asg (s : String) : Pair String String := match qt_find s ":=" with
     | Nothing => MkPair String String s ""
@@ -162,13 +162,13 @@ def st_starts_binding (before : String) : Bool :=
        end);
 
 def st_public_near (lines : List String) (start : Nat) : Bool :=
-    let from : Nat := if ltb_nat start 4 then 0 else sub start 4 in
+    let from : Nat := if start < 4 then 0 else start - 4 in
     (fix go (fuel : Nat) (i : Nat) (marked : Bool) : Bool := match fuel with
       | Z => marked
-      | S fuel2 => if ltb_nat i start then
+      | S fuel2 => if i < start then
           let line : String := nth String "" i lines in
           let next : Bool := if st_is_top_form line then False else orb (st_is_export_line line) marked in
-          go(fuel2, add i 1, next)
+          go(fuel2, i + 1, next)
         else marked
       end) 5 from False;
 
@@ -236,13 +236,13 @@ def st_scan_def_lines (mp : List (Pair String QrDiag)) (profile : String)
                       else if andb (st_top_definition before) (eq_nat(prim_string_length after_s, 0)) then
                         st_next_list_line remaining (S ix) next_codes
                       else st_nlines_sentinel in
-                    match eq_nat lit_ix st_nlines_sentinel with
+                    match lit_ix == st_nlines_sentinel with
                     | True => out2
-                    | False => let lit_raw : String := nth String "" (sub lit_ix ix) raw_rows in
+                    | False => let lit_raw : String := nth String "" (lit_ix - ix) raw_rows in
                         let col : Nat := match qt_find lit_raw "[" with
                           | Nothing => 1 | Just i => add i 1 end in
                         st_add out2 (qr_mk_finding mp profile "OURO-LINT041"
-                          (st_place path (add lit_ix 1) col)
+                          (st_place path (lit_ix + 1) col)
                           "list literal has no explicit expected `List` type at the binding boundary"
                           (qt_strip lit_raw))
                     end

@@ -17,6 +17,9 @@ def fx_k_num : Nat := 1;
 def fx_k_str : Nat := 2;
 def fx_k_sym : Nat := 3;
 def fx_k_byte : Nat := 4;
+def fx_k_interpolated : Nat := 5;
+def fx_k_numeric : Nat := 6;
+def fx_k_hole : Nat := 7;
 
 -- Codes 1..8 shape scope scans; higher codes only mark rule triggers.
 def fx_c_plain : Nat := 0;
@@ -39,6 +42,7 @@ def fx_c_semi : Nat := 16;
 def fx_c_cons : Nat := 17;
 def fx_c_nil : Nat := 18;
 def fx_c_succ : Nat := 19;
+def fx_c_operator : Nat := 20;
 
 -- Inline numerals compile to Peano chains rebuilt on every evaluation, so
 -- every number the lexer touches per token lives in a cached constant.
@@ -81,38 +85,69 @@ def fx_tok_text (t : FxTok) : String := let (MkFxTok _ _ _ _ _ _ x _) := t in x;
 
 def fx_tok_code (t : FxTok) : Nat := let (MkFxTok _ _ _ _ _ _ _ c) := t in c;
 
-def fx_tok_line_start (t : FxTok) : Nat := sub(fx_tok_start t, fx_tok_col t);
+def fx_tok_line_start (t : FxTok) : Nat := fx_tok_start t - fx_tok_col t;
 
-def fx_is_kind (t : FxTok) (k : Nat) : Bool := eq_nat(fx_tok_kind t, k);
+def fx_is_kind (t : FxTok) (k : Nat) : Bool := fx_tok_kind t == k;
 
 def fx_is_ident (t : FxTok) : Bool := fx_is_kind t fx_k_ident;
 
-def fx_has_code (t : FxTok) (c : Nat) : Bool := eq_nat(fx_tok_code t, c);
+def fx_has_code (t : FxTok) (c : Nat) : Bool := fx_tok_code t == c;
 
 -- Token texts are disjoint across kinds (symbols never spell identifiers,
 -- literals keep their quotes), so a text comparison alone identifies a word
 -- or a symbol.
 def fx_is_word (t : FxTok) (s : String) : Bool := str_eq(fx_tok_text t, s);
 
+-- Before an adjacent minus, end and ordinary names complete an operand.
+-- Contextual for and static are ordinary names when followed by that minus.
+private def fx_operand_prefixes : List String :=
+    ["axiom", "def", "do", "effect", "else", "extern", "fix", "fun", "handle", "if", "import",
+     "in", "inductive", "intrinsic", "let", "let!", "match", "open", "perform", "private",
+     "record", "representation", "then", "where", "with"];
+
+private def fx_ends_operand (t : FxTok) : Bool :=
+    if fx_is_kind t fx_k_sym then fx_has_code t fx_c_close
+    else if fx_is_ident t then notb (elem String str_eq (fx_tok_text t) fx_operand_prefixes)
+    else True;
+
+private def fx_touches_operand (pos : Nat) (tokens : List FxTok) : Bool := match tokens with
+    | Nil => False | Cons t _ => pos == fx_tok_end t && fx_ends_operand t end;
+
+private def fx_with_code (t : FxTok) (code : Nat) : FxTok :=
+    let (MkFxTok k s e l c b text _) := t in MkFxTok k s e l c b text code;
+
+-- Once "for name in" is complete, the fold opens an end-delimited scope.
+-- Its in belongs to the fold header and cannot close an enclosing let.
+private def fx_push_in (t : FxTok) (tokens : List FxTok) : List FxTok := match tokens with
+    | Nil => [t] | Cons name more => match more with
+      | Nil => Cons FxTok t tokens | Cons opening tail =>
+        if fx_is_word opening "for" then
+          if andb (fx_is_ident name) (notb (str_contains (fx_tok_text name) ".")) then
+            Cons FxTok (fx_with_code t fx_c_plain)
+              (Cons FxTok name (Cons FxTok (fx_with_code opening fx_c_block) tail))
+          else Cons FxTok t tokens
+        else Cons FxTok t tokens
+      end end;
+
 -- Range tests read compareNat directly: ltb_nat and leb_nat each add a call
 -- and a match on the per-character path. Lowercase letters come first.
 -- A..Z, then _ ; c is known to be below 'a'.
 def fx_upper_or_under (c : Nat) : Bool := match compareNat c ch_A with
     | LT => False | EQ => True
-    | GT => if let GT := (compareNat c ch_Z : Ordering) then eq_nat c ch_under else True
+    | GT => if let GT := (compareNat c ch_Z : Ordering) then c == ch_under else True
     end;
 
 def fx_ident_start (c : Nat) : Bool := match compareNat c ch_a with
-    | GT => leb_nat c ch_z | EQ => True | LT => fx_upper_or_under c end;
+    | GT => c <= ch_z | EQ => True | LT => fx_upper_or_under c end;
 
 -- Continuation bytes also admit digits and the prime.
 def fx_ident_cont (c : Nat) : Bool := match compareNat c ch_a with
-    | GT => leb_nat c ch_z | EQ => True
+    | GT => c <= ch_z | EQ => True
     | LT => match compareNat c ch_A with
       | LT => match compareNat c ch_zero with
-        | LT => eq_nat c ch_squote | EQ => True | GT => leb_nat c ch_nine end
+        | LT => c == ch_squote | EQ => True | GT => c <= ch_nine end
       | EQ => True
-      | GT => if let GT := (compareNat c ch_Z : Ordering) then eq_nat c ch_under else True
+      | GT => if let GT := (compareNat c ch_Z : Ordering) then c == ch_under else True
       end
     end;
 
@@ -130,7 +165,21 @@ def fx_take_while (keep : Nat -> Bool) : List Nat -> Nat -> FxPiece :=
     | Cons c rest => if keep c then go(rest, S n) else MkFxPiece src n
     end;
 
-def fx_not_lf (c : Nat) : Bool := notb (eq_nat c ch_lf);
+def fx_not_lf (c : Nat) : Bool := notb (c == ch_lf);
+
+private def fx_number_piece (rest : List Nat) (negative : Bool) : Pair Nat FxPiece :=
+    let whole : FxPiece := fx_take_while fx_ident_cont rest (S Z) in
+    let (MkFxPiece after count) := whole in
+    let single : Pair Nat FxPiece := MkPair Nat FxPiece (if negative then fx_k_numeric else fx_k_num) whole in
+    match after with
+    | Nil => single
+    | Cons dot digits => if eq_nat dot ch_dot then match digits with
+        | Nil => single
+        | Cons first fraction => if is_digit first then
+            MkPair Nat FxPiece fx_k_numeric (fx_take_while fx_ident_cont fraction (S (S count)))
+          else single
+        end else single
+    end;
 
 -- Qualified names stay one token: "Mod.name" is a single identifier as long as
 -- each dot is followed by an identifier start.
@@ -171,41 +220,54 @@ def fx_take_quote (quote : Nat) : Nat -> List Nat -> Nat -> Nat -> Nat -> FxQuot
 
 def fx_take_str : Nat -> List Nat -> Nat -> Nat -> Nat -> FxQuotedPiece := fx_take_quote ch_quote;
 
--- Two-character symbols: := => -> <- |> ??
 def fx_two_char (c : Nat) (d : Nat) : Bool :=
-    if eq_nat d ch_gt then
-      if eq_nat c ch_eq then True else if eq_nat c ch_minus then True else eq_nat c ch_pipe
-    else if eq_nat d ch_eq then eq_nat c ch_colon
-    else if eq_nat d ch_minus then eq_nat c ch_lt else andb(eq_nat c ch_qmark, eq_nat d ch_qmark);
+    if d == ch_gt then c == ch_eq || (c == ch_minus || c == ch_pipe)
+    else if d == ch_eq then c == ch_colon || (c == ch_eq || (c == ch_lt || c == ch_gt))
+    else if d == ch_minus then c == ch_lt
+    else c == d && orb (c == ch_amp) (orb (c == ch_pipe) (c == ch_qmark));
 
 def fx_sym_len (c : Nat) (rest : List Nat) : Nat :=
-    match rest with | Nil => S Z | Cons d _ => if fx_two_char c d then S (S Z) else S Z end;
+    match rest with | Nil => S Z | Cons d tail =>
+      if andb (eq_nat c ch_dot) (eq_nat d ch_dot) then
+        match tail with | Cons e _ => if eq_nat e ch_eq then 3 else 2 | Nil => 2 end
+      else if fx_two_char c d then S (S Z) else S Z end;
 
--- Symbols below ';' (59): ( ) ,
+-- Group delimiters, comma and arithmetic symbols below ';' (59).
 def fx_sym_code_low (c : Nat) : Nat :=
-    if eq_nat c ch_lparen then fx_c_open
-    else if eq_nat c ch_rparen then fx_c_close
-    else if eq_nat c ch_comma then fx_c_comma else fx_c_plain;
+    if c == ch_lparen then fx_c_open
+    else if c == ch_rparen then fx_c_close
+    else if c == ch_comma then fx_c_comma
+    else if c == ch_plus then fx_c_operator else if c == ch_minus then fx_c_operator
+    else if c == ch_star then fx_c_operator else if c == ch_slash then fx_c_operator
+    else if c == ch_percent then fx_c_operator else fx_c_plain;
 
 -- Symbols above '[' (91): ] { | }
 def fx_sym_code_high (c : Nat) : Nat :=
-    if eq_nat c ch_rbrack then fx_c_close
-    else if eq_nat c ch_pipe then fx_c_bar
-    else if eq_nat c ch_lbrace then fx_c_open
-    else if eq_nat c ch_rbrace then fx_c_close else fx_c_plain;
+    if c == ch_rbrack then fx_c_close
+    else if c == ch_pipe then fx_c_bar
+    else if c == ch_lbrace then fx_c_open
+    else if c == ch_rbrace then fx_c_close else fx_c_plain;
 
 -- Code of a one-character symbol, split on its byte value.
 def fx_sym_code1 (c : Nat) : Nat := match compareNat c ch_semi with
     | EQ => fx_c_semi | LT => fx_sym_code_low c
     | GT => match compareNat c ch_lbrack with
-      | LT => fx_c_plain | EQ => fx_c_open | GT => fx_sym_code_high c end
+      | LT => if c == ch_lt then fx_c_operator else if c == ch_gt then fx_c_operator else fx_c_plain
+      | EQ => fx_c_open | GT => fx_sym_code_high c end
     end;
 
-def fx_sym_code (c : Nat) (n : Nat) : Nat := match n with
+def fx_sym_code (c : Nat) (n : Nat) (rest : List Nat) : Nat := match n with
     | Z => fx_c_plain
     | S n1 => match n1 with
       | Z => fx_sym_code1 c
-      | S _ => if eq_nat c ch_lt then fx_c_bind else fx_c_plain
+      | S _ => match rest with | Nil => fx_c_plain | Cons d _ =>
+          if eq_nat d ch_eq then
+            if c == ch_lt then fx_c_operator else if c == ch_gt then fx_c_operator
+            else if c == ch_eq then fx_c_operator else fx_c_plain
+          else if c == ch_lt then fx_c_bind
+          else if c == d then
+            if orb (c == ch_amp) (c == ch_pipe) then fx_c_operator else fx_c_plain
+          else fx_c_plain end
       end
     end;
 
@@ -217,20 +279,20 @@ def fx_pick2 (text : String) (a : String) (ca : Nat) (b : String) (cb : Nat) : N
 -- Code of an identifier token, dispatched on its first byte so a token costs
 -- at most two string comparisons.
 def fx_word_code_lower (c : Nat) (text : String) : Nat :=
-    if eq_nat c fx_ch_m then fx_pick text "match" fx_c_block
-    else if eq_nat c fx_ch_e then fx_pick text "end" fx_c_end
-    else if eq_nat c fx_ch_l then fx_pick2 text "let" fx_c_let "let!" fx_c_let_bang
-    else if eq_nat c fx_ch_i then fx_pick2 text "in" fx_c_in "import" fx_c_import
-    else if eq_nat c fx_ch_d then fx_pick text "def" fx_c_def
-    else if eq_nat c fx_ch_f then fx_pick2 text "fix" fx_c_fix "fun" fx_c_fun
-    else if eq_nat c fx_ch_h then fx_pick text "handle" fx_c_block
-    else if eq_nat c fx_ch_o then fx_pick text "open" fx_c_let
-    else if eq_nat c fx_ch_a then fx_pick text "as" fx_c_as else fx_c_plain;
+    if c == fx_ch_m then fx_pick text "match" fx_c_block
+    else if c == fx_ch_e then fx_pick text "end" fx_c_end
+    else if c == fx_ch_l then fx_pick2 text "let" fx_c_let "let!" fx_c_let_bang
+    else if c == fx_ch_i then fx_pick2 text "in" fx_c_in "import" fx_c_import
+    else if c == fx_ch_d then fx_pick text "def" fx_c_def
+    else if c == fx_ch_f then fx_pick2 text "fix" fx_c_fix "fun" fx_c_fun
+    else if c == fx_ch_h then fx_pick text "handle" fx_c_block
+    else if c == fx_ch_o then fx_pick text "open" fx_c_let
+    else if c == fx_ch_a then fx_pick text "as" fx_c_as else fx_c_plain;
 
 def fx_word_code_upper (c : Nat) (text : String) : Nat :=
-    if eq_nat c fx_ch_S then fx_pick text "S" fx_c_succ
-    else if eq_nat c fx_ch_C then fx_pick text "Cons" fx_c_cons
-    else if eq_nat c fx_ch_N then fx_pick text "Nil" fx_c_nil else fx_c_plain;
+    if c == fx_ch_S then fx_pick text "S" fx_c_succ
+    else if c == fx_ch_C then fx_pick text "Cons" fx_c_cons
+    else if c == fx_ch_N then fx_pick text "Nil" fx_c_nil else fx_c_plain;
 
 -- Longest coded word is "import"/"handle" (6 bytes).
 def fx_word_max : Nat := 6;
@@ -247,7 +309,7 @@ def fx_word_code (c : Nat) (n : Nat) (text : String) : Nat := match compareNat n
 -- "let!" is one token: the bang is glued to the keyword.
 def fx_ident_piece (c : Nat) (cs : List Nat) : FxPiece :=
     let p : FxPiece := fx_take_ident fx_fuel_ident cs Z in
-    if eq_nat c fx_ch_l then
+    if c == fx_ch_l then
       if eq_nat(fx_piece_len p, fx_let_len) then
         match fx_piece_rest p with | Nil => p | Cons d rest =>
             if eq_nat d ch_bang then
@@ -296,29 +358,49 @@ def fx_lex_go (src : String) : Nat -> List Nat -> Nat -> Nat -> Nat -> Bool -> L
       | Nil => reverse_lin FxTok acc
       | Cons c rest => if eq_nat c ch_space then go fuel2 rest (S pos) line (S col) bol acc
         else
-          let raw_start : Bool := if eq_nat c source_ch_raw_r then source_is_raw_start cs else False in
+          let raw_start : Bool := eq_nat c source_ch_raw_r && source_is_raw_start cs in
           if raw_start then
             let (MkFxQuotedPiece rest2 n next_line next_col) :=
               fx_take_raw fuel2 (drop Nat 3 cs) 3 line (add col 3) in
             let stop : Nat := add pos n in
             go fuel2 rest2 stop next_line next_col False
               (Cons FxTok (MkFxTok fx_k_str pos stop line col bol (str_slice src pos n) fx_c_plain) acc)
-          else
-            let byte_start : Bool := if eq_nat c fx_ch_b then source_is_byte_start cs else False in
-            if byte_start then
+          else if fx_ident_start c then
+            let quoted : Bool := match rest with
+              | Cons q _ => eq_nat q ch_quote && (eq_nat c fx_ch_b || eq_nat c fx_ch_f)
+              | Nil => False end in
+            if quoted then
+              let kind : Nat := if eq_nat c fx_ch_b then fx_k_byte else fx_k_interpolated in
               let (MkFxQuotedPiece rest2 n next_line next_col) :=
-                fx_take_str fuel2 (drop Nat 2 cs) 2 line (add col 2) in
+                fx_take_str fuel2 (drop Nat 1 rest) 2 line (add col 2) in
               let stop : Nat := add pos n in
               go fuel2 rest2 stop next_line next_col False
-                (Cons FxTok (MkFxTok fx_k_byte pos stop line col bol (str_slice src pos n) fx_c_plain) acc)
-            else if fx_ident_start c then
+                (Cons FxTok (MkFxTok kind pos stop line col bol (str_slice src pos n) fx_c_plain) acc)
+            else
               let (MkFxPiece rest2 n) := fx_ident_piece c cs in
               let text : String := str_slice src pos n in
               let stop : Nat := add pos n in
+              let code : Nat := fx_word_code c n text in
+              let word : FxTok := MkFxTok fx_k_ident pos stop line col bol text code in
               go fuel2 rest2 stop line (add col n) False
-                (Cons FxTok (MkFxTok fx_k_ident pos stop line col bol text (fx_word_code c n text)) acc)
-            else match compareNat c ch_zero with
-              | LT => if eq_nat c ch_lf then go fuel2 rest (S pos) (S line) Z True acc
+                (if eq_nat code fx_c_in then fx_push_in word acc else Cons FxTok word acc)
+          else
+              let low : Bool := ltb_nat c ch_zero in
+              let number : Bool := if low then
+                  if eq_nat c ch_minus then match rest with
+                    | Cons digit _ => is_digit digit && notb (fx_touches_operand pos acc)
+                    | Nil => False end
+                  else False
+                else leb_nat c ch_nine in
+              if number then
+                -- A number that starts below '0' has a leading minus.
+                let (MkPair kind part) := fx_number_piece rest low in
+                let (MkFxPiece tail n) := part in
+                let stop : Nat := add pos n in
+                go fuel2 tail stop line (add col n) False
+                  (Cons FxTok (MkFxTok kind pos stop line col bol (str_slice src pos n) fx_c_plain) acc)
+              else if low then
+                if eq_nat c ch_lf then go fuel2 rest (S pos) (S line) Z True acc
                 else if orb(eq_nat c ch_quote, eq_nat c ch_squote) then
                   if source_is_multiline_start cs then
                     let rest2 : List Nat := match source_take_multiline cs with
@@ -350,10 +432,10 @@ def fx_lex_go (src : String) : Nat -> List Nat -> Nat -> Nat -> Nat -> Bool -> L
                       let stop : Nat := add pos n in
                       go fuel2 (drop Nat n cs) stop line (add col n) False
                         (Cons FxTok (MkFxTok fx_k_sym pos stop line col bol
-                          (str_slice src pos n) fx_c_plain) acc)
+                          (str_slice src pos n) (fx_sym_code c n rest)) acc)
                   | Nil => go fuel2 rest (S pos) line (S col) False
                         (Cons FxTok (MkFxTok fx_k_sym pos (S pos) line col bol
-                          (str_slice src pos (S Z)) fx_c_plain) acc)
+                          (str_slice src pos (S Z)) fx_c_operator) acc)
                   end
                 else if eq_nat c ch_tab then go fuel2 rest (S pos) line (S col) bol acc
                 else if eq_nat c ch_cr then go fuel2 rest (S pos) line (S col) bol acc
@@ -362,25 +444,22 @@ def fx_lex_go (src : String) : Nat -> List Nat -> Nat -> Nat -> Nat -> Bool -> L
                   let stop : Nat := add pos n in
                   go fuel2 (drop Nat n cs) stop line (add col n) False
                     (Cons FxTok (MkFxTok fx_k_sym pos stop line col bol
-                      (str_slice src pos n) (fx_sym_code c n)) acc)
-              | EQ =>
-                  -- Match the compiler's whole numeric word, including base markers.
-                  let (MkFxPiece rest2 n) := fx_take_while fx_ident_cont rest (S Z) in
-                  let stop : Nat := add pos n in
-                  go fuel2 rest2 stop line (add col n) False
-                    (Cons FxTok (MkFxTok fx_k_num pos stop line col bol (str_slice src pos n) fx_c_plain) acc)
-              | GT => if leb_nat c ch_nine then
-                  let (MkFxPiece rest2 n) := fx_take_while fx_ident_cont rest (S Z) in
-                  let stop : Nat := add pos n in
-                  go fuel2 rest2 stop line (add col n) False
-                    (Cons FxTok (MkFxTok fx_k_num pos stop line col bol (str_slice src pos n) fx_c_plain) acc)
+                      (str_slice src pos n) (fx_sym_code c n rest)) acc)
+              else
+                let n : Nat := fx_sym_len c rest in
+                if andb (eq_nat c ch_qmark) (eq_nat n (S Z)) then
+                  let part : FxPiece := match rest with | Nil => MkFxPiece rest n
+                    | Cons first _ => if fx_ident_start first then fx_take_while fx_ident_cont rest n
+                      else MkFxPiece rest n end in
+                  let (MkFxPiece tail size) := part in
+                  let stop : Nat := add pos size in
+                  go fuel2 tail stop line (add col size) False
+                    (Cons FxTok (MkFxTok fx_k_hole pos stop line col bol (str_slice src pos size) fx_c_plain) acc)
                 else
-                  let n : Nat := fx_sym_len c rest in
                   let stop : Nat := add pos n in
                   go fuel2 (drop Nat n cs) stop line (add col n) False
                     (Cons FxTok (MkFxTok fx_k_sym pos stop line col bol
-                      (str_slice src pos n) (fx_sym_code c n)) acc)
-              end
+                      (str_slice src pos n) (fx_sym_code c n rest)) acc)
       end
     end;
 

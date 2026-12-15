@@ -1,0 +1,62 @@
+import "../std/natx.ouro";
+
+-- A binary64 exponent needs at most 1023 shifts. Try the ten powers of two
+-- largest first when the recursion returns.
+private def literal_float_scale (value : Nat) (bound : Nat) (max_shift : Nat) : Pair Nat Nat :=
+    (fix scale (levels : Nat) (shift : Nat) (factor : Nat) : Pair Nat Nat :=
+      let start : Pair Nat Nat := MkPair Nat Nat 0 value in
+      match levels with
+      | Z => start
+      | S next =>
+          if orb (ltb_nat max_shift shift) (ltb_nat bound (mul value factor)) then start else
+            let (MkPair used scaled) := scale next (add shift shift) (mul factor factor) in
+            let total : Nat := add used shift in
+            let product : Nat := mul scaled factor in
+            if andb (leb_nat total max_shift) (leb_nat product bound)
+            then MkPair Nat Nat total product else MkPair Nat Nat used scaled
+      end) 10 1 2;
+
+-- The exact remainder determines ties. The last emitted bit gives the parity.
+private def literal_float_fraction (denominator : Nat) : Nat -> Nat -> Nat -> Bool -> Nat :=
+    fix emit (width : Nat) (bits : Nat) (remainder : Nat) (odd : Bool) : Nat :=
+      let twice : Nat := add remainder remainder in
+      match width with
+      | Z => match compareNat twice denominator with
+          | LT => bits | EQ => if odd then S bits else bits | GT => S bits end
+      | S next =>
+          let prefix : Nat := add bits bits in
+          if ltb_nat twice denominator then emit next prefix twice False
+          else emit next (S prefix) (sub twice denominator) True
+      end;
+
+private def literal_float_magnitude (width : Nat) (bias : Nat) (magnitude : Nat) (denominator : Nat)
+    : Maybe Nat :=
+    if ltb_nat magnitude denominator then
+      let room : Nat := sub bias 1 in
+      -- Keep scaled below the denominator. One further doubling exposes the
+      -- leading one if the exponent has room. Otherwise encode a subnormal.
+      let (MkPair used scaled) := literal_float_scale magnitude (sub denominator 1) room in
+      if ltb_nat used room then
+        let exponent : Nat := sub bias (S used) in
+        Just Nat (literal_float_fraction denominator width exponent (sub (add scaled scaled) denominator) False)
+      else Just Nat (literal_float_fraction denominator width 0 scaled False)
+    else
+      let (MkPair used scaled) := literal_float_scale denominator magnitude bias in
+      if ltb_nat magnitude (add scaled scaled) then
+        Just Nat (literal_float_fraction scaled width (add bias used) (sub magnitude scaled) False)
+      else Nothing Nat;
+
+-- Half the smallest binary64 subnormal has exactly 1075 decimal places.
+def literal_float_bits (wide : Bool) (negative : Bool) (magnitude : Nat) (places : Nat) : Maybe Nat :=
+    if ltb_nat 1075 places then Nothing Nat else
+      let width : Nat := if wide then 52 else 23 in
+      let bias : Nat := if wide then 1023 else 127 in
+      let stride : Nat := pow_nat 2 width in
+      let infinity : Nat := mul (S (add bias bias)) stride in
+      let sign : Nat := if negative then add infinity stride else 0 in
+      match magnitude with
+      | Z => Just Nat sign
+      | S _ => match literal_float_magnitude width bias magnitude (pow_nat 10 places) with
+          | Nothing => Nothing Nat
+          | Just bits => if ltb_nat bits infinity then Just Nat (add sign bits) else Nothing Nat end
+      end;
