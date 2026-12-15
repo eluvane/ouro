@@ -18,18 +18,18 @@ private def synthesis_input (parsed : InternState) (resolve : String -> Maybe Co
     let invalid := Left LspSynthesisResult CoreTerm SynthesisUnsupported in
     match fuel with
     | Z => Left LspSynthesisResult CoreTerm SynthesisBudget
-    | S next => let input := lower_unspan expr in
-      if let EVar id := (input : Expr) then
+    | S next => match lower_unspan expr with
+      | EVar id =>
         match resolve (str_of_codes (name_of_id parsed id)) with
         | Nothing => invalid | Just term => Right LspSynthesisResult CoreTerm term end
-      else if let ESort universe := (input : Expr) then Right LspSynthesisResult CoreTerm (CSort universe)
-      else if let EApp fn arg := (input : Expr) then
+      | ESort universe => Right LspSynthesisResult CoreTerm (CSort universe)
+      | EApp fn arg =>
         let? (Left, Right) : Either LspSynthesisResult CoreTerm do
           let head : CoreTerm := (convert next fn)?;
           let value : CoreTerm := (convert next arg)?;
           CApp head value
         end
-      else if let EPi name domain result := (input : Expr) then
+      | EPi name domain result =>
         if eqNat name 0 then
           let? (Left, Right) : Either LspSynthesisResult CoreTerm do
             let argument : CoreTerm := (convert next domain)?;
@@ -37,7 +37,12 @@ private def synthesis_input (parsed : InternState) (resolve : String -> Maybe Co
             CPi argument (lift 1 output)
           end
         else invalid
-      else invalid
+      | EHole _ | ENat _ | ELam _ _ _ | ELet _ _ _ _ | EAscribe _ _ | EMatch _ _ | EFix _ _ _ _
+      | EEffectRow _ _ | EPerform _ _ | EDo _ | EHandle _ _ | EBranch _ _ _ | ENoBranch
+      | EBinder _ _ _ | ENoBinder | EMultiMatch _ _ | EStr _ | EDoBind _ _ | EList _ | ESpan _ _ _
+      | EFallible _ _ _ _ | EOpen _ _ | EListSpread _ _ | ENamedCall _ _ | ERange _ _ _
+      | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ | ENumeric _ _ _ | EInterpolate _ _ _ | EOperator _ _ => invalid
+      end
     end;
 
 private def synthesis_branch_body (ordinal arity : Nat) (term : CoreTerm) : Maybe CoreTerm :=

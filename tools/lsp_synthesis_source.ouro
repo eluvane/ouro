@@ -160,21 +160,22 @@ private def synthesis_paths (state : InternState) (span : Nat -> Nat -> Maybe (P
       | S next =>
         let descend (step : LspSynthesisStep) (child : Expr) := visit next child (Cons LspSynthesisStep step path) in
         let (MkPair location expr) := span_peel 16 (Nothing (Pair Nat Nat)) node in
-        if let EHole _ := (expr : Expr) then
+        match expr with
+        | EHole _ =>
           if let Just tokens := location then let (MkPair first past) := tokens in
             if eqNat past (S first) then match span first past with
               | Nothing => []
               | Just input => if source_slot_equal interval input then [reverse_lin LspSynthesisStep path] else []
               end else []
           else []
-        else if let ELet name annotation value inner := (expr : Expr) then
+        | ELet name annotation value inner =>
           join (match annotation with | Just typ => descend (SynthesisInitializer typ) value | Nothing => [] end)
             (descend (SynthesisBinding (text name) annotation value) inner)
-        else if let ELam name _ inner := (expr : Expr) then descend (SynthesisLambda (text name)) inner
-        else if let EApp fn arg := (expr : Expr) then
+        | ELam name _ inner => descend (SynthesisLambda (text name)) inner
+        | EApp fn arg =>
           let argument := descend (SynthesisArgument fn) arg in
           if let EApp _ _ := lower_unspan fn then join (descend SynthesisFunction fn) argument else argument
-        else if let EMatch subject branches := (expr : Expr) then
+        | EMatch subject branches =>
           (fix arms (rows : Expr) : List (List LspSynthesisStep) :=
             if let EBranch pattern value rest := rows then
               match pattern with | Nil => arms rest
@@ -182,7 +183,12 @@ private def synthesis_paths (state : InternState) (span : Nat -> Nat -> Maybe (P
                   (arms rest)
               end
             else []) branches
-        else []
+        | EVar _ | ESort _ | ENat _ | EPi _ _ _ | EAscribe _ _ | EFix _ _ _ _
+        | EEffectRow _ _ | EPerform _ _ | EDo _ | EHandle _ _ | EBranch _ _ _ | ENoBranch
+        | EBinder _ _ _ | ENoBinder | EMultiMatch _ _ | EStr _ | EDoBind _ _ | EList _ | ESpan _ _ _
+        | EFallible _ _ _ _ | EOpen _ _ | EListSpread _ _ | ENamedCall _ _ | ERange _ _ _
+        | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ | ENumeric _ _ _ | EInterpolate _ _ _ | EOperator _ _ => []
+        end
       end) synthesis_path_limit body [];
 
 private def synthesis_goal_at (state : InternState) (span : Nat -> Nat -> Maybe (Pair Nat Nat)) (source : String)
