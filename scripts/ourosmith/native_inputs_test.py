@@ -38,12 +38,12 @@ class ManifestBatchesTests(unittest.TestCase):
         self.assertEqual(len(masters), 1)
         master = masters[0]
         ids = [line.split("\t", 1)[0] for line in master.splitlines()]
-        self.assertEqual(len(ids), 572)
+        self.assertEqual(len(ids), 578)
         self.assertEqual(len(set(ids)), len(ids))
         self.assertTrue(row_costs)
         self.assertLessEqual(row_costs.keys(), set(ids))
-        for prefix, count in (("ERGO.,REC.", 482), ("IMP.", 37), ("CHECK.", 53),
-                              ("ERGO.,REC.,IMP.,CHECK.", 572), ("ERGO.,REC.,IMP.", 519)):
+        for prefix, count in (("ERGO.,REC.", 482), ("IMP.", 37), ("CHECK.", 59),
+                              ("ERGO.,REC.,IMP.,CHECK.", 578), ("ERGO.,REC.,IMP.", 519)):
             with self.subTest(prefix=prefix):
                 expected = {name for name in ids if name.startswith(tuple(prefix.split(",")))}
                 self.assertEqual(len(expected), count)

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check the Win64 file metadata adapter against the Windows headers and API."""
 
 import argparse
