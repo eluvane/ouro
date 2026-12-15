@@ -1,21 +1,23 @@
-import "../../std/listx.ouro";
+-- The C backend imports this index. The bootstrap bridge needs plain prelude
+-- names, so this module and its dependencies must avoid private declarations.
+import "../base.ouro";
 
 inductive NatIndex (A : Type) : Type :=
   | NatIndexEmpty : NatIndex A
   | NatIndexNode : Nat -> Nat -> A -> NatIndex A -> NatIndex A -> NatIndex A;
 
-private def nat_index_height (A : Type) (tree : NatIndex A) : Nat :=
+def nat_index_height (A : Type) (tree : NatIndex A) : Nat :=
     match tree with | NatIndexEmpty => Z | NatIndexNode height _ _ _ _ => height end;
 
-private def nat_index_node (A : Type) (key : Nat) (value : A)
+def nat_index_node (A : Type) (key : Nat) (value : A)
     (left : NatIndex A) (right : NatIndex A) : NatIndex A :=
     NatIndexNode A (S (maxNat(nat_index_height A left, nat_index_height A right))) key value left right;
 
-private def nat_index_left_heavy (A : Type) (key : Nat) (value : A)
+def nat_index_left_heavy (A : Type) (key : Nat) (value : A)
     (left : NatIndex A) (right : NatIndex A) : NatIndex A :=
     match left with | NatIndexEmpty => nat_index_node A key value left right
     | NatIndexNode _ first first_value outer inner =>
-        if leb_nat(nat_index_height A inner, nat_index_height A outer) then
+        if compiler_le_nat(nat_index_height A inner, nat_index_height A outer) then
           nat_index_node A first first_value outer (nat_index_node A key value inner right)
         else match inner with
           | NatIndexEmpty => nat_index_node A first first_value outer (nat_index_node A key value inner right)
@@ -24,11 +26,11 @@ private def nat_index_left_heavy (A : Type) (key : Nat) (value : A)
                 (nat_index_node A key value inner_right right)
     end end;
 
-private def nat_index_right_heavy (A : Type) (key : Nat) (value : A)
+def nat_index_right_heavy (A : Type) (key : Nat) (value : A)
     (left : NatIndex A) (right : NatIndex A) : NatIndex A :=
     match right with | NatIndexEmpty => nat_index_node A key value left right
     | NatIndexNode _ last last_value inner outer =>
-        if leb_nat(nat_index_height A inner, nat_index_height A outer) then
+        if compiler_le_nat(nat_index_height A inner, nat_index_height A outer) then
           nat_index_node A last last_value (nat_index_node A key value left inner) outer
         else match inner with
           | NatIndexEmpty => nat_index_node A last last_value (nat_index_node A key value left inner) outer
@@ -37,15 +39,15 @@ private def nat_index_right_heavy (A : Type) (key : Nat) (value : A)
                 (nat_index_node A last last_value inner_right outer)
     end end;
 
-private def nat_index_balance (A : Type) (key : Nat) (value : A)
+def nat_index_balance (A : Type) (key : Nat) (value : A)
     (left : NatIndex A) (right : NatIndex A) : NatIndex A :=
-    if ltb_nat(S (nat_index_height A right), nat_index_height A left) then
+    if compiler_lt_nat(S (nat_index_height A right), nat_index_height A left) then
       nat_index_left_heavy A key value left right
-    else if ltb_nat(S (nat_index_height A left), nat_index_height A right) then
+    else if compiler_lt_nat(S (nat_index_height A left), nat_index_height A right) then
       nat_index_right_heavy A key value left right
     else nat_index_node A key value left right;
 
-private def nat_index_insert (A : Type) (replace : Bool) (key : Nat) (value : A) : NatIndex A -> NatIndex A :=
+def nat_index_insert (A : Type) (replace : Bool) (key : Nat) (value : A) : NatIndex A -> NatIndex A :=
     let canonical_key : Nat := add key Z in
   fix insert (tree : NatIndex A) : NatIndex A :=
     match tree with
@@ -66,7 +68,9 @@ def nat_index_lookup (A : Type) (tree : NatIndex A) (key : Nat) : Maybe A :=
 
 -- Duplicate keys keep the first value in input order.
 def nat_index_lookup_from (A : Type) (key_of : A -> Nat) (values : List A) : Nat -> Maybe A :=
-    let tree : NatIndex A := foldl A (NatIndex A)
-      (fun (index : NatIndex A) (value : A) => nat_index_insert A False (key_of value) value index)
-      (NatIndexEmpty A) values in
+    let tree : NatIndex A :=
+      (fix build (rest : List A) (index : NatIndex A) : NatIndex A := match rest with
+        | Nil => index
+        | Cons value tail => build tail (nat_index_insert A False (key_of value) value index)
+        end) values (NatIndexEmpty A) in
     nat_index_lookup A tree;

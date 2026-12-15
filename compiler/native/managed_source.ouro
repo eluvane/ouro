@@ -252,14 +252,32 @@ def managed_finish_plan_with_origins
                 (managed_finish_origins compiler raw finished))
               (managed_finish_program compiler contracts raw libraries finished)))) end;
 
-def managed_prepare_rechecked (fuel : Nat) (entry : Nat) (program : CheckedProgram)
+-- Keep the index bound to the entries used to classify this program's types.
+private inductive ManagedSourceContextData : Type :=
+  | ManagedSourceContextOf : CheckedProgram -> CheckEnvironment -> ManagedSourceContextData;
+
+def ManagedSourceContext : Type := ManagedSourceContextData;
+
+private def managed_source_context (program : CheckedProgram) : ManagedSourceContext :=
+    ManagedSourceContextOf program (check_environment_from_entries (checked_program_entries program));
+
+def managed_rechecked_types (normalize : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm)
+    (fuel : Nat) (program : CheckedProgram) : CompResult (Pair ManagedSourceContext (List Nat)) :=
+    let context : ManagedSourceContext := managed_source_context program in
+    let (ManagedSourceContextOf _ environment) := context in
+    match checked_program_type_globals_using
+      (fun (budget : Nat) (typ : CoreTerm) => normalize budget environment typ) fuel program with
+    | CErr err => CErr (Pair ManagedSourceContext (List Nat)) err
+    | COk types => COk (Pair ManagedSourceContext (List Nat)) (MkPair ManagedSourceContext (List Nat) context types) end;
+
+def managed_prepare_indexed (fuel : Nat) (entry : Nat) (context : ManagedSourceContext)
     (types : List Nat) : Either NativeLowerError ManagedSourcePlan :=
+    let (ManagedSourceContextOf program environment) := context in
     let maximum : Nat := foldr Entry Nat (fun (item : Entry) (other : Nat) => maxNat(lower_entry_max item, other))
       0 (checked_program_entries program) in
     let fresh : Nat := 2 * maximum + 64 in
     lower_bind Unit ManagedSourcePlan (lower_require(ltb_nat fresh pe_max_rva, LowerResourceExhausted))
       (fun (_ : Unit) =>
-        let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
         lower_bind Nat ManagedSourcePlan
         (managed_source_symbol_using(program, environment, [109,97,110,97,103,101,100,95,97,108,108,111,99,97,116,101,95,114,97,119] : List Nat))
         (fun (allocator : Nat) => lower_bind Nat ManagedSourcePlan
@@ -275,14 +293,22 @@ def managed_prepare_rechecked (fuel : Nat) (entry : Nat) (program : CheckedProgr
                   environment)
                   fuel entry fresh))))));
 
-def managed_build_rechecked (fuel : Nat) (entry : Nat) (program : CheckedProgram)
-    (types : List Nat) : Either NativeLowerError ManagedProgramParts :=
-    lower_bind ManagedSourcePlan ManagedProgramParts (managed_prepare_rechecked fuel entry program types)
+def managed_prepare_rechecked (fuel : Nat) (entry : Nat) (program : CheckedProgram)
+    (types : List Nat) : Either NativeLowerError ManagedSourcePlan :=
+    managed_prepare_indexed fuel entry (managed_source_context program) types;
+
+private def managed_build_prepared (fuel : Nat) (prepared : Either NativeLowerError ManagedSourcePlan)
+    : Either NativeLowerError ManagedProgramParts :=
+    lower_bind ManagedSourcePlan ManagedProgramParts prepared
       (fun (plan : ManagedSourcePlan) => match plan with | ManagedSourcePlanOf compiler contracts _ _ _ =>
         lower_bind (List MirFunction) ManagedProgramParts
           (lower_functions_from_environment fuel (managed_compiler_program compiler) (managed_compiler_environment compiler)
             contracts contracts)
           (managed_finish_plan fuel plan) end);
+
+def managed_build_rechecked (fuel : Nat) (entry : Nat) (program : CheckedProgram)
+    (types : List Nat) : Either NativeLowerError ManagedProgramParts :=
+    managed_build_prepared fuel (managed_prepare_rechecked fuel entry program types);
 
 def managed_lower_rechecked (fuel : Nat) (limits : MirLimits) (entry : Nat) (program : CheckedProgram)
     (types : List Nat) : Either NativeLowerError NativeLoweredProgram :=
@@ -293,9 +319,11 @@ def native_managed_lower_rechecked (limits : MirLimits) (entry : Nat) (rechecked
     : Either NativeSourceError NativeLoweredProgram :=
     let fuel : Nat := native_rechecked_fuel rechecked in
     let checked : CheckedProgram := native_rechecked_program rechecked in
-    match checked_program_type_globals_indexed source_normalize_indexed fuel checked with
+    match managed_rechecked_types source_normalize_indexed fuel checked with
     | CErr err => Left NativeSourceError NativeLoweredProgram (NativeSourceCheckError err)
-    | COk types => match managed_lower_rechecked fuel limits entry checked types with
+    | COk classified => let (MkPair context types) := classified in
+      match lower_bind ManagedProgramParts NativeLoweredProgram
+        (managed_build_prepared fuel (managed_prepare_indexed fuel entry context types)) (managed_validate_parts limits) with
       | Left err => Left NativeSourceError NativeLoweredProgram (NativeSourceLowerError err)
       | Right lowered => Right NativeSourceError NativeLoweredProgram lowered end end;
 

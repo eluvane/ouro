@@ -1251,10 +1251,12 @@ int main(int argc, char **argv)
 		extract_with = find_optional_in("extract_term_with_bindings", ouro_export_count_be(),
 						ouro_export_name_be, ouro_export_value_be);
 		if (extract_with != 0)
-			extract_with = ouro_clone_perm(ouro_apply(extract_with, bindings_v));
+			extract_with = ouro_apply(extract_with, bindings_v);
 		else
 			extract_with = find_in("extract_term_with", ouro_export_count_be(),
 					       ouro_export_name_be, ouro_export_value_be);
+		/* Keep the type index across the per-body heap resets. */
+		extract_with = ouro_clone_perm(ouro_apply(extract_with, type_ids_v));
 		if (module_emission)
 			emit_g = find_in("emit_globals", ouro_export_count_be(),
 					 ouro_export_name_be, ouro_export_value_be);
@@ -1337,8 +1339,7 @@ int main(int argc, char **argv)
 			{
 				ouro_v *ir;
 				ouro_v *chunk;
-				ir = ouro_apply(ouro_apply(extract_with, type_ids_v),
-					      bodies[i].term);
+				ir = ouro_apply(extract_with, bodies[i].term);
 				if (g_ntype > 0 || g_str_base > 0)
 					ir = rewrite_jsir(ir);
 				if (module_emission) {

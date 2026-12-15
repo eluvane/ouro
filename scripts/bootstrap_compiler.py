@@ -361,25 +361,37 @@ def source_checks(producer: Path, root: Path, roots: list[str], graph: dict, *, 
 
 
 def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record, *,
-                 emit_abi: bool = False, pipeline_root: Path | None = None) -> tuple[dict | None, dict | None]:
+                 emit_abi: bool = False, pipeline_root: Path | None = None,
+                 elapsed=time.perf_counter) -> tuple[dict | None, dict | None]:
     if emit_abi and (not tasks or tasks[-1][0] != ABI_CHECK_LABEL or tasks[-1][3] != ABI_ROOT
                      or tasks[-1][1][1:3] != ["check", ABI_ROOT]):
         fail("checked ABI C requires the final compiler ABI source check")
     abi_index = len(tasks) - 1 if emit_abi else None
+    retain_pipeline = emit_abi and (jobs > 1 or memory_mib >= 2 * MEMORY_MIB)
     pipeline_index = next((index for index, (_, _, root, source) in enumerate(tasks)
-                           if root == pipeline_root and source == PIPELINE_ROOT), None) if emit_abi and jobs > 1 else None
+                           if root == pipeline_root and source == PIPELINE_ROOT), None) if retain_pipeline else None
+    serial_pipeline = pipeline_index is not None and jobs == 1
+    pipeline_wait = {}
     group_job = None
-    if os.name == "nt" and jobs > 1:
+    if os.name == "nt" and (jobs > 1 or serial_pipeline):
         from ourosmith.windows_job import Job
         group_job = Job(memory_mib)
     readers, writers, grants = {}, {}, set()
     markers = {}
     checked = {}
 
-    def close_writer(index):
+    def close_writer(index, *, grant=False):
         fd = writers.pop(index, None)
         if fd is not None:
-            os.close(fd)
+            if index == pipeline_index and pipeline_wait:
+                pipeline_wait["worker_wait_finished_s"] = elapsed()
+            try:
+                if grant and os.write(fd, b"1") == 1:
+                    grants.add(index)
+            except BrokenPipeError:
+                pass
+            finally:
+                os.close(fd)
 
     def check_memory():
         if group_job and group_job.memory()[0]:
@@ -414,20 +426,20 @@ def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record, *,
                 if marker is not None and not marker.done():
                     marker.set_result(b"")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        # A thread observing the pipeline at its permission pipe holds memory and releases its CPU slot.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs + int(serial_pipeline)) as pool:
             futures = {}
-
-            def permit(index):
-                try:
-                    if not futures[index].done() and os.write(writers[index], b"1") == 1:
-                        grants.add(index)
-                except BrokenPipeError:
-                    pass
-                finally:
-                    close_writer(index)
 
             def plain_accepts(result):
                 return result.ok and result.stdout == "CHECK_OK\n" and not result.stderr
+
+            def source_accepted(index):
+                if index in markers:
+                    accepted = markers[index].result() == b"CHECK_OK\n"
+                    if accepted and serial_pipeline and index == pipeline_index and not pipeline_wait:
+                        pipeline_wait["worker_wait_started_s"] = elapsed()
+                    return accepted
+                return plain_accepts(futures[index].result()[0])
 
             def record_check(index, outcome):
                 result, row = outcome
@@ -440,6 +452,7 @@ def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record, *,
                     check_memory()
                 if index == pipeline_index:
                     row["pipeline_emission"] = True
+                    row.update(pipeline_wait)
                 record(result, row)
                 accepted = row["source_accepted"] if index in readers else plain_accepts(result)
                 if not accepted:
@@ -458,28 +471,30 @@ def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record, *,
                             command.extend(("--module", PIPELINE_MODULE))
                             options["pipeline_emission"] = True
                     futures[index] = pool.submit(invoke, label, command, root, index=index, options=options)
+                    if serial_pipeline and not source_accepted(index):
+                        break
                 if pipeline_index is None:
                     for index in range(len(tasks)):
                         if index == abi_index:
                             check_memory()
-                            permit(index)
+                            close_writer(index, grant=not futures[index].done())
                         record_check(index, futures[index].result())
                 else:
                     # Keep source order even when one accepted check stays alive to emit its C.
                     for index in range(len(tasks)):
-                        if index in markers:
-                            accepted = markers[index].result() == b"CHECK_OK\n"
-                        else:
-                            accepted = plain_accepts(futures[index].result()[0])
-                        if not accepted:
-                            for waiting in tuple(writers):
+                        if not source_accepted(index):
+                            for waiting in reversed(tuple(writers)):
                                 close_writer(waiting)
+                                if serial_pipeline and waiting in futures:
+                                    concurrent.futures.wait([futures[waiting]])
                             for finished in range(index + 1):
                                 record_check(finished, futures[finished].result())
                             fail("strict check did not return clean CHECK_OK for " + tasks[index][3])
                     check_memory()
-                    for index in readers:
-                        permit(index)
+                    for index in ((abi_index, pipeline_index) if serial_pipeline else readers):
+                        close_writer(index, grant=not futures[index].done())
+                        if serial_pipeline:
+                            futures[index].result()
                     for index in range(len(tasks)):
                         record_check(index, futures[index].result())
                 check_memory()
@@ -552,13 +567,18 @@ def bootstrap_worker_plan(config: dict, build) -> tuple[int, int, int | None, st
     return requested, workers, budget, note
 
 
-def stage_lanes(requested: int, budget: int | None) -> tuple[Allocation, Allocation] | None:
-    if requested <= 1:
-        return None
+def available_stage_memory(budget: int | None) -> int | None:
     available = repo_support.available_memory_mb()
     if available is not None:
         available -= MEMORY_RESERVE_MIB
-        budget = available if budget is None else min(available, budget)
+    limit = available_memory_mib(only_if_limited=True)
+    return min((value for value in (budget, available, limit) if value is not None), default=None)
+
+
+def stage_lanes(requested: int, budget: int | None) -> tuple[Allocation, Allocation] | None:
+    if requested <= 1:
+        return None
+    budget = available_stage_memory(budget)
     if budget is None:
         budget = 2 * MEMORY_MIB + (requested - 2) * WORKER_MEMORY_MIB
     if budget < 2 * MEMORY_MIB:
@@ -578,6 +598,11 @@ def command_concurrency(phases: list[dict]) -> dict[str, int]:
             if "started_s" in row and row["finished_s"] > row["started_s"]:
                 events.extend(((row["started_s"], 1, row["workers"]),
                                (row["finished_s"], -1, -row["workers"])))
+                if "worker_wait_finished_s" in row:
+                    pause = max(row["worker_wait_started_s"], row["started_s"])
+                    resume = min(row["worker_wait_finished_s"], row["finished_s"])
+                    if pause < resume:
+                        events.extend(((pause, 0, -1), (resume, 0, 1)))
                 release = phase.get("frontend_slot_released_s")
                 if row.get("wait_for_abi_slot") and release is not None and release < row["finished_s"]:
                     events.extend(((max(release, row["started_s"]), 0, 1), (row["finished_s"], 0, -1)))
@@ -752,9 +777,17 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             # POSIX has no shared job to enforce the sum of concurrent checks.
             estimate = COMPILE_WORKER_MEMORY_MIB if os.name == "nt" else MEMORY_MIB
             limits = resources(min(requested, len(checks)), estimate, budget)
+            check_memory = limits.memory_mib
+            if phase == "p2" and limits.jobs == 1 and PIPELINE_ROOT in selected["roots"]:
+                available = available_stage_memory(budget)
+                if available is not None and available >= 2 * MEMORY_MIB:
+                    check_memory = 2 * MEMORY_MIB
+                    phase_row["source_check_memory_mib"] = check_memory
+                    report["parallel_memory_mib"] = max(report["parallel_memory_mib"], check_memory)
             say(f"BOOTSTRAP: {phase}/checks count={len(checks)} jobs={limits.jobs}")
-            checked_c, checked_pipeline = strict_roots(checks, limits.jobs, limits.memory_mib, execute, finish,
-                                                        emit_abi=phase == "p2", pipeline_root=root)
+            checked_c, checked_pipeline = strict_roots(checks, limits.jobs, check_memory, execute, finish,
+                                                        emit_abi=phase == "p2", pipeline_root=root,
+                                                        elapsed=lambda: time.perf_counter() - started)
             if checked_pipeline is not None:
                 units = [part for name in graph[PIPELINE_ROOT] for part in ("--unit", name)]
                 argv = [str(producer), "check", PIPELINE_ROOT, FUEL, *units,

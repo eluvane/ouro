@@ -1160,6 +1160,43 @@ private def module_import_exports_laws : Bool :=
           (module_import_exports empty_intern [] [] cache [DImport 4, local, DImport 3, local]))
     end;
 
+private def module_import_order_law : Bool :=
+    let units : List SrcUnit := [mk_src_unit 1 [DImport 2, DImport 3] [],
+      mk_src_unit 2 [DAxiom 8 (ESort 0)] [], mk_src_unit (S (S Z)) [DImport 99] [],
+      mk_src_unit 3 [DImport 2] []] in
+    let find_decls : Nat -> Option (List Decl) := import_unit_lookup units in
+    match import_paths_using find_decls 1 with
+    | RErr _ _ => False
+    | ROk reached => andb (module_conflicts_equal reached [2, 3, 1])
+        (andb (module_export_dedup_equal (module_seed_units units reached) [MkPair Nat Nat 2 8])
+          (andb (module_name_ok (List ModuleExports) (module_export_cache units reached [] [] empty_intern))
+            (module_name_error (List Nat) errFuel 1
+              (run_import_paths 1 units (ImportPathVisit 1 [] [])))))
+    end;
+
+private def module_field_owner_law : Bool :=
+    let units : List SrcUnit := [mk_src_unit 1 [DImport 2, DImport 3] [],
+      mk_src_unit 2 [] [], mk_src_unit 3 [] []] in
+    let members : List ModuleMember := [MkModuleMember 3 7 70 True] in
+    let state : InternState := MkIntern [MkPair (List Nat) Nat [97] 7] 8 [] 0 in
+    let rules : List ModuleRule := [ModuleFieldGrant [90] 1 [97], ModuleFieldGrant [91] 2 [97]] in
+    let aliases : List ModuleAliasUnit := [MkModuleAliasUnit 1 [] rules] in
+    let markers : List (Pair (List Nat) Nat) := [MkPair (List Nat) Nat [90] 11, MkPair (List Nat) Nat [91] 12] in
+    let expected : ModuleMaps := module_marker_maps units [] aliases state 1 [2, 3, 1] []
+      rules members [] False markers (MkModuleMaps [] [] []) in
+    match module_field_decision units [] [] state 1 [97] members False with
+    | ModuleAbsent => False | ModuleAmbiguous => False
+    | ModuleFound symbol => if eqNat symbol 70 then match module_maps_for units aliases members [] markers [] state 1 False with
+        | RErr _ _ => False
+        | ROk result => let (MkPair maps _) := result in
+            let (MkModuleMaps _ refs errors) := maps in
+            let (MkModuleMaps _ wanted_refs wanted_errors) := expected in
+            andb (module_export_dedup_equal refs wanted_refs) (andb (module_export_dedup_equal errors wanted_errors)
+              (andb (module_collision_equal (module_lookup 11 refs) (Just Nat 70))
+                (module_collision_equal (module_lookup 12 errors) (Just Nat 5))))
+        end else False
+    end;
+
 def module_export_dedup_wide_case (wide : Nat) (equivalent : Nat) (next : Nat) : Bool :=
   module_export_dedup_equal
     (module_unique_exports
@@ -1173,6 +1210,8 @@ def module_export_dedup_wide_case (wide : Nat) (equivalent : Nat) (next : Nat) :
 
 def module_export_dedup_laws : List Test :=
     [ assert_true "imported exports retain declaration order and rightmost missing import" module_import_exports_laws
+    , assert_true "indexed imports share dependency order and preserve first unit and fuel" module_import_order_law
+    , assert_true "field grants use the dependency order of their owner" module_field_owner_law
     , assert_true "unique exports keep empty input"
         (module_export_dedup_equal
           (module_unique_exports (Nil (Pair Nat Nat))) (Nil (Pair Nat Nat)))

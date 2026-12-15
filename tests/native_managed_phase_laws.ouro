@@ -377,6 +377,22 @@ private def managed_lookup_scope (_ : Unit) : Bool :=
       [erased (CApp (CRel 1) (CRel 0)), notb (erased (CApp (CRel 0) (CRel 1))),
        notb (erased (CRel 3)), erased (CSort 0), pe_bytes_equal ids [4, 8]];
 
+private def managed_classified_alias (_ : Unit) : Bool :=
+    let entries : List Entry := [MkEntry(2, CPi(CSort 0, CConst 1), Nothing CoreTerm),
+      MkEntry(1, CSort 1, Just CoreTerm (CSort 0))] in
+    let program : CheckedProgram := CheckedProgramOf empty_intern entries (lower_expected_bodies (reverse Entry entries)) in
+    match managed_rechecked_types source_normalize_indexed 0 program with
+    | COk _ => False
+    | CErr err => let (ErrCode code detail) := err in
+      match managed_rechecked_types source_normalize_indexed 500 program with
+      | CErr _ => False
+      | COk classified => let (MkPair context types) := classified in
+        andb (andb (eqNat code 44) (eqNat detail 0)) (andb (pe_bytes_equal types [2, 1])
+          (andb (managed_lookup_error ManagedSourcePlan 1 0 (managed_prepare_indexed 500 2 context types))
+            (managed_lookup_error NativeLoweredProgram 1 0 (managed_lower_rechecked 500 mir_default_limits 2 program types))))
+      end
+    end;
+
 def managed_lookup_tests (_ : Unit) : List StartupTest :=
     [startup_test_assert "role lookup and membership preserve distinct duplicate rules" (managed_lookup_roles MkUnit),
      startup_test_assert "application spines retain argument order and exact fuel" (managed_lookup_spine MkUnit),
@@ -386,7 +402,8 @@ def managed_lookup_tests (_ : Unit) : List StartupTest :=
      startup_test_assert "roles and constructor reservations never replace a standalone global" (managed_lookup_reserved MkUnit),
      startup_test_assert "global lookup preserves wide and Peano-built IDs and exact missing payloads" (managed_lookup_numeric MkUnit),
      startup_test_assert "global lookup retains exact close and check errors before erasure" (managed_lookup_failures MkUnit),
-     startup_test_assert "checked and strict-replayed identity retains its body and managed closure" (managed_lookup_checked_source MkUnit)];
+     startup_test_assert "checked and strict-replayed identity retains its body and managed closure" (managed_lookup_checked_source MkUnit),
+     startup_test_assert "managed type aliases preserve order, fuel failure and missing runtime symbols" (managed_classified_alias MkUnit)];
 
 def managed_entry_index_same (entries : List Entry) (id : Nat) : Bool :=
     let compiler : ManagedCompiler := managed_lookup_raw entries in

@@ -588,6 +588,20 @@ def native_origin_transport_unknown : Bool :=
       (Nothing MirType) 0 [MirBlockDef 0 ([] : List MirInstruction) MirTrap] in
     native_origin_unknown_owner 77 (native_origins_rows (managed_origins (managed_add_function function state)));
 
+private def native_origin_missing_runtime : Bool :=
+    match compile_checked_source 1000 (prim_string_to_char_codes native_origin_map_source) with
+    | CErr _ => False
+    | COk program => match compiler_test_name program "value" with
+      | Nothing => False
+      | Just entry =>
+        let missing (error : NativeLowerError) : Bool := if let LowerUnknownGlobal id := error then eqNat id 0 else False in
+        if let Left original := native_debug_build_managed 1000 entry program ([] : List Nat) then
+          if let Left observed := native_debug_managed_checked 1000 mir_default_limits entry program then
+            if let NativeSourceLowerError failure := (observed : NativeSourceError) then andb (missing original) (missing failure)
+            else False
+          else False
+        else False end end;
+
 def native_origin_transport_recheck : Bool :=
     let forged : CheckedProgram := CheckedProgramOf empty_intern
       [MkEntry 1 (CSort 0) (Just CoreTerm (CSort 0))] ([] : List (Pair Nat CoreTerm)) in
@@ -649,7 +663,8 @@ def native_origin_transport_state_fields : Bool :=
     end;
 
 def native_source_debug_tests : List StartupTest :=
-    [startup_test_assert "RVA intervals keep original envelopes and explicit startup unknown" native_origin_map_boundaries,
+    [startup_test_assert "debug preparation preserves missing runtime errors after classification" native_origin_missing_runtime,
+     startup_test_assert "RVA intervals keep original envelopes and explicit startup unknown" native_origin_map_boundaries,
      startup_test_assert "path mapping uses exact source paths" native_origin_map_paths,
      startup_test_assert "duplicate function transport refuses mapping" (native_origin_map_bad_trace 0),
      startup_test_assert "missing function transport refuses mapping" (native_origin_map_bad_trace 1),

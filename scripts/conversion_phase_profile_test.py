@@ -9,6 +9,7 @@ from unittest.mock import patch
 import conversion_phase_profile as phase
 import conversion_trace_build as trace_build
 from repo_support import hash_json, sha256_bytes
+from scoped_host_exports_test import source as export_source
 
 
 FULL_MEMORY_LABELS = (
@@ -374,6 +375,29 @@ def generated_getter(gid, arity, value):
 
 
 class GetterBindingTests(unittest.TestCase):
+    def test_import_phase_labels_wrap_only_the_worker_used_by_both_paths(self):
+        labels = ("resolve_import_paths", "module_seed_units", "module_export_cache", "module_marker_maps")
+        implementations = ("import_paths_using", "module_seed_units_using",
+                           "module_export_cache_using", "module_marker_maps_using")
+        units = (trace_build.IMPORT_RESOLVE, trace_build.REGISTRY_BASE, trace_build.REGISTRY, trace_build.ENTRY)
+        sources = {unit: (trace_build.ROOT / unit).read_text(encoding="utf-8") for unit in units}
+        hooks = {name: trace_build.HOOKS[name] for name in labels}
+        rows = list(zip(labels, range(1, 5), strict=True))
+        arities = {}
+        for gid, (name, implementation) in enumerate(zip(labels, implementations, strict=True), 5):
+            owner, arity = trace_build.PHASE_HOOKS_V2[name]
+            rows.append((f"_ouro_m_{units.index(owner)}_{implementation}", gid))
+            arities[gid] = arity
+        rows.extend(zip(trace_build.LOOKUP, (9, 10), strict=True))
+        emitted = export_source(rows, arities=arities)
+        with patch.object(trace_build, "HOOKS", hooks):
+            getters = trace_build.trace_getters(emitted, units, sources, trace_build.ScopedExportIndex())
+            instrumented = trace_build.hook_getters(emitted, getters)
+        for gid, name in enumerate(labels, 5):
+            self.assertEqual(getters[name], f"ouro_g{gid}")
+            self.assertIn(f"ouro_c{gid}=ouro_phase_wrap_{name}(ouro_clos(ouro_f{gid}_,env))", instrumented)
+            self.assertEqual(instrumented.count(f"=ouro_phase_wrap_{name}("), 1)
+
     def test_observer_wraps_the_whole_stock_value_and_preserves_a_fix(self):
         definitions = (
             ("module_members", 12, 7, "ouro_wrap_module_pure_scope(ouro_clos(ouro_f12_,env),7)"),

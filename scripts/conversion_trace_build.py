@@ -71,6 +71,13 @@ PHASE_HOOKS_V2 = {
     "module_unique_exports": (REGISTRY_BASE, 1),
 }
 PHASE_WRAPPER_PREFIX = "ouro_phase_wrap_"
+# One shared getter records each phase for indexed and standalone callers.
+PHASE_SOURCES = {
+    "resolve_import_paths": ("import_paths_using", False),
+    "module_seed_units": ("module_seed_units_using", False),
+    "module_export_cache": ("module_export_cache_using", True),
+    "module_marker_maps": ("module_marker_maps_using", True),
+}
 HOOKS = {
     "conv_checked_worker": ("compiler/file_elab_core.ouro", "ouro_trace_wrap_conversion"),
     "check_indexed_declaration": ("compiler/file_elab.ouro", "ouro_trace_wrap_declaration"),
@@ -179,19 +186,29 @@ def hook_getters(text, getters):
     return result
 
 
-def instrument(text, units, sources):
-    index = ScopedExportIndex()
-    # Stock host aliases share getters with the original exports.
-    original = current_native_scoped_original(text, units, units, ENTRY, sources, export_index=index)
-    routes = [(name, name, (owner,)) for name, (owner, _) in HOOKS.items()]
-    routes.extend((name, name, (ENTRY,)) for name in LOOKUP)
-    getters = scoped_host_export_getters(original, units, units, ENTRY, sources, routes, export_index=index)
-    missing = {name for name, _, _ in routes} - getters.keys()
+def trace_getters(original, units, sources, index):
+    public = [(name, name, (ENTRY,)) for name in LOOKUP]
+    private = []
+    for name, (owner, _) in HOOKS.items():
+        source_name, is_private = PHASE_SOURCES.get(name, (name, False))
+        (private if is_private else public).append((name, source_name, (owner,)))
+    getters = scoped_host_export_getters(original, units, units, ENTRY, sources, public, export_index=index)
+    if private:
+        getters.update(scoped_host_export_getters(original, units, units, ENTRY, sources, private,
+                                                  export_index=index, private_getters=True))
+    missing = (HOOKS.keys() | set(LOOKUP)) - getters.keys()
     if missing:
         raise RuntimeError(f"missing conversion trace bindings: {', '.join(sorted(missing))}")
     if len(set(getters.values())) != len(getters):
         raise RuntimeError("aliased conversion trace bindings")
+    return getters
 
+
+def instrument(text, units, sources):
+    index = ScopedExportIndex()
+    # Stock host aliases share getters with the original exports.
+    original = current_native_scoped_original(text, units, units, ENTRY, sources, export_index=index)
+    getters = trace_getters(original, units, sources, index)
     tables = index.tables_for(text, "")
     indices = {name: tables.labels[name] for name in LOOKUP}
     if any(tables.getters[indices[name]] != getters[name] for name in LOOKUP):

@@ -123,6 +123,11 @@ completion record for each version. The single-source forms are `SOURCE
 STDIN_BYTES` and `SOURCE file PATH`. On Windows the two versions share the
 worker's 120-second deadline and memory cap.
 
+Within one edit, the compiler reuses import preprocessing only for a unit
+at the same position with the same path and source bytes. It expands records
+again with the current registry and resolves the candidate's imports before
+checking its declarations. No prepared source survives the pair of checks.
+
 POSIX C-host bounded capture returns OS status 120. The frontend then uses file mode and
 `process_run_expected_codes`. On this path the 120-second deadline and memory
 cap do not apply. If the worker hangs, the caller can wait indefinitely.

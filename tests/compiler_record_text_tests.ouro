@@ -16,6 +16,11 @@ def record_test_preprocess (reg : RecReg) (source : List Nat)
     preprocess_records_reg (Nil Nat) record_test_no_imports reg source in
   let (MkPair _ result) := tagged in MkPair RecReg PrepResult next result;
 
+private def record_test_names (source : String) : String :=
+    let (MkPair names atoms) := record_source_names True True (str_codes source) in
+    let joined (words : List (List Nat)) : String := str_join "," (map (List Nat) String str_of_codes words) in
+    str_cat3 (joined names) "/" (joined atoms);
+
 private def record_test_output (reg : RecReg) (input : List Nat)
     (check : List Nat -> Bool) : Bool :=
   let (MkPair _ result) := record_test_preprocess reg input in
@@ -712,6 +717,18 @@ def record_test_scanners : List Test :=
         "a,b,R,E,I"
     , assert_eq "empty declaration source has no names"
         (str_join(",", map(List Nat, String, str_of_codes, collect_decl_names []))) ""
+    , assert_eq "declaration and bare names retain order across constructors and qualified keywords"
+        (record_test_names "record R where constructor -- def hidden\n Named end; A@def M; def def Next; bare bare A@")
+        "R,M,def/A@,bare,bare,Next,def,def,M,end,constructor,where,R,record"
+    , assert_eq "constructor, numeric and quoted names retain their identifier boundaries"
+        (record_test_names "record A where constructor def B end; A@3tail; def 4Thing; def 'x';")
+        "A,B,4Thing,'x'/def,Thing,def,end,B,constructor,where,A,record"
+    , assert_eq "a raw literal after a declaration keyword hides only the bare names"
+        (record_test_names "def r#\"x\" def exposed \"y\"# def last")
+        "r,exposed,last/last,def,def"
+    , assert_eq "a raw literal after a qualification marker hides only the declaration names"
+        (record_test_names "A@r#\"x\" def hidden \"y\"# def last")
+        "last/last,def,hidden,def"
     , assert_true "qualified and hidden accessor spellings are not bare binders"
         (notb (name_in (str_codes "Point_x")
           (record_bare_atoms

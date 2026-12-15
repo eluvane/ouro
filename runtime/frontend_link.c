@@ -2373,6 +2373,7 @@ ouro_v *ouro_export_value_fe(int i)
    diagnostic N1 executable explicitly enables these progress messages. */
 static int g_fe_progress;
 static int g_fe_lowering_timings;
+static int g_fe_managed_type_index_timing;
 static void (*g_fe_codegen_timing)(const char *);
 static unsigned long g_pe_function_scan_calls;
 static unsigned long g_fe_prepare_depth;
@@ -2386,6 +2387,11 @@ void ouro_fe_set_progress(int enabled)
 void ouro_fe_set_lowering_timings(int enabled)
 {
 	g_fe_lowering_timings = enabled != 0;
+}
+
+void ouro_fe_set_managed_type_index_timing(int enabled)
+{
+	g_fe_managed_type_index_timing = enabled != 0;
 }
 
 void ouro_fe_set_codegen_timings(void (*emit)(const char *))
@@ -2532,10 +2538,14 @@ static void native_lower_progress(const char *phase)
 static ouro_v *check_environment_entries(ouro_env *env, ouro_v *entries)
 {
 	ouro_v *result;
-	if (g_fe_lowering_timings && g_fe_prepare_depth != 0)
+	if (g_fe_managed_type_index_timing)
+		native_lower_progress("native-types-environment-start");
+	else if (g_fe_lowering_timings && g_fe_prepare_depth != 0)
 		native_lower_progress("native-prepare-environment-start");
 	result = ouro_apply(ouro_get(env, 0), entries);
-	if (g_fe_lowering_timings && g_fe_prepare_depth != 0)
+	if (g_fe_managed_type_index_timing)
+		native_lower_progress("native-types-environment-end");
+	else if (g_fe_lowering_timings && g_fe_prepare_depth != 0)
 		native_lower_progress("native-prepare-environment-end");
 	return result;
 }

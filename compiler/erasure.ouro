@@ -2,7 +2,7 @@
 -- Kept off the JsIR/C printer modules so the native compiler cone does not
 -- import extract.ouro or jsir.ouro.
 
-import "../std/data.ouro", "base.ouro", "core.ouro";
+import "../std/data.ouro", "base.ouro", "core.ouro", "native/nat_index.ouro";
 
 -- Binder: (name-id, erased?).
 inductive BEntry : Type :=
@@ -18,16 +18,27 @@ def is_type_arg_rel (i : Nat) (ctx : List BEntry) : Bool := match nth_b ctx i wi
     | Just b => match b with | MkB _ erased => erased end
     end;
 
--- An application takes its classification from its head. A local reference
--- qualifies if its binder is erased. A constant qualifies if its ID is in
--- type_globals.
-def is_type_arg_by (type_globals : List Nat) (erased : Nat -> Bool) : CoreTerm -> Bool :=
+def erasure_type_global_lookup (names : List Nat) : Nat -> Bool :=
+    match names with
+    | Nil => fun (_ : Nat) => False
+    | Cons _ _ => let lookup : Nat -> Maybe Nat := nat_index_lookup_from Nat (fun (name : Nat) => name) names in
+        fun (name : Nat) => if let Just _ := lookup name then True else False
+    end;
+
+-- An application takes its classification from its head.
+def is_type_arg_using (type_global erased : Nat -> Bool) : CoreTerm -> Bool :=
   fix classify (t : CoreTerm) : Bool := match t with
     | CSort _ => True | CPi _ _ => True | CInd _ => True
     | CRel i => erased i | CLam _ _ => False | CApp f _ => classify f
-    | CLetIn _ _ _ => False | CConst n => memNat n type_globals
+    | CLetIn _ _ _ => False | CConst n => type_global n
     | CConstruct _ _ _ => False | CStrBytes _ _ => False | CStrLit _ _ => False
     | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False end;
+
+def is_type_arg_by (type_globals : List Nat) : (Nat -> Bool) -> CoreTerm -> Bool :=
+    is_type_arg_using (fun (name : Nat) => memNat name type_globals);
+
+def is_type_arg_ctx_using (type_global : Nat -> Bool) (t : CoreTerm) (ctx : List BEntry) : Bool :=
+    is_type_arg_using type_global (fun (i : Nat) => is_type_arg_rel i ctx) t;
 
 def is_type_arg_ctx_with (type_globals : List Nat) (t : CoreTerm) (ctx : List BEntry) : Bool :=
     is_type_arg_by type_globals (fun (i : Nat) => is_type_arg_rel i ctx) t;

@@ -179,39 +179,70 @@ def record_take_atom (src : List Nat) : Pair (List Nat) (List Nat) :=
     end
   | Nil => MkPair (List Nat) (List Nat) id after end;
 
--- A bare generated name may bind a local parameter or a declaration. Such
--- names make record sugar emit a compiler-owned alias for its actual owner.
-def record_bare_atoms (src : List Nat) : List (List Nat) :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (in_record : Bool)
-      (acc : List (List Nat)) : List (List Nat) := match fuel with
-    | Z => acc
-    | S remaining => match xs with | Nil => acc
-      | Cons c rest =>
-          if source_is_comment xs then go remaining (source_skip_line rest) False in_record acc
-          else if source_is_literal_start literal_prior xs then
-            go remaining (source_skip_literal xs) False in_record acc
+private def record_decl_keyword (name : List Nat) : Bool :=
+    if source_bytes_equal name w_def then True
+    else if source_bytes_equal name w_axiom then True
+    else if source_bytes_equal name w_inductive then True
+    else if source_bytes_equal name w_effect then True
+    else if source_bytes_equal name w_record then True
+    else if source_bytes_equal name w_intrinsic_p then True
+    else source_bytes_equal name w_extern_p;
+
+private def record_name_lists (decls atoms : List (List Nat))
+    : Pair (List (List Nat)) (List (List Nat)) :=
+    MkPair (List (List Nat)) (List (List Nat)) (reverse_lin (List Nat) decls) atoms;
+
+-- Declaration names use source order. Bare names use reverse order and keep duplicates.
+def record_source_names (want_decls want_atoms : Bool) (src : List Nat)
+    : Pair (List (List Nat)) (List (List Nat)) :=
+  (fix go (fuel : Nat) (xs : List Nat) (decls_on atoms_on prior expect_name skip_atom in_record : Bool)
+      (decls atoms : List (List Nat)) : Pair (List (List Nat)) (List (List Nat)) :=
+    match fuel with | Z => record_name_lists decls atoms
+    | S remaining => match xs with | Nil => record_name_lists decls atoms
+      | Cons byte rest =>
+          if source_is_ws byte then
+            go remaining (skip_ws_p rest) decls_on atoms_on False expect_name skip_atom in_record decls atoms
+          else if source_is_comment_after_head byte rest then
+            go remaining (source_skip_line rest) decls_on atoms_on False expect_name skip_atom in_record decls atoms
           else
-            match source_is_ident_start c with
-            | False => go remaining rest (source_is_ident_char c) in_record acc
-            | True => let (MkPair name after) := source_take_ident xs in
-                let bare (atom : List Nat) (tail : List Nat) : List (List Nat) :=
-                  let next_record : Bool :=
-                    if source_bytes_equal atom w_record then True
-                    else if source_bytes_equal atom w_end then False else in_record in
-                  let next : List Nat := if in_record then
-                    if source_bytes_equal atom w_constructor then source_skip_ident (skip_ws_p tail) else tail
-                    else tail in
-                  go remaining next True next_record (Cons (List Nat) atom acc) in
-                match after with | Nil => bare name after
-                | Cons mark suffix => if eqNat mark 64 then
-                    let has_member : Bool := match suffix with
-                      | Nil => False | Cons first _ => source_is_ident_char first end in
-                    if has_member then go remaining (source_skip_ident suffix) True in_record acc
-                    else bare (append Nat name [mark]) suffix
-                  else bare name after end
-            end
+            let literal : Bool := source_is_literal_start_after_head prior byte rest in
+            let word : Bool := if literal then False else source_is_ident_start byte in
+            let forced : Bool := if orb expect_name skip_atom then source_is_ident_char byte else False in
+            let split : Bool := if word then False else if forced then
+              andb (andb decls_on atoms_on) (if expect_name then notb skip_atom else skip_atom) else False in
+            -- A required name may consume the r of a raw literal, a digit, or a quote.
+            -- Only split the suffix when the two readers consume different tokens.
+            if split then
+              let (MkPair all_decls _) := go remaining xs True False prior expect_name False False decls (Nil (List Nat)) in
+              let (MkPair _ all_atoms) := go remaining xs False True prior False skip_atom in_record (Nil (List Nat)) atoms in
+              MkPair (List (List Nat)) (List (List Nat)) all_decls all_atoms
+            else if orb word forced then
+              let (MkPair name after) := source_take_ident xs in
+              let names : List (List Nat) := if expect_name then Cons (List Nat) name decls else decls in
+              let next_decl : Bool := if decls_on then if expect_name then False else record_decl_keyword name else False in
+              if orb skip_atom (notb atoms_on) then
+                go remaining after decls_on atoms_on True next_decl False in_record names atoms
+              else
+                let bare (tail : List Nat) : Pair (List (List Nat)) (List (List Nat)) :=
+                  let inside : Bool := if source_bytes_equal name w_record then True
+                    else if source_bytes_equal name w_end then False else in_record in
+                  let constructor : Bool := if in_record then source_bytes_equal name w_constructor else False in
+                  go remaining tail decls_on atoms_on True next_decl constructor inside names (Cons (List Nat) name atoms) in
+                match after with | Nil => bare after
+                  | Cons mark suffix => if eqNat mark 64 then
+                      let member : Bool := match suffix with | Nil => False | Cons first _ => source_is_ident_char first end in
+                      go remaining suffix decls_on atoms_on False False member in_record names
+                        (if member then atoms else Cons (List Nat) (append Nat name [mark]) atoms)
+                    else bare after
+                  end
+            else if literal then
+              go remaining (source_skip_literal xs) decls_on atoms_on False False False in_record decls atoms
+            else go remaining rest decls_on atoms_on (source_is_ident_char byte) False False in_record decls atoms
       end
-    end) (S (length Nat src)) src False False (Nil (List Nat));
+    end) (S (length Nat src)) src want_decls want_atoms False False False False (Nil (List Nat)) (Nil (List Nat));
+
+def record_bare_atoms (src : List Nat) : List (List Nat) :=
+    snd (List (List Nat)) (List (List Nat)) (record_source_names False True src);
 
 def record_qualifier (name : List Nat) : List Nat := match record_marker_parts (trim_bytes name) with
   | Nothing => Nil Nat

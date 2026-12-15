@@ -436,13 +436,17 @@ combines compiler and acceptance source checks in one group. The coordinator
 writes results in source order and waits for the checks before starting emission.
 
 P1 keeps the checked program for `tests/compiler_abi_tests.ouro` in memory.
-With at least two source-check slots, it also retains the checked
-`compiler/pipeline.ouro` program for the `_pl` frontend unit. After each
+With at least two source-check slots, or one slot and at least 6144 MiB,
+it also retains `compiler/pipeline.ouro` for the `_pl` frontend unit. After each
 `CHECK_OK`, `--emit-c-after-checks` waits for ASCII `1` on stdin. The
 coordinator sends permission after every root is accepted.
 
 With two slots, ordinary checks share the second slot before the pipeline check starts.
-With one slot, `_pl` uses the ordinary translation-unit emission path.
+With one slot, the pipeline process waits while the remaining roots are checked.
+The ABI process finishes emitting C before the pipeline resumes. Each process
+reserves 3072 MiB. P2 checks the current memory allowance before reserving
+both processes. With less than 6144 MiB or an unknown available budget, the
+single-slot build emits `_pl` during frontend generation.
 
 The ABI builder and frontend generator verify the C digest, producer, fuel,
 and ordered source hashes before using either result. The frontend generator
@@ -475,12 +479,18 @@ planning estimate for each additional worker. Nested jobs retain each source
 check's limit inside that shared budget. Concurrent emission and ABI build
 share the phase allocation.
 
-The report's `requested_workers` field records the
-frozen request; `workers` and `parallel_memory_mib` record the initial selection.
+The report records the requested worker count in `requested_workers` and the
+initial selection in `workers`. The `parallel_memory_mib` field starts with
+the initial allowance. P2 raises it to at least 6144 MiB when one slot
+retains the checked pipeline.
 Command rows record `workers`, `memory_mib`, `started_s` and `finished_s`, with
 `shared_memory_mib` for parallel source checks. A frontend command with
 `wait_for_abi_slot` starts with its recorded worker count. Its phase records
 `frontend_slot_released_s` when the coordinator grants one more slot.
+When one slot serves two live checks, the phase records their combined
+reservation in `source_check_memory_mib`. The pipeline command records the
+interval when it released the CPU slot in `worker_wait_started_s` and
+`worker_wait_finished_s`.
 The [bootstrap report](#bootstrap-reports) includes elapsed time, peak
 concurrent commands and peak allocated worker slots.
 

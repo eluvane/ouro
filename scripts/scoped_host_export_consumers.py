@@ -8,7 +8,6 @@ PROCESS_API_ENTRY = "tests/frontend_process_api_codegen.ouro"
 
 N1_HOST_REQUIRED = frozenset((
     "checked_program_intern",
-    "checked_program_type_globals_indexed",
     "codegen_checked",
     "codegen_optimize",
     "fs_error_message",
@@ -20,7 +19,8 @@ N1_HOST_REQUIRED = frozenset((
     "managed_parallel_u32_validate_worker",
     "managed_parallel_u32_worker",
     "managed_plan_contracts",
-    "managed_prepare_rechecked",
+    "managed_prepare_indexed",
+    "managed_rechecked_types",
     "mir_check_program",
     "mir_gc_annotate",
     "mir_gc_check",
