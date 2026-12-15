@@ -44,7 +44,7 @@ def erg_atom_start_laws : Bool :=
        TBraceL, TBraceR, TExclam, TEof, TBind, TPipe, TBracketR, TDotDot, TDotDotEq, TCoalesce, TOperator opAdd 9] in
     let keywords : List Nat :=
       [kwDef, kwAxiom, kwInductive, kwWith, kwEnd, kwIn, kwImport, kwEffect, kwWhere,
-       kwRecord, kwIntrinsic, kwExtern, kwRepresentation, kwOpen, kwThen, kwElse, kwPrivate, 25, 99] in
+       kwRecord, kwIntrinsic, kwExtern, kwRepresentation, kwOpen, kwThen, kwElse, kwPrivate, kwStatic, 99] in
     let neither (token : Token) : Bool := notb (orb (is_atom_start token) (is_comma_list_start token)) in
     andb (all Token (fun (token : Token) => andb (is_atom_start token) (is_comma_list_start token)) starts)
       (andb (all Token neither stops)
@@ -70,9 +70,11 @@ def erg_atom_callback_laws : Bool :=
 
 def erg_parser_laws
     (frontend : Nat -> List Token -> Nat -> ParseResult (List Decl)) : Bool :=
-    let tail_errors : Bool := all Nat (fun (key : Nat) => erg_parse_error frontend
+    let tail_error (expected key : Nat) : Bool := erg_parse_error frontend
       [TKeyword kwDef, TIdent 10, TColon, TIdent 20, TColonEq, TIdent 11,
-       TKeyword key, TSemi, TEof] 6) [kwDo, kwPerform, kwHandle, kwOpen, 25] in
+       TKeyword key, TSemi, TEof] expected in
+    let tail_errors : Bool := andb (all Nat (tail_error 6) [kwDo, kwPerform, kwHandle, kwOpen, 99])
+      (tail_error 7 kwStatic) in
     let atom_errors : Bool := andb (erg_parse_error frontend
       [TKeyword kwDef, TIdent 10, TColon, TIdent 20, TColonEq, TKeyword 99, TSemi, TEof] 6)
       (all Token (fun (separator : Token) => erg_parse_error frontend
@@ -724,7 +726,7 @@ def erg_trailing_lambda_laws
                         if let EVar argument_name := argument then
                           if let ELam binder annotation lambda_body := callback then
                             match annotation with
-                            | Just ignored => False
+                            | Just _ => False
                             | Nothing =>
                                 if let EVar used := lambda_body then
                                   andb(is_eof(peek rest),

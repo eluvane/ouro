@@ -1194,10 +1194,11 @@ assert accepted.returncode == 0 and not accepted.stderr, accepted
 assert [message["id"] for message in responses(accepted.stdout.decode())] == [*sizes, 1]
 
 too_long = padded_header({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}, 4096)
-with_nul = padded_header({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}, 130)
-with_nul = with_nul.replace(b"X-Fill: x", b"X-Fill: \0", 1)
-assert b"\0" in with_nul
-for invalid in (too_long, too_long[:100], with_nul):
+padded = padded_header({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}, 130)
+first_chunk_nul = padded.replace(b"X-Fill: x", b"X-Fill: \0", 1)
+last_chunk_nul = padded.replace(b"x\r\n\r\n", b"\0\r\n\r\n", 1)
+assert b"\0" in first_chunk_nul and b"\0" in last_chunk_nul
+for invalid in (too_long, too_long[:100], first_chunk_nul, last_chunk_nul):
     rejected = run(invalid)
     assert rejected.returncode == 1 and not rejected.stdout and not rejected.stderr, rejected
 PY

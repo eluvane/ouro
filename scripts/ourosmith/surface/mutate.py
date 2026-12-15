@@ -27,7 +27,7 @@ def mutations(seed: int) -> list[Mutation]:
         Mutation("lex-trailing-invalid", prefix + f"def {name} : Nat := {number};\n@", ("CErr code=11",)),
         Mutation("lex-unterminated-string", prefix + f'def {name} : String := "unfinished', ("CErr code=11",)),
         Mutation("lex-empty-interpolation", prefix + f'def {name} : String := f"{{}}";', ("CErr code=11",)),
-        Mutation("lex-bare-operator", prefix + "-", ("CErr code=11",)),
+        Mutation("lex-bare-operator", prefix + "&", ("CErr code=11",)),
         Mutation("lex-fuel", prefix + f"def {name} : Nat := {number};", ("CErr code=12",), fuel=0),
         Mutation("checker-fuel", """inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
 def type_after : Nat -> Type :=

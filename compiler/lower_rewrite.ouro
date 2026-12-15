@@ -115,36 +115,32 @@ def looks_pure_expr (fuel : Nat) (expr : Expr) : Bool :=
         | ENamedCall _ _ => has_pure_arg end
     end) fuel expr False;
 
-private def flatten_handler_do (is_ctor : Nat -> Bool) (reserved : Nat) : Nat -> List Expr -> Expr :=
-  fix flatten_do_after_rewrite (fuel : Nat) (stmts : List Expr) : Expr := match fuel with
-    | Z => EDo stmts
-    | S fuel' => match stmts with | Nil => EDo (Nil Expr)
-        | Cons first rest => match first with
-            | EDoBind name value =>
-                if looks_pure_expr fuel' value then match rest with
-                  | Nil => value
-                  | Cons _ _ => flatten_do_after_rewrite fuel' (subst_do_statements is_ctor reserved fuel' name value rest) end
-                else EDo stmts
-            | EVar _ => EDo stmts | EHole _ => EDo stmts | ESort _ => EDo stmts
-            | ENat _ => EDo stmts | ERange _ _ _ => EDo stmts | EStr _ => EDo stmts
-            | EList _ => EDo stmts | EListSpread _ _ => EDo stmts | EApp _ _ => EDo stmts
-            | ELam _ _ _ => EDo stmts | EPi _ _ _ => EDo stmts | ELet _ _ _ _ => EDo stmts
-            | EAscribe _ _ => EDo stmts | EMatch _ _ => EDo stmts | EIf _ _ _ => EDo stmts
-            | EOperator _ _ => EDo stmts
-            | ENumeric _ _ _ => EDo stmts | EInterpolate _ _ _ => EDo stmts
-            | EIfLet _ _ _ _ => EDo stmts | ECoalesce _ _ => EDo stmts
-            | EFix _ _ _ _ => EDo stmts | EEffectRow _ _ => EDo stmts
-            | EPerform _ _ => EDo stmts | EDo _ => EDo stmts | EHandle _ _ => EDo stmts
-            | EBranch _ _ _ => EDo stmts | ENoBranch => EDo stmts | EBinder _ _ _ => EDo stmts
-            | ENoBinder => EDo stmts | EMultiMatch _ _ => EDo stmts
-            | ESpan _ _ inner => flatten_do_after_rewrite(fuel', Cons Expr inner rest)
-            | EFallible _ _ _ _ => EDo stmts
-            | EOpen _ inner => flatten_do_after_rewrite(fuel', Cons Expr inner rest)
-            | ENamedCall _ _ => EDo stmts end
-        end
-    end;
+private def handler_resumes_bind (stack : List (List (Pair Nat (Pair (List Nat) Expr))))
+    (statement : Expr) : Bool :=
+    if let Just binder := do_bind_of statement then
+      let (MkPair _ action) := binder in
+      if let EPerform op _ := lower_unspan action then
+        if let Just _ := find_handler_clause op stack then True else False
+      else False
+    else False;
 
-def flatten_do_after_rewrite : Nat -> List Expr -> Expr := flatten_handler_do (fun (_ : Nat) => True) Z;
+private def rewrite_handler_do (env : LowerEnv) (fuel : Nat)
+    (stack : List (List (Pair Nat (Pair (List Nat) Expr)))) (rewrite : Expr -> Expr) : List Expr -> List Expr :=
+  fix go (statements : List Expr) : List Expr := match statements with | Nil => []
+    | Cons first rest =>
+        let statement := rewrite first in
+        let tail := go rest in
+        let kept := Cons Expr statement tail in
+        if handler_resumes_bind stack first then
+          if let Just binder := do_bind_of statement then
+            let (MkPair name value) := binder in
+            if looks_pure_expr fuel value then match tail with
+              | Nil => [value]
+              | Cons _ _ => subst_do_statements (handler_ctor env) (handler_ctor_limit env) fuel name value tail end
+            else kept
+          else kept
+        else kept
+    end;
 
 def rewrite_perform_parts
     (env : LowerEnv) (fuel : Nat) (args : List Expr) (body : Expr) (parts : Pair (List Nat) Nat) : Expr :=
@@ -250,9 +246,7 @@ def rewrite_handlers : Nat -> LowerEnv -> List (List (Pair Nat (Pair (List Nat) 
                 else Nil Expr) args in
             rewrite_perform_result env fuel' op args' stack
         | EDo es =>
-            flatten_handler_do (handler_ctor env) (handler_ctor_limit env) fuel' ((fix go (xs : List Expr) : List Expr :=
-                if let Cons x xs' := xs then Cons(Expr, rewrite_handlers fuel' env stack x, go xs')
-                else Nil Expr) es)
+            EDo (rewrite_handler_do env fuel' stack (fun (item : Expr) => rewrite_handlers fuel' env stack item) es)
         | EDoBind n action => EDoBind(n, rewrite_handlers fuel' env stack action)
         | EList elems =>
             EList ((fix go (xs : List Expr) : List Expr :=
@@ -377,7 +371,7 @@ def decl_needs_handler (fuel : Nat) (decl : Decl) : Bool := match decl with
 
 def decls_need_handler_rewrite : List Decl -> Bool :=
   fix decls_need_handler_rewrite (decls : List Decl) : Bool :=
-    if let Cons decl rest := decls then orb (decl_needs_handler fuel1k decl) (decls_need_handler_rewrite rest)
+    if let Cons decl rest := decls then if decl_needs_handler fuel1k decl then True else decls_need_handler_rewrite rest
     else False;
 
 -- Handler lowering belongs to the source pipeline. Inspect parsed declarations
@@ -387,9 +381,10 @@ def rewrite_declarations (fuel : Nat) (env : LowerEnv) (decls : List Decl) : Lis
       (fix go (items : List Decl) : List Decl :=
         if let Cons item rest := items then Cons Decl
             (match item with
-             | DDef name typ body marked declared => DDef name typ
-                   (rewrite_handlers fuel env (Nil (List (Pair(Nat, Pair(List Nat, Expr))))) body)
-                   marked declared
+             | DDef name typ body marked declared =>
+                 if expr_needs_handler fuel1k body then DDef name typ
+                   (rewrite_handlers fuel env (Nil (List (Pair(Nat, Pair(List Nat, Expr))))) body) marked declared
+                 else item
              | DAxiom _ _ => item | DInductive _ _ _ _ _ => item | DEffect _ _ _ => item
              | DImport _ => item | DIntrinsic _ _ _ _ => item | DExtern _ _ _ => item
              | DRepresentation _ _ => item end)

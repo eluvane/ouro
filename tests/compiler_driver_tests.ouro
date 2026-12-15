@@ -1602,6 +1602,17 @@ def driver_test_effect_laws : List DriverLaw :=
         "effect Console where | write : Nat -> Nat def bad : Nat := Type;"
     , driver_test_good "source pipeline applies the shared handler rewrite"
         "effect Console where | write : Nat -> Nat def handled : Nat := handle perform write(Z) with | write (n) k => k n | pure x => x end;"
+    , driver_test_accept (List (Pair Nat CoreTerm)) "a pure handler preserves IO binds in an import"
+        (driver_test_units
+          "import \"dep.ouro\"; def handled : IO Nat := handle imported with | pure x => x end;"
+          (prim_string_concat driver_test_nat (prim_string_concat driver_test_runtime_io
+            "representation Nat := \"ouro.nat\"; def imported : IO Nat := do let! item := keep 1; keep item;")))
+    , driver_test_good "a resumed value stays between ordinary IO binds"
+        (prim_string_concat driver_test_runtime_io
+          "representation Nat := \"ouro.nat\"; effect Ask : Nat; def handled : IO Nat := handle do let! before := keep 1; let! answer := perform Ask; let! after := keep answer; keep after with | Ask k => k 2 | pure x => x end;")
+    , driver_test_bad "a pure handler still rejects an ordinary non-IO bind" 41
+        (prim_string_concat driver_test_runtime_io
+          "representation Nat := \"ouro.nat\"; def handled : IO Nat := handle do let! item := 1; keep item with | pure x => x end;")
     , driver_test_error (List (Pair Nat CoreTerm)) "effect roots reject an invalid imported body" 41
         (driver_test_units
           "import \"dep.ouro\"; effect Console where | write : Nat -> Nat def value : Nat := Z;"
