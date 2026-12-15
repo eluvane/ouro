@@ -89,27 +89,36 @@ private def lsp_goal_optional_argument (read : List Nat -> Maybe (List Nat))
     | Nothing => Just (List Nat) input
     end;
 
--- A parenthesized argument must apply a name to one or two names.
+private def lsp_goal_grouped_call (read : List Nat -> Maybe (List Nat))
+    (input : List Nat) : Maybe (List Nat) :=
+    let? (Nothing, Just) : Maybe (List Nat) do
+      let head : List Nat := (lsp_goal_identifier input)?;
+      let arguments : List Nat := (lsp_goal_punctuation source_ch_space head)?;
+      let first : List Nat := (read arguments)?;
+      let last : List Nat := (lsp_goal_optional_argument read first)?;
+      let tail : List Nat := (lsp_goal_punctuation 41 last)?;
+      tail
+    end;
+
 private def lsp_goal_argument (input : List Nat) : Maybe (List Nat) :=
     match lsp_goal_punctuation 40 input with
     | Nothing => lsp_goal_identifier input
-    | Just inner => let? (Nothing, Just) : Maybe (List Nat) do
-        let head : List Nat := (lsp_goal_identifier inner)?;
-        let argument : List Nat := (lsp_goal_punctuation source_ch_space head)?;
-        let first : List Nat := (lsp_goal_identifier argument)?;
-        let last : List Nat := (lsp_goal_optional_argument lsp_goal_identifier first)?;
-        let tail : List Nat := (lsp_goal_punctuation 41 last)?;
-        tail
-      end
+    | Just inner => lsp_goal_grouped_call lsp_goal_identifier inner
     end;
 
 private def lsp_goal_term (text : String) : Bool :=
     if ltb_nat 256 (str_len text) then False
-    else if let Just head := lsp_goal_identifier (str_codes text) then
-      if let Just first := lsp_goal_optional_argument lsp_goal_argument head then
-        if let Just tail := lsp_goal_optional_argument lsp_goal_argument first then nullb Nat tail else False
-      else False
-    else False;
+    else let input := str_codes text in
+      let parsed := match lsp_goal_punctuation 40 input with
+        | Just inner => lsp_goal_grouped_call lsp_goal_argument inner
+        | Nothing => let? (Nothing, Just) : Maybe (List Nat) do
+            let head : List Nat := (lsp_goal_identifier input)?;
+            let first : List Nat := (lsp_goal_optional_argument lsp_goal_argument head)?;
+            let tail : List Nat := (lsp_goal_optional_argument lsp_goal_argument first)?;
+            tail
+          end
+        end in
+      if let Just tail := parsed then nullb Nat tail else False;
 
 def lsp_goal_checked_choices (ambiguous : Bool) (terms : List String) : Maybe (List (Pair String Json)) :=
     let invalid := Nothing (List (Pair String Json)) in

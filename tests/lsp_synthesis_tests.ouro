@@ -1,7 +1,9 @@
 -- @entry main
 import "../tools/lsp_synthesis.ouro", "../std/test.ouro";
 import "lsp_goal_request_tests.ouro" as Protocol exposing (lsp_goal_request_tests);
+import "lsp_synthesis_import_tests.ouro" as Imports exposing (lsp_synthesis_import_tests);
 import "../std/collections.ouro" as Lists exposing (list_eq);
+import "../std/stringx.ouro" as Strings exposing (str_repeat);
 
 private def synthesis_test_units (source : String) : List (Pair String String) :=
     [MkPair String String "main.ouro" source];
@@ -136,7 +138,87 @@ private def synthesis_test_applications : List Test :=
           "def many (A B : Type) (f g h : A -> B) (x y z : A) : B := " "_" ";" []))
     ];
 
-def main : IO Unit := test_run (append Test Protocol.lsp_goal_request_tests (append Test synthesis_test_applications
+private def synthesis_test_box : String :=
+    "inductive Box (A : Type) : Type := | Wrap : A -> Box A; ";
+
+private def synthesis_test_derived_call : Bool :=
+    let prefix := str_join "" ["import \"std/crypto.ouro\";\r\ninductive Level : Type := | High : Level;\r\n",
+      "#derive Level as level;\r\ndef label (item : Level) : String := level_serialize "] in
+    let start := str_len prefix in
+    match lsp_synthesis_locate "main.ouro" (str_concat prefix "?item;") start (add start 5) with
+    | Left _ => False
+    | Right selection => let (LspSynthesisSelectionOf goal _ path) := selection in
+      let (LspSynthesisGoalOf target _ _ scope _) := goal in
+      match path, scope with
+      | Cons step rest, Just refs =>
+          if let SynthesisArgument _ := step then str_eq target "label" && nullb LspSynthesisStep rest &&
+            elem String str_eq "level_serialize" (map LspSynthesisReference String lsp_synthesis_name refs)
+          else False
+      | Nil, Just _ => False
+      | Nil, Nothing => False
+      | Cons _ _, Nothing => False
+      end
+    end;
+
+private def synthesis_test_nested : List Test :=
+    [ assert_true "a derived call retains its original argument range and generated name" synthesis_test_derived_call
+    , assert_true "a named argument goal inherits its function domain"
+        (synthesis_test_one (synthesis_test_request "def apply (A B : Type) (f : A -> B) (x : A) : B := f "
+          "?argument" ";" []) "x")
+    , assert_true "a replacement call stays inside its argument"
+        (synthesis_test_typed_application
+          "def compose (A B C : Type) (f : B -> C) (g : A -> B) (x : A) : C := f " "(g x)")
+    , assert_true "an argument before the last one preserves the rest of the call"
+        (synthesis_test_one (synthesis_test_request
+          "def choose (A B : Type) (f : A -> B -> B) (x : A) (y : B) : B := f " "_" " y;" []) "x")
+    , assert_true "a dependent domain follows the earlier type argument"
+        (synthesis_test_typed_application (str_concat synthesis_test_box
+          "def pack (A : Type) (x : A) : Box A := Wrap A ") "x")
+    , assert_true "the initializer sees the annotation but not its new binder"
+        (synthesis_test_one (synthesis_test_request
+          "def keep (A : Type) (x : A) : A := let saved : A := " "_" " in saved;" []) "x")
+    , assert_true "a local value has the inferred result of its initializer"
+        (synthesis_test_typed_application
+          "def apply (A B : Type) (f : A -> B) (x : A) : B := let y := f x in " "y")
+    , assert_true "a local type alias stays transparent to a later annotation"
+        (synthesis_test_one (synthesis_test_request
+          "def keep (A : Type) (x : A) : A := let T : Type := A in let v : T := " "?goal" " in v;" []) "x")
+    , assert_true "a let binding hides an earlier parameter even with a different type"
+        (synthesis_test_none (synthesis_test_request
+          "def hide (A B : Type) (x : A) (y : B) : A := let x := y in " "_" ";" []))
+    , assert_true "a lambda extends its expected product"
+        (synthesis_test_typed_application "def keep (A : Type) : A -> A := fun (x : A) => " "x")
+    , assert_true "a match arm exposes its constructor field under a let"
+        (synthesis_test_one (synthesis_test_request (str_concat synthesis_test_box
+          "def get (A : Type) (b : Box A) : A := let box := b in match box with | Wrap x => ")
+          "?result" " end;" []) "x")
+    , assert_true "a wildcard occupies a slot without hiding an outer parameter"
+        (synthesis_test_one (synthesis_test_request (str_concat synthesis_test_box
+          "def keep (A : Type) (b : Box A) (x : A) : A := match b with | Wrap _ => ")
+          "_" " end;" []) "x")
+    , assert_true "only the selected arm contributes field names"
+        (synthesis_test_one (synthesis_test_request (str_join "" [
+          "inductive Choice (A : Type) : Type := | First : A -> Choice A | Last : A -> Choice A; ",
+          "def get (A : Type) (c : Choice A) : A := match c with | First x => x | Last y => "])
+          "_" " end;" []) "y")
+    , assert_true "an imported constructor supplies its argument type"
+        (synthesis_test_one (synthesis_test_request
+          "import \"box.ouro\"; def pack (A : Type) (x : A) : Box A := Wrap A " "_" ";"
+          [MkPair String String "box.ouro" synthesis_test_box]) "x")
+    , assert_true "a valid argument cannot conceal a later type error"
+        (synthesis_test_refused (synthesis_test_request
+          "axiom A : Type; def use (f : A -> A) (x : A) : A := f " "_" "; def bad : A := Type;" []) 41)
+    , assert_true "the type of an unannotated initializer is not guessed"
+        (if let SynthesisUnsupported := synthesis_test_request
+          "def use (A : Type) (x : A) : A := let y := " "_" " in x;" [] then True else False)
+    , assert_true "a selected argument beyond the path limit exhausts the search"
+        (synthesis_test_budget (synthesis_test_request
+          (str_concat "def deep (A : Type) (f : A -> A) (x : A) : A := " (Strings.str_repeat "f (" 32))
+          "_" (str_concat (Strings.str_repeat ")" 32) ";") []))
+    ];
+
+def main : IO Unit := test_run (append Test Protocol.lsp_goal_request_tests
+    (append Test Imports.lsp_synthesis_import_tests (append Test synthesis_test_nested (append Test synthesis_test_applications
     [ assert_true "a dependent local hypothesis fills the whole named goal"
         (synthesis_test_one (synthesis_test_request "-- π😀\r\ndef keep (A : Type) (x : A) : A := " "?result" ";" []) "x")
     , assert_true "two locally bound inhabitants are returned in scope order" synthesis_test_ambiguous
@@ -171,7 +253,7 @@ def main : IO Unit := test_run (append Test Protocol.lsp_goal_request_tests (app
     , assert_true "the compiler still rejects the original program with its hole" synthesis_test_rejected_hole
     , assert_true "a changed document version refuses the requested range"
         (if let SynthesisStale := lsp_synthesize "main.ouro" "6" "7" 0 1 (synthesis_test_units "_") then True else False)
-    , assert_true "a hole inside an application cannot select the complete body"
+    , assert_true "a lambda in call-head position has no supported argument probe"
         (if let SynthesisUnsupported := synthesis_test_request (str_concat synthesis_test_scope "(fun (z : A) => z) ") "_" ";" []
          then True else False)
     , assert_true "a bare question mark cannot select a named goal"
@@ -179,4 +261,4 @@ def main : IO Unit := test_run (append Test Protocol.lsp_goal_request_tests (app
     , assert_true "the search reports a width limit before returning partial solutions"
         (synthesis_test_budget (synthesis_test_request
           "axiom A : Type; def choose (a b c d e f g h i : A) : A := " "_" ";" []))
-    ]));
+    ]))));

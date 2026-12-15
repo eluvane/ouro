@@ -1,0 +1,113 @@
+import "lsp_synthesis_source.ouro";
+import "../std/collections.ouro" as ImportLists exposing (filter_map, find_map, find_index, map_indexed);
+
+-- A selected local name can be absent until the hole is replaced.
+private def synthesis_import_state (initial : InternState) (units : List ModuleAliasUnit) : InternState :=
+    foldl ModuleAliasUnit InternState (fun (state : InternState) (unit : ModuleAliasUnit) =>
+      let (MkModuleAliasUnit _ _ rules) := unit in
+      foldl ModuleRule InternState (fun (current : InternState) (rule : ModuleRule) =>
+        if let ModuleSelected _ selectors := rule then
+          foldl ImportSelector InternState (fun (table : InternState) (selector : ImportSelector) =>
+            let (MkImportSelector original local) := selector in
+            if source_bytes_equal original local then table else snd Nat InternState (intern_ident table local))
+            current selectors
+        else current) state rules) initial units;
+
+private def synthesis_import_spelling (bytes : List Nat) : Bool := match bytes with
+    | Nil => False
+    | Cons head rest => source_is_ident_start head && all Nat source_is_ident_char rest &&
+        notb (source_bytes_equal bytes kw_chars_open) &&
+        (if let Just _ := classify_ident bytes then False else True) &&
+        (if let Just suffix := starts_with_Type bytes then notb (all Nat source_is_digit suffix) else True)
+    end;
+
+private def synthesis_import_reference (state : InternState) (path short original : Nat)
+    (decls : List Decl) : Maybe LspSynthesisReference :=
+    let emit (name kind ordinal : Nat) : Maybe LspSynthesisReference :=
+      Just LspSynthesisReference (SynthesisImported (str_of_codes (name_of_id state short))
+        (str_of_codes (str_of_id state path)) (str_of_codes (name_of_id state name)) kind ordinal) in
+    let absent := Nothing LspSynthesisReference in
+    ImportLists.find_map Decl LspSynthesisReference (fun (decl : Decl) => match decl with
+      | DDef name _ _ marked metadata =>
+          if eqNat name original && eqNat marked 0 then match static_def_marker metadata with
+            | Nothing => emit name 0 0 | Just _ => absent end else absent
+      | DAxiom name annotation => if eqNat name original then
+          if let ESort _ := lower_unspan annotation then emit name 1 0 else absent
+        else absent
+      | DInductive name _ _ constructors _ => if eqNat name original then emit name 2 0
+          else match ImportLists.find_index (Pair Nat Expr)
+            (fun (ctor : Pair Nat Expr) => eqNat (fst Nat Expr ctor) original) constructors with
+            | Nothing => absent | Just ordinal => emit name 3 ordinal end
+      | DImport _ | DEffect _ _ _ | DRepresentation _ _ | DIntrinsic _ _ _ _ | DExtern _ _ _ => absent
+      end) decls;
+
+private def synthesis_import_visible (state : InternState) (root : Nat) (direct : List Nat)
+    (units : List SrcUnit) (members : List ModuleMember) (exports : List (Pair Nat Nat))
+    : Either LspSynthesisResult (List LspSynthesisReference) :=
+    let member_for := nat_index_lookup_from ModuleMember (fun (member : ModuleMember) =>
+      let (MkModuleMember _ _ symbol _) := member in symbol) members in
+    let declarations := import_unit_lookup units in
+    let reference (binding : Pair Nat Nat) : Maybe LspSynthesisReference :=
+      let (MkPair short symbol) := binding in
+      let absent := Nothing LspSynthesisReference in
+      match member_for symbol with | Nothing => absent
+      | Just member => let (MkModuleMember owner name _ public) := member in
+        if public && memNat owner direct then
+          match module_scope_decision root short members exports with
+          | ModuleFound actual =>
+              if eqNat actual symbol && synthesis_import_spelling (name_of_id state short) then
+                match declarations owner with
+                | Some decls => synthesis_import_reference state owner short name decls | None => absent end
+              else absent
+          | ModuleAbsent | ModuleAmbiguous => absent
+          end
+        else absent
+      end in
+    (fix gather (rows : List (Pair Nat Nat)) (room : Nat) (found : List LspSynthesisReference)
+        : Either LspSynthesisResult (List LspSynthesisReference) := match rows with
+      | Nil => Right LspSynthesisResult (List LspSynthesisReference) (reverse_lin LspSynthesisReference found)
+      | Cons row rest => match reference row with
+          | Nothing => gather rest room found
+          | Just ref => match room with
+              | Z => Left LspSynthesisResult (List LspSynthesisReference) SynthesisBudget
+              | S remaining => gather rest remaining (Cons LspSynthesisReference ref found)
+              end
+          end
+      end) exports lsp_synthesis_atom_limit [];
+
+def lsp_synthesis_imports (root : String) (modules : List (Pair SrcUnit ImpReg)) (state : InternState)
+    : Either LspSynthesisResult (List LspSynthesisReference) :=
+    let empty := Right LspSynthesisResult (List LspSynthesisReference) ([] : List LspSynthesisReference) in
+    let bad := Left LspSynthesisResult (List LspSynthesisReference) SynthesisUnsupported in
+    if nullb (Pair SrcUnit ImpReg) modules then empty
+    else if let Just owner := module_path_id state (canon_path [] (str_codes root)) then
+      let units := map (Pair SrcUnit ImpReg) SrcUnit (fst SrcUnit ImpReg) modules in
+      match findUnit owner units with | None => bad | Some decls =>
+        let direct := ImportLists.filter_map Decl Nat (fun (decl : Decl) =>
+          if let DImport target := decl then Just Nat target else Nothing Nat) decls in
+        if nullb Nat direct then empty else match resolve_import_paths units owner with
+        | RErr _ _ => bad
+        | ROk reached =>
+          let files := ImportLists.filter_map (Pair SrcUnit ImpReg) (Pair (List Nat) ImpReg)
+            (fun (item : Pair SrcUnit ImpReg) => let (MkPair unit registry) := item in
+              let (MkSrcUnit path _) := unit in
+              if memNat path reached then Just (Pair (List Nat) ImpReg)
+                (MkPair (List Nat) ImpReg (str_of_id state path) registry)
+              else Nothing (Pair (List Nat) ImpReg)) modules in
+          match module_alias_units state files with | RErr _ _ => bad
+          | ROk aliases =>
+            let names := synthesis_import_state state aliases in
+            -- Scope lookup needs a distinct symbol for each owner and original name.
+            -- The candidate is rebound to its checked entry in every packet.
+            let members := ImportLists.map_indexed (Pair Nat Nat) ModuleMember
+              (fun (symbol : Nat) (seed : Pair Nat Nat) => let (MkPair path name) := seed in
+                MkModuleMember path name symbol (notb (module_is_private path name units)))
+              (module_seed_units units reached) in
+            match module_export_cache units reached aliases members names with | RErr _ _ => bad
+            | ROk scopes => match module_exports_for owner scopes with | Nothing => bad
+                | Just exports => synthesis_import_visible names owner direct units members exports end
+            end
+          end
+        end
+      end
+    else bad;

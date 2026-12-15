@@ -49,10 +49,16 @@ test("synthesis accepts bounded applications of functions and constructors", () 
 	assert.deepEqual(offers(candidates), candidates);
 });
 
+test("grouped applications can replace a hole in argument position", () => {
+	const candidates = ["(f x)", "(f (g x))", "(Pair (f a b) (g c d))"];
+	assert.deepEqual(offers(candidates), candidates);
+});
+
 test("a candidate must be a complete application in canonical form", () => {
 	const invalid = [
 		"", " f x", "f x ", "f\tx", "f\nx", "f x\n", "f  x", "f\u00a0x", "f π", "f 1", "f ?x", "f _",
-		"f (x)", "(f x)", "f(x)", "f ()", "f (g x", "f (g x))", "f (g (h x))", "f a b c", "f (g a b c)",
+		"f (x)", "(x)", "((f x))", "f(x)", "f ()", "f (g x", "f (g x))", "f (g (h x))", "f a b c", "f (g a b c)",
+		"(f x) y", "(f x y z)", "(f (g (h x)))", "(f x", "(f x))", "(f x )",
 		"x; def injected", "f x -- comment", "f (x := y)", "f \"x\"", "f (g x)\u0000", "x -> y", "f $1",
 	];
 	for (const candidate of invalid) {
@@ -69,6 +75,7 @@ test("candidate names exclude keywords, the hole and universe literals in any po
 	for (const word of reserved) {
 		assert.throws(() => offers([word]), invalidCandidates, word);
 		assert.throws(() => offers([`f (g ${word})`]), invalidCandidates, word);
+		assert.throws(() => offers([`(f ${word})`]), invalidCandidates, word);
 	}
 });
 
@@ -79,6 +86,9 @@ test("synthesis limits the entire expression to 256 ASCII bytes and the list to 
 	const full = [longest, "a", "b", "c", "d", "e", "f", "g"];
 	assert.deepEqual(offers(full), full);
 	assert.throws(() => offers([`${longest}x`]), invalidCandidates);
+	const grouped = `(${longest.slice(0, -2)})`;
+	assert.deepEqual(offers([grouped]), [grouped]);
+	assert.throws(() => offers([`(${longest.slice(0, -1)})`]), invalidCandidates);
 	assert.throws(() => offers([...full, "h"]), invalidCandidates);
 });
 

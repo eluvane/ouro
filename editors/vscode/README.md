@@ -82,10 +82,14 @@ def compose (A B C : Type) (f : B -> C) (g : A -> B) (x : A) : C := ?result;
 ```
 
 Choose `f (g x)` to replace the selection. You can also select an anonymous
-hole (`_`). Either form must be the entire body of an explicitly typed
-definition. The server checks names, function applications and constructor
-applications against the goal and the workspace imports. For an equality
-type with constructor `Refl`, a goal `Equal A x x` can yield `Refl A x`.
+hole (`_`). In an explicitly typed definition the hole can occupy the whole
+body, appear in a `let` or a `match` branch, or serve as an argument to a
+named function. In the example above, changing the body to `f ?result`
+lets you fill the argument with `(g x)`.
+
+The server checks each expression against the goal and the workspace imports.
+For an equality type with constructor `Refl`, a goal `Equal A x x` can yield
+`Refl A x`.
 The picker offers up to eight expressions. Each call takes up to two
 arguments, with one level of nested calls. Press Escape to cancel. If you
 edit the document or move the selection, run the command again.

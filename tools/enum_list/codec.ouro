@@ -1,0 +1,38 @@
+import "../../compiler/meta_derive_common.ouro", "model.ouro";
+
+def enum_codec_names (prefix : List Nat) : List (List Nat) :=
+    if nullb Nat prefix then []
+    else map (List Nat) (List Nat) (append Nat prefix) [b"_serialize", b"_parse", b"_fold"];
+
+private def enum_codec_stem (reserved : List (List Nat)) : Maybe (List Nat) :=
+    if any (List Nat) (fun (local : List Nat) => name_in local reserved)
+        [b"value", b"wire", b"A", b"step", b"initial"] then derive_local_stem reserved
+    else Just (List Nat) [];
+
+def enum_codec_render (ending family values prefix : List Nat) (members : List (List Nat))
+    : Either EnumListError (List Nat) :=
+    if nullb Nat prefix then Right EnumListError (List Nat) []
+    else match enum_codec_stem (Cons (List Nat) family (Cons (List Nat) values members)) with
+      | Nothing => Left EnumListError (List Nat) EnumListTarget
+      | Just stem =>
+        let local := append Nat stem in
+        let value := local b"value" in
+        let wire := local b"wire" in
+        let result := local b"A" in
+        let step := local b"step" in
+        let initial := local b"initial" in
+        let arm (member : List Nat) := flatten Nat [b"    | ", member, b" => ", derive_quote member, ending] in
+        let branch (member : List Nat) := flatten Nat [b"    if prim_string_eq ", wire, b" ", derive_quote member,
+          b" then Just ", family, b" ", member, b" else", ending] in
+        let parts : List (List Nat) := [ending, ending, b"def ", prefix, b"_serialize", derive_argument value family,
+          b" : String :=", ending, b"    match ", value, b" with", ending,
+          flatten Nat (map (List Nat) (List Nat) arm members), b"    end;",
+          ending, ending, b"def ", prefix, b"_parse", derive_argument wire b"String", b" : ", derive_result_type family,
+          b" :=", ending, flatten Nat (map (List Nat) (List Nat) branch members), b"    ", derive_missing family, b";",
+          ending, ending, b"def ", prefix, b"_fold", derive_argument result b"Type",
+          derive_argument step (derive_join b" -> " [family, result, result]), derive_argument initial result, b" : ", result,
+          b" :=", ending, b"    foldr ", family, b" ", result, b" ", step, b" ", initial, b" ", values, b";"] in
+        let size := foldl (List Nat) Nat (fun (n : Nat) (part : List Nat) => add n (length Nat part)) 0 parts in
+        if ltb_nat (mul 256 256) size then Left EnumListError (List Nat) EnumListLimit
+        else Right EnumListError (List Nat) (flatten Nat parts)
+      end;

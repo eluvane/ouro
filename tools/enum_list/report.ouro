@@ -51,7 +51,7 @@ def enum_list_error_text : EnumListError -> String :=
     | EnumListComment => "source edit refused. The literal contains a comment or directive. Edit the list manually."
     | EnumListFamily => "schema mismatch. Select a nonempty enumeration with no parameters, indices or constructor fields."
     | EnumListRole => "schema lookup failed. Import the list type registered as ouro.list."
-    | EnumListTarget => "target mismatch. Select a parameterless definition after its type with an explicit List annotation."
+    | EnumListTarget => "target mismatch. Repair a parameterless List definition, or generate with fresh names or the exact declarations in order."
     | EnumListBody => "property check rejected the body. Use a list literal of constructors of the selected type."
     | EnumListLimit => "preview budget exceeded. Reduce the input to the supported size."
     | EnumListMismatch position => str_cat3 "property mismatch at position " (str_of_nat position)
@@ -64,7 +64,7 @@ private def enum_list_diff_body (marker : String) (bytes : List Nat) (span : Pai
     let body : String := str_of_codes (take Nat (sub past first) (drop Nat first bytes)) in
     str_concat marker (str_replace body "\n" (str_concat "\n" marker));
 
-def enum_list_report (declare : Bool) (inventory : String) (bytes : List Nat) (preview : EnumListPreview) : String :=
+def enum_list_report (declare : Bool) (rule inventory : String) (bytes : List Nat) (preview : EnumListPreview) : String :=
     let (EnumListPreviewOf candidate original verified) := preview in
     let (EnumListSpecOf subject names parent body mismatch) := original in
     let (EnumListSubjectOf root family _ family_span) := subject in
@@ -72,7 +72,7 @@ def enum_list_report (declare : Bool) (inventory : String) (bytes : List Nat) (p
     let source (name : List Nat) : String := str_cat4 "origin=" (str_of_codes name) "\t" owner in
     let summary : String := str_join "\n"
       ["format=ouro.enum-list-preview.v2",
-       if declare then "rule=enum-values-and-count.v1" else "rule=enum-list.v1",
+       str_concat "rule=" rule,
        inventory,
        str_concat "limit.constructors=" (str_of_nat enum_list_item_limit), "limit.edit.bytes=65536",
        "original.compiler=accepted",
@@ -83,7 +83,10 @@ def enum_list_report (declare : Bool) (inventory : String) (bytes : List Nat) (p
        str_concat "original.body.bytes=" (enum_list_range_text body)] in
     match mismatch with
     | Nothing => str_concat summary "\nstate=unchanged\noriginal.property=matches\ndiff=empty"
-    | Just position => let (EnumListSpecOf _ _ _ new_body _) := verified in
+    | Just position => let (EnumListSpecOf _ _ _ verified_body _) := verified in
+      -- When the pair already exists, the insertion starts inside the verified block.
+      let new_body := if declare then MkPair Nat Nat (fst Nat Nat body) (snd Nat Nat verified_body)
+        else verified_body in
       str_join "\n" [summary, "state=stale",
         if declare then "original.property=missing declarations"
         else str_concat "original.property=mismatch at position " (str_of_nat position),

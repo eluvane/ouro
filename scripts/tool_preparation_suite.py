@@ -603,6 +603,15 @@ class SourceContracts(unittest.TestCase):
 
 
 class RepositorySourceContracts(unittest.TestCase):
+    def test_crypto_import_fits_synthesis_module_limit(self):
+        units = frontend.collect_units("std/crypto.ouro")
+        sizes = [(frontend.ROOT / unit).stat().st_size for unit in units]
+        self.assertLessEqual(len(units) + 1, 32)
+        self.assertLessEqual(max(sizes), 64 * 1024)
+        self.assertLessEqual(sum(sizes) + 64 * 1024, 512 * 1024)
+        self.assertNotIn("std/runtime.ouro", units)
+        self.assertEqual([], [unit for unit in units if unit.startswith("runtime/platform/")])
+
     def test_lint_style_cone_keeps_compiler_base_out(self):
         units = frontend.collect_units("tools/lint_style.ouro")
         self.assertIn("std/json.ouro", units)

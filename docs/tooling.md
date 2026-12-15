@@ -342,9 +342,10 @@ column in the captured source.
 The builder accepts up to 32 source files, 64 KiB each and 256 KiB in total.
 If a nested import is missing or exceeds a source-collection limit, the
 diagnostic shows the import path from the entry file to the failing source.
-For example, an import of `std/bytes.ouro` reaches the native runtime through
-`std/string.ouro` and exceeds the browser's 32-file limit. For byte lists
-in the browser profile, use `std/byte_validation.ouro` to validate octets,
+The source graphs of `std/bytes.ouro`, `std/crypto.ouro` and `std/jsonrpc.ouro`
+fit the collection limits. Export signatures and supported primitives
+still depend on the browser profile. For byte lists, use
+`std/byte_validation.ouro` to validate octets,
 `std/hex.ouro` to decode ASCII hex, or `std/leb128.ouro` to read an
 unsigned LEB128 value.
 
@@ -820,19 +821,29 @@ be fresh or name the exact generated pair following the type. The tool
 checks the references and the computed count. It rejects conflicts,
 forward references, cycles and incomplete pairs.
 
-The [analyzer table](../tools/analyze/host.ouro) uses this rule. Its
-checked-in definitions are ordinary Ouro, so building the analyzer
-requires no generator. After adding a rule, update the list in declaration
-order by hand or review the first command's diff. Check the complete pair
-with the second command. The last command runs the native `LintFamily`
-consumer before and after applying the reported edit to a temporary copy.
-It also checks that comments block the edit, regenerates the analyzer
-table in two clean trees, detects import drift and runs the analyzer
-consumer with both 19 rules and a shortened list of 18.
+Use `--codec ROOT TYPE LIST COUNT PREFIX` to generate the pair and three
+functions under rule `enum-codec-and-fold.v1`. The root must provide the
+standard `String`, `prim_string_eq`, `Maybe` and `foldr` names.
+`PREFIX_serialize` returns the exact constructor spelling.
+`PREFIX_parse` matches it case-sensitively and returns `Nothing` for an
+unknown name. `PREFIX_fold A step initial` folds the list from the right
+in declaration order. Given the exact pair, the preview adds just these
+functions. A partial block, a name conflict or a changed function fails
+verification. The tool leaves the file untouched.
+
+The [analyzer table](../tools/analyze/host.ouro) contains ordinary Ouro
+definitions. Building it requires no generator. After adding a rule,
+update the list, serializer and parser together, or preview a fresh block
+on a copy with the old block removed. Review the diff and run the codec
+check on the resulting file. The script below repeats generation in two
+clean trees and runs the [consumer](../tests/enum_list/analyzer_consumer.ouro)
+against expected names and numbers. It also checks import drift, a changed
+label, reordered functions and a list shortened from 19 to 18 entries.
 
 ```powershell
 & _build/enum-list/ouro-enum-list.exe tools/analyze/host.ouro AnalyzeRule analyzer_rule_values
 & _build/enum-list/ouro-enum-list.exe --check --declare tools/analyze/host.ouro AnalyzeRule analyzer_rule_values analyzer_rule_count
+& _build/enum-list/ouro-enum-list.exe --check --codec tools/analyze/host.ouro AnalyzeRule analyzer_rule_values analyzer_rule_count analyzer_rule
 python -B scripts/enum_list_check.py --tool _build/enum-list/ouro-enum-list.exe --builder _build/native/ouro-native-build.exe
 ```
 
@@ -1075,8 +1086,8 @@ host compiler and place it beside the language server.
 python -B scripts/native_tool_build.py tools/lsp_synthesis_worker.ouro _build/tools/ouro-synthesize.exe --compiler _build/c/ouro1 --fuel 200000
 ```
 
-In an open document, select the entire `_` or `?name` that occupies the
-body of a definition with an explicit result type. For example, the
+In an open document, select the entire `_` or `?name` in a definition
+with an explicit result type. For example, the
 selection in `def keep (A : Type) (x : A) : A := _;` starts at UTF-16
 column 35 and ends at 36. The only candidate is `x`. Send the current
 document URI, version and half-open range in the request parameters.
@@ -1096,20 +1107,38 @@ Other outcomes are `stale`, `unsupported`, `budget` and
 `rejected`. A compiler rejection includes its numeric code and detail.
 
 The worker inspects a checked identity function in the original parameter
-context, then verifies each proposed substitution in the full module and
-its imports. Within a multi-file request it can [reuse preparation and
-parsing](architecture.md) for unchanged modules. It tries parameters and
-nullary constructors first, then applications to one or two arguments,
-then nested applications such as
-`f (g x)`. It returns the first depth with accepted candidates. The search
-can use earlier definitions and constructors in the root module. It
-does not enumerate names from imports.
+context. It follows the selected expression through a lambda, a `let` body,
+an annotated initializer, a branch of a single-subject `match` or a positional
+argument of a named function or constructor. For example, selecting
+`?arg` in the following definition offers `(g x)`. The parentheses keep
+the replacement inside the argument of `f`.
+
+```ouro
+def compose (A B C : Type) (f : B -> C) (g : A -> B) (x : A) : C := f ?arg;
+```
+
+Simple names and applications provide the types for these steps.
+Match arms require a non-indexed constructor pattern with flat fields.
+The worker checks the whole module and its imports for every replacement,
+then compares the selected part of the checked body with the candidate.
+Within a multi-file request it can [reuse preparation and parsing](architecture.md)
+for unchanged modules.
+
+The search tries local variables and matching nullary constructors first,
+then other visible values, calls with one or two arguments and nested calls
+such as `f (g x)`. It returns the first group with accepted candidates.
+Earlier definitions and constructors in the root and public names from
+direct imports can supply candidates. This includes renamed `exposing`
+imports. Qualified names, private imports and ambiguous spellings are
+excluded. If imported names exceed the search budget, the worker can still
+offer a local solution. An unsuccessful local search then reports `budget`.
 
 In files with directives or records, the worker uses the compiler's
 source map to locate the selected hole and its result annotation.
 Both must correspond to original source text. A hole inside a macro
 invocation is outside the supported selection.
 
+The selected path supports up to 31 steps and eight enclosing binders.
 The search considers up to 32 names, 128 intermediate applications and
 4,096 type comparisons per layer. It checks at most eight complete
 substitutions. A candidate can contain seven names and occupy 256 bytes.

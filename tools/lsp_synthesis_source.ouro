@@ -15,28 +15,37 @@ def lsp_synthesis_fuel : Nat := mul 256 256;
 
 def lsp_synthesis_atom_limit : Nat := 32;
 
+private def synthesis_path_limit : Nat := 32;
+
 inductive LspSynthesisReference : Type :=
   | SynthesisLocal : String -> Nat -> LspSynthesisReference
   | SynthesisGlobal : String -> Nat -> LspSynthesisReference
   | SynthesisType : String -> LspSynthesisReference
-  | SynthesisConstructor : String -> String -> Nat -> LspSynthesisReference;
+  | SynthesisConstructor : String -> String -> Nat -> LspSynthesisReference
+  | SynthesisImported : String -> String -> String -> Nat -> Nat -> LspSynthesisReference;
 
 inductive LspSynthesisGoal : Type :=
   | LspSynthesisGoalOf : String -> List String -> Maybe (Pair String (List String)) ->
       Maybe (List LspSynthesisReference) -> String -> LspSynthesisGoal;
 
+inductive LspSynthesisStep : Type :=
+  | SynthesisArgument : Expr -> LspSynthesisStep
+  | SynthesisFunction : LspSynthesisStep
+  | SynthesisLambda : String -> LspSynthesisStep
+  | SynthesisBinding : String -> Maybe Expr -> Expr -> LspSynthesisStep
+  | SynthesisInitializer : Expr -> LspSynthesisStep
+  | SynthesisArm : Expr -> String -> List String -> LspSynthesisStep;
+
+inductive LspSynthesisSelection : Type :=
+  | LspSynthesisSelectionOf : LspSynthesisGoal -> InternState -> List LspSynthesisStep -> LspSynthesisSelection;
+
 private inductive SynthesisHeader : Type :=
-  | SynthesisHeaderOf : List Nat -> Expr -> Pair Nat Nat -> SynthesisHeader;
+  | SynthesisHeaderOf : List Nat -> Expr -> Expr -> SynthesisHeader;
 
 private def synthesis_header : List DefParam -> Expr -> Expr -> List Nat -> Maybe SynthesisHeader :=
   fix walk (binders : List DefParam) (typ value : Expr) (names : List Nat) : Maybe SynthesisHeader :=
     match binders with
-    | Nil => if let ESpan first past inner := (value : Expr) then
-        if let EHole _ := lower_unspan inner then
-          if eqNat past (S first) then Just SynthesisHeader (SynthesisHeaderOf names typ (MkPair Nat Nat first past))
-          else Nothing SynthesisHeader
-        else Nothing SynthesisHeader
-      else Nothing SynthesisHeader
+    | Nil => Just SynthesisHeader (SynthesisHeaderOf names typ value)
     | Cons binder rest => match binder with
         | DefStaticEvaluation _ => Nothing SynthesisHeader
         | DefParamOf _ name fallback => match fallback with
@@ -135,74 +144,119 @@ private def synthesis_input_span (mapping : Maybe OriginalSourceMap) (spans : To
       end
     end;
 
+private def synthesis_paths (state : InternState) (span : Nat -> Nat -> Maybe (Pair Nat Nat))
+    (interval : Pair Nat Nat) (body : Expr) : List (List LspSynthesisStep) :=
+    let text (id : Nat) := str_of_codes (name_of_id state id) in
+    let join := append (List LspSynthesisStep) in
+    (fix visit (remaining : Nat) (node : Expr) (path : List LspSynthesisStep)
+        : List (List LspSynthesisStep) := match remaining with
+      | Z => if let ESpan first past _ := node then
+          match span first past with
+          | Nothing => []
+          | Just input => let (MkPair left right) := input in let (MkPair start stop) := interval in
+              if leb_nat left start && leb_nat stop right then [path] else []
+          end
+        else []
+      | S next =>
+        let descend (step : LspSynthesisStep) (child : Expr) := visit next child (Cons LspSynthesisStep step path) in
+        let (MkPair location expr) := span_peel 16 (Nothing (Pair Nat Nat)) node in
+        if let EHole _ := (expr : Expr) then
+          if let Just tokens := location then let (MkPair first past) := tokens in
+            if eqNat past (S first) then match span first past with
+              | Nothing => []
+              | Just input => if source_slot_equal interval input then [reverse_lin LspSynthesisStep path] else []
+              end else []
+          else []
+        else if let ELet name annotation value inner := (expr : Expr) then
+          join (match annotation with | Just typ => descend (SynthesisInitializer typ) value | Nothing => [] end)
+            (descend (SynthesisBinding (text name) annotation value) inner)
+        else if let ELam name _ inner := (expr : Expr) then descend (SynthesisLambda (text name)) inner
+        else if let EApp fn arg := (expr : Expr) then
+          let argument := descend (SynthesisArgument fn) arg in
+          if let EApp _ _ := lower_unspan fn then join (descend SynthesisFunction fn) argument else argument
+        else if let EMatch subject branches := (expr : Expr) then
+          (fix arms (rows : Expr) : List (List LspSynthesisStep) :=
+            if let EBranch pattern value rest := rows then
+              match pattern with | Nil => arms rest
+              | Cons ctor fields => join (descend (SynthesisArm subject (text ctor) (map Nat String text fields)) value)
+                  (arms rest)
+              end
+            else []) branches
+        else []
+      end) synthesis_path_limit body [];
+
 private def synthesis_goal_at (state : InternState) (span : Nat -> Nat -> Maybe (Pair Nat Nat)) (source : String)
-    (interval : Pair Nat Nat) : List Decl -> List Decl -> Either LspSynthesisResult LspSynthesisGoal :=
-  fix select (decls previous : List Decl) : Either LspSynthesisResult LspSynthesisGoal := match decls with
-    | Nil => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+    (interval : Pair Nat Nat) : List Decl -> List Decl -> Either LspSynthesisResult LspSynthesisSelection :=
+  fix select (decls previous : List Decl) : Either LspSynthesisResult LspSynthesisSelection := match decls with
+    | Nil => Left LspSynthesisResult LspSynthesisSelection SynthesisUnsupported
     | Cons decl rest =>
         let next := fun (_ : Unit) => select rest (Cons Decl decl previous) in
         if let DDef name typ value marked params := (decl : Decl) then
           match synthesis_header params typ value [] with
           | Nothing => next MkUnit
-          | Just header => let (SynthesisHeaderOf locals annotation token_range) := header in
-            let (MkPair first past) := token_range in
-            match span first past with
-            | Nothing => next MkUnit
-            | Just body => if notb (source_slot_equal interval body) then next MkUnit
-              else if ltb_nat lsp_synthesis_width (length Nat locals) then
-                Left LspSynthesisResult LspSynthesisGoal SynthesisBudget
+          | Just header => let (SynthesisHeaderOf locals annotation body) := header in
+            let invalid := Left LspSynthesisResult LspSynthesisSelection SynthesisUnsupported in
+            let exhausted := Left LspSynthesisResult LspSynthesisSelection SynthesisBudget in
+            match synthesis_paths state span interval body with
+            | Nil => next MkUnit
+            -- Grouped patterns can give the same source hole more than one scope.
+            | Cons path others => if notb (nullb (List LspSynthesisStep) others) then invalid
+              else if leb_nat synthesis_path_limit (length LspSynthesisStep path) ||
+                  ltb_nat lsp_synthesis_width (length Nat locals) then
+                exhausted
               else if notb (eqNat marked 0) || any Decl (fun (d : Decl) =>
                   if let DImport _ := d then True else False) rest then
-                Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+                invalid
               else if let ESpan start end_token _ := (annotation : Expr) then
                 match span start end_token with
-                | Nothing => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+                | Nothing => invalid
                 | Just region => let (MkPair begin finish) := region in
                   let width := sub finish begin in
-                  if ltb_nat (mul 16 256) width then Left LspSynthesisResult LspSynthesisGoal SynthesisBudget
+                  if ltb_nat (mul 16 256) width then exhausted
                   else let result_type := str_slice source begin width in
                     -- The checked identity exposes the goal type under the original parameters.
                     let probe := str_join "" [str_slice source 0 begin, "(", result_type, ") -> (", result_type,
                       ") := fun (ouro_synthesis_value : ", result_type, ") => ouro_synthesis_value;"] in
-                    Right LspSynthesisResult LspSynthesisGoal (LspSynthesisGoalOf (str_of_codes (name_of_id state name))
+                    let goal := LspSynthesisGoalOf (str_of_codes (name_of_id state name))
                       (map Nat String (fun (id : Nat) => str_of_codes (name_of_id state id)) locals)
                       (synthesis_source_family state annotation previous)
-                      (synthesis_source_scope state previous lsp_synthesis_atom_limit []) probe)
+                      (synthesis_source_scope state previous lsp_synthesis_atom_limit []) probe in
+                    Right LspSynthesisResult LspSynthesisSelection (LspSynthesisSelectionOf goal state path)
                 end
-              else Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+              else invalid
             end
           end
         else next MkUnit
     end;
 
 private def synthesis_parse_goal (source : String) (interval : Pair Nat Nat)
-    (bytes : List Nat) (mapping : Maybe OriginalSourceMap) : Either LspSynthesisResult LspSynthesisGoal :=
+    (bytes : List Nat) (mapping : Maybe OriginalSourceMap) : Either LspSynthesisResult LspSynthesisSelection :=
     let (MkLexSpanned result spans) := lex_spanned_import lsp_synthesis_fuel bytes empty_intern in
     match result with
-    | LexExhausted _ => Left LspSynthesisResult LspSynthesisGoal SynthesisBudget
-    | LexMalformed _ => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+    | LexExhausted _ => Left LspSynthesisResult LspSynthesisSelection SynthesisBudget
+    | LexMalformed _ => Left LspSynthesisResult LspSynthesisSelection SynthesisUnsupported
     | LexOk tokens state => match parse_file_visibility parse_spanned lsp_synthesis_fuel tokens 0 with
-        | PErr _ => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+        | PErr _ => Left LspSynthesisResult LspSynthesisSelection SynthesisUnsupported
         | POk parsed _ _ => let (MkParsedFile decls _) := parsed in
             synthesis_goal_at state (synthesis_input_span mapping spans) source interval decls []
         end
     end;
 
-def lsp_synthesis_locate (root source : String) (start past : Nat) : Either LspSynthesisResult LspSynthesisGoal :=
+def lsp_synthesis_locate (root source : String) (start past : Nat) : Either LspSynthesisResult LspSynthesisSelection :=
     let interval := MkPair Nat Nat start past in
     if notb (original_interval_valid (str_len source) interval) then
-      Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+      Left LspSynthesisResult LspSynthesisSelection SynthesisUnsupported
     else if notb (if eqNat past (S start) then eqNat (prim_string_byte_at source start) 95
       else eqNat (prim_string_byte_at source start) 63) then
-      Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+      Left LspSynthesisResult LspSynthesisSelection SynthesisUnsupported
     else let bytes := str_codes source in
-      if str_contains source "#" || str_contains source "record" then
+      if str_contains source "#" || str_contains source "record" || str_contains source "import" then
         let (MkPair prepared origin) := preprocess_src_observed True preprocess_imports_reg
           preprocess_records_reg_with_origin (str_codes root) empty_rec_reg_pl bytes in
         match prepared with
-        | SrcPrepErr code detail => Left LspSynthesisResult LspSynthesisGoal (SynthesisRejected (ErrCode code detail))
+        | SrcPrepErr code detail => Left LspSynthesisResult LspSynthesisSelection (SynthesisRejected (ErrCode code detail))
         | SrcPrepOk _ _ expanded => match origin with
-          | Left _ => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+          | Left _ => Left LspSynthesisResult LspSynthesisSelection SynthesisUnsupported
           | Right mapping => synthesis_parse_goal source interval expanded (synthesis_copy_regions source expanded mapping)
           end
         end

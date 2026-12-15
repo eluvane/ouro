@@ -57,7 +57,7 @@ private def enum_decl_resolution (A : Type) (result : ResolveResult A) : Either 
     end;
 
 private def enum_decl_names_in_scope (units : List SrcUnit) (imports : List (Pair (List Nat) ImpReg))
-    (state : InternState) (root values total : Nat) : Either EnumListError Unit :=
+    (state : InternState) (root : Nat) (requested : List Nat) : Either EnumListError Unit :=
     let? (Left, Right) : Either EnumListError Unit do
       let reached : List Nat := (enum_decl_resolution (List Nat) (resolve_import_paths units root))?;
       let aliases : List ModuleAliasUnit := (enum_decl_resolution (List ModuleAliasUnit) (module_alias_units state imports))?;
@@ -72,11 +72,12 @@ private def enum_decl_names_in_scope (units : List SrcUnit) (imports : List (Pai
        | Nothing => Left EnumListError Unit EnumListOwner
        | Just visible => let free (name : Nat) : Bool := match module_scope_decision root name members visible with
            | ModuleAbsent => True | ModuleFound _ | ModuleAmbiguous => False end in
-           if free values && free total then Right EnumListError Unit MkUnit else Left EnumListError Unit EnumListTarget
+           if all Nat free requested then Right EnumListError Unit MkUnit else Left EnumListError Unit EnumListTarget
        end)?
     end;
 
-def enum_decl_check_names (fuel : Nat) (files : EnumListFiles) (path values total : List Nat) : Either EnumListError Unit :=
+def enum_decl_check_names (fuel : Nat) (files : EnumListFiles) (path : List Nat) (requested : List (List Nat))
+    : Either EnumListError Unit :=
     match preprocess_file_list preprocess_imports_reg preprocess_records_reg files with
     | FilesPrepErr _ _ => Left EnumListError Unit EnumListOwner
     | FilesPrepOk sources imports => match parse_units lex_go_import intern_string driver_parse_file_visibility
@@ -84,9 +85,13 @@ def enum_decl_check_names (fuel : Nat) (files : EnumListFiles) (path values tota
       | UsErr _ _ _ => Left EnumListError Unit EnumListOwner
       | UsOk units state =>
         let (MkPair root start) := intern_string state (canon_path [] path) in
-        let (MkPair first middle) := intern_ident start values in
-        let (MkPair second final_state) := intern_ident middle total in
-        enum_decl_names_in_scope units imports final_state root first second
+        let add_name (pair : Pair (List Nat) InternState) (name : List Nat) :=
+          let (MkPair ids previous) := pair in
+          let (MkPair id next) := intern_ident previous name in
+          MkPair (List Nat) InternState (Cons Nat id ids) next in
+        let (MkPair ids final_state) := foldl (List Nat) (Pair (List Nat) InternState) add_name
+          (MkPair (List Nat) InternState [] start) requested in
+        enum_decl_names_in_scope units imports final_state root ids
       end
     end;
 
@@ -122,3 +127,21 @@ def enum_decl_check_pair (fuel unit : Nat) (state : InternState) (packet : Check
         else invalid)?;
       checked
     end;
+
+def enum_decl_check_functions (unit first past : Nat) (state : InternState) (packet : CheckedSourcePacket)
+    (rows : List OwnedSourceOccurrence) (requested : List (List Nat)) : Either EnumListError Unit :=
+    (fix check (names : List (List Nat)) (previous : Nat) : Either EnumListError Unit := match names with
+      | Nil => if eqNat previous past then Right EnumListError Unit MkUnit else Left EnumListError Unit EnumListSpan
+      | Cons name rest => let? (Left, Right) : Either EnumListError Unit do
+          let id : Nat := (enum_decl_lookup state name)?;
+          let binding : EnumListBinding := (enum_list_bind packet rows unit 0 id)?;
+          (let (EnumListBindingOf _ entry span) := binding in
+           let (MkPair start stop) := span in
+           if (if eqNat previous first then eqNat start first else ltb_nat previous start) &&
+               ltb_nat start stop && leb_nat stop past then
+             if let MkEntry _ _ body := (entry : Entry) then
+               if let Just _ := (body : Maybe CoreTerm) then check rest stop else Left EnumListError Unit EnumListBody
+             else Left EnumListError Unit EnumListTarget
+           else Left EnumListError Unit EnumListSpan)?
+        end
+      end) requested first;

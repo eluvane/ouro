@@ -13,7 +13,8 @@ const name: string = nameTokens.source;
 const identifier = new RegExp(`^${name}$`, "u");
 // Match the canonical call syntax in tools/lsp_synthesis_request.ouro.
 const nestedCall = `\\(${name}(?: ${name}){1,2}\\)`;
-const candidateForm = new RegExp(`^${name}(?: (?:${name}|${nestedCall})){0,2}$`, "u");
+const application = `${name}(?: (?:${name}|${nestedCall})){1,2}`;
+const candidateForm = new RegExp(`^(?:${name}|${application}|\\(${application}\\))$`, "u");
 const reservedNames = new Set([
 	"_", "axiom", "def", "do", "effect", "else", "end", "extern", "fix", "fun", "handle", "if", "import",
 	"in", "inductive", "intrinsic", "let", "match", "open", "perform", "private", "record", "representation",
@@ -47,7 +48,8 @@ function synthesisMessage(reply: Record<string, unknown>): string {
 		case "noSolution": return "The search found no expression that fits this hole.";
 		case "budget": return "Synthesis reached its search limit.";
 		case "stale": return "The document changed. Select the hole again.";
-		case "unsupported": return "Select a hole that is the entire body of an explicitly typed definition.";
+		case "unsupported":
+			return "Use a definition with an explicit result type. Select a hole that fills its body or occurs in a let, match branch, or named call argument.";
 		case "rejected":
 			if (diagnosticNumber(reply.code) && diagnosticNumber(reply.detail)) {
 				return `The compiler rejected this request (code ${reply.code}, detail ${reply.detail}).`;

@@ -98,6 +98,37 @@ private def ed_test_import_scope (clause definition : String) (fresh : Bool) : B
     | Left reason => if let EnumListTarget := (reason : EnumListError) then notb fresh else False
     end;
 
+private def ed_test_codec_library : String := str_join "\n"
+    [ ed_test_prelude
+    , "inductive Bool : Type := | True : Bool | False : Bool; representation Bool := \"ouro.bool\";"
+    , "inductive Maybe (A : Type) : Type := | Nothing : Maybe A | Just : A -> Maybe A; representation Maybe := \"ouro.maybe\";"
+    , "intrinsic String : Type := \"ouro.string\"; intrinsic prim_string_eq : String -> String -> Bool := \"ouro.string.eq\";"
+    , "def foldr (A B : Type) (step : A -> B -> B) (initial : B) : List A -> B :="
+    , "fix visit (xs : List A) : B := match xs with | Nil => initial | Cons x rest => step x (visit rest) end;" ];
+
+private def ed_test_codec_upgrade : Bool :=
+    let family := "inductive Rule : Type := | wire : Rule | derive0_value : Rule;" in
+    let pair := str_join "\r\n\r\n" [ed_test_root "std/prelude.ouro" family "",
+      "def rule_values : List Rule := [ wire, derive0_value ];", "def rule_count : Nat := length Rule rule_values; -- count"] in
+    let tail := "\r\ndef sample : Rule := wire;\r\n" in
+    let files := [compiler_test_unit "main.ouro" (str_concat pair tail), compiler_test_unit "std/prelude.ouro" ed_test_codec_library] in
+    match enum_codec_preview 10000 b"main.ouro" b"Rule" b"rule_values" b"rule_count" b"rule" files with
+    | Left _ => False
+    | Right preview => let (EnumListPreviewOf bytes before _) := preview in
+        let (EnumListSpecOf _ _ _ span _) := before in
+        let source := str_of_codes bytes in
+        source_slot_equal span (MkPair Nat Nat (str_len pair) (str_len pair)) &&
+          str_starts source (str_concat pair "\r\n\r\ndef rule_serialize (derive1_value : Rule)") &&
+          str_contains source "prim_string_eq derive1_wire \"wire\" then Just Rule wire else\r\n" &&
+          str_ends source (str_concat "foldr Rule derive1_A derive1_step derive1_initial rule_values;" tail)
+    end;
+
+private def ed_test_codec_name (values prefix : List Nat) : Bool :=
+    match enum_codec_preview 6000 b"main.ouro" b"Rule" values b"rule_count" prefix [] with
+    | Right _ => False
+    | Left reason => if let EnumListTarget := (reason : EnumListError) then True else False
+    end;
+
 def enum_declarations_tests : List Test :=
     [ assert_true "generated list and cardinality follow the enum and preserve its inline comment" (ed_test_check False)
     , assert_true "both generated declarations pass again with their original CRLF bytes" (ed_test_check True)
@@ -111,6 +142,9 @@ def enum_declarations_tests : List Test :=
     , assert_true "an import renamed to the output name conflicts in the root"
         (ed_test_import_scope " as P exposing (size as rule_total)" "def size : Nat := Z;" False)
     , assert_true "output names must be distinct" (ed_test_name "rule_values" "rule_values")
+    , assert_true "adding a codec preserves the count comment and avoids constructor capture" ed_test_codec_upgrade
+    , assert_true "a list cannot also name the generated parser" (ed_test_codec_name b"rule_parse" b"rule")
+    , assert_true "a codec requires a nonempty prefix" (ed_test_codec_name b"rule_values" [])
     , assert_true "an output name cannot introduce another declaration" (ed_test_name "x; axiom Bad" "rule_total")
     , assert_true "the selected type must be public" ed_test_private
     , assert_true "the checked length reference must name the prelude definition" (ed_test_lookup False)

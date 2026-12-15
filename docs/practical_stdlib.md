@@ -35,9 +35,11 @@ Each module link opens its signatures. The task links explain how to use them.
 text, CLI, file, data, and workflow imports. Import specialized modules
 such as `std/crypto.ouro` and `std/http.ouro` separately.
 
-`std/string_prims.ouro` declares the `String` type and its pure primitives
-without importing platform IO. `std/executable.ouro` supplies the current
-image-path query.
+`std/string_prims.ouro` declares the `String` type and its pure primitives.
+`std/string.ouro` uses them for text operations, so callers can import string,
+byte and crypto helpers independently of platform IO. Import `std/io.ouro` for
+IO helpers or `std/runtime.ouro` for raw IO operations. `std/executable.ouro`
+supplies the current image-path query.
 
 `std/utf8_scalar.ouro` provides `utf8_scalar_checked` for a scalar-to-UTF-8
 conversion that rejects surrogates and out-of-range values. Its

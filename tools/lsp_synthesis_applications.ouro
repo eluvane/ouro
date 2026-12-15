@@ -3,23 +3,6 @@ import "lsp_synthesis_context.ouro";
 inductive LspSynthesisTerm : Type :=
   | SynthesisTermOf : LspSynthesisCandidate -> CoreTerm -> CoreTerm -> Nat -> LspSynthesisTerm;
 
-private def synthesis_check_fuel : Nat := 512;
-
-private def synthesis_checked (A : Type) (result : CheckResult A) : Either LspSynthesisResult A :=
-    match result with
-    | CheckOk value => Right LspSynthesisResult A value
-    | CheckErr error => match error with
-        | CheckResourceLimit | CheckCancelled => Left LspSynthesisResult A SynthesisBudget
-        | CheckTypeFailure _ | CheckMalformedCore _ | CheckReductionFailure _ | CheckUnsupported _
-        | CheckInternalFailure _ | CheckPrimitiveFailure _ => Left LspSynthesisResult A SynthesisUnsupported
-        end
-    end;
-
-private def synthesis_parameters : List String -> Nat -> List LspSynthesisReference :=
-  fix walk (binders : List String) (index : Nat) : List LspSynthesisReference := match binders with
-    | Nil => [] | Cons name rest => Cons LspSynthesisReference (SynthesisLocal name index) (walk rest (S index))
-    end;
-
 def lsp_synthesis_atoms (root : String) (selection : LspSynthesisGoal) (context : LspSynthesisContext)
     (state : InternState) (packet : CheckedSourcePacket) : Either LspSynthesisResult (List LspSynthesisTerm) :=
     let (SynthesisContextOf environment ctx _) := context in
@@ -34,14 +17,14 @@ def lsp_synthesis_atoms (root : String) (selection : LspSynthesisGoal) (context 
           else match available with | Z => Left LspSynthesisResult (List LspSynthesisTerm) SynthesisBudget
             | S room => match lsp_synthesis_reference_core root state packet ref with
               | Nothing => Left LspSynthesisResult (List LspSynthesisTerm) SynthesisUnsupported
-              | Just term => match synthesis_checked CoreTerm (infer_checked_indexed synthesis_check_fuel environment ctx (IGTerm term)) with
+              | Just term => match lsp_synthesis_checked CoreTerm (infer_checked_indexed lsp_synthesis_check_fuel environment ctx (IGTerm term)) with
                 | Left error => Left LspSynthesisResult (List LspSynthesisTerm) error
                 | Right typ => gather rest room (Cons String name seen)
                     (Cons LspSynthesisTerm (SynthesisTermOf (SynthesisAtom ref) term typ 0) out)
                 end
               end
             end
-        end) (append LspSynthesisReference (synthesis_parameters binders 0) declarations) lsp_synthesis_atom_limit [] []
+        end) (append LspSynthesisReference (lsp_synthesis_parameters binders 0) declarations) lsp_synthesis_atom_limit [] []
     end;
 
 private inductive SynthesisLayer : Type :=
@@ -55,7 +38,7 @@ private def synthesis_arguments (environment : CheckEnvironment) (head : LspSynt
     | Cons argument rest => let (SynthesisLayerOf attempts slots terms) := layer in
       match attempts with | Z => Left LspSynthesisResult SynthesisLayer SynthesisBudget
       | S work => let (SynthesisTermOf arg value typ arg_depth) := argument in
-        match synthesis_checked Bool (cumul_checked_indexed synthesis_check_fuel environment typ domain) with
+        match lsp_synthesis_checked Bool (cumul_checked_indexed lsp_synthesis_check_fuel environment typ domain) with
         | Left error => Left LspSynthesisResult SynthesisLayer error
         | Right fits => if notb fits then extend_head rest (SynthesisLayerOf work slots terms)
           else match slots with | Z => Left LspSynthesisResult SynthesisLayer SynthesisBudget
@@ -75,7 +58,7 @@ private def synthesis_apply_heads (environment : CheckEnvironment) (arguments : 
     match heads with
     | Nil => Right LspSynthesisResult SynthesisLayer layer
     | Cons head rest => let (SynthesisTermOf _ _ typ _) := head in
-        match whnf_checked_indexed synthesis_check_fuel environment typ with
+        match whnf_checked_indexed lsp_synthesis_check_fuel environment typ with
         | NormalizeExhausted => Left LspSynthesisResult SynthesisLayer SynthesisBudget
         | NormalizeMalformed _ => Left LspSynthesisResult SynthesisLayer SynthesisUnsupported
         | Normalized reduced => if let CPi domain codomain := (reduced : CoreTerm) then
@@ -109,8 +92,24 @@ def lsp_synthesis_application_choices (context : LspSynthesisContext)
     | Nil => Right LspSynthesisResult (List LspSynthesisCandidate) (reverse_lin LspSynthesisCandidate matches)
     | Cons item rest => let (SynthesisContextOf environment _ expected) := context in
       let (SynthesisTermOf expression _ typ _) := item in
-      match synthesis_checked Bool (cumul_checked_indexed synthesis_check_fuel environment typ expected) with
+      match lsp_synthesis_checked Bool (cumul_checked_indexed lsp_synthesis_check_fuel environment typ expected) with
       | Left error => Left LspSynthesisResult (List LspSynthesisCandidate) error
       | Right fits => select rest (if fits then Cons LspSynthesisCandidate expression matches else matches)
       end
     end;
+
+def lsp_synthesis_global_choices (context : LspSynthesisContext) (atoms : List LspSynthesisTerm)
+    (previous : List LspSynthesisCandidate) : Either LspSynthesisResult (List LspSynthesisCandidate) :=
+    let tried := map LspSynthesisCandidate String lsp_synthesis_spelling previous in
+    let fresh (term : LspSynthesisTerm) : Bool :=
+      let (SynthesisTermOf expression _ _ _) := term in
+      if let SynthesisAtom ref := expression then
+        let value := match ref with
+          | SynthesisGlobal _ kind => eqNat kind 0
+          | SynthesisConstructor _ _ _ => True
+          | SynthesisImported _ _ _ kind _ => eqNat kind 0 || eqNat kind 3
+          | SynthesisLocal _ _ | SynthesisType _ => False
+          end in
+        value && notb (elem String str_eq (lsp_synthesis_name ref) tried)
+      else False in
+    lsp_synthesis_application_choices context (filter LspSynthesisTerm fresh atoms) [];

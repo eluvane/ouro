@@ -291,10 +291,10 @@ specific ownership contracts.
 ##### Source and byte limits
 
 `BoundedNat Domain limit` and `Bytes size` have checked constructors and
-rejection fixtures. The browser source collector reaches Win64 dependencies
-through the `std/string.ouro` import of `std/runtime.ouro`. Ordinary imports
-of `std/bytes.ouro`, `std/jsonrpc.ouro`, and `std/crypto.ouro` exceed its
-32-file limit. A direct import of `std/string_prims.ouro` fits the limit.
+rejection fixtures. The browser source collector reads 10 files for
+`std/bytes.ouro`, 12 for `std/crypto.ouro`, and 22 for `std/jsonrpc.ouro`.
+All three use the portable `std/string_prims.ouro` declarations. The
+32-file limit also covers the entry module and the types required by its ABI.
 
 The [String fixture](../../tests/browser/unsupported_wasm_string_length.ouro)
 passes checking with a call to `prim_string_length` on a string selected at runtime.

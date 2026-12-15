@@ -6,7 +6,8 @@ inductive LspSynthesisCandidate : Type :=
 
 def lsp_synthesis_name (ref : LspSynthesisReference) : String := match ref with
     | SynthesisLocal name _ => name | SynthesisGlobal name _ => name
-    | SynthesisType name => name | SynthesisConstructor name _ _ => name end;
+    | SynthesisType name => name | SynthesisConstructor name _ _ => name
+    | SynthesisImported name _ _ _ _ => name end;
 
 def lsp_synthesis_spelling : LspSynthesisCandidate -> String :=
     fix render (candidate : LspSynthesisCandidate) : String := match candidate with
@@ -14,6 +15,25 @@ def lsp_synthesis_spelling : LspSynthesisCandidate -> String :=
     | SynthesisApply head argument => let value := render argument in
       let suffix := match argument with | SynthesisAtom _ => value | SynthesisApply _ _ => str_cat3 "(" value ")" end in
       str_cat3 (render head) " " suffix
+    end;
+
+def lsp_synthesis_check_fuel : Nat := 512;
+
+def lsp_synthesis_checked (A : Type) (result : CheckResult A) : Either LspSynthesisResult A :=
+    match result with
+    | CheckOk value => Right LspSynthesisResult A value
+    | CheckErr error => match error with
+        | CheckResourceLimit | CheckCancelled => Left LspSynthesisResult A SynthesisBudget
+        | CheckTypeFailure _ | CheckMalformedCore _ | CheckReductionFailure _ | CheckUnsupported _
+        | CheckInternalFailure _ | CheckPrimitiveFailure _ => Left LspSynthesisResult A SynthesisUnsupported
+        end
+    end;
+
+def lsp_synthesis_parameters : List String -> Nat -> List LspSynthesisReference :=
+  fix walk (binders : List String) (index : Nat) : List LspSynthesisReference := match binders with
+    | Nil => []
+    | Cons name rest => let tail := walk rest (S index) in
+        if str_null name then tail else Cons LspSynthesisReference (SynthesisLocal name index) tail
     end;
 
 def lsp_synthesis_entry (root name : String) (kind : Nat) (state : InternState)
@@ -35,20 +55,27 @@ def lsp_synthesis_entry (root name : String) (kind : Nat) (state : InternState)
     else Nothing Entry else Nothing Entry;
 
 def lsp_synthesis_reference_core (root : String) (state : InternState) (packet : CheckedSourcePacket)
-    (ref : LspSynthesisReference) : Maybe CoreTerm := match ref with
-    | SynthesisLocal _ index => Just CoreTerm (CRel index)
-    | SynthesisGlobal name kind => match lsp_synthesis_entry root name kind state packet with
-        | Nothing => Nothing CoreTerm | Just entry => if let MkEntry id _ _ := (entry : Entry) then
-            Just CoreTerm (CConst id) else Nothing CoreTerm end
-    | SynthesisType family => match lsp_synthesis_entry root family 2 state packet with
-        | Nothing => Nothing CoreTerm | Just entry => if let MkIndEntry id _ := (entry : Entry) then
-            Just CoreTerm (CInd id) else Nothing CoreTerm end
-    | SynthesisConstructor _ family ordinal => match lsp_synthesis_entry root family 2 state packet with
-        | Nothing => Nothing CoreTerm | Just entry => if let MkIndEntry id decl := (entry : Entry) then
-            let (MkIndDecl _ params _ _ ctors) := decl in
-            if ltb_nat ordinal (length Ctor ctors) then Just CoreTerm (CConstruct id ordinal (length Param params))
+    (ref : LspSynthesisReference) : Maybe CoreTerm :=
+    let resolve (path name : String) (kind ordinal : Nat) : Maybe CoreTerm :=
+      let tag := if eqNat kind 3 then 2 else kind in
+      match lsp_synthesis_entry path name tag state packet with
+      | Nothing => Nothing CoreTerm
+      | Just entry => match entry with
+        | MkEntry id _ _ => if ltb_nat tag 2 then Just CoreTerm (CConst id) else Nothing CoreTerm
+        | MkBoundEntry _ _ _ | MkRoleEntry _ => Nothing CoreTerm
+        | MkIndEntry id decl => let (MkIndDecl _ params _ _ ctors) := decl in
+            if eqNat kind 2 then Just CoreTerm (CInd id)
+            else if eqNat kind 3 && ltb_nat ordinal (length Ctor ctors) then
+              Just CoreTerm (CConstruct id ordinal (length Param params))
             else Nothing CoreTerm
-          else Nothing CoreTerm end
+        end
+      end in
+    match ref with
+    | SynthesisLocal _ index => Just CoreTerm (CRel index)
+    | SynthesisGlobal name kind => resolve root name kind 0
+    | SynthesisType family => resolve root family 2 0
+    | SynthesisConstructor _ family ordinal => resolve root family 3 ordinal
+    | SynthesisImported _ path original kind ordinal => resolve path original kind ordinal
     end;
 
 private def synthesis_candidate_core (root : String) (state : InternState) (packet : CheckedSourcePacket)
@@ -80,7 +107,7 @@ private def synthesis_locals (environment : CheckEnvironment) (ctx : List CoreTe
     (fix scan (names seen : List String) (index : Nat) (out : List LspSynthesisCandidate)
         : Either LspSynthesisResult (List LspSynthesisCandidate) := match names with
       | Nil => Right LspSynthesisResult (List LspSynthesisCandidate) (reverse_lin LspSynthesisCandidate out)
-      | Cons name rest => if elem String str_eq name seen then scan rest seen (S index) out
+      | Cons name rest => if str_null name || elem String str_eq name seen then scan rest seen (S index) out
         else let known := Cons String name seen in
           match check_term_checked_indexed lsp_synthesis_fuel environment ctx (CRel index) goal with
           | CheckOk _ => scan rest known (S index) (Cons LspSynthesisCandidate (SynthesisAtom (SynthesisLocal name index)) out)
@@ -157,13 +184,15 @@ def lsp_synthesis_candidates (root : String) (selection : LspSynthesisGoal) (con
       end
     end;
 
-def lsp_synthesis_matches (root : String) (selection : LspSynthesisGoal) (candidate : LspSynthesisCandidate)
+def lsp_synthesis_matches (root : String) (selection : LspSynthesisGoal)
+    (focus : CoreTerm -> Maybe CoreTerm) (candidate : LspSynthesisCandidate)
     (state : InternState) (packet : CheckedSourcePacket) : Bool :=
     let (LspSynthesisGoalOf target binders _ _ _) := selection in
     match lsp_synthesis_entry root target 0 state packet with | Nothing => False
     | Just entry => match lsp_synthesis_frame (length String binders) entry with | Nothing => False
       | Just frame => let (SynthesisFrameOf _ _ body) := frame in
           match synthesis_candidate_core root state packet candidate with
-          | Nothing => False | Just wanted => eqTerm 8 wanted body end
+          | Nothing => False | Just wanted => match focus body with
+            | Nothing => False | Just actual => eqTerm 8 wanted actual end end
       end
     end;
