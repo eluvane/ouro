@@ -1,0 +1,38 @@
+import "../../std/natx.ouro";
+
+-- A type index leaves the evidence as the first value argument of the fixpoint.
+inductive EuclidInput (left right : Nat) : Type :=
+  | EuclidInputOf : EuclidInput left right;
+
+inductive EuclidEvidence : Type -> Type :=
+  | EuclidDone : (left : Nat) -> EuclidEvidence (EuclidInput left Z)
+  | EuclidStep : (left divisor : Nat) ->
+      EuclidEvidence (EuclidInput (S divisor) (mod_nat left (S divisor))) ->
+      EuclidEvidence (EuclidInput left (S divisor));
+
+def EuclidDomain (left right : Nat) : Type := EuclidEvidence (EuclidInput left right);
+
+private def euclid_result : (input : Type) -> EuclidEvidence input -> Nat :=
+  fix evaluate (input : Type) (evidence : EuclidEvidence input) : Nat :=
+    match evidence with
+    | EuclidDone left => left
+    | EuclidStep left divisor next => evaluate (EuclidInput (S divisor) (mod_nat left (S divisor))) next
+    end;
+
+def euclid (left right : Nat) (evidence : EuclidDomain left right) : Nat :=
+  euclid_result (EuclidInput left right) evidence;
+
+-- The bound counts transitions. A zero divisor needs no transition.
+def euclid_search : Nat -> (left right : Nat) -> Maybe (EuclidDomain left right) :=
+  fix search (steps left right : Nat) : Maybe (EuclidDomain left right) :=
+    match right with
+    | Z => Just (EuclidDomain left Z) (EuclidDone left)
+    | S divisor =>
+        match steps with
+        | Z => Nothing (EuclidDomain left (S divisor))
+        | S rest => match search rest (S divisor) (mod_nat left (S divisor)) with
+            | Nothing => Nothing (EuclidDomain left (S divisor))
+            | Just next => Just (EuclidDomain left (S divisor)) (EuclidStep left divisor next)
+            end
+        end
+    end;

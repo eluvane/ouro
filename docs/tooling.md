@@ -12,10 +12,11 @@ unless a command specifies another directory.
 | `sh scripts/coil.sh` | The same hosted toolchain with project shortcuts such as `add`, `install` and `lock`. |
 | `coil.exe` | Native Windows x86-64 commands. [Prepare its sibling executables](#standalone-native-tools) separately. |
 
-- [Check or evaluate a module](#check-and-evaluate), [compile a Windows program](#native-program-compile) or [select a named program](#named-programs).
+- [Check or evaluate a module](#check-and-evaluate), [explore equations](#experimental-law-discovery), [compile a Windows program](#native-program-compile) or [select a named program](#named-programs).
 - [Build a Wasm library](#browser-library-build), [package an extension](#package-a-browser-extension) or [run a browser probe](#browser-extension-probe).
 - [Format](#formatter), [apply fixes](#autofixer), [analyze and lint](#analyzer-and-linter), [test](#user-tests) or [generate API pages](#documentation-generator).
 - [Manage packages](pkg.md#commands), [start the language server](#language-server) or [configure VS Code](../editors/vscode/README.md).
+- [Try checked transformations, cost contracts and differential tests](research/checked_experiments.md) with the hosted `lab` commands.
 
 ## Check and evaluate
 
@@ -138,6 +139,71 @@ Both batch commands continue after a rejected root and exit nonzero on
 failure. A root can stop at its first blocking error. Run the relevant
 [CI checks](ci.md#validation-matrix) for execution, generated artifacts,
 bootstrap and platform behavior.
+
+### Experimental law discovery
+
+Use the hosted `laws` command to compare expressions over `List Nat`.
+It uses the [prepared compiler and collector](#fast-checks-while-editing).
+It creates a temporary directory beside the input, checks a module that
+imports it and removes the directory on exit. The source directory must be
+writable. No C compilation or program execution is required.
+
+```sh
+sh scripts/coil.sh laws std/prelude.ouro --functions append --max-length 1
+sh scripts/coil.sh laws std/listx.ouro --functions reverse_lin,length,map
+sh scripts/coil.sh laws std/assoc.ouro --functions set_from_list,nub,reverse_lin --depth 3
+```
+
+In PowerShell use `python -B scripts/ouro_laws.py` in place of
+`sh scripts/coil.sh laws`. The standalone Windows launcher has no `laws` command.
+The first example reports three different outcomes.
+
+```text
+PROVED      append Nat (Nil Nat) xs = xs
+DISCOVERED  append Nat xs (Nil Nat) = xs
+REFUTED     append Nat xs ys = append Nat ys xs  xs=[0]  ys=[1]  lhs=[0, 1]  rhs=[1, 0]
+```
+
+- `PROVED` requires the compiler to check an open proof for arbitrary input
+  lists. For every predicate `P`, the generated function returns its argument
+  of type `P lhs` at type `P rhs`. This works when conversion identifies both
+  sides. A [static definition](tcb.md#checked-values) checks the proof's
+  dependencies. With `--induct`, a failed conversion can also trigger a
+  [structural induction attempt](research/checked_experiments.md#discover-and-prove-equations).
+- `DISCOVERED` means that the checked values matched on the selected finite
+  domain. A larger domain may separate them. For example, lists of length two
+  cannot expose every difference in duplicate handling on `[0, 1, 0]`.
+- `REFUTED` includes the first differing input and both values. Lists are
+  compared in order, including duplicates. A counterexample is a normal
+  search result. Compiler errors, timeouts, missing tools and malformed
+  observations stop the command with a nonzero exit status.
+
+The default signature includes supported public definitions in the file
+and visible `append`, `length` and `map`. Use `--functions NAME,...` to select
+exact names from the file or its plain imports. Aliases and selective imports
+are unsupported. The search accepts unary list transformations, functions
+from lists to `Nat` and binary operations returning lists. Explicit type
+parameters specialize to `Nat`. An equality parameter named `eq` uses
+`eq_nat` when available. A supported function argument such as the one in
+`map` uses `S`. These choices appear in the output.
+
+The search groups expressions with the same result type and observations.
+It also tests idempotence, empty-list identities and commutativity where
+applicable. It reads normalized constructor data from a fresh
+[checked snapshot](kernel_core_artifact.md#current-checked-snapshot).
+No conjecture changes compiler optimization or program acceptance.
+
+| Option | Default | Scope |
+| --- | ---: | --- |
+| `--depth N` | 2 | Compose unary functions up to depth 1–4. |
+| `--max-length N` | 3 | Enumerate all lists over 0 and 1 up to length 1–4, starting with the empty list. Binary operations use all ordered pairs. |
+| `--proofs N` | 2 | Attempt proofs for the first N matching equations, from 0 to 16. |
+| `--induct` | Off | After conversion fails, try induction on a single list variable. |
+
+The driver rejects searches over 2,048 observations before generating a
+module. Narrow the function list or lower the bounds to fit this limit.
+To turn a candidate identity into a checked replacement, see the
+[end-to-end simplification](research/checked_experiments.md#follow-one-simplification-end-to-end).
 
 ## Native program compile
 
@@ -968,6 +1034,10 @@ fallbacks, and cross-language candidates. See
 [the rule and classification contract](quality.md#repository-structural-gate).
 
 ## User tests
+
+For closed natural-number observations, the hosted
+[`test --why` command](research/checked_experiments.md#explain-a-disagreement)
+can compare a reference module or ask for judgments.
 
 Run a single test from the checkout root with the hosted launcher.
 

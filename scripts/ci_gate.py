@@ -1241,7 +1241,7 @@ def hosted_contract_gates(selection: PathSelection, *, pull_request: bool = Fals
 
 
 HOST_INVENTORIES = ("tools/ci_gate/host_inventory.ouro", "tools/ci_gate/host_inventory_python.ouro",
-                    "tools/ci_gate/host_inventory_observers.ouro")
+                    "tools/ci_gate/host_inventory_observers.ouro", "tools/ci_gate/host_inventory_experiments.ouro")
 
 
 def hosted_script_inventory() -> set[str]:
@@ -3276,6 +3276,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ["scripts/lint_shard_timing_test.py"], ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
         ["scripts/windows_targeted_producer_test.py"],
         ["-m", "unittest", "discover", "-s", "scripts", "-p", "fast_check*_test.py"],
+        ["-m", "unittest", "discover", "-s", "scripts", "-p", "*law*_test.py"],
+        ["-m", "unittest", "discover", "-s", "scripts", "-p", "lab_*_test.py"],
     ):
         try:
             result = subprocess.run([sys.executable, "-B", *args], cwd=ROOT, capture_output=True, text=True,

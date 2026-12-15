@@ -1,5 +1,5 @@
 -- Original-byte provenance is diagnostic data, never declaration acceptance.
-import "ast.ouro", "../std/natx.ouro";
+import "ast.ouro", "../std/listx.ouro";
 
 inductive SourceOriginError : Type :=
   | SourceOriginBounds : SourceOriginError
@@ -24,11 +24,12 @@ inductive OriginalRegion : Type :=
 inductive OriginalSourceMap : Type :=
   | OriginalSourceMapOf : Pair Nat Nat -> List OriginalRegion -> OriginalSourceMap;
 
--- Before and after each replacement, retain the input suffix and reversed
--- output prefix. Their byte counts determine both ranges when emission ends.
+-- Snapshots hold the remaining input and reversed output. Positioned edits
+-- already have both half-open byte ranges.
 inductive OriginalChange : Type :=
   | OriginalChangeOf : Pair (List Nat) (List Nat) ->
-      Pair (Pair (List Nat) (List Nat)) Bool -> OriginalChange;
+      Pair (Pair (List Nat) (List Nat)) Bool -> OriginalChange
+  | OriginalChangeAt : Pair Nat Nat -> OriginalEnvelope -> OriginalChange;
 
 inductive OriginalCapture : Type :=
   | OriginalCaptureDisabled : OriginalCapture
@@ -53,6 +54,30 @@ def original_capture_change (capture : OriginalCapture)
         (MkPair (Pair (List Nat) (List Nat)) Bool
           (MkPair (List Nat) (List Nat) output_before output_after) generated)) changes)
   else OriginalCaptureDisabled;
+
+def original_capture_at (capture : OriginalCapture) (input output : Pair Nat Nat)
+    (generated : Bool) : OriginalCapture :=
+  if let OriginalCaptureChanges changes := capture then
+    OriginalCaptureChanges (Cons OriginalChange
+      (OriginalChangeAt output (OriginalEnvelopeOf input generated)) changes)
+  else OriginalCaptureDisabled;
+
+private def original_change_parent (input_total : Nat) (change : OriginalChange)
+    : Maybe (Pair (Pair Nat Nat) OriginalEnvelope) :=
+  let parent (output : Pair Nat Nat) (envelope : OriginalEnvelope) :=
+    Just (Pair (Pair Nat Nat) OriginalEnvelope) (MkPair (Pair Nat Nat) OriginalEnvelope output envelope) in
+  match change with
+  | OriginalChangeAt output envelope => parent output envelope
+  | OriginalChangeOf inputs tagged =>
+      let (MkPair before after) := inputs in
+      let (MkPair outputs generated) := tagged in
+      let (MkPair output_before output_after) := outputs in
+      let before_bytes := length Nat before in let after_bytes := length Nat after in
+      if andb(leb_nat before_bytes input_total, leb_nat after_bytes before_bytes) then
+        parent (MkPair Nat Nat (length Nat output_before) (length Nat output_after))
+          (OriginalEnvelopeOf (MkPair Nat Nat (sub input_total before_bytes) (sub input_total after_bytes)) generated)
+      else Nothing (Pair (Pair Nat Nat) OriginalEnvelope)
+  end;
 
 def original_interval_valid (total : Nat) (interval : Pair Nat Nat) : Bool :=
   let (MkPair first past) := interval in andb(ltb_nat first past, leb_nat past total);
@@ -109,28 +134,22 @@ def original_capture_finish (capture : OriginalCapture) (input : List Nat)
                   (OriginalCopy (MkPair Nat Nat input_position input_total))) regions in
             match original_map_validate
                 (OriginalSourceMapOf (MkPair Nat Nat input_total output_total)
-                  (reverse OriginalRegion complete)) with
+                  (reverse_lin OriginalRegion complete)) with
             | Left error => Left SourceOriginError (Maybe OriginalSourceMap) error
             | Right mapping => Right SourceOriginError (Maybe OriginalSourceMap)
                 (Just OriginalSourceMap mapping)
             end
           else Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginCopyWidth
-      | Cons change rest => let (OriginalChangeOf inputs tagged) := change in
-          let (MkPair before after) := inputs in
-          let (MkPair outputs generated) := tagged in
-          let (MkPair output_before output_after) := outputs in
-          let before_bytes : Nat := length Nat before in
-          let after_bytes : Nat := length Nat after in
-          let input_start : Nat := sub input_total before_bytes in
-          let input_end : Nat := sub input_total after_bytes in
-          let output_start : Nat := length Nat output_before in
-          let output_end : Nat := length Nat output_after in
-          if andb(leb_nat before_bytes input_total,
-                andb(leb_nat after_bytes before_bytes,
-                  andb(leb_nat input_position input_start,
-                    andb(leb_nat output_position output_start,
-                      andb(leb_nat output_end output_total,
-                        andb(ltb_nat input_start input_end, ltb_nat output_start output_end)))))) then
+      | Cons change rest => match original_change_parent input_total change with
+        | Nothing => Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginBounds
+        | Just replacement =>
+          let (MkPair output_range envelope) := replacement in
+          let (OriginalEnvelopeOf input_range _) := envelope in
+          let (MkPair input_start input_end) := input_range in
+          let (MkPair output_start output_end) := output_range in
+          if andb(original_interval_valid input_total input_range,
+                andb(original_interval_valid output_total output_range,
+                  andb(leb_nat input_position input_start, leb_nat output_position output_start))) then
             if eqNat (sub input_start input_position) (sub output_start output_position) then
               let copied : List OriginalRegion :=
                 if eqNat output_position output_start then regions
@@ -139,11 +158,11 @@ def original_capture_finish (capture : OriginalCapture) (input : List Nat)
                     (OriginalCopy (MkPair Nat Nat input_position input_start))) regions in
               go rest input_end output_end
                 (Cons OriginalRegion
-                  (OriginalRegionOf (MkPair Nat Nat output_start output_end)
-                    (OriginalParent (OriginalEnvelopeOf (MkPair Nat Nat input_start input_end) generated))) copied)
+                  (OriginalRegionOf output_range (OriginalParent envelope)) copied)
             else Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginCopyWidth
           else Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginBounds
-      end) (reverse OriginalChange changes) 0 0 []
+        end
+      end) (reverse_lin OriginalChange changes) 0 0 []
   else Right SourceOriginError (Maybe OriginalSourceMap) (Nothing OriginalSourceMap);
 
 def original_envelope_merge (left : Maybe OriginalEnvelope) (right : OriginalEnvelope)

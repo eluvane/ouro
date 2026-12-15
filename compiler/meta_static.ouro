@@ -4,7 +4,7 @@ private inductive MetaStaticSupply : Type :=
   | MetaStaticSupplyOf : Nat -> Nat -> List Nat -> MetaStaticSupply;
 
 private inductive MetaStaticChange : Type :=
-  | MetaStaticChangeOf : Nat -> Nat -> List Nat -> MetaStaticChange;
+  | MetaStaticChangeOf : Nat -> Nat -> List Nat -> Nat -> MetaStaticChange;
 
 private inductive MetaStaticEdit : Type :=
   | MetaStaticError : Nat -> Nat -> MetaStaticEdit
@@ -49,25 +49,28 @@ private def meta_static_assert (supply : MetaStaticSupply) (position : Nat) (byt
             witness, b" : ", yes, b";\nprivate inductive ", no, b" : Type := | ", symbol b"Other",
             b" : ", no, b";\nprivate def ", symbol b"Proof", b" : (if ", value, b" then ", yes,
             b" else ", no, b") := ", witness, b";\n"] in
-          meta_static_reserve supply (length Nat output) position (fun (next : MetaStaticSupply) =>
-            MetaStaticEditOf next [MetaStaticChangeOf position (meta_static_past closing) output])
+          let width := length Nat output in
+          meta_static_reserve supply width position (fun (next : MetaStaticSupply) =>
+            MetaStaticEditOf next [MetaStaticChangeOf position (meta_static_past closing) output width])
       end
     else invalid;
 
 private inductive MetaStaticBody : Type :=
-  | MetaStaticBodyOf : Nat -> List Nat -> List MetaStaticChange -> List Nat -> MetaStaticBody;
+  | MetaStaticBodyOf : Nat -> List Nat -> List MetaStaticChange -> List Nat -> Nat -> MetaStaticBody;
 
 private def meta_static_definition (supply : MetaStaticSupply) (start head_end : Nat) (bytes : List Nat)
     (tokens : List MetaStaticToken) (boundary : Bool) : MetaStaticEdit :=
   (fix scan (fuel : Nat) (remaining : List MetaStaticToken) (state : MetaStaticSupply) (body : MetaStaticBody)
       (names : List (List Nat)) (scope : MetaStaticScope) (defined : Bool) (depth : Nat) : MetaStaticEdit := match fuel with
     | Z => MetaStaticError 44 start | S left => match remaining with
-    | Nil => let (MetaStaticBodyOf _ _ changes helpers) := body in match helpers with
+    | Nil => let (MetaStaticBodyOf _ _ changes helpers helper_bytes) := body in match helpers with
         | Nil => MetaStaticEditOf state []
         | Cons _ _ =>
-            let prefix := flatten Nat [if boundary then [] else b";\n", reverse_lin Nat helpers,
-              take Nat (sub head_end start) bytes] in
-            MetaStaticEditOf state (Cons MetaStaticChange (MetaStaticChangeOf start head_end prefix)
+            let separator : List Nat := if boundary then [] else b";\n" in
+            let head_width := sub head_end start in
+            let prefix := flatten Nat [separator, reverse_lin Nat helpers, take Nat head_width bytes] in
+            let width := add (length Nat separator) (add head_width helper_bytes) in
+            MetaStaticEditOf state (Cons MetaStaticChange (MetaStaticChangeOf start head_end prefix width)
               (reverse_lin MetaStaticChange changes))
         end
     | Cons token rest => let (MetaStaticTokenOf word first _ _) := token in
@@ -78,17 +81,18 @@ private def meta_static_definition (supply : MetaStaticSupply) (start head_end :
             else if let Just parsed := meta_static_quote b")" inside then
               let (MetaStaticQuoteOf terms closing following) := parsed in
               if meta_static_capture names terms then invalid
-              else let (MetaStaticBodyOf from input changes helpers) := body in
+              else let (MetaStaticBodyOf from input changes helpers helper_bytes) := body in
                 let begin := meta_static_past opening in let finish := meta_static_past closing in
                 let expr := take Nat (sub (meta_static_start closing) begin) (drop Nat (sub begin from) input) in
                 let (MetaStaticSupplyOf _ _ stem) := state in let name := append Nat stem b"Value" in
                 let declaration := meta_static_value name expr in
                 let reference := flatten Nat [b"(", name, b")"] in
-                meta_static_reserve state (add (length Nat declaration) (length Nat reference)) first
+                let declaration_width := length Nat declaration in let reference_width := length Nat reference in
+                meta_static_reserve state (add declaration_width reference_width) first
                   (fun (next : MetaStaticSupply) =>
                     scan left following next (MetaStaticBodyOf finish (drop Nat (sub finish from) input)
-                      (Cons MetaStaticChange (MetaStaticChangeOf first finish reference) changes)
-                      (source_emit_reversed helpers declaration)) names scope defined depth)
+                      (Cons MetaStaticChange (MetaStaticChangeOf first finish reference reference_width) changes)
+                      (source_emit_reversed helpers declaration) (add declaration_width helper_bytes)) names scope defined depth)
             else invalid
           else invalid
         else
@@ -102,7 +106,7 @@ private def meta_static_definition (supply : MetaStaticSupply) (start head_end :
           let level := match word with | Cons byte tail => match tail with
               | Nil => bump_depth byte depth | Cons _ _ => depth end | Nil => depth end in
           scan left rest state body locals (meta_static_scope scope word) body_started level
-    end end) (S (length MetaStaticToken tokens)) tokens supply (MetaStaticBodyOf start bytes [] [])
+    end end) (S (length MetaStaticToken tokens)) tokens supply (MetaStaticBodyOf start bytes [] [] 0)
       [] (MetaStaticBinder True) False Z;
 
 private def meta_static_other (state : MetaStaticSupply) : List MetaStaticToken -> MetaStaticEdit :=
@@ -116,16 +120,22 @@ private def meta_static_terminated (body : List MetaStaticToken) (initial : Bool
     | Nil => previous | Cons token tail => last tail (source_bytes_equal (meta_static_word token) b";")
     end) body initial;
 
-private def meta_static_emit (end_pos : Nat) : List MetaStaticChange -> Nat -> List Nat -> List Nat ->
-    OriginalCapture -> Pair (List Nat) OriginalCapture :=
-  fix emit_changes (changes : List MetaStaticChange) (position : Nat) (input output : List Nat)
-      (capture : OriginalCapture) : Pair (List Nat) OriginalCapture := match changes with
-    | Nil => MkPair (List Nat) OriginalCapture (source_emit_reversed output (take Nat (sub end_pos position) input)) capture
-    | Cons change rest => let (MetaStaticChangeOf first past replacement) := change in
+private inductive MetaStaticOutput : Type :=
+  | MetaStaticOutputOf : List Nat -> Nat -> OriginalCapture -> MetaStaticOutput;
+
+private def meta_static_emit (end_pos : Nat) : List MetaStaticChange -> Nat -> List Nat -> MetaStaticOutput -> MetaStaticOutput :=
+  fix emit_changes (changes : List MetaStaticChange) (position : Nat) (input : List Nat)
+      (emission : MetaStaticOutput) : MetaStaticOutput :=
+    let (MetaStaticOutputOf output output_position capture) := emission in match changes with
+    | Nil => let distance := sub end_pos position in
+        MetaStaticOutputOf (source_emit_reversed output (take Nat distance input)) (add distance output_position) capture
+    | Cons change rest => let (MetaStaticChangeOf first past replacement width) := change in
         let distance := sub first position in let start := drop Nat distance input in
         let before := source_emit_reversed output (take Nat distance input) in
         let after := source_emit_reversed before replacement in let tail := drop Nat (sub past first) start in
-        emit_changes rest past tail after (original_capture_change capture start tail before after True)
+        let output_first := add distance output_position in let output_past := add width output_first in
+        let captured := original_capture_at capture (MkPair Nat Nat first past) (MkPair Nat Nat output_first output_past) True in
+        emit_changes rest past tail (MetaStaticOutputOf after output_past captured)
     end;
 
 def meta_static (retain : Bool) (reg : RecReg) (src : List Nat)
@@ -136,8 +146,9 @@ def meta_static (retain : Bool) (reg : RecReg) (src : List Nat)
     else let tokens := meta_static_tokens src in let size := length Nat src in
       record_origin_finish src
         ((fix visit (fuel : Nat) (remaining : List MetaStaticToken) (state : MetaStaticSupply) (from : Nat)
-            (input output : List Nat) (boundary : Bool) (capture : OriginalCapture)
-            : Pair (Pair RecReg PrepResult) OriginalCapture := match fuel with
+            (input : List Nat) (emission : MetaStaticOutput) (boundary : Bool)
+            : Pair (Pair RecReg PrepResult) OriginalCapture :=
+          let (MetaStaticOutputOf output output_position capture) := emission in match fuel with
           | Z => record_origin_result reg (PrepErr 44 from) capture | S left => match remaining with
           | Nil => record_origin_result reg (PrepOk (append Nat (reverse_lin Nat output) input)) capture
           | Cons first rest =>
@@ -156,9 +167,9 @@ def meta_static (retain : Bool) (reg : RecReg) (src : List Nat)
                 else meta_static_other state (Cons MetaStaticToken first body) in
               match edit with | MetaStaticError code offset => record_origin_result reg (PrepErr code offset) capture
               | MetaStaticEditOf later changes =>
-                  let (MkPair emitted changed) := meta_static_emit next changes position source
-                    (source_emit_reversed output prefix) capture in
-                  visit left after later next tail emitted (meta_static_terminated body False) changed
+                  let emitted := meta_static_emit next changes position source (MetaStaticOutputOf
+                    (source_emit_reversed output prefix) (add distance output_position) capture) in
+                  visit left after later next tail emitted (meta_static_terminated body False)
               end
           end end) (S (length MetaStaticToken tokens)) tokens
-        (MetaStaticSupplyOf 64 (mul 256 1024) (meta_static_stem tokens)) Z src [] True initial);
+        (MetaStaticSupplyOf 64 (mul 256 1024) (meta_static_stem tokens)) Z src (MetaStaticOutputOf [] 0 initial) True);

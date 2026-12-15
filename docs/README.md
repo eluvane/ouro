@@ -55,6 +55,7 @@ the [pipeline](architecture.md#main-layers) to the
 
 ## Performance and research
 
+- [Checked language experiments, implementation map and tests](research/checked_experiments.md)
 - [Optimization guidelines](code_optimization.md), [benchmarks](build.md#benchmarks) and [CI timing reports](ci.md#performance-evidence)
 - [Optimization contracts and dependencies](research/optimization_contracts.md)
 - [Conversion during source checks](research/cold_conversion.md)

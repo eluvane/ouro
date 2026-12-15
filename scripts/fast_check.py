@@ -17,7 +17,7 @@ from fast_check_hints import source_hints
 from fast_check_inventory import inventory_issues, native_law_issues
 from local_scheduler import available_memory_mib, bounded_jobs
 from ouro_seal import load_build_keys
-from ourosmith.limits import run_limited
+from ourosmith.limits import RunResult, run_limited
 from repo_support import configure_native_stack, sha256_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,6 +149,13 @@ def verify_tool(entry: str, executable: Path, compiler: Path) -> None:
         raise ValueError(f"prepared tool verification failed for {executable}: {exc}") from exc
 
 
+class ToolFailure(ValueError):
+    def __init__(self, tool: str, result: RunResult):
+        self.result = result
+        reason = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part.strip())
+        super().__init__(f"{tool} {result.classify()} exit={result.returncode} {reason}".strip())
+
+
 @dataclass(frozen=True)
 class Toolchain:
     compiler: Path
@@ -159,8 +166,7 @@ class Toolchain:
         result = run_limited(arguments, cwd=ROOT, timeout_s=timeout, memory_mb=CHECK_MEMORY_MIB,
                              env={**os.environ, "OURO_ROOT": str(ROOT)})
         if not result.ok:
-            reason = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part.strip())
-            raise ValueError(f"{Path(arguments[0]).name} {result.classify()} exit={result.returncode} {reason}".strip())
+            raise ToolFailure(Path(arguments[0]).name, result)
         return result.stdout
 
     def collect(self, path: str) -> list[str]:
@@ -177,15 +183,33 @@ class Toolchain:
             raise ValueError(f"collector returned a different root: {rows[-1]}")
         return rows
 
-    def check(self, units: list[str]) -> None:
+    def check(self, units: list[str], *, artifact: Path | None = None, timeout: int = 1800) -> None:
         entry = units[-1]
         args = [str(self.compiler), "check", entry, str(self.fuel)]
         if len(units) > 1 or EFFECT.search((ROOT / entry).read_bytes()):
             for unit in units:
                 args.extend(["--unit", unit])
-        output = self.execute(args, 1800)
+        if artifact is not None:
+            args.extend(["--emit-checked-program", artifact.as_posix()])
+        output = self.execute(args, timeout)
         if output.splitlines() != ["CHECK_OK"]:
             raise ValueError(f"expected CHECK_OK, got {output[:300]!r}")
+
+
+def build_directory() -> Path:
+    configured = os.environ.get("OURO_C_BUILD_DIR")
+    if not configured:
+        configured = str(load_build_keys(ROOT / "Ouro.seal").get("c_build_dir", "_build/c"))
+    return ROOT / configured
+
+
+def prepared_toolchain(directory: Path, fuel: int, compiler: Path | None = None) -> Toolchain:
+    configure_native_stack()
+    compiler = compiler or binary(directory, "ouro1", "OURO1_COMPILER")
+    collector = binary(directory, "ouro-collect", "OURO_PREPARED_COLLECTOR")
+    if "OURO_PREPARED_COLLECTOR" not in os.environ:
+        verify_tool("tools/collect.ouro", collector, compiler)
+    return Toolchain(compiler, collector, fuel)
 
 
 def snapshot(paths: list[str]) -> dict[str, str]:
@@ -329,10 +353,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = arguments(argv)
     try:
-        configured = os.environ.get("OURO_C_BUILD_DIR")
-        if not configured:
-            configured = str(load_build_keys(ROOT / "Ouro.seal").get("c_build_dir", "_build/c"))
-        directory = ROOT / configured
+        directory = build_directory()
         scanner = binary(directory, "ouro-strict-quality-firewall") if args.lint else None
         compiler = None
         if scanner:
@@ -348,12 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         if not selection.roots:
             print("FAST_CHECK no affected Ouro roots, compiler not run")
             return int(bool(issues))
-        configure_native_stack()
-        compiler = compiler or binary(directory, "ouro1", "OURO1_COMPILER")
-        collector = binary(directory, "ouro-collect", "OURO_PREPARED_COLLECTOR")
-        if "OURO_PREPARED_COLLECTOR" not in os.environ:
-            verify_tool("tools/collect.ouro", collector, compiler)
-        tools = Toolchain(compiler, collector, args.fuel)
+        tools = prepared_toolchain(directory, args.fuel, compiler)
         results = run_batch(tools, selection.roots, args.jobs)
         failures = len(issues) + sum(bool(item.error) for item in results)
         print(f"FAST_CHECK roots={len(results)} failures={failures}", flush=True)

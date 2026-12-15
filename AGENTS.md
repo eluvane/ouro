@@ -18,6 +18,7 @@ cited files exist. Do not infer policy from filenames.
 | Task | References |
 | --- | --- |
 | Commands and examples | [Getting started](docs/getting_started.md) and [Tooling](docs/tooling.md) |
+| Law discovery, experimental transformations, cost analysis and source positions | [Implementation map, limits and regression tests](docs/research/checked_experiments.md) |
 | Builds, caches, bootstrap and generated output | [Build](docs/build.md) and [CI](docs/ci.md) |
 | Compiler work | [Architecture](docs/architecture.md) alongside the build guide |
 | Toolchain changes | [Native toolchain contract](docs/design.md#native-toolchain-contract) and [roadmap](docs/roadmap.md) |

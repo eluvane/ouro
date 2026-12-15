@@ -23,6 +23,9 @@ usage() {
 	printf '%s\n' "usage:" "  ouro1 <file.ouro> [fuel] [--module SUF] [--unit PATH]..." \
 		"  ouro1 check FILE [fuel] [--emit-checked-program FILE]" "  ouro1 collect FILE" \
 		"  ouro1 check --fast [--base REF | FILE ...] [--jobs N] [--plan | --watch] [--lint]" \
+		"  ouro1 laws FILE [--functions NAME,...] [--depth N] [--max-length N] [--proofs N] [--induct]" \
+		"  ouro1 lab (collections|specialize|ornament|cost|euclid|simplify) ..." \
+		"  ouro1 test --why FILE [--root NAME] [--against FILE | --ask]" \
 		"  ouro1 eval FILE (--eval EXPR | --print NAME) [--type TYPE]" \
 		"  ouro1 rebuild" "  ouro1 analyze [--strict] [--dump-facts] [--enable-FAMILY|--enable-style|--enable-light|--enable-heavy|--enable-all] [--scope PATH]..." \
 		"  ouro1 lint [--deny] [--profile project|strict|release] [--family language|style|semantic] [PATH...]" \
@@ -171,16 +174,38 @@ fi
 C_BUILD_DIR=$(make_abs "$C_BUILD_DIR")
 export OURO_C_BUILD_DIR="$C_BUILD_DIR"
 
-if [ "$cmd" = check ] && [ "${2:-}" = --fast ] && [ -z "$program" ]; then
+run_prepared_driver() {
+	driver=$1
+	python_error=$2
 	shift 2
 	# shellcheck source=scripts/python.sh
 	. "$ROOT/scripts/python.sh"
 	if [ -z "${PYTHON:-}" ]; then
-		echo "CHECK_FAIL: no working Python for check --fast" >&2
+		printf '%s\n' "$python_error" >&2
 		exit 127
 	fi
 	cd "$OLDPWD_OURO"
-	exec "$PYTHON" -B "$ROOT/scripts/fast_check.py" "$@"
+	exec "$PYTHON" -B "$ROOT/scripts/$driver" "$@"
+}
+
+if [ "$cmd" = check ] && [ "${2:-}" = --fast ] && [ -z "$program" ]; then
+	shift 2
+	run_prepared_driver fast_check.py "CHECK_FAIL: no working Python for check --fast" "$@"
+fi
+
+if [ "$cmd" = laws ]; then
+	shift
+	run_prepared_driver ouro_laws.py "LAWS_FAIL: no working Python for laws" "$@"
+fi
+
+if [ "$cmd" = lab ]; then
+	shift
+	run_prepared_driver ouro_lab.py "LAB_FAIL: no working Python for lab" "$@"
+fi
+
+if [ "$cmd" = test ] && [ "${2:-}" = --why ]; then
+	shift 2
+	run_prepared_driver ouro_lab.py "LAB_FAIL: no working Python for test --why" why "$@"
 fi
 
 if [ "$cmd" = check ]; then
