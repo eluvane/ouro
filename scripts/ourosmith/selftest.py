@@ -1229,32 +1229,41 @@ class HarnessTests(unittest.TestCase):
         core = "ouro.checked-program.v1\n1 0 \n"
         saved = {"cases": [{"name": "fixture", "source": "fixture source\n", "expected": 2,
                             "type_name": "Nat", "successor": "S", "dependencies": []}]}
-        eval_results = iter([
-            RunResult("ok", 0, parity.nat_output(2), "", 0, 0),
-            RunResult("ok", 0, parity.nat_output(3), "", 0, 0),
-            RunResult("ok", 2, "", "EVAL_FAIL: require exactly one of --eval / --print", 0, 0),
-            RunResult("ok", 2, "", "EVAL_FAIL: require exactly one of --eval / --print", 0, 0),
-            RunResult("ok", 2, "", "EVAL_FAIL: missing", 0, 0),
-            RunResult("ok", 1, "", "CErr code=2", 0, 0),
-            RunResult("ok", 0, parity.nat_output(1), "", 0, 0),
-        ])
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             sh = directory / "wrapper" / "sh"
             bindings = {"OURO1_COMPILER": (directory / "compiler").as_posix(),
                         "OURO_C_BUILD_DIR": (directory / "prepared").as_posix()}
-            steps = []
+            main = directory / "fixture/main.ouro"
+            switch = directory / "switch.ouro"
+            search = ROOT / "tests/string_search_cases.ouro"
+            nat = ["--type", "Nat", "--fuel", "999999"]
+            mode_error = "EVAL_FAIL: require exactly one of --eval / --print"
+            evals = iter([
+                ("eval-reference", [main, "--print", "result", *nat], 0, parity.nat_output(2), ""),
+                ("eval-reference", [main, "--eval", "S result", *nat], 0, parity.nat_output(3), ""),
+                ("eval-constructor", [switch, "--type", "Switch", "--print", "off"], 0, "{t:0,a:[]}\n", ""),
+                ("eval-constructor", [switch, "--type", "Switch", "--eval", "On off"], 0, "{t:1,a:[{t:0,a:[]}]}\n", ""),
+                ("eval-homonym", [switch, "--eval", "Off"], 0, "{t:0,a:[]}\n", ""),
+                ("eval-negative", [main], 2, "", mode_error),
+                ("eval-negative", [main, "--print", "result", "--eval", "result"], 2, "", mode_error),
+                ("eval-negative", [directory / "missing.ouro", "--print", "result"], 2, "", "EVAL_FAIL: missing"),
+                ("eval-negative", [main, "--eval", "missing_symbol", "--fuel", "999999"], 1, "", "CErr code=2"),
+                ("eval-byte-search", [search, "--eval", "if string_search_runtime_cases then 1 else 0", *nat],
+                 0, parity.nat_output(1), ""),
+            ])
 
             def command(argv, _cwd, step, **options):
                 if step == "parity-host":
                     argv[-1].write_text(core, encoding="utf-8")
                     return RunResult("ok", 0, "CHECK_OK\n", "", 0, 0)
-                steps.append(step)
-                self.assertEqual(argv[0], sh)
+                expected_step, args, code, stdout, stderr = next(evals)
+                self.assertEqual(step, expected_step)
+                self.assertEqual(argv, [sh, ROOT / "scripts/ouro1.sh", "eval", *args])
                 self.assertEqual(options["env"]["OURO_POSIX_SH"], sh.as_posix())
                 self.assertEqual({key: options["env"].get(key) for key in bindings}, bindings)
                 self.assertEqual(options["timeout"], 60)
-                return next(eval_results)
+                return RunResult("ok", code, stdout, stderr, 0, 0)
 
             run = SimpleNamespace(overrides={}, env=bindings, input=None, command=command, count=Mock(),
                                   accepts=Mock(return_value=core), native=Mock(return_value=RunResult("ok", 0, parity.nat_output(2), "", 0, 0)),
@@ -1266,7 +1275,7 @@ class HarnessTests(unittest.TestCase):
                 parity.run_checks(run, directory, saved=saved)
             locate.assert_called_once_with()
             redundant.assert_not_called()
-            self.assertEqual(steps, ["eval-reference"] * 2 + ["eval-negative"] * 4 + ["eval-byte-search"])
+            self.assertIsNone(next(evals, None))
 
     def test_recursive_surface_shrinking_keeps_scope_and_cleanliness(self):
         from ourosmith.surface import gen

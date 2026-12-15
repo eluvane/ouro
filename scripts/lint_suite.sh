@@ -273,7 +273,7 @@ bind_lint_test_worker(root, root / "ouro-lint")
 ' "$ROOT/scripts" "$broken"
 	printf '%s\n' '#!/bin/sh' 'echo "BUILD_TOOL: FAIL changed test worker" >&2' 'exit 23' >"$broken/scripts/build_tool.sh"
 	set +e
-	OURO_ROOT="$broken" OURO_CI_PREPARED_LINT=0 OURO_CI_GATE_NAME= PYTHON="$PYTHON" \
+	OURO_ROOT="$broken" OURO_CI_PREPARED_LINT=0 OURO_CI_GATE_NAME='' PYTHON="$PYTHON" \
 		OURO_C_BUILD_DIR="$broken" OURO1_COMPILER="$broken/ouro1" \
 		sh "$ROOT/scripts/ouro1.sh" lint good/expression-0.ouro \
 		>"$out/launcher-failure.out" 2>"$out/launcher-failure.err"
@@ -287,7 +287,7 @@ bind_lint_test_worker(root, root / "ouro-lint")
 	printf '%s\n' '# changed' >>"$broken/ouro-lint"
 	touch -r "$broken/worker.mtime" "$broken/ouro-lint"
 	set +e
-	OURO_ROOT="$broken" OURO_CI_PREPARED_LINT=0 OURO_CI_GATE_NAME= PYTHON="$PYTHON" \
+	OURO_ROOT="$broken" OURO_CI_PREPARED_LINT=0 OURO_CI_GATE_NAME='' PYTHON="$PYTHON" \
 		OURO_C_BUILD_DIR="$broken" OURO1_COMPILER="$broken/ouro1" \
 		sh "$ROOT/scripts/ouro1.sh" lint good/expression-0.ouro \
 		>"$out/launcher-stale.out" 2>"$out/launcher-stale.err"

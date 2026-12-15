@@ -69,8 +69,12 @@ test("the grammar matches fold headers, comparison operators and signed literals
 
 test("string and character escapes follow the compiler's Unicode scalar boundaries", async () => {
 	const { repository } = await ouroGrammar();
-	const compile = (rules) => rules.flatMap(({ include, match, name }) =>
-		include ? compile(repository[include.slice(1)].patterns) : [{ pattern: new RegExp(match, "uy"), name }]);
+	const compile = (rules) => rules.flatMap(({ include, match, name }) => {
+		if (include) {
+			return compile(repository[include.slice(1)].patterns);
+		}
+		return [{ pattern: new RegExp(match, "uy"), name }];
+	});
 	const scopes = (rules, source) => {
 		const result = [];
 		for (let pos = 0; pos < source.length;) {
@@ -81,7 +85,7 @@ test("string and character escapes follow the compiler's Unicode scalar boundari
 			if (match?.name) {
 				result.push([source.slice(pos, match.pattern.lastIndex), match.name]);
 			}
-			pos = match ? match.pattern.lastIndex : pos + 1;
+			pos = match?.pattern.lastIndex ?? pos + 1;
 		}
 		return result;
 	};
