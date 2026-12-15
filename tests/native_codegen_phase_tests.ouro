@@ -1,6 +1,6 @@
 -- The retained whole-function preparation is a test oracle for exact output
 -- order. Production generation uses the same bounded continuation entry points.
-import "../compiler/native/codegen.ouro",
+import "native_mir_optimize_support.ouro",
   "native_mir_fixtures.ouro",
   "native_live_fixtures.ouro",
   "../std/test.ouro",
@@ -116,11 +116,6 @@ def phase_completed_step : Test :=
           | Left _, Right _ => test_fail "Stepping completed preparation preserves its full image" "original write failed"
           | Right _, Left _ => test_fail "Stepping completed preparation preserves its full image" "stepped write failed" end end end end;
 
-private def phase_optimized (program : MirProgram) : Either MirError MirProgram :=
-    match mir_validate mir_default_limits program with
-    | Left error => Left MirError MirProgram error
-    | Right checked => codegen_optimize mir_default_limits checked end;
-
 private def phase_reachable_functions : Test :=
     let name : String := "Win64 keeps the address-taken recursive pair in order and removes the unreachable cycle" in
     let call (id : Nat) : MirInstruction := gc_test_call MirMayGc id in
@@ -129,7 +124,7 @@ private def phase_reachable_functions : Test :=
     let functions : List MirFunction :=
       [gc_test_body 8 [call 3], gc_test_body 4 [call 5], gc_test_body 9 [MirAddress 0 8, indirect],
        gc_test_body 5 [call 4], gc_test_body 3 [call 3, call 8]] in
-    match phase_optimized (MirProgramDef functions [] [] 9) with
+    match mir_test_optimize (MirProgramDef functions [] [] 9) with
     | Left error => test_fail name (mir_test_error_text error)
     | Right optimized => let (MirProgramDef live _ _ entry) := optimized in
         assert_true name (andb (eq_nat entry 9) (pe_bytes_equal (map MirFunction Nat mir_function_id live) [8, 9, 3])) end;
@@ -149,7 +144,7 @@ private def phase_reachable_imports : Test :=
       str_cat3 (str_of_codes (mir_extern_name external)) "@" (str_of_nat (mir_extern_id external)) in
     let row (library : MirLibrary) : String := let (MirLibraryDef label externs) := library in
       str_cat3 (str_of_codes label) "=" (str_join "," (map MirExtern String imported externs)) in
-    match phase_optimized (MirProgramDef functions [] libraries 1) with
+    match mir_test_optimize (MirProgramDef functions [] libraries 1) with
     | Left error => test_fail name (mir_test_error_text error)
     | Right optimized => let (MirProgramDef _ _ live _) := optimized in
         assert_eq name (str_join " " (map MirLibrary String row live)) "z.dll=Last@41 a.dll=Addressed@23,Direct@21" end;
@@ -159,7 +154,7 @@ private def phase_reachable_allocation : Test :=
     let heap : MirProgram := gc_test_heap [gc_test_allocate] [] [] [gc_test_body 5 []] MirNoGc in
     let (MirProgramDef functions objects libraries entry) := heap in
     let data : List MirData := Cons MirData (MirDataDef 101 True [42]) objects in
-    match phase_optimized (MirProgramDef functions data libraries entry) with
+    match mir_test_optimize (MirProgramDef functions data libraries entry) with
     | Left error => test_fail name (mir_test_error_text error)
     | Right optimized => assert_true name (pe_bytes_equal (mir_global_ids optimized) [1, 10, 11, 101, 100]) end;
 

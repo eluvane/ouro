@@ -314,15 +314,23 @@ def manifest_batches(text, prefix, *, row_costs: Mapping[str, int] | None = None
         groups.setdefault(key, []).append(name)
     batches, covered = [], set()
     for key, names in sorted(groups.items()):
-        chunks = [names[index:index + _MANIFEST_BATCH_ROWS]
-                  for index in range(0, len(names), _MANIFEST_BATCH_ROWS)]
-        for chunk in chunks:
+        start = 0
+        while start < len(names):
+            stop = min(start + _MANIFEST_BATCH_ROWS, len(names))
+            # Full IDs are prefix selectors. In sorted order, all extensions of an ID are adjacent.
+            if stop < len(names):
+                for index in range(start, stop):
+                    if names[stop].startswith(names[index]):
+                        stop = index
+                        break
+            chunk = names[start:stop]
             selectors = [key] if key != "original" and len(names) <= _MANIFEST_BATCH_ROWS else chunk
             actual = matching_ids(selectors)
-            if actual != set(chunk) or covered.intersection(actual):
+            if not chunk or actual != set(chunk) or covered.intersection(actual):
                 raise ValueError("manifest batch prefixes overlap or select unexpected rows")
             covered.update(actual)
             batches.append((selectors, chunk))
+            start = stop
     if covered != set(selected):
         raise ValueError("manifest batch coverage differs from the original selection")
     if not row_costs:
@@ -342,7 +350,6 @@ def manifest_batches(text, prefix, *, row_costs: Mapping[str, int] | None = None
                 cost = 0
             chunks[-1].append(name)
             cost += row_cost
-        # The native selectors use prefixes, including when given full IDs.
         if len(chunks) > 1 and all(matching_ids(chunk) == set(chunk) for chunk in chunks):
             balanced.extend((chunk, chunk) for chunk in chunks)
         else:
