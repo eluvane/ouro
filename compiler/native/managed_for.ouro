@@ -1,0 +1,129 @@
+import "managed_model.ouro", "managed_nat_arithmetic.ouro", "managed_nat.ouro", "managed_for_align.ouro",
+  "lower_model.ouro", "lower_types.ouro", "lower_ops.ouro", "lower_raw.ouro", "lower_case.ouro",
+  "lower_loop.ouro", "mir_model.ouro", "../core.ouro", "../erasure.ouro",
+  "../file_elab_core.ouro", "../primitive_model.ouro", "../../std/listx.ouro";
+
+def managed_for_independent : Nat -> Nat -> CoreTerm -> Bool :=
+  fix independent (fuel : Nat) (self : Nat) (term : CoreTerm) : Bool :=
+    match fuel with | Z => False | S next => match term with
+      | CRel index => notb (eqNat index self)
+      | CApp head argument => andb (independent next self head) (independent next self argument)
+      | CLam ty body => andb (independent next self ty) (independent next (S self) body)
+      | CPi ty body => andb (independent next self ty) (independent next (S self) body)
+      | CLetIn value ty body => andb (independent next self value)
+          (andb (independent next self ty) (independent next (S self) body))
+      | CCase _ motive subject arms => andb (independent next self motive)
+          (andb (independent next self subject) (all CoreTerm (fun (arm : CoreTerm) => independent next self arm) arms))
+      | CFix _ _ _ ty body => andb (independent next self ty) (independent next (S self) body)
+      | CSort _ | CInd _ | CConst _ | CConstruct _ _ _ | CStrLit _ _ | CStrBytes _ _ => True end end;
+
+-- The successor arm adds the predecessor above the three loop parameters.
+-- Reserve the self slot so outer captures retain their original indices.
+private def managed_for_scope (scope : ManagedScope) (prior accumulator index count : MirValue) : ManagedScope :=
+    append (Maybe MirValue) [Just MirValue prior, Just MirValue accumulator, Just MirValue index,
+      Just MirValue count, Nothing MirValue] scope;
+
+private def managed_for_tail (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
+    (natural successor : CoreTerm) : Maybe (Pair CoreTerm CoreTerm) :=
+    let absent : Maybe (Pair CoreTerm CoreTerm) := Nothing (Pair CoreTerm CoreTerm) in
+    if let CLam ty call := (successor : CoreTerm) then
+      if let CApp partial update := (call : CoreTerm) then
+        if let CApp recurse advance := (partial : CoreTerm) then
+          let runtime : MirValue := MirUse 0 in
+          let bindings : ManagedScope := managed_for_scope scope runtime runtime runtime runtime in
+          let usable (term : CoreTerm) : Bool :=
+            if managed_erased_argument compiler bindings term then False else managed_for_independent fuel 4 term in
+          if andb (eqTerm fuel ty natural) (eqTerm fuel recurse (CApp (CRel 4) (CRel 0))) then
+            if andb (usable advance) (usable update) then
+              Just (Pair CoreTerm CoreTerm) (MkPair CoreTerm CoreTerm advance update)
+            else absent
+          else absent
+        else absent
+      else absent
+    else absent;
+
+private def managed_for_case (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
+    (count_type index_type term : CoreTerm) : Maybe (Pair CoreTerm CoreTerm) :=
+    let absent : Maybe (Pair CoreTerm CoreTerm) := Nothing (Pair CoreTerm CoreTerm) in
+    if let CCase info _ count branches := (term : CoreTerm) then
+      let (MkCaseInfo family _ _) := info in
+      let natural : CoreTerm := CInd family in
+      match lower_case_shape info 0 0 1 with | Left _ => absent | Right _ =>
+        match lower_pair CoreTerm branches with | Left _ => absent | Right pair =>
+          let (MkPair zero successor) := pair in
+          if andb (eqTerm fuel count (CRel 2)) (eqTerm fuel zero (CRel 0)) then
+            if andb (eqTerm fuel count_type natural) (eqTerm fuel index_type natural) then
+              if lower_is_role (managed_compiler_entries compiler) natural PrimitiveNatRole then
+                managed_for_tail compiler scope fuel natural successor else absent
+            else absent
+          else absent end end
+    else absent;
+
+def managed_for_shape (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
+    (function : CoreTerm) : Maybe (Pair CoreTerm CoreTerm) :=
+    let absent : Maybe (Pair CoreTerm CoreTerm) := Nothing (Pair CoreTerm CoreTerm) in
+    if let CLam count_type second := (function : CoreTerm) then
+      if let CLam index_type third := (second : CoreTerm) then
+        if let CLam accumulator_type cases := (third : CoreTerm) then
+          if is_sort_ann accumulator_type then absent else managed_for_case compiler scope fuel count_type index_type cases
+        else absent
+      else absent
+    else absent;
+
+private def managed_for_argument (step : ManagedStep) (scope : ManagedScope) (term : CoreTerm) (state : ManagedState)
+    (next : Nat -> ManagedState -> Either NativeLowerError ManagedResult) : Either NativeLowerError ManagedResult :=
+    managed_then (step scope term state) (fun value after =>
+      lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr after)
+        (fun (cell : Pair Nat ManagedState) => let (MkPair local ready) := cell in
+          next local (managed_emit (MirMove local value) ready)));
+
+private def managed_for_backedge (count index accumulator header finish : Nat) (prior advance update : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let commit (stable : MirValue) (after : ManagedState) : Either NativeLowerError ManagedResult :=
+      let assigned : ManagedState :=
+        managed_emit_all [MirMove accumulator update, MirMove index stable, MirMove count prior] after in
+      Right NativeLowerError ManagedResult
+        (ManagedResultOf (MirUse accumulator) (managed_switch_block finish (MirJump header) assigned)) in
+    -- The predecessor already has its own local. Only the next index can
+    -- still refer to the accumulator cell when the first move writes it.
+    match advance with | MirBits _ _ => commit advance state
+    | MirUse source => if eqNat source accumulator then
+        managed_then (managed_fresh MirManagedPtr (fun (saved : Nat) => MirMove saved advance) state) commit
+      else commit advance state end;
+
+private def managed_for_loop (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (terms : Pair CoreTerm CoreTerm) (count index accumulator : Nat) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    let (MkPair advance update) := terms in
+    lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow state)) (fun (labels : LowerLoopBlocks) =>
+      let (LowerLoopAt header body finish flow) := labels in
+      let start : ManagedState := managed_switch_block header (MirJump header) (managed_with_flow state flow) in
+      managed_then (managed_nat_count compiler (MirUse count) start) (fun limbs checked =>
+        managed_then (managed_compare MirNotEqual limbs (managed_bits MirUSize 0) checked) (fun nonzero after_test =>
+          let entered : ManagedState := managed_switch_block body (MirBranch nonzero body finish) after_test in
+          managed_then (managed_nat_predecessor compiler (MirUse count) entered) (fun prior ready =>
+            let bindings : ManagedScope := managed_for_scope scope prior (MirUse accumulator) (MirUse index) (MirUse count) in
+            managed_then (step bindings advance ready) (fun following after_index =>
+              managed_then (step bindings update after_index) (fun value after_update =>
+                managed_for_backedge count index accumulator header finish prior following value after_update))))));
+
+def managed_for_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
+    (head : CoreTerm) (arguments : List CoreTerm) (ordinary : Unit -> Either NativeLowerError ManagedResult)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    if let CFix _ decreasing arity _ function := (head : CoreTerm) then
+      if andb (eqNat decreasing 0) (eqNat arity (length CoreTerm arguments)) then
+        if eqNat arity 2 then
+          match managed_for_align compiler step scope fuel head arguments state with
+          | Nothing => ordinary MkUnit | Just result => result end
+        else if eqNat arity 3 then
+          match managed_for_shape compiler scope fuel function with | Nothing => ordinary MkUnit | Just terms =>
+            if all CoreTerm (fun (term : CoreTerm) => notb (managed_erased_argument compiler scope term)) arguments then
+              lower_three ManagedResult arguments (fun (remaining : CoreTerm) (index : CoreTerm) (initial : CoreTerm) =>
+                managed_for_argument step scope remaining state (fun count_cell after_count =>
+                  managed_for_argument step scope index after_count (fun index_cell after_index =>
+                    managed_for_argument step scope initial after_index (fun accumulator ready =>
+                      managed_for_loop compiler step scope terms count_cell index_cell accumulator ready))))
+            else ordinary MkUnit end
+        else ordinary MkUnit
+      else ordinary MkUnit
+    else ordinary MkUnit;

@@ -68,6 +68,15 @@ def nat_literal_fuel_rejects : Bool :=
     andb (eqTerm 10 limited (elaborate 100 hole0 []))
       (notb (nat_literal_check limited checker_test_nat));
 
+def nat_literal_fuel_has_no_numeric_cause : Bool :=
+    let unclassified (expr : Expr) : Bool :=
+      let (LoweredSurfaceOf surface cause) := lower_trace_surface (lower_run_with_cause 3 nat_literal_env
+        (Just Surface (SConst 40)) (Nothing Nat) [] (LExpr expr)) in
+      if let SHole marker := (surface : Surface) then
+        match cause with | Nothing => eqNat marker Z | Just _ => False end
+      else False in
+    andb (unclassified (ENat 256)) (unclassified (ENumeric False 256 0));
+
 def nat_literal_reduction_exhausts : Bool :=
     if let NormalizeExhausted := (normalize_checked 2 [MkIndEntry 10 checker_test_nat_decl]
         (nat_literal_core (S 255)) : NormalizeResult CoreTerm) then
@@ -91,6 +100,23 @@ def nat_literal_capture_safe : Bool :=
         nat_literal_capture_locals) (S 250))
       (andb (eqTerm 100 closed (elaborate 100 term [201, 240, 250]))
         (nat_literal_check closed checker_test_nat));
+
+private def nat_literal_range_surface (fuel : Nat) : Surface :=
+    let env : LowerEnv := MkLowerEnv [] [20, 10, 30, 40]
+      [MkCtorInfo 21 20 0 0 0 0, MkCtorInfo 22 20 1 0 1 0,
+       MkCtorInfo 11 10 0 0 0 0, MkCtorInfo 12 10 1 0 1 0,
+       MkCtorInfo 31 30 0 0 0 0, MkCtorInfo 32 30 1 0 0 0, MkCtorInfo 41 40 0 0 4 0]
+      [0, 0, 0, 0, 0, 0, 0, 0, 10, 30, 40] []
+      [MkPair Nat Surface 20 (SSort 0), MkPair Nat Surface 10 (SSort 0)] [] in
+    vsurf_or_hole (lower_run fuel env (Just Surface (SInd 40))
+      (Just Nat 250) nat_literal_capture_locals (LExpr (ERange nat_literal_maximum 256 True)));
+
+private def nat_literal_range_compact : Bool :=
+    let actual : CoreTerm := elaborate 100 (nat_literal_range_surface 65) [201, 240, 250] in
+    let expected : CoreTerm := CApp (CApp (CApp (CApp (CConstruct 40 0 0)
+      (nat_literal_core nat_literal_maximum)) (nat_literal_core 256))
+      (CApp (CConstruct 10 1 0) (CConstruct 10 0 0))) (CConstruct 30 1 0) in
+    andb (compiler_lt_nat (extract_size actual) 512) (eqTerm 100 actual expected);
 
 def nat_literal_parameter_first : LowerEnv :=
     MkLowerEnv [] [20, 10]
@@ -177,6 +203,10 @@ def main : IO Unit := test_run
          andb (eqNat (extract_size core) (add 255 36)) (nat_literal_check core checker_test_nat))
     , assert_true "compact literal has no ambient capture and fresh names exceed all inputs"
         nat_literal_capture_safe
+    , assert_true "large range endpoints stay compact and use the registered Nat family"
+        nat_literal_range_compact
+    , assert_true "range endpoint lowering reports exhausted fuel"
+        (surface_hint_has_placeholder nat_literal_capture_locals 100 (nat_literal_range_surface 17))
     , assert_true "no-family fallback keeps exact legacy Core"
         (nat_literal_fallback_same empty_env)
     , assert_true "missing family kind keeps exact legacy Core"
@@ -195,6 +225,8 @@ def main : IO Unit := test_run
         (nat_literal_fallback_same nat_literal_parameter_first)
     , assert_true "compact lowering fuel cannot return a partial value"
         nat_literal_fuel_rejects
+    , assert_true "compact lowering fuel at a named type keeps the generic failure"
+        nat_literal_fuel_has_no_numeric_cause
     , assert_true "full source pipeline rejects insufficient lowering fuel after a clean control"
         nat_literal_full_fuel_rejects
     , assert_true "normalization exhaustion remains a typed failure"

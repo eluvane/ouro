@@ -12,7 +12,7 @@ def lower_test_error_detail (error : NativeLowerError) : Nat :=
     | LowerUnsupportedType _ => 0 | LowerUnsupportedTerm tag => tag
     | LowerUnsupportedPrimitive id => primitive_id_code id | LowerUnknownGlobal id => id
     | LowerUnboundLocal id => id | LowerInvalidCall id => id | LowerEffectMismatch => 0
-    | LowerInvalidEntry id => id | LowerMirFailure _ => 0 | LowerBackendFailure _ => 0 end;
+    | LowerInvalidEntry id => id | LowerMirFailure _ | LowerBackendFailure _ => 0 end;
 
 def lower_test_error_text (error : NativeSourceError) : String :=
     match error with
@@ -53,7 +53,7 @@ def lower_test_replace_body (program : CheckedProgram) (id : Nat) (body : CoreTe
     lower_test_change_entries program (fun (entry : Entry) => match entry with
       | MkEntry name typ original => match eqNat id name with
         | True => MkEntry name typ (Just CoreTerm body) | False => entry end
-      | MkIndEntry _ _ => entry | MkBoundEntry _ _ _ => entry | MkRoleEntry _ => entry end);
+      | MkIndEntry _ _ | MkBoundEntry _ _ _ | MkRoleEntry _ => entry end);
 
 def lower_test_replay_body (body : CoreTerm) : Bool :=
     lower_test_with_reference (fun (program : CheckedProgram) => lower_test_named program "main" (fun (id : Nat) =>
@@ -117,7 +117,7 @@ def lower_test_change_specialization (program : CheckedProgram) (specialization 
         | PrimitiveExternBinding _ => entry
         | PrimitiveIntrinsicBinding id execution gc _ => match primitive_id_equal id PrimitiveRawLoad with
           | False => entry | True => MkBoundEntry name typ (PrimitiveIntrinsicBinding id execution gc specialization) end end
-      | MkEntry _ _ _ => entry | MkIndEntry _ _ => entry | MkRoleEntry _ => entry end);
+      | MkEntry _ _ _ | MkIndEntry _ _ | MkRoleEntry _ => entry end);
 
 def lower_test_specialization_forged (name : String) (code : Nat) : Bool :=
     match lower_test_specialized_reference with | CErr _ => False | COk program =>
@@ -262,7 +262,7 @@ def lower_test_fn_specialization (program : CheckedProgram) (name : String) (tes
         | MkBoundEntry _ _ binding => match binding with | PrimitiveExternBinding _ => False
           | PrimitiveIntrinsicBinding _ _ _ specialization => match specialization with
             | Nothing => False | Just signature => test signature end end
-        | MkEntry _ _ _ => False | MkIndEntry _ _ => False | MkRoleEntry _ => False end end);
+        | MkEntry _ _ _ | MkIndEntry _ _ | MkRoleEntry _ => False end end);
 
 def lower_test_fn_metadata (mode : Nat) : Bool :=
     lower_test_fn_program (fun (program : CheckedProgram) => lower_test_named program "call_getter" (fun (target : Nat) =>
@@ -1007,8 +1007,8 @@ def lower_test_literal_failure (result : Either NativeLowerError CoreTerm) : Boo
     | Left error =>
         if let LowerDeclarationFailure name phase failure := (error : NativeLowerError) then
           andb (eqNat name 0)
-            (andb (match phase with | CheckDeclarationBody => True | CheckDeclarationPlan => False
-               | CheckDeclarationType => False | CheckInductiveDeclaration => False end)
+            (andb (match phase with | CheckDeclarationBody => True
+               | CheckDeclarationPlan | CheckDeclarationType | CheckInductiveDeclaration => False end)
               (if let CheckReductionFailure fault := (failure : CheckFailure) then
                   if let NormalizeUnresolvedLiteral := (fault : NormalizeFault) then True else False
                 else False))

@@ -4,7 +4,11 @@ import "../std/data.ouro", "ast.ouro", "core.ouro", "pipeline_abi.ouro";
 
 -- The special ID list occupies one LowerEnv field. Its slots are String,
 -- Unit, IO, io_bind, pure, List, Nil, Cons, Nat, RangeBound, Range, Bool,
--- Maybe, Nothing, and Just. Zero marks an unavailable ID.
+-- Maybe, Nothing, and Just. Optional slots hold type and literal constructor
+-- pairs in primitive_words order, String concat and of_nat, then alias pairs.
+-- A zero alias key starts the optional machine operator table. Each word has
+-- seven slots for add, subtract, multiply, divide, remainder, less and equal.
+-- In a value slot zero marks an unavailable ID.
 def empty_special_ids : List Nat := ([Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z, Z] : List Nat);
 
 def empty_env : LowerEnv :=
@@ -67,6 +71,35 @@ def env_maybeId (env : LowerEnv) : Nat := nth_nat_or_zero (env_specialIds env) 1
 def env_nothingId (env : LowerEnv) : Nat := nth_nat_or_zero (env_specialIds env) 13;
 
 def env_justId (env : LowerEnv) : Nat := nth_nat_or_zero (env_specialIds env) 14;
+
+def env_word_slots (env : LowerEnv) : List Nat := drop Nat 15 (env_specialIds env);
+
+def env_concatId (env : LowerEnv) : Nat := nth_nat_or_zero (env_specialIds env) 37;
+
+def env_stringOfNatId (env : LowerEnv) : Nat := nth_nat_or_zero (env_specialIds env) 38;
+
+-- Aliases occur in reverse declaration order, so one pass follows the whole chain.
+def env_literal_type_id (env : LowerEnv) (name : Nat) : Nat :=
+    (fix resolve (aliases : List Nat) (target : Nat) : Nat := match aliases with
+      | Nil => target
+      | Cons key rest => if eqNat key Z then target else match rest with
+        | Nil => Z
+        | Cons value tail => resolve tail (if eqNat key target then value else target)
+        end
+      end) (drop Nat 39 (env_specialIds env)) name;
+
+def env_operator_ids (env : LowerEnv) : List Nat :=
+    (fix skip (aliases : List Nat) : List Nat := match aliases with
+      | Nil => Nil Nat
+      | Cons key rest => if eqNat key Z then rest else match rest with
+        | Nil => Nil Nat
+        | Cons _ tail => skip tail
+        end
+      end) (drop Nat 39 (env_specialIds env));
+
+-- After eleven seven-slot rows come the projection, byte_at, and the OR and
+-- left shift bindings for the three multi-byte unsigned element widths.
+def env_array_ids (env : LowerEnv) : List Nat := drop Nat 77 (env_operator_ids env);
 
 def env_ioPayloads (env : LowerEnv) : List (Pair Nat Surface) :=
     let (MkLowerEnv _ _ _ _ payloads _ _) := env in payloads;
@@ -328,6 +361,8 @@ def expr_io_payload_hint (env : LowerEnv) (locals : List (Pair Nat Surface)) (e 
     | EListSpread _ _ => Nothing Surface | ELam _ _ _ => Nothing Surface
     | EPi _ _ _ => Nothing Surface | ELet _ _ _ _ => Nothing Surface
     | EMatch _ _ => Nothing Surface | EIf _ _ _ => Nothing Surface
+    | EOperator _ _ => Nothing Surface
+    | ENumeric _ _ _ => Nothing Surface | EInterpolate _ _ _ => Nothing Surface
     | EIfLet _ _ _ _ => Nothing Surface | ECoalesce _ _ => Nothing Surface
     | EFix _ _ _ _ => Nothing Surface | EEffectRow _ _ => Nothing Surface
     | EPerform _ _ => Nothing Surface | EDo _ => Nothing Surface

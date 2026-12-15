@@ -7,9 +7,9 @@ import "../std/jsonx.ouro" as JsonAccess exposing (jsonx_as_object, jsonx_get);
 
 private def workspace_bytes_per_kib : Nat := 1024;
 private def workspace_document_limit_kib : Nat := 512;
-private def workspace_frame_limit : Nat := mul 16 (mul workspace_bytes_per_kib workspace_bytes_per_kib);
-private def workspace_document_limit : Nat := mul workspace_document_limit_kib workspace_bytes_per_kib;
-private def workspace_text_limit : Nat := mul 4 workspace_document_limit;
+private def workspace_frame_limit : Nat := 16 * (workspace_bytes_per_kib * workspace_bytes_per_kib);
+private def workspace_document_limit : Nat := workspace_document_limit_kib * workspace_bytes_per_kib;
+private def workspace_text_limit : Nat := 4 * workspace_document_limit;
 private def workspace_document_count : Nat := 512;
 
 -- An unavailable open document still owns its path.
@@ -48,7 +48,7 @@ private def workspace_decode_error_message (error : WorkspaceDecodeError) : Stri
   end;
 
 private def workspace_path_bytes (path : String) : Bool :=
-  all Nat (fun (byte : Nat) => leb_nat 32 byte) (str_codes path);
+  all Nat (fun (byte : Nat) => 32 <= byte) (str_codes path);
 
 private def workspace_path (root : String) (path : String) : Bool :=
   andb (path_is_abs path) (andb (workspace_path_bytes path)
@@ -90,8 +90,8 @@ private def workspace_documents (root : String) (documents : List Json)
                 Left WorkspaceDecodeError (Map WorkspaceDocument) (WorkspaceDuplicateDocument path)
               else let width : Nat :=
                 match source with | WorkspaceText text => str_len text | WorkspaceUnavailable => Z end in
-                let next : Nat := add total width in
-                if andb (leb_nat width workspace_document_limit) (leb_nat next workspace_text_limit) then
+                let next : Nat := total + width in
+                if andb (width <= workspace_document_limit) (next <= workspace_text_limit) then
                   decode remaining rest next (map_insert WorkspaceDocument path source files)
                 else Left WorkspaceDecodeError (Map WorkspaceDocument) (WorkspaceTextBudgetExceeded path)
             end

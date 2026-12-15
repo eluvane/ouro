@@ -1,0 +1,35 @@
+import "../compiler/lexer.ouro", "../compiler/canonical_source.ouro", "../compiler/canonical_model.ouro",
+  "../compiler/pipeline_abi.ouro", "../compiler/source_text.ouro", "../compiler/token.ouro",
+  "../std/string_prims.ouro", "../std/types.ouro", "../std/prelude.ouro";
+
+private def interpolation_token_roundtrip (src : String) : Bool :=
+    let bytes : List Nat := prim_string_to_char_codes src in
+    let verify (token : Token) (state : InternState) : Bool :=
+      let (MkIntern names _ strings _) := state in
+      match cs_token_codes names strings token with | CanonicalBytesErr _ _ => False
+      | CanonicalBytesOk output => source_bytes_equal output bytes end in
+    let check (step : Step) : Bool := match step with
+      | StepTok token after state => match after with | Nil => verify token state | Cons _ _ => False end
+      | StepEof _ | LexStepErr _ | StepExhausted _ => False end in
+    andb(check (next_token 140 bytes empty_intern), check (next_import_token 140 bytes empty_intern));
+
+private def interpolation_bad_source (src : String) : Bool :=
+    let bytes : List Nat := prim_string_to_char_codes src in
+    if let LexStepErr _ := next_import_token 140 bytes empty_intern then True else False;
+
+private def interpolation_call_separator : Bool :=
+    let names : List (Pair (List Nat) Nat) := [MkPair (List Nat) Nat [102] 1] in
+    let strings : List (Pair (List Nat) Nat) := [MkPair (List Nat) Nat [120] 1] in
+    let program : CanonicalSourceUnit := MkCanonicalSourceUnit [TIdent 1, TString 1, TEof] [] [] 5 in
+    match canonical_bytes_from names strings program with
+    | CanonicalBytesOk bytes => source_bytes_equal bytes [102, 32, 34, 120, 34] | CanonicalBytesErr _ _ => False end;
+
+def interpolation_source_laws : List (Pair String Bool) :=
+    [ MkPair String Bool "interpolation/canonical-mixed" (interpolation_token_roundtrip "f\"{{{word}}}={count}\"")
+    , MkPair String Bool "interpolation/empty" (interpolation_token_roundtrip "f\"\"")
+    , MkPair String Bool "interpolation/repeated-name" (interpolation_token_roundtrip "f\"{a'}{a'}\"")
+    , MkPair String Bool "interpolation/unclosed-name" (interpolation_bad_source "f\"{broken\"")
+    , MkPair String Bool "interpolation/stray-brace" (interpolation_bad_source "f\"}\"")
+    , MkPair String Bool "interpolation/keyword" (interpolation_bad_source "f\"{match}\"")
+    , MkPair String Bool "interpolation/keep-call-separator" interpolation_call_separator
+    ];

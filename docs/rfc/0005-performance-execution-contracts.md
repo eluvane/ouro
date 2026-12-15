@@ -75,20 +75,32 @@ effectful allocator APIs keep their failure and callback behavior.
 #### Scalar and vector code
 
 Checked scalar self-tail calls may become jumps with parallel argument
-assignment. A local scalar register pass materializes required stack values
-at exits and safepoints. Reserved registers and precise root slots follow
-the existing ABI and liveness rules. A known immediate saturated closure
-may execute directly when its arguments retain their evaluation order and
-proof, effect, and failure behavior. No public layout or managed ABI
-depends on those choices.
+assignment. Small direct integer calls can inline to a single MIR
+instruction. The register pass keeps scalar values in registers within a
+block or across a recognized two-block integer loop. It writes carried
+values to the stack on loop exit. Reserved registers and precise root slots
+follow the ABI and liveness rules. A known immediate saturated closure may
+execute directly when its arguments retain their evaluation order and
+proof, effect, and failure behavior. These choices preserve public layouts
+and the managed ABI.
 
-The first SIMD lowering targets SSE2 wrapping `U32` sums over initialized
-dense storage. It consumes complete in-bounds groups of four elements. The
-original scalar path handles remaining elements and unrecognized loops.
+Win64 can use SSE2 for wrapping `U32` sums and bitwise XOR, OR and AND
+reductions over dense managed storage. It consumes complete in-bounds
+groups of four elements. The original scalar loop handles the tail.
+The [machine IR contract](../architecture.md#machine-ir-and-code-generation)
+describes the eligible loops and calls.
+
 Interprocedural workers use the ordered checked source closure of one build
-and a bounded specialization budget. Optional analysis exhaustion keeps the
-baseline lowering. An accepted MIR rewrite passes structural, dataflow,
-and GC validation with the same resource limits as the baseline.
+and a bounded specialization budget. Each changed MIR program passes
+structural, dataflow and GC validation under the original limits. If an
+optional MIR rewrite or its validation exhausts the budget, the backend
+uses the last validated program.
+
+On request, a Win64 build checks the optimized MIR of a named scalar
+function and its transitive callees before emission. `--noalloc` rejects
+managed allocation. `--tailrec` requires the remaining call graph to be
+acyclic. Both checks reject calls with indirect or foreign targets.
+[Build options](../tooling.md#native-program-compile)
 
 #### Binary64 calls
 
@@ -148,6 +160,7 @@ runtime performance.
 | [Proof erasure](../../tests/compiler_erasure_cases.ouro) | Check the definition and emitted call together. Reject runtime proof uses, partial calls, and witnesses that depend on axioms. |
 | [Buffer programs](../../tests/compiler/systems/checked_tests.ouro) | Exercise initialization, alias and move errors, and cleanup on failure. |
 | [Native lowering](../architecture.md#direct-windows-backend) | Compare guards, scalar loops, and register materialization with the baseline on identical inputs. Exercise live roots, tail sizes, and page boundaries. |
+| [Native execution checks](../../tests/native_execution_contract_tests.ouro) | Exercise direct and transitive allocation, self-tail backedges, surviving call cycles, and foreign and indirect calls. |
 | [Binary64 arithmetic](../../tests/native_managed/source_binary64.ouro) and [foreign ABI](../../tests/native_binary64_abi_mir_tests.ouro) | Check bit results separately from XMM calling conventions. |
 | [Parallel reduction](../../tests/native_managed/source_parallel_u32.ouro) | Exercise worker overlap, overflow, and partial launch failure. |
 

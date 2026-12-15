@@ -66,9 +66,19 @@ private def native_cli_test_program_build (words : List String) (output : String
     match native_cli_parse words with
     | Left _ => False
     | Right command => if let NativeCliProgramBuild name actual := (command : NativeCliCommand) then
-        andb(str_eq name "demo-app", str_eq actual output)
+        andb(str_eq name "demo-app", str_eq (native_build_request_out actual) output)
       else False
     end;
+
+private def native_cli_test_contracts (words : List String) : Bool :=
+    let saved (request : NativeBuildRequest) : Bool :=
+      let (NativeBuildContractsOf noalloc tailrec) := native_build_request_contracts request in
+      match noalloc with | Nothing => False | Just first => match tailrec with | Nothing => False
+        | Just second => andb (str_eq first "copy") (str_eq second "loop") end end in
+    match native_cli_parse words with | Left _ => False | Right command =>
+      if let NativeCliBuild request := (command : NativeCliCommand) then saved request
+      else if let NativeCliProgramBuild _ request := (command : NativeCliCommand) then saved request
+      else False end;
 
 private def native_cli_test_words_equal (actual : Maybe (List String))
     (expected : Maybe (List String)) : Bool :=
@@ -166,6 +176,12 @@ def native_cli_args_laws : List (Pair String Bool) :=
           "каталог/my file.ouro" "out dir/app.exe")
     , MkPair String Bool "native-cli-args/no-command"
         (native_cli_test_error(Nil String, "missing-command"))
+    , MkPair String Bool "native-cli-args/execution-contracts"
+        (andb (native_cli_test_contracts ["build", "main.ouro", "--noalloc", "copy", "--tailrec", "loop"])
+          (native_cli_test_contracts ["build", "--program", "demo-app", "--tailrec", "loop", "--noalloc", "copy"]))
+    , MkPair String Bool "native-cli-args/bad-execution-contract-options"
+        (andb (native_cli_test_error ["build", "main.ouro", "--noalloc", "copy", "--noalloc", "other"] "duplicate-option")
+          (native_cli_test_error ["build", "main.ouro", "--tailrec"] "missing-value"))
     , MkPair String Bool "native-cli-args/unknown-command"
         (native_cli_test_diagnostic ["compile", "main.ouro"] "unknown-command" "unknown command: compile")
     , MkPair String Bool "native-cli-args/suggest-missing-letter"

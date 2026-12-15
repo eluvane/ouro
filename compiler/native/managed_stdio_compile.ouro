@@ -33,33 +33,31 @@ def native_lower_auto_with (Lowered : Type) (fuel : Nat) (checked : CheckedProgr
       | Left error => match error with
         | NativeSourceCheckError _ => Left NativeSourceError Lowered error
         | NativeSourceLowerError failure => match failure with
-          | LowerUnsupportedType _ => scalar rechecked | LowerUnknownGlobal _ => scalar rechecked
-          | LowerResourceExhausted => Left NativeSourceError Lowered error
-          | LowerDeclarationFailure _ _ _ => Left NativeSourceError Lowered error
-          | LowerMetadataMismatch _ => Left NativeSourceError Lowered error
-          | LowerBodyMismatch _ => Left NativeSourceError Lowered error
-          | LowerUnsupportedTerm _ => Left NativeSourceError Lowered error
-          | LowerUnsupportedPrimitive _ => Left NativeSourceError Lowered error
-          | LowerUnboundLocal _ => Left NativeSourceError Lowered error
-          | LowerInvalidCall _ => Left NativeSourceError Lowered error
-          | LowerEffectMismatch => Left NativeSourceError Lowered error
-          | LowerInvalidEntry _ => Left NativeSourceError Lowered error
-          | LowerMirFailure _ => Left NativeSourceError Lowered error
-          | LowerBackendFailure _ => Left NativeSourceError Lowered error end end end end;
+          | LowerUnsupportedType _ | LowerUnknownGlobal _ => scalar rechecked
+          | LowerResourceExhausted | LowerDeclarationFailure _ _ _ | LowerMetadataMismatch _ | LowerBodyMismatch _ =>
+              Left NativeSourceError Lowered error
+          | LowerUnsupportedTerm _ | LowerUnsupportedPrimitive _ | LowerUnboundLocal _ | LowerInvalidCall _ =>
+              Left NativeSourceError Lowered error
+          | LowerEffectMismatch | LowerInvalidEntry _ | LowerMirFailure _ | LowerBackendFailure _ =>
+              Left NativeSourceError Lowered error end end end end;
 
 def native_lower_auto (fuel : Nat) (limits : MirLimits) (entry : Nat)
     (checked : CheckedProgram) : Either NativeSourceError NativeLoweredProgram :=
     native_lower_auto_with NativeLoweredProgram fuel checked
       (native_managed_lower_rechecked limits entry) (native_scalar_lower_rechecked limits entry);
 
-def native_compile_checked_auto (fuel : Nat) (limits : MirLimits) (entry_name : List Nat)
-    (checked : CheckedProgram) : Either NativeSourceError NativeImage :=
+def native_lower_checked_by_name (fuel : Nat) (limits : MirLimits) (entry_name : List Nat)
+    (checked : CheckedProgram) : Either NativeSourceError NativeLoweredProgram :=
     let (MkIntern names _ _ _) := checked_program_intern checked in
     match source_lookup_id names entry_name with
-    | Nothing => Left NativeSourceError NativeImage (NativeSourceLowerError (LowerInvalidEntry 0))
-    | Just entry => match native_lower_auto fuel limits entry checked with
-        | Left error => Left NativeSourceError NativeImage error
-        | Right lowered => native_emit_image limits lowered end end;
+    | Nothing => Left NativeSourceError NativeLoweredProgram (NativeSourceLowerError (LowerInvalidEntry 0))
+    | Just entry => native_lower_auto fuel limits entry checked end;
+
+def native_compile_checked_auto (fuel : Nat) (limits : MirLimits) (entry_name : List Nat)
+    (checked : CheckedProgram) : Either NativeSourceError NativeImage :=
+    match native_lower_checked_by_name fuel limits entry_name checked with
+    | Left error => Left NativeSourceError NativeImage error
+    | Right lowered => native_emit_image limits lowered end;
 
 def native_compile_units_auto (fuel : Nat) (limits : MirLimits) (entry_name : List Nat)
     (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : Either NativeSourceError NativeImage :=

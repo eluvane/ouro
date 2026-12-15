@@ -1,0 +1,79 @@
+import "mir_model.ouro", "nat_index.ouro", "../file_check_environment.ouro",
+  "../../std/listx.ouro";
+
+inductive NativeExecutionRule : Type :=
+  | NativeNoAlloc : NativeExecutionRule
+  | NativeTailRec : NativeExecutionRule;
+
+inductive NativeExecutionFailure : Type :=
+  | NativeExecutionAllocation : Nat -> NativeExecutionFailure
+  | NativeExecutionIndirect : Nat -> NativeExecutionFailure
+  | NativeExecutionMissing : Nat -> NativeExecutionFailure
+  | NativeExecutionRecursive : Nat -> NativeExecutionFailure
+  | NativeExecutionBudget : NativeExecutionFailure;
+
+private inductive ExecutionVisit : Type :=
+  | ExecutionEnter : Nat -> EntryIndex -> ExecutionVisit
+  | ExecutionFinish : Nat -> ExecutionVisit;
+
+private def execution_instruction_calls (rule : NativeExecutionRule) (owner : Nat)
+    (instruction : MirInstruction) (calls : List Nat) : Either NativeExecutionFailure (List Nat) :=
+    let unchanged : Either NativeExecutionFailure (List Nat) := Right NativeExecutionFailure (List Nat) calls in
+    match instruction with
+    | MirCall _ _ target _ => match target with
+      | MirDirect id => Right NativeExecutionFailure (List Nat) (Cons Nat id calls)
+      | MirIndirect _ _ => Left NativeExecutionFailure (List Nat) (NativeExecutionIndirect owner) end
+    | MirManagedAlloc _ allocator collector _ _ => match rule with
+      | NativeNoAlloc => Left NativeExecutionFailure (List Nat) (NativeExecutionAllocation owner)
+      | NativeTailRec => Right NativeExecutionFailure (List Nat) (Cons Nat collector (Cons Nat allocator calls)) end
+    | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ => unchanged
+    | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => unchanged
+    | MirAddress _ _ | MirPointerAdd _ _ _ | MirManagedContext _ => unchanged end;
+
+private def execution_scan (A : Type) (step : A -> List Nat -> Either NativeExecutionFailure (List Nat))
+    : List A -> List Nat -> Either NativeExecutionFailure (List Nat) :=
+  fix scan (remaining : List A) (calls : List Nat) : Either NativeExecutionFailure (List Nat) :=
+    match remaining with | Nil => Right NativeExecutionFailure (List Nat) calls
+    | Cons item rest => match step item calls with
+      | Left cause => Left NativeExecutionFailure (List Nat) cause
+      | Right next => scan rest next end end;
+
+private def execution_function_calls (rule : NativeExecutionRule) (function : MirFunction)
+    : Either NativeExecutionFailure (List Nat) :=
+    let (MirFunctionDef owner _ _ _ _ _ blocks) := function in
+    execution_scan MirBlock (fun (block : MirBlock) (calls : List Nat) =>
+      let (MirBlockDef _ instructions _) := block in
+      execution_scan MirInstruction (execution_instruction_calls rule owner) instructions calls)
+      blocks ([] : List Nat);
+
+-- The native builder passes the validated program selected for emission.
+-- Finish a function after its callees, so an active frame identifies a cycle
+-- and a completed frame can be shared by independent paths.
+def execution_contract_check (limits : MirLimits) (program : MirProgram) (rule : NativeExecutionRule)
+    (symbol : Nat) : Either NativeExecutionFailure Unit :=
+    let (MirLimitsWith nodes _ _) := limits in
+    let (MirProgramDef functions _ _ _) := program in
+    let lookup : Nat -> Maybe MirFunction := nat_index_lookup_from MirFunction mir_function_id functions in
+    (fix visit (fuel : Nat) (pending : List ExecutionVisit) (finished : EntryIndex)
+        : Either NativeExecutionFailure Unit :=
+      match pending with | Nil => Right NativeExecutionFailure Unit MkUnit
+      | Cons item rest => match fuel with | Z => Left NativeExecutionFailure Unit NativeExecutionBudget
+        | S next => match item with
+          | ExecutionFinish id => visit next rest (entry_index_reserve id finished)
+          | ExecutionEnter id path => match entry_index_lookup id finished with
+            | Just _ => visit next rest finished
+            | Nothing => match entry_index_lookup id path with
+              | Just _ => match rule with
+                | NativeNoAlloc => visit next rest finished
+                | NativeTailRec => Left NativeExecutionFailure Unit (NativeExecutionRecursive id) end
+              | Nothing => match lookup id with
+                | Nothing => Left NativeExecutionFailure Unit (NativeExecutionMissing id)
+                | Just function => match execution_function_calls rule function with
+                  | Left cause => Left NativeExecutionFailure Unit cause
+                  | Right calls =>
+                    let active : EntryIndex := entry_index_reserve id path in
+                    let work : List ExecutionVisit := foldl Nat (List ExecutionVisit)
+                      (fun (tail : List ExecutionVisit) (callee : Nat) => Cons ExecutionVisit (ExecutionEnter callee active) tail)
+                      (Cons ExecutionVisit (ExecutionFinish id) rest) calls in
+                    visit next work finished end end end end end end end)
+      (S (add nodes nodes)) [ExecutionEnter symbol EntryIndexEmpty] EntryIndexEmpty;

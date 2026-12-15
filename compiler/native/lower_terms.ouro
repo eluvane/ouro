@@ -12,13 +12,14 @@ def lower_global (fuel : Nat) (step : LowerStep) (sig : CheckEnvironment) (contr
     | Just entry => match entry with
       | MkBoundEntry _ _ binding => match binding with
         | PrimitiveIntrinsicBinding primitive _ _ specialization =>
-            lower_intrinsic fuel step sig environment primitive specialization args expected state
+            if let PrimitiveWordLiteral word := (primitive : PrimitiveId) then
+              lower_word_literal fuel sig environment word args expected state
+            else lower_intrinsic fuel step sig environment primitive specialization args expected state
         | PrimitiveExternBinding _ => lower_direct fuel step contracts environment id args expected state end
       | MkEntry _ _ body => match body with
         | Nothing => Left NativeLowerError LowerResult (LowerUnknownGlobal id)
         | Just _ => lower_direct fuel step contracts environment id args expected state end
-      | MkIndEntry _ _ => Left NativeLowerError LowerResult (LowerUnknownGlobal id)
-      | MkRoleEntry _ => Left NativeLowerError LowerResult (LowerUnknownGlobal id) end end;
+      | MkIndEntry _ _ | MkRoleEntry _ => Left NativeLowerError LowerResult (LowerUnknownGlobal id) end end;
 
 -- Immediate first-order lambda application needs no closure allocation. Each
 -- argument is evaluated in the caller's environment; lambda binders extend only
@@ -48,11 +49,9 @@ def lower_application (fuel : Nat) (step : LowerStep) (sig : CheckEnvironment) (
         | LowerGlobalTerm id => lower_global fuel step sig contracts environment id args expected state
         | LowerLocalTerm _ => Left NativeLowerError LowerResult (LowerUnsupportedTerm 4)
         | LowerLambdaTerm _ _ => lower_lambda_application step sig environment fuel environment head args expected state
-        | LowerApplyTerm _ _ => Left NativeLowerError LowerResult (LowerUnsupportedTerm 4)
-        | LowerLetTerm _ _ _ => Left NativeLowerError LowerResult (LowerUnsupportedTerm 4)
-        | LowerConstructorTerm _ _ _ => Left NativeLowerError LowerResult (LowerUnsupportedTerm 4)
-        | LowerCaseTerm _ _ _ _ => Left NativeLowerError LowerResult (LowerUnsupportedTerm 4)
-        | LowerOtherTerm _ => Left NativeLowerError LowerResult (LowerUnsupportedTerm 4) end end);
+        | LowerApplyTerm _ _ | LowerLetTerm _ _ _ | LowerConstructorTerm _ _ _
+        | LowerCaseTerm _ _ _ _ | LowerOtherTerm _ =>
+            Left NativeLowerError LowerResult (LowerUnsupportedTerm 4) end end);
 
 def lower_expression (sig : CheckEnvironment) (contracts : List LowerContract) : Nat -> LowerStep :=
   fix expression (fuel : Nat) (environment : List LowerBinding) (term : CoreTerm)
@@ -94,7 +93,7 @@ def lower_parameters (sig : CheckEnvironment)
             (fun (typ : LowerType) => lower_bind Unit LowerFunctionBody (lower_type_same next typ arg)
               (fun (_ : Unit) => match lower_type_mir arg with
                 | Nothing => Left NativeLowerError LowerFunctionBody (LowerUnsupportedType annotation)
-                | Just mir => lower_bind Unit LowerFunctionBody (lower_require(ltb_nat id pe_max_rva, LowerResourceExhausted))
+                | Just mir => lower_bind Unit LowerFunctionBody (lower_require(id < pe_max_rva, LowerResourceExhausted))
                     (fun (_ : Unit) => lower_map LowerFunctionBody LowerFunctionBody
                       (fun (tail : LowerFunctionBody) => match tail with | LowerFunctionBodyOf locals captured term final =>
                         LowerFunctionBodyOf (Cons MirLocal (MirLocalDef id mir) locals) captured term final end)

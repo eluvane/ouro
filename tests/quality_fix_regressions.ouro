@@ -1,6 +1,6 @@
 -- @entry main
 import "quality_test_support.ouro",
-  "../tools/fix/proof.ouro",
+  "../tools/fix/proof.ouro", "../tools/fix/rules.ouro",
   "../std/io.ouro";
 
 def quality_fix_import_applies (src : String) (expected : String) : Bool :=
@@ -47,6 +47,30 @@ def quality_fix_regression_laws : List (Pair String Bool) :=
               (fun (certificate : FxCertifiedEdit) => fx_edit_rule (fx_certified_edit certificate))
               (fx_syntax_certificates src (fx_lex src)))
             ["dup-import", "do-bind", "double-semi"])
+    , MkPair String Bool "fold-in-and-end-stay-inside-the-enclosing-let"
+        (let body : List FxTok := fx_lex
+            "for -- index\ni in 0..n with total := 0 do for j in 0..i with s := total do s+j end end + outer in after" in
+          andb (fx_uses_name "outer" body Z) (notb (fx_uses_name "after" body Z)))
+    , MkPair String Bool "ordinary-for-name-does-not-open-a-fold"
+        (andb (fx_simple_app (fx_lex "for x"))
+          (notb (fx_simple_app (fx_lex "for i in 0..n with total := 0 do total end"))))
+    , MkPair String Bool "less-or-equal-is-not-a-bind-edit"
+        (nullb FxCertifiedEdit (fx_syntax_certificates "do x<=limit; x;" (fx_lex "do x<=limit; x;")))
+    , MkPair String Bool "logical-or-keeps-both-operands-in-the-arm-body"
+        (let body : List FxTok := fx_lex "left || right && ready | Other => after" in
+          andb (fx_uses_name "ready" body Z) (notb (fx_uses_name "after" body Z)))
+    , MkPair String Bool "array-fold-headers-stay-inside-the-enclosing-let"
+        (let body : List FxTok := fx_lex "for item in table with ok := True do ok && test item end && live in after" in
+          andb (fx_uses_name "live" body Z) (notb (fx_uses_name "after" body Z)))
+    , MkPair String Bool "partially-covered-alternatives-keep-their-shared-body"
+        (let src : String := "def value (item : Item) : Bool := match item with | A _ => True | A _ | absent => False end;" in
+          nullb FxEdit (fx_all_rules src [] (fx_lex src)))
+    , MkPair String Bool "fully-covered-alternatives-produce-one-review-edit"
+        (let src : String := "def value (item : Item) : Bool := match item with | on | off => True | off | on => False end;" in
+          list_eq String str_eq (map FxEdit String fx_edit_rule (fx_all_rules src [] (fx_lex src))) [fx_rule_arm])
+    , MkPair String Bool "separate-arms-can-cover-an-entire-group"
+        (let src : String := "def value (item : Item) : Bool := match item with | A => True | B => False | B | A => True end;" in
+          list_eq String str_eq (map FxEdit String fx_edit_rule (fx_all_rules src [] (fx_lex src))) [fx_rule_arm])
     , MkPair String Bool "plain-duplicate-import-retains-proof" (quality_fix_import_applies
         pending "import \"x.ouro\";\n")
     , MkPair String Bool "aliased-duplicate-import-retains-proof" (quality_fix_import_applies

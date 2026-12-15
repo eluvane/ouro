@@ -65,14 +65,14 @@ def sem_walk (thresh : Nat) (succ : Nat) (bool_ids : List Nat) : Ast -> List Sem
           | ANatLit n => if ltb_nat sem_lit_limit n then sem_icons(IMagicNat n, sem_inil) else sem_inil
           | ARange start stop _ => sem_append (descend (ANatLit start)) (descend (ANatLit stop))
           | AApp f x => let len : Nat := sem_succ_chain succ a in
-              if ltb_nat thresh len then sem_icons(IMagicNat len, sem_inil)
+              if thresh < len then sem_icons(IMagicNat len, sem_inil)
               else sem_append(descend f, descend x)
           | AMatch scrut branches => sem_append (sem_match_issues bool_ids scrut branches)
                 (sem_append(descend scrut, descend branches))
           | AIf condition yes no => sem_append (descend condition) (sem_append (descend yes) (descend no))
           | AIfLet _ _ subject yes no => sem_append (descend subject) (sem_append (descend yes) (descend no))
           | ACoalesce operand fallback => sem_append(descend operand, descend fallback)
-          | AVar _ => sem_inil | AHole _ => sem_inil | ASort _ => sem_inil | AStr _ => sem_inil
+          | AVar _ | AHole _ | ASort _ | AStr _ | AOperator _ | ANumeric _ _ _ => sem_inil
           | ALam _ ann body => sem_append(descend ann, descend body)
           | APi _ dom cod => sem_append(descend dom, descend cod)
           | ALet _ ann v body => sem_append(descend ann, sem_append(descend v, descend body))
@@ -84,8 +84,8 @@ def sem_walk (thresh : Nat) (succ : Nat) (bool_ids : List Nat) : Ast -> List Sem
           | AHandle inner cls => sem_append(descend inner, descend cls)
           | AClause _ _ body rest => sem_append(descend body, descend rest) | ANoClause => sem_inil
           | ADo xs => concat_map Ast SemIssue descend xs | AList xs => concat_map Ast SemIssue descend xs
-          | AListSpread _ _ => concat_map Ast SemIssue descend (ast_children a)
-          | ANamedCall _ _ => concat_map Ast SemIssue descend (ast_children a)
+          | AInterpolate xs => concat_map Ast SemIssue descend xs
+          | AListSpread _ _ | ANamedCall _ _ => concat_map Ast SemIssue descend (ast_children a)
           end
       end) (ast_size root) root;
 
@@ -126,7 +126,7 @@ def sem_names_literal (a : Ast) : Bool := ast_is(tag_nat, ast_peel_ascribe a);
 -- lambdas inside the body count.
 def sem_lam_issues (max_lam : Nat) (a : Ast) : List SemIssue :=
     let depth : Nat := sem_lam_depth (ast_core_body a) in
-    if ltb_nat max_lam depth then sem_icons(ILambdaNest depth, sem_inil) else sem_inil;
+    if max_lam < depth then sem_icons(ILambdaNest depth, sem_inil) else sem_inil;
 
 -- `thresh` limits successor-chain length. Literal values use `sem_lit_limit`.
 -- `succ` is the successor constructor id, with Z for an absent constructor.

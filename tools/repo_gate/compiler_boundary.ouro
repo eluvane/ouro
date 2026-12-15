@@ -77,23 +77,27 @@ def compiler_boundary_quote_valid (text : String) : Bool :=
     | Cons first rest => andb(eq_nat first ch_quote, compiler_boundary_quote_tail rest False)
     end;
 
-def compiler_boundary_byte_quote_valid (text : String) : Bool :=
+private def compiler_boundary_prefixed_quote_valid (prefix_byte : Nat) (text : String) : Bool :=
     match str_codes text with
     | Nil => False
     | Cons prefix rest => match rest with
       | Nil => False
-      | Cons quote body => andb(eq_nat prefix 98,
+      | Cons quote body => andb(eq_nat prefix prefix_byte,
           andb(eq_nat quote ch_quote, compiler_boundary_quote_tail body False))
       end
     end;
 
+def compiler_boundary_byte_quote_valid : String -> Bool := compiler_boundary_prefixed_quote_valid 98;
+
 def compiler_boundary_token_issues (owner : String) (token : FxTok)
     (issues : List GateIssue) : List GateIssue :=
-    match orb(fx_is_kind token fx_k_str, fx_is_kind token fx_k_byte) with
+    match orb(fx_is_kind token fx_k_str, orb(fx_is_kind token fx_k_byte, fx_is_kind token fx_k_interpolated)) with
     | False => issues
     | True => let valid : Bool := match fx_is_kind token fx_k_byte with
         | True => compiler_boundary_byte_quote_valid (fx_tok_text token)
-        | False => compiler_boundary_quote_valid (fx_tok_text token)
+        | False => if fx_is_kind token fx_k_interpolated then
+            compiler_boundary_prefixed_quote_valid fx_ch_f (fx_tok_text token)
+          else compiler_boundary_quote_valid (fx_tok_text token)
         end in
       match valid with
       | True => issues
@@ -200,9 +204,8 @@ def compiler_boundary_read (root : String) (owner : String)
 def compiler_boundary_walk_issues (owner : String) (walked : FsWalkResult) : List GateIssue :=
     match walked with
     | FsWalkComplete _ => []
-    | FsWalkTruncated _ => [gate_issue(fs_walk_message walked, owner)]
-    | FsWalkUnreadable _ => [gate_issue(fs_walk_message walked, owner)]
-    | FsWalkUnsafe _ => [gate_issue(fs_walk_message walked, owner)]
+    | FsWalkTruncated _ | FsWalkUnreadable _ | FsWalkUnsafe _ =>
+        [gate_issue(fs_walk_message walked, owner)]
     end;
 
 def compiler_boundary_modules_check (root : String) : IO GateCheck :=
@@ -232,12 +235,9 @@ def compiler_boundary_factories_check (root : String) : IO GateCheck :=
     (do let! walked := fs_walk_checked (repo_join root "compiler");
        match walked with
        | FsWalkComplete files => compiler_boundary_factory_files root files
-       | FsWalkTruncated _ => io_pure GateCheck (MkGateCheck "compiler-checked-value-owners" True []
-           (compiler_boundary_walk_issues "compiler" walked))
-       | FsWalkUnreadable _ => io_pure GateCheck (MkGateCheck "compiler-checked-value-owners" True []
-           (compiler_boundary_walk_issues "compiler" walked))
-       | FsWalkUnsafe _ => io_pure GateCheck (MkGateCheck "compiler-checked-value-owners" True []
-           (compiler_boundary_walk_issues "compiler" walked))
+       | FsWalkTruncated _ | FsWalkUnreadable _ | FsWalkUnsafe _ =>
+           io_pure GateCheck (MkGateCheck "compiler-checked-value-owners" True []
+             (compiler_boundary_walk_issues "compiler" walked))
        end);
 
 def compiler_boundary_doc_issues (source : String) : List GateIssue :=

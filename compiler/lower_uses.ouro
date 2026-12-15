@@ -3,7 +3,7 @@
 
 -- @entry expr_uses_var
 
-import "lower_env.ouro";
+import "lower_env.ouro", "desugar_match.ouro";
 
 def expr_uses_var_list (use : Expr -> Bool) : List Expr -> Bool :=
   fix go (xs : List Expr) : Bool :=
@@ -13,23 +13,12 @@ def expr_uses_var_names (name : Nat) : List Nat -> Bool :=
   fix has (xs : List Nat) : Bool :=
     match xs with | Nil => False | Cons x xs' => orb(eqNat x name, has xs') end;
 
-def expr_uses_var_branches (use : Expr -> Bool) (name : Nat) (branches : Expr) : Bool :=
-  (fix go (bs : Expr) : Bool := match bs with
-    | EBranch packed body rest =>
-        let found : Bool := if expr_uses_var_names name packed then False else use body in
-        if found then True else go rest
-    | ENoBranch => False | EVar _ => False | EHole _ => False
-    | ESort _ => False | ENat _ => False | ERange _ _ _ => False
-    | EApp _ _ => False | ELam _ _ _ => False | EPi _ _ _ => False
-    | ELet _ _ _ _ => False | EAscribe _ _ => False | EMatch _ _ => False
-    | EIf _ _ _ => False | EIfLet _ _ _ _ => False | ECoalesce _ _ => False
-    | EFix _ _ _ _ => False | EEffectRow _ _ => False | EPerform _ _ => False
-    | EDo _ => False | EDoBind _ _ => False | EHandle _ _ => False
-    | EBinder _ _ _ => False | ENoBinder => False | EMultiMatch _ _ => False
-    | EList _ => False | EListSpread _ _ => False | EStr _ => False
-    | ESpan _ _ inner => go inner | EFallible _ _ _ _ => False | EOpen _ inner => go inner
-    | ENamedCall _ _ => False
-    end) branches;
+def handler_pattern_binders (is_ctor : Nat -> Bool) (packed : List Nat) : List Nat :=
+    match packed with | Nil => [] | Cons head fields => if is_ctor head then fields else packed end;
+
+def handler_row_binders (is_ctor : Nat -> Bool) : List (Pair Nat (List Nat)) -> List Nat :=
+    concat_map (Pair Nat (List Nat)) Nat (fun (item : Pair Nat (List Nat)) =>
+      let (MkPair head fields) := item in handler_pattern_binders is_ctor (Cons Nat head fields));
 
 def expr_uses_var_handle (use : Expr -> Bool) (name : Nat)
   (clauses : List (Pair Nat (Pair (List Nat) Expr))) : Bool :=
@@ -46,7 +35,7 @@ def expr_uses_var_bound (use : Expr -> Bool) (name : Nat) (binder : Nat) (body :
 
 -- Walks every Expr constructor, including the nested rows of a multi-match.
 -- @bound(cyclo <= 55)
-def expr_uses_var : Nat -> Nat -> Expr -> Bool :=
+def expr_uses_var_scoped (is_ctor : Nat -> Bool) : Nat -> Nat -> Expr -> Bool :=
   fix expr_uses_var (fuel : Nat) (name : Nat) (e : Expr) : Bool := match fuel with
     | Z => True
     | S fuel' =>
@@ -60,28 +49,37 @@ def expr_uses_var : Nat -> Nat -> Expr -> Bool :=
         | ELet n ann value body =>
             orb (maybe Expr Bool False use ann) (orb (use value) (expr_uses_var_bound use name n body))
         | EAscribe e0 ty => orb(use e0, use ty)
-        | EMatch scrut branches => orb(use scrut, expr_uses_var_branches use name branches)
+        | EMatch scrut branches => orb(use scrut, use branches)
         | EIf condition yes no => orb (use condition) (orb (use yes) (use no))
         | EIfLet pattern subject yes no =>
             let shadowed : Bool :=
               match pattern with | Nil => False | Cons _ binders => expr_uses_var_names name binders end in
             orb (use subject) (orb (if shadowed then False else use yes) (use no))
+        | EOperator _ _ => False
+        | ENumeric _ _ _ => False | EInterpolate _ _ pieces => expr_uses_var_list use pieces
         | ECoalesce operand fallback => orb(use operand, use fallback)
         | EFix fn binders ret body => orb (use binders)
-              (expr_uses_var_bound (fun (result : Expr) => orb(use result, use body)) name fn ret)
+              (if memNat name (Cons Nat fn (binderIds binders)) then False else orb(use ret, use body))
         | EEffectRow ty _ => use ty | EPerform _ args => expr_uses_var_list use args
-        | EDo es => expr_uses_var_list use es | EList elems => expr_uses_var_list use elems
+        | EDo es => (fix steps (items : List Expr) : Bool := match items with | Nil => False
+              | Cons item rest => if use item then True else match do_bind_of item with
+                  | Nothing => steps rest
+                  | Just binding => let (MkPair binder _) := binding in if eqNat binder name then False else steps rest
+                  end end) es
+        | EList elems => expr_uses_var_list use elems
         | EListSpread elems tail => orb(expr_uses_var_list use elems, use tail)
-        | EDoBind n action => orb(eqNat n name, use action)
+        | EDoBind _ action => use action
         | EHandle comp clauses => orb(use comp, expr_uses_var_handle use name clauses)
-        | EBranch _ body rest => orb(use body, use rest)
+        | EBranch packed body rest => if memNat name (handler_pattern_binders is_ctor packed) then use rest
+              else orb(use body, use rest)
         | ENoBranch => False
         | EBinder n ty rest => orb (use ty) (expr_uses_var_bound use name n rest)
         | ENoBinder => False
         | EMultiMatch scruts rows => orb (expr_uses_var_list use scruts)
               ((fix go_rows (xs : List (Pair (List (Pair Nat (List Nat))) Expr)) : Bool :=
                 match xs with | Nil => False
-                | Cons row rest => let (MkPair _ body) := row in orb(use body, go_rows rest)
+                | Cons row rest => let (MkPair patterns body) := row in
+                    if memNat name (handler_row_binders is_ctor patterns) then go_rows rest else orb(use body, go_rows rest)
                 end) rows)
         | ESpan _ _ inner => use inner
         | EFallible container _ _ body => orb(use container, use body)
@@ -94,3 +92,5 @@ def expr_uses_var : Nat -> Nat -> Expr -> Bool :=
                 end) rows)
         end
     end;
+
+def expr_uses_var : Nat -> Nat -> Expr -> Bool := expr_uses_var_scoped (fun (_ : Nat) => True);

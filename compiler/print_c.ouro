@@ -196,7 +196,7 @@ def reshape_ctor_app (j : JsIR) : Maybe JsIR :=
         | JVar _ => Nothing JsIR | JGlob _ => Nothing JsIR | JLam _ _ => Nothing JsIR
         | JSwitch _ _ _ => Nothing JsIR | JFix _ _ _ => Nothing JsIR
         | JLet _ _ _ => Nothing JsIR | JErr _ => Nothing JsIR | JStr _ => Nothing JsIR
-        | JStrBytes _ => Nothing JsIR
+        | JStrBytes _ => Nothing JsIR | JNat64 _ => Nothing JsIR
         end) j;
 
 -- Both emission walks prepend the same index to the encoded parent path.
@@ -226,7 +226,7 @@ def is_lam (j : JsIR) : Bool := match j with
     | JLam _ _ => True
     | JApp _ _ => False | JCtor _ _ _ => False | JSwitch _ _ _ => False
     | JFix _ _ _ => False | JLet _ _ _ => False | JErr _ => False
-    | JStr _ => False | JStrBytes _ => False end;
+    | JStr _ => False | JStrBytes _ => False | JNat64 _ => False end;
 
 -- Expression mode. Never crosses a binder, so the stack is fixed; the path
 -- grows with each descent and must match emit_defs_work step for step.
@@ -273,6 +273,13 @@ def c_chain_length : Nat -> JsIR -> Nat -> Maybe Nat :=
 
 def c_chain_prefix : List Nat := [111, 117, 114, 111, 95, 99, 116, 111, 114, 95, 99, 104, 97, 105, 110, 40];
 
+def c_nat64_digits (bytes : List Nat) : List Nat :=
+    let hex (n : Nat) : Nat := if compiler_lt_nat n 10 then add 48 n else add 55 n in
+    (fix emit (rest tail : List Nat) : List Nat := match rest with
+      | Nil => tail
+      | Cons byte next => let (MkPair high low) := divmod10_scaled 16 byte 16 1 in
+          emit next (Cons Nat (hex high) (Cons Nat (hex low) tail)) end) bytes [41, 41];
+
 def emit_work_for (compact : Bool) (budget : Nat) (mode : EMode) : List Nat :=
   (fix emit (fuel : Nat) (m : EMode) (ordinary_head : Bool) : List Nat :=
     match fuel with
@@ -285,6 +292,9 @@ def emit_work_for (compact : Bool) (budget : Nat) (mode : EMode) : List Nat :=
                 append Nat c_get (append Nat (showNat (index_of stack n)) c_rparen)
             | JGlob n => append Nat c_g_call (append Nat (showNat n) c_call_end)
             | JStr n => append Nat c_g_call (append Nat (showNat n) c_call_end)
+            | JNat64 bytes => append Nat
+                [111,117,114,111,95,110,97,116,95,117,54,52,40,85,73,78,84,54,52,95,67,40,48,120]
+                (c_nat64_digits bytes)
             | JStrBytes bytes =>
                 let prefix : List Nat :=
                   match memNat 0 bytes with
@@ -439,7 +449,7 @@ def emit_defs_for (render : Nat -> EMode -> List Nat) (budget : Nat) (mode : DMo
         | DIr stack path j =>
             match j with
             | JVar _ => Nil Nat | JGlob _ => Nil Nat | JStr _ => Nil Nat
-            | JStrBytes _ => Nil Nat | JErr _ => Nil Nat
+            | JStrBytes _ => Nil Nat | JNat64 _ => Nil Nat | JErr _ => Nil Nat
             | JLam n body =>
                 let inner : List Nat := Cons Nat n stack in
                 let bpath : List Nat := prepend_c_path Z path in

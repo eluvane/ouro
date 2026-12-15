@@ -139,6 +139,7 @@ ouro_v *ouro_nat_u64(uint64_t number);
 int ouro_nat_to_ulong(ouro_v *value, unsigned long *out);
 int ouro_nat_to_u64(ouro_v *value, uint64_t *out);
 uint32_t ouro_nat_low32(ouro_v *value);
+uint64_t ouro_nat_low64(ouro_v *value);
 ouro_v *ouro_nat_decimal(ouro_v *value);
 ouro_v *ouro_bytes(const unsigned char *b, unsigned long len);
 /* One-cell packed byte string. The lexer matches it as List Nat. */

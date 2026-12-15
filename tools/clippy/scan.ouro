@@ -16,11 +16,11 @@ def cg_disable_id (raw : String) : String := match qt_find raw "disable=" with
     | Just i => let start : Nat := add i 8 in
         let tok : String :=
           (fix take (tf : Nat) (j : Nat) : String := match tf with
-            | Z => prim_string_slice raw start (sub j start)
-            | S t2 => if ltb_nat(j, prim_string_length raw) then
-                if byte_is_space (prim_string_byte_at raw j) then prim_string_slice raw start (sub j start)
-                else take(t2, add j 1)
-              else prim_string_slice raw start (sub j start)
+            | Z => prim_string_slice raw start (j - start)
+            | S t2 => if j < prim_string_length raw then
+                if byte_is_space (prim_string_byte_at raw j) then prim_string_slice raw start (j - start)
+                else take(t2, j + 1)
+              else prim_string_slice raw start (j - start)
             end) (add(prim_string_length raw, 1)) start in
         let t : String := qt_strip tok in
         let t2 : String := if prim_string_ends t "," then
@@ -36,8 +36,8 @@ def cg_disable_id (raw : String) : String := match qt_find raw "disable=" with
 -- exception. A string literal or explanatory prose is not policy authority.
 def cg_directive (raw : String) (code_line : String) : String :=
     let start : Nat := prim_string_length (cg_code code_line) in
-    if ltb_nat(start, prim_string_length raw) then
-      qt_strip (prim_string_slice raw (add start 2) (sub(prim_string_length raw, add start 2)))
+    if start < prim_string_length raw then
+      qt_strip (prim_string_slice raw (start + 2) (prim_string_length raw - (start + 2)))
     else "";
 
 def cg_has_reason (directive : String) : Bool := match qt_find directive "reason=" with
@@ -73,24 +73,24 @@ def cg_scan_suppress (mp : List (Pair String QrClippy)) (profile : String)
           | Cons code_line remaining => let directive : String := cg_directive raw code_line in
             if prim_string_starts directive cg_disable_prefix then
               if orb (qt_contains directive "disable-all") (qt_contains directive "disable=*") then
-                go fuel2 rest remaining (add n 1)
+                go fuel2 rest remaining (n + 1)
                   (cg_add out (cg_hit mp profile "OURO-CLIPPY-SUPPRESS-001" path n
                     (cg_word_col raw "ouro-clippy") raw "")) sup
               else
                 let rid : String := cg_disable_id directive in
                 match qr_lookup_clip mp rid with
-                | Nothing => go fuel2 rest remaining (add n 1)
+                | Nothing => go fuel2 rest remaining (n + 1)
                       (cg_add out (cg_hit mp profile "OURO-CLIPPY-SUPPRESS-003" path n
                         (cg_word_col raw rid) raw (qt_cat3 "Unknown rule: " rid "."))) sup
                 | Just _ => if cg_has_reason directive then
-                      go fuel2 rest remaining (add n 1) out (cg_add_sup(cg_add_sup sup n rid, add n 1, rid))
-                    else go fuel2 rest remaining (add n 1)
+                      go fuel2 rest remaining (n + 1) out (cg_add_sup(cg_add_sup sup n rid, n + 1, rid))
+                    else go fuel2 rest remaining (n + 1)
                         (cg_add out (cg_hit mp profile "OURO-CLIPPY-SUPPRESS-002" path n
                           (cg_word_col raw "ouro-clippy") raw (qt_cat3 "Rule: " rid
                             ". Supply a nonempty reason; this directive does not suppress a finding.")))
                         sup
                 end
-            else go fuel2 rest remaining (add n 1) out sup
+            else go fuel2 rest remaining (n + 1) out sup
           end
         end
       end) (add(length String lines, 1)) lines code_lines 1 acc (Nil (Pair(Nat, List String)));
@@ -144,7 +144,7 @@ def cg_s_range (source_size : Nat) (start_s : String) (end_s : String)
       end;
 
 -- Keep large runtime limits compact in the checked core (no Peano tower).
-def cg_s_proof_budget : Nat := mul(mul 5 100, mul 10 100);
+def cg_s_proof_budget : Nat := 5 * 100 * (10 * 100);
 
 def cg_s_take_proofs (source_size : Nat) : Nat -> List String -> List CgSProof
     -> Either QualityInputError (List CgSProof) :=
@@ -284,7 +284,7 @@ private def cg_s_line_index_take : Nat -> Nat -> Nat -> Nat -> List String -> Cg
           let (MkCgLineTaken left rest start) := go remaining left_count line offset rows in
           match rest with
           | Nil => MkCgLineTaken left rest start
-          | Cons row more => let current : Nat := add line left_count in
+          | Cons row more => let current : Nat := line + left_count in
               let stop : Nat := add start (prim_string_length row) in
               let (MkCgLineTaken right tail next) :=
                 go remaining (sub children left_count) (S current) (S stop) more in
@@ -319,7 +319,7 @@ private def cg_s_position_lookup (source : String) (source_size : Nat) (proofs :
             let (MkCgSProof _ _ _ range _) := proof in
             match cg_s_range_start source_size range with
             | Nothing => best | Just offset => if ltb_nat best offset then offset else best end) 0 proofs in
-          if eq_nat last_offset 0 then (fun (_offset : Nat) => MkPair Nat Nat 1 1)
+          if last_offset == 0 then (fun (_offset : Nat) => MkPair Nat Nat 1 1)
           else
             let rows : List String := prim_string_split (prim_string_slice source 0 last_offset) ch_lf in
             let count : Nat := length String rows in
@@ -405,7 +405,7 @@ def cg_validate_rule_policy (rid : String) (item : QrClippy) (acc : List String)
     let levels : List (Pair String String) := qr_clip_levels item in
     let strict_rank : Nat := qr_clip_rank (qr_assoc_or levels "strict" "") in
     let release_rank : Nat := qr_clip_rank (qr_assoc_or levels "release" "") in
-    let ordered : List String := if ltb_nat release_rank strict_rank then
+    let ordered : List String := if release_rank < strict_rank then
         Cons String (prim_string_concat rid ": release level is weaker than strict") acc
       else acc in
     if prim_string_eq rid "OURO-CLIPPY-FRONTEND-001" then

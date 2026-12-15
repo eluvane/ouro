@@ -34,8 +34,8 @@ inductive CodegenEncoded : Type :=
 
 def codegen_zero : X64Word32 := X64Bytes32 0 0 0 0;
 def codegen_relative (target : Nat) (origin : Nat) : X64Displacement :=
-    match leb_nat origin target with | True => codegen_disp (sub target origin)
-    | False => X64Backward (pe_word32 (sub origin target)) end;
+    match origin <= target with | True => codegen_disp (target - origin)
+    | False => X64Backward (pe_word32 (origin - target)) end;
 
 def codegen_width (ty : MirType) : X64Width :=
     match eq_nat(mir_type_bits ty, 64) with | True => X64Bits64 | False => X64Bits32 end;
@@ -72,9 +72,9 @@ private def codegen_separate_root (roots_first : Bool) (ty : MirType) : Bool :=
 private def codegen_advance (separate_root : Bool) (width : Nat) (offsets : CodegenOffsets) : CodegenOffsets :=
     let (CodegenOffsetsAt root qword dword word byte) := offsets in
     if separate_root then CodegenOffsetsAt (add 8 root) qword dword word byte
-    else if eq_nat width 8 then CodegenOffsetsAt root (add 8 qword) dword word byte
-    else if eq_nat width 4 then CodegenOffsetsAt root qword (add 4 dword) word byte
-    else if eq_nat width 2 then CodegenOffsetsAt root qword dword (add 2 word) byte
+    else if width == 8 then CodegenOffsetsAt root (add 8 qword) dword word byte
+    else if width == 4 then CodegenOffsetsAt root qword (add 4 dword) word byte
+    else if width == 2 then CodegenOffsetsAt root qword dword (add 2 word) byte
     else CodegenOffsetsAt root qword dword word (S byte);
 
 private def codegen_slots (roots_first : Bool) : List MirLocal -> CodegenOffsets -> List CodegenSlot :=
@@ -84,8 +84,8 @@ private def codegen_slots (roots_first : Bool) : List MirLocal -> CodegenOffsets
       let (CodegenOffsetsAt root qword dword word byte) := offsets in
       let separate_root : Bool := codegen_separate_root roots_first ty in
       let width : Nat := mir_type_bytes ty in
-      let offset : Nat := if separate_root then root else if eq_nat width 8 then qword
-        else if eq_nat width 4 then dword else if eq_nat width 2 then word else byte in
+      let offset : Nat := if separate_root then root else if width == 8 then qword
+        else if width == 4 then dword else if width == 2 then word else byte in
       Cons CodegenSlot (CodegenSlotAt id ty offset) (place rest (codegen_advance separate_root width offsets)) end;
 
 -- Both ABIs supply an eight-byte aligned start. Place wider slots first
@@ -98,21 +98,20 @@ private def codegen_slot_layout_with (roots_first : Bool) (locals : List MirLoca
         let (MirLocalDef _ ty) := local in codegen_advance (codegen_separate_root roots_first ty) (mir_type_bytes ty) sizes)
       (CodegenOffsetsAt 0 0 0 0 0) locals in
     let (CodegenOffsetsAt roots qwords dwords words bytes) := sizes in
-    let qword : Nat := add start roots in
-    let dword : Nat := add qword qwords in
-    let word : Nat := add dword dwords in
-    let byte : Nat := add word words in
-    CodegenFrameOf (add byte bytes) (codegen_slots roots_first locals (CodegenOffsetsAt start qword dword word byte));
+    let qword : Nat := start + roots in
+    let dword : Nat := qword + qwords in
+    let word : Nat := dword + dwords in
+    let byte : Nat := word + words in
+    CodegenFrameOf (byte + bytes) (codegen_slots roots_first locals (CodegenOffsetsAt start qword dword word byte));
 
 def codegen_slot_layout : List MirLocal -> Nat -> CodegenFrame := codegen_slot_layout_with False;
 
 def codegen_call_arity (instruction : MirInstruction) : Nat :=
     match instruction with | MirCall _ _ _ args => length MirValue args
-    | MirManagedAlloc _ _ _ _ _ => 3 | MirManagedContext _ => 0
-    | MirMove _ _ => 0 | MirBinaryOp _ _ _ _ => 0 | MirCompare _ _ _ _ => 0
-    | MirConvert _ _ _ => 0 | MirLoad _ _ _ => 0 | MirStore _ _ _ => 0
-    | MirLoadAt _ _ _ => 0 | MirStoreAt _ _ _ => 0
-    | MirAddress _ _ => 0 | MirPointerAdd _ _ _ => 0 end;
+    | MirManagedAlloc _ _ _ _ _ => 3
+    | MirManagedContext _ | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ | MirConvert _ _ _
+    | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _
+    | MirAddress _ _ | MirPointerAdd _ _ _ => 0 end;
 
 def codegen_frame (function : MirFunction) : CodegenFrame :=
     match function with | MirFunctionDef _ _ args locals _ _ blocks =>
@@ -120,11 +119,11 @@ def codegen_frame (function : MirFunction) : CodegenFrame :=
         match block with | MirBlockDef _ instructions _ =>
           maxNat other (foldr MirInstruction Nat (fun (instruction : MirInstruction) (n : Nat) =>
             maxNat(n, codegen_call_arity instruction)) 4 instructions) end) 4 blocks in
-      let outgoing : Nat := mul count 8 in
+      let outgoing : Nat := count * 8 in
       let (CodegenFrameOf slots_end slots) := codegen_slot_layout_with True (append MirLocal args locals) outgoing in
       let shadow : Nat := match mir_function_has_roots function with | True => 24 | False => 0 end in
       let padded : Nat := pe_align(16, add(add slots_end shadow, 8)) in
-      let size : Nat := sub padded 8 in
+      let size : Nat := padded - 8 in
       CodegenFrameOf size slots end;
 
 def codegen_root_slots (slots : List CodegenSlot) : List NativeRootSlot :=
@@ -137,14 +136,14 @@ def codegen_runtime_id (program : MirProgram) : Nat :=
 
 def codegen_memory_load_to (ty : MirType) (dest : X64Register) (address : X64Address) : X64Instruction :=
     let width : Nat := mir_type_bytes ty in
-    if eq_nat width 1 then X64Load8Zero dest address
-    else if eq_nat width 2 then X64Load16Zero dest address
+    if width == 1 then X64Load8Zero dest address
+    else if width == 2 then X64Load16Zero dest address
     else X64Load (codegen_width ty) dest address;
 
 def codegen_memory_store_from (ty : MirType) (address : X64Address) (source : X64Register) : X64Instruction :=
     let width : Nat := mir_type_bytes ty in
-    if eq_nat width 1 then X64Store8 address source
-    else if eq_nat width 2 then X64Store16 address source
+    if width == 1 then X64Store8 address source
+    else if width == 2 then X64Store16 address source
     else X64Store (codegen_width ty) address source;
 
 def codegen_load_value_with (lookup_slot : CodegenSlotLookup) (reg : X64Register) (value : MirValue)
@@ -172,9 +171,9 @@ def codegen_value_type_with (lookup_slot : CodegenSlotLookup) (value : MirValue)
 
 def codegen_normalize (ty : MirType) (reg : X64Register) : List CodegenAtom :=
     let bits : Nat := mir_type_bits ty in
-    if eq_nat bits 8 then codegen_raw [X64ArithmeticImm32 X64Bits32 X64And reg (X64Bytes32 255 0 0 0)]
-    else if eq_nat bits 16 then codegen_raw [X64ArithmeticImm32 X64Bits32 X64And reg (X64Bytes32 255 255 0 0)]
-    else if eq_nat bits 32 then codegen_raw [X64Mov X64Bits32 reg reg]
+    if bits == 8 then codegen_raw [X64ArithmeticImm32 X64Bits32 X64And reg (X64Bytes32 255 0 0 0)]
+    else if bits == 16 then codegen_raw [X64ArithmeticImm32 X64Bits32 X64And reg (X64Bytes32 255 255 0 0)]
+    else if bits == 32 then codegen_raw [X64Mov X64Bits32 reg reg]
     else [];
 
 def codegen_save_slot (slot : CodegenSlot) (reg : X64Register) : List CodegenAtom :=

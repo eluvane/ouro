@@ -73,9 +73,10 @@ def source(rows, module="", arities=None, default=False):
 
 
 @cache
-def bootstrap_backend_lookups():
+def bootstrap_backend_lookups(*, include_optional=True):
     runtime = (ROOT / "runtime/bootstrap.c").read_text(encoding="utf-8")
-    names = re.findall(r'\bfind_in\("(\w+)",\s*ouro_export_count_be\(\),\s*'
+    lookup = r"find_(?:optional_)?in" if include_optional else "find_in"
+    names = re.findall(rf'\b{lookup}\("(\w+)",\s*ouro_export_count_be\(\),\s*'
                        r'ouro_export_name_be,\s*ouro_export_value_be\)', runtime)
     sources = ("compiler/extract.ouro", "compiler/print_c.ouro")
     declarations = {owner: _declarations((ROOT / owner).read_text(encoding="utf-8")) for owner in sources}
@@ -580,7 +581,7 @@ class ScopedHostExports(unittest.TestCase):
         sources = {unit: (ROOT / unit).read_text(encoding="utf-8") for unit in units}
         raw = (ROOT / "compiler/stage0/backend_u.c").read_text(encoding="utf-8")
         tables = _read_export_tables(raw, "_be")
-        for name, _owner in bootstrap_backend_lookups():
+        for name, _owner in bootstrap_backend_lookups(include_optional=False):
             self.assertIn(name, tables.labels)
         self.assertIs(current_backend_scoped_aliases(raw, units, units, sources), raw)
         self.assertIs(current_backend_scoped_aliases(raw, units, units, sources, installed=True), raw)

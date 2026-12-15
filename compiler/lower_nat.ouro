@@ -50,17 +50,22 @@ def literal_nat_function (fuel : Nat) (family : Nat) (fresh : Nat)
           end
       end) fuel (S fresh) places value (SLam fresh (SInd family) (SVar fresh));
 
+-- The caller selects the zero/successor family. Ranges require their registered Nat.
+def literal_nat_in_family (fuel family fresh value : Nat) : Surface :=
+    let zero : Surface := SConstruct family 0 0 in
+    if compiler_le_nat value 255 then
+      (fix unary (n : Nat) : Surface := if let S previous := n then
+            SApp (SConstruct family 1 0) (unary previous) else zero) value
+    else if let Just collected := literal_nat_places fuel value then
+      let (MkPair remaining places) := collected in
+      if let Just function := literal_nat_function remaining family fresh value places then
+        SApp function zero else hole0
+    else hole0;
+
 def lower_nat_literal (fuel : Nat) (env : LowerEnv) (self : Maybe Nat)
     (locals : List (Pair Nat Surface)) (value : Nat) : Surface :=
     match compiler_le_nat value 255 with | True => lower_nat_env env value
     | False => match literal_nat_family env with | Nothing => lower_nat_env env value
-        | Just family => match literal_nat_places fuel value with | Nothing => hole0
-            | Just collected => match collected with | MkPair remaining places =>
-                    match literal_nat_function remaining family
-                        (literal_nat_fresh env self locals) value places with
-                    | Nothing => hole0
-                    | Just function => SApp function (SConstruct family 0 0) end
-                end
-            end
+        | Just family => literal_nat_in_family fuel family (literal_nat_fresh env self locals) value
         end
     end;

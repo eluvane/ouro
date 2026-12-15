@@ -1,4 +1,4 @@
-import "../../std/listx.ouro", "ast.ouro";
+import "../../std/listx.ouro", "ast.ouro", "short_circuit.ouro";
 
 -- A measurement is mandatory. A descent only needs one path.
 private inductive PerfTailPath : Type :=
@@ -53,7 +53,10 @@ private def perf_tail_path (length_head : Nat) (cons_head : Nat) (recursive : Na
           let cons_path (names : List Nat) (arm : Ast) : PerfTailPath :=
             if let S tail := perf_tail_pattern names then in_scope names (S tail) arm else perf_tail_empty in
           match node with
-          | AApp _ _ => let (MkPair callee args) := perf_tail_spine node in
+          | AApp function argument => match ast_short_circuit_guard function with
+            | Just guard => let (MkPair _ condition) := guard in
+              perf_tail_sequence (descend condition) (perf_tail_alternatives (descend argument) perf_tail_empty)
+            | Nothing => let (MkPair callee args) := perf_tail_spine node in
               let callee_id : Nat := ast_var_or_zero callee in
               let evaluated : PerfTailPath := perf_tail_evaluate descend args (descend callee) in
               if andb (eq_nat callee_id length_head) (visible length_head) then
@@ -65,6 +68,7 @@ private def perf_tail_path (length_head : Nat) (cons_head : Nat) (recursive : Na
                 let calls : Bool := andb (eq_nat (length Ast args) arity) (mem Nat eq_nat tail tails) in
                 perf_tail_sequence evaluated (MkPerfTailPath False calls)
               else evaluated
+            end
           | ALet id _ value after => perf_tail_sequence (descend value) (in_scope [id] Z after)
           | AAscribe value _ => descend value
           | AMatch subject branches => let evaluated : PerfTailPath := descend subject in
@@ -92,18 +96,15 @@ private def perf_tail_path (length_head : Nat) (cons_head : Nat) (recursive : Na
                 else perf_tail_alternatives (in_scope names Z yes) (descend no) in
               perf_tail_sequence (descend subject) selected
           | AList elems => perf_tail_evaluate descend elems perf_tail_empty
+          | AInterpolate elems => perf_tail_evaluate descend elems perf_tail_empty
           | AListSpread elems tail =>
               perf_tail_sequence (perf_tail_evaluate descend elems perf_tail_empty) (descend tail)
-          | AVar _ => perf_tail_empty | AHole _ => perf_tail_empty
-          | ASort _ => perf_tail_empty | ANatLit _ => perf_tail_empty
-          | ARange _ _ _ => perf_tail_empty | AStr _ => perf_tail_empty
-          | ALam _ _ _ => perf_tail_empty | APi _ _ _ => perf_tail_empty
-          | ABinder _ _ _ => perf_tail_empty | ANoBinder => perf_tail_empty
-          | AFix _ _ _ _ => perf_tail_empty | ABranch _ _ _ _ => perf_tail_empty
-          | ANoBranch => perf_tail_empty | ACoalesce _ _ => perf_tail_empty
-          | APerform _ _ => perf_tail_empty | AHandle _ _ => perf_tail_empty
-          | AClause _ _ _ _ => perf_tail_empty | ANoClause => perf_tail_empty
-          | ADo _ => perf_tail_empty | ANamedCall _ _ => perf_tail_empty
+          | AVar _ | AHole _ | ASort _ | ANatLit _ => perf_tail_empty
+          | ARange _ _ _ | AStr _ | AOperator _ | ANumeric _ _ _ => perf_tail_empty
+          | ALam _ _ _ | APi _ _ _ | ABinder _ _ _ | ANoBinder => perf_tail_empty
+          | AFix _ _ _ _ | ABranch _ _ _ _ | ANoBranch | ACoalesce _ _ => perf_tail_empty
+          | APerform _ _ | AHandle _ _ | AClause _ _ _ _ | ANoClause => perf_tail_empty
+          | ADo _ | ANamedCall _ _ => perf_tail_empty
           end
       end) fuel (Nil Nat) (Nil Nat) body in
   andb measures calls;

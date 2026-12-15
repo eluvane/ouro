@@ -1,6 +1,6 @@
 -- First split parser shard; keep shared parser types in parser_min to avoid duplicate generated symbols.
 
-import "parser_min.ouro", "token.ouro", "parse_b.ouro", "../std/listx.ouro";
+import "parser_min.ouro", "token.ouro", "parse_b.ouro", "parse_operators.ouro", "../std/listx.ouro";
 
 -- Postfix where binds after the complete expression, with ordinary lets.
 def parse_a_expr (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
@@ -35,7 +35,7 @@ def parse_a_pipetail (parse : Nat -> Mode -> List Token -> Nat -> Value -> Parse
     | Just lhs =>
         if is_pipe (peek toks) then match toks with
           | Nil => PErr Value pos
-          | Cons _ rest => bindValue Expr asExpr (parse fuel' MApp rest (S pos) extra)
+          | Cons _ rest => bindValue Expr asExpr (parse_operator_expr parse fuel' rest (S pos) extra)
                 (fun (rhs : Expr) (toks3 : List Token) (pos3 : Nat) =>
                   parse fuel' MPipeTail toks3 pos3 (VExpr (EApp rhs lhs)))
           end
@@ -73,12 +73,11 @@ def parse_a_pifromapp (parse : Nat -> Mode -> List Token -> Nat -> Value -> Pars
                   (fun (rhs' : Expr) (toks5 : List Token) (pos5 : Nat) =>
                     okExpr (EPi Z head rhs') toks5 pos5)))
       else
-        -- MApp already succeeded with this fuel. Only '!' can extend the head here.
         if eqNat tag tagExclam then
           bindValue Expr asExpr (parse fuel' MEffectAnnotation toks2 pos2 (VExpr head))
             (fun (head' : Expr) (toks3 : List Token) (pos3 : Nat) => okExpr head' toks3 pos3)
         else okExpr head toks2 pos2
-    in bindValue Expr asExpr (parse fuel' MApp toks pos extra) cont10;
+    in bindValue Expr asExpr (parse_operator_expr parse fuel' toks pos extra) cont10;
 
 -- A call group is a sequence of ordinary applications, never a tuple or a
 -- receiver lookup. Parse each argument with the shared expression callback.
@@ -225,6 +224,10 @@ def parse_a_atom (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResu
         | TLparen => parse fuel' MParen rest (S pos) extra
         | THole name => okExpr(EHole name, rest, S pos)
         | TString id => okExpr(EStr id, rest, S pos)
+        | TNumeric negative magnitude scale => okExpr(ENumeric negative magnitude scale, rest, S pos)
+        | TInterpolated yes no parts =>
+            okExpr(EInterpolate yes no (map (Either Nat Nat) Expr (fun (item : Either Nat Nat) =>
+              match item with | Left text => EStr text | Right name => EVar name end) parts), rest, S pos)
         | TBracketL => parse fuel' MListElems rest (S pos) extra
         | TByteString bytes => okExpr(EList (map Nat Expr (fun (byte : Nat) => ENat byte) bytes), rest, S pos)
         | TColon => PErr Value pos | TColonEq => PErr Value pos | TArrow => PErr Value pos
@@ -232,7 +235,8 @@ def parse_a_atom (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResu
         | TSemi => PErr Value pos | TComma => PErr Value pos | TBraceL => PErr Value pos
         | TBraceR => PErr Value pos | TExclam => PErr Value pos | TEof => PErr Value pos
         | TBind => PErr Value pos | TPipe => PErr Value pos | TBracketR => PErr Value pos
-        | TDotDot => PErr Value pos | TDotDotEq => PErr Value pos | TCoalesce => PErr Value pos end
+        | TDotDot => PErr Value pos | TDotDotEq => PErr Value pos | TCoalesce => PErr Value pos
+        | TOperator _ _ => PErr Value pos end
     end;
 
 def parse_a_paren (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
@@ -259,6 +263,7 @@ def parse_a_keywordatom (parse : Nat -> Mode -> List Token -> Nat -> Value -> Pa
                   bindValue Expr asExpr (parse fuel' MExpr after_in in_pos extra)
                     (fun (body : Expr) (tail : List Token) (end_pos : Nat) =>
                       okExpr (EOpen alias body) tail end_pos)))
+        else if eqNat k kwFor then parse_for_expr parse fuel' toks pos extra
         else if eqNat k kwFun then parse fuel' MFun toks pos extra
         else if eqNat k kwLet then parse fuel' MLet toks pos extra
         else if eqNat k kwMatch then parse fuel' MMatch toks pos extra

@@ -91,15 +91,15 @@ inductive PePlacedSection : Type :=
 inductive PeLayout : Type :=
   | PeLayoutAt : Nat -> Nat -> List PePlacedSection -> PeLayout;
 
-def pe_file_alignment : Nat := mul 2 native_byte_base;
-def pe_section_alignment : Nat := mul 16 native_byte_base;
-def pe_header_size : Nat := mul 4 native_byte_base;
-def pe_byte2_place : Nat := mul native_byte_base native_byte_base;
-def pe_byte3_place : Nat := mul native_byte_base pe_byte2_place;
+def pe_file_alignment : Nat := 2 * native_byte_base;
+def pe_section_alignment : Nat := 16 * native_byte_base;
+def pe_header_size : Nat := 4 * native_byte_base;
+def pe_byte2_place : Nat := native_byte_base * native_byte_base;
+def pe_byte3_place : Nat := native_byte_base * pe_byte2_place;
 -- PE32+ images are smaller than 2 GiB; keep all RVAs in that range.
-def pe_max_rva : Nat := add(mul 127 pe_byte3_place, sub pe_byte3_place 1);
+def pe_max_rva : Nat := 127 * pe_byte3_place + (pe_byte3_place - 1);
 -- Image stack, not an RVA. Matches the Windows producer `--stack,2147483648`.
-def pe_stack_reserve : Nat := mul 128 pe_byte3_place;
+def pe_stack_reserve : Nat := 128 * pe_byte3_place;
 
 def pe_section_code (section : PeSection) : Nat :=
     match section with
@@ -124,7 +124,7 @@ def pe_bytes_equal (left : List Nat) (right : List Nat) : Bool :=
     (fix equal (xs : List Nat) (ys : List Nat) : Bool :=
       match xs, ys with | Nil, Nil => True | Nil, Cons _ _ => False | Cons _ _, Nil => False
       | Cons left_head left_tail, Cons right_head right_tail =>
-          if eq_nat left_head right_head then equal left_tail right_tail else False end) left right;
+          eq_nat left_head right_head && equal left_tail right_tail end) left right;
 
 -- A whole section can be much larger than an instruction's byte list. Keep
 -- the encoder check's recursion bounded, preserving byte/error order and the
@@ -173,12 +173,12 @@ def pe_library_equal (left : List Nat) (right : List Nat) : Bool :=
     (fix equal (xs : List Nat) (ys : List Nat) : Bool :=
       match xs, ys with | Nil, Nil => True | Nil, Cons _ _ => False | Cons _ _, Nil => False
       | Cons left_head left_tail, Cons right_head right_tail =>
-          if eq_nat(pe_lower_ascii left_head, pe_lower_ascii right_head) then equal left_tail right_tail else False
+          eq_nat(pe_lower_ascii left_head, pe_lower_ascii right_head) && equal left_tail right_tail
       end) left right;
 
 def pe_align (alignment : Nat) (value : Nat) : Nat :=
-    let remainder : Nat := mod_nat value alignment in
-    match remainder with | Z => value | S _ => add(value, sub alignment remainder) end;
+    let remainder : Nat := value % alignment in
+    match remainder with | Z => value | S _ => value + (alignment - remainder) end;
 
 -- Each base-256 digit needs at most 255 subtractions of its place value.
 -- The enclosing layout or table bounds the input value.
@@ -232,9 +232,9 @@ def pe_find_section (kind : PeSection) : List PePlacedSection -> Maybe PePlacedS
 def pe_layout_empty : PeLayout := PeLayoutAt pe_section_alignment pe_header_size ([] : List PePlacedSection);
 
 def pe_advance (alignment : Nat) (start : Nat) (size : Nat) : Either PeError Nat :=
-    if andb(leb_nat start pe_max_rva, leb_nat(size, sub pe_max_rva alignment)) then
+    if andb(start <= pe_max_rva, size <= pe_max_rva - alignment) then
       let rounded : Nat := pe_align(alignment, maxNat 1 size) in
-      if leb_nat(rounded, sub pe_max_rva start) then Right PeError Nat (add start rounded)
+      if rounded <= pe_max_rva - start then Right PeError Nat (start + rounded)
       else Left PeError Nat PeImageTooLarge
     else Left PeError Nat PeImageTooLarge;
 

@@ -1,0 +1,116 @@
+import "managed_array_fold_shape.ouro", "managed_static_array.ouro", "managed_strings.ouro",
+  "managed_model.ouro", "lower_model.ouro", "lower_loop.ouro", "mir_model.ouro",
+  "../base.ouro", "../core.ouro", "../file_check_environment.ouro",
+  "../file_elab_core.ouro", "../primitive_contracts.ouro", "../primitive_model.ouro";
+
+private def managed_fold_is_sum (environment : CheckEnvironment) (word : PrimitiveWord) (update : CoreTerm) : Bool :=
+    match managed_array_binary environment (PrimitiveWordOperation word PrimitiveAddWrap) update with
+    | Nothing => False
+    | Just arguments => let (MkPair acc element) := arguments in andb (eqTerm 2 acc (CRel 2)) (eqTerm 2 element (CRel 0)) end;
+
+private def managed_fold_extent (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
+    (typ extent body : CoreTerm) : Maybe ManagedArrayFold :=
+    let miss : Maybe ManagedArrayFold := Nothing ManagedArrayFold in
+    match managed_array_word (managed_compiler_environment compiler) typ with
+    | Nothing => miss | Just element => match managed_array_fold_shape compiler scope fuel body with
+        | Nothing => miss | Just shape => let (ManagedArrayFoldOf word count _ _) := shape in
+            if primitive_word_equal element word then
+              match managed_array_count compiler fuel extent with | Nothing => miss
+              | Just size => if eqNat size count then Just ManagedArrayFold shape else miss end
+            else miss end end;
+
+private def managed_fold_proof (compiler : ManagedCompiler) (scope : ManagedScope) (fuel string : Nat)
+    (value body : CoreTerm) : Maybe (Pair ManagedArrayFold (List Nat)) :=
+    let miss : Maybe (Pair ManagedArrayFold (List Nat)) := Nothing (Pair ManagedArrayFold (List Nat)) in
+    if let CApp sized table := value then
+      if let CConst table_id := (table : CoreTerm) then
+        if let CApp typed extent := (sized : CoreTerm) then
+          if let CApp head typ := (typed : CoreTerm) then
+            if let CConst project := (head : CoreTerm) then
+              let env : CheckEnvironment := managed_compiler_environment compiler in
+              match managed_array_intrinsic env (CConst string) with | Nothing => miss | Just id =>
+                if primitive_id_equal id PrimitiveStringType then
+                  match managed_fold_extent compiler scope fuel typ extent body with | Nothing => miss
+                  | Just shape => mapMaybe (List Nat) (Pair ManagedArrayFold (List Nat)) (MkPair ManagedArrayFold (List Nat) shape)
+                      (managed_static_projection_bytes compiler fuel project table_id string) end
+                else miss end
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;
+
+private def managed_fold_loop (word : PrimitiveWord) (accum : MirType) (length : Nat)
+    (base initial : MirValue)
+    (update : Nat -> MirValue -> ManagedState -> Either NativeLowerError ManagedState)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let stride : MirValue := managed_bits MirUSize (primitive_word_size word) in
+    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize state)
+      (fun (cursor_cell : Pair Nat ManagedState) => let (MkPair cursor first) := cursor_cell in
+        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local accum first)
+          (fun (acc_cell : Pair Nat ManagedState) => let (MkPair acc next) := acc_cell in
+            let initialized : ManagedState := managed_emit_all
+              [MirMove cursor (managed_bits MirUSize 0), MirMove acc initial] next in
+            lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
+              (fun (labels : LowerLoopBlocks) => let (LowerLoopAt header body finish flow) := labels in
+                let begin : ManagedState := managed_switch_block header (MirJump header) (managed_with_flow initialized flow) in
+                managed_then (managed_compare MirLess (MirUse cursor) (managed_bits MirUSize length) begin)
+                  (fun more tested =>
+                    let entered : ManagedState := managed_switch_block body (MirBranch more body finish) tested in
+                    managed_then (managed_fresh (lower_word word)
+                      (fun (local : Nat) => MirLoadAt local base (MirUse cursor)) entered)
+                      (fun element read =>
+                        lower_map ManagedState ManagedResult (fun (after : ManagedState) => ManagedResultOf (MirUse acc)
+                          (managed_switch_block finish (MirJump header)
+                            (managed_emit (MirBinaryOp cursor MirAdd (MirUse cursor) stride) after)))
+                          (update acc element read))))));
+
+private def managed_fold_boxed_update (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (word : PrimitiveWord) (update : CoreTerm) (acc : Nat) (bits : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedState :=
+    lower_bind ManagedResult ManagedState (managed_box_word compiler word bits state)
+      (fun (item : ManagedResult) => let (ManagedResultOf element boxed) := item in
+      let erased : Maybe MirValue := Nothing MirValue in
+      -- Outer captures keep their indices across all seven original binders.
+      let binders : ManagedScope := append (Maybe MirValue)
+        [Just MirValue element, erased, Just MirValue (MirUse acc), erased, erased, erased, erased] scope in
+      lower_map ManagedResult ManagedState (fun (result : ManagedResult) => let (ManagedResultOf value after) := result in
+        managed_emit (MirMove acc value) after) (step binders update boxed));
+
+private def managed_fold_words (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (word : PrimitiveWord) (length : Nat) (update : CoreTerm) (base initial : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    if managed_fold_is_sum (managed_compiler_environment compiler) word update then
+      let add_word (acc : Nat) (element : MirValue) (ready : ManagedState) : Either NativeLowerError ManagedState :=
+        Right NativeLowerError ManagedState (managed_emit (MirBinaryOp acc MirAdd (MirUse acc) element) ready) in
+      managed_then (managed_unbox_word compiler word initial state) (fun start ready =>
+        managed_then (managed_fold_loop word (lower_word word) length base start add_word ready)
+          (managed_box_word compiler word))
+    else managed_fold_loop word MirManagedPtr length base initial
+      (managed_fold_boxed_update compiler step scope word update) state;
+
+def managed_array_fold_let (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (fuel : Nat) (value annotation body : CoreTerm) (ordinary : Unit -> Either NativeLowerError ManagedResult)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    if let CConst string := annotation then
+      match managed_fold_proof compiler scope fuel string value body with
+      | Nothing => ordinary MkUnit
+      | Just proof => let (MkPair shape bytes) := proof in
+          let (ManagedArrayFoldOf word count seed update) := shape in
+          match managed_string_literal_count bytes with
+          | Left _ => ordinary MkUnit
+          | Right length =>
+            -- The exact extent makes the loop header's byte bound valid for the whole word.
+            let fits : Bool := compiler_le_nat count length && eqNat length (mul (primitive_word_size word) count) in
+            if fits then
+              let start : Either NativeLowerError ManagedResult := step (Cons (Maybe MirValue) (Nothing MirValue) scope) seed state in
+              match bytes with | Nil => start
+              | Cons _ _ => managed_then start (fun initial ready =>
+                  lower_bind (Pair Nat ManagedState) ManagedResult (managed_static_payload bytes ready)
+                    (fun (data : Pair Nat ManagedState) => let (MkPair symbol saved) := data in
+                      managed_then (managed_address symbol saved)
+                        (fun base located => managed_fold_words compiler step scope word length update base initial located)))
+              end
+            else ordinary MkUnit end
+      end
+    else ordinary MkUnit;

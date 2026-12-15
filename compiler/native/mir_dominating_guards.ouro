@@ -10,7 +10,7 @@ private def mir_guard_order (operation : MirComparison) : Maybe Nat :=
     match operation with
     | MirLess => Just Nat 0 | MirLessEqual => Just Nat 1
     | MirGreater => Just Nat 2 | MirGreaterEqual => Just Nat 3
-    | MirEqual => Nothing Nat | MirNotEqual => Nothing Nat end;
+    | MirEqual | MirNotEqual => Nothing Nat end;
 
 private def mir_guard_comparison (condition : Nat) : List MirInstruction -> Maybe MirGuardComparison :=
   fix last_guard (instructions : List MirInstruction) : Maybe MirGuardComparison :=
@@ -26,11 +26,10 @@ private def mir_guard_comparison (condition : Nat) : List MirInstruction -> Mayb
 private def mir_guard_value_equal (left : MirValue) (right : MirValue) : Bool :=
     match left, right with | MirUse left_id, MirUse right_id => eq_nat left_id right_id
     | MirBits left_type left_word, MirBits right_type right_word =>
-      if mir_type_equal left_type right_type then
-        match x64_word64_bytes left_word, x64_word64_bytes right_word with
+      mir_type_equal left_type right_type &&
+        (match x64_word64_bytes left_word, x64_word64_bytes right_word with
         | Right left_bytes, Right right_bytes => pe_bytes_equal left_bytes right_bytes
-        | Left _, Right _ => False | Left _, Left _ => False | Right _, Left _ => False end
-      else False
+        | Left _, Right _ => False | Left _, Left _ => False | Right _, Left _ => False end)
     | MirUse _, MirBits _ _ => False | MirBits _ _, MirUse _ => False end;
 
 private def mir_guard_equal (first : MirGuardComparison) (second : MirGuardComparison) : Bool :=
@@ -50,10 +49,9 @@ private def mir_guard_preserves (comparison : MirGuardComparison) (instructions 
       | MirBinaryOp dest _ _ _ => mir_guard_preserves_local comparison dest
       | MirCompare dest _ _ _ => mir_guard_preserves_local comparison dest
       | MirConvert dest _ _ => mir_guard_preserves_local comparison dest
-      | MirLoad _ _ _ => False | MirStore _ _ _ => False
-      | MirLoadAt _ _ _ => False | MirStoreAt _ _ _ => False
-      | MirAddress _ _ => False | MirPointerAdd _ _ _ => False
-      | MirCall _ _ _ _ => False | MirManagedAlloc _ _ _ _ _ => False | MirManagedContext _ => False end)
+      | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => False
+      | MirAddress _ _ | MirPointerAdd _ _ _ => False
+      | MirCall _ _ _ _ | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => False end)
       instructions;
 
 private def mir_guard_unique_predecessor (target : Nat) (blocks : List MirBlock) : Maybe MirBlock :=
@@ -67,10 +65,9 @@ private def mir_guard_unique_predecessor (target : Nat) (blocks : List MirBlock)
 private def mir_guard_matching_branch (comparison : MirGuardComparison) (condition : MirValue)
     (instructions : List MirInstruction) : Bool :=
     if let MirUse local := condition then
-      if mir_guard_preserves_local comparison local then
-        match mir_guard_comparison local instructions with
-        | Nothing => False | Just earlier => mir_guard_equal comparison earlier end
-      else False
+      mir_guard_preserves_local comparison local &&
+        (match mir_guard_comparison local instructions with
+        | Nothing => False | Just earlier => mir_guard_equal comparison earlier end)
     else False;
 
 private def mir_guard_path (entry : Nat) (blocks : List MirBlock) (comparison : MirGuardComparison)
@@ -86,7 +83,7 @@ private def mir_guard_path (entry : Nat) (blocks : List MirBlock) (comparison : 
         | MirBranch condition yes no => if eq_nat yes no then Nothing Bool else
             if mir_guard_matching_branch comparison condition instructions then Just Bool (eq_nat target yes)
             else Nothing Bool
-        | MirReturn _ => Nothing Bool | MirTrap => Nothing Bool end end end;
+        | MirReturn _ | MirTrap => Nothing Bool end end end;
 
 private def mir_guard_rewrite_block (entry : Nat) (blocks : List MirBlock) (block : MirBlock) : Maybe MirBlock :=
     let (MirBlockDef id instructions term) := block in
@@ -106,7 +103,7 @@ private def mir_guard_rewrite_block (entry : Nat) (blocks : List MirBlock) (bloc
                 (singleton MirInstruction (MirMove condition literal)) in
               Just MirBlock (MirBlockDef id updated (MirJump target))
             else Nothing MirBlock end end end
-    | MirJump _ => Nothing MirBlock | MirReturn _ => Nothing MirBlock | MirTrap => Nothing MirBlock end;
+    | MirJump _ | MirReturn _ | MirTrap => Nothing MirBlock end;
 
 private def mir_guard_rewrite_blocks (entry : Nat) (blocks : List MirBlock) : Maybe (List MirBlock) :=
     (fix rewrite (remaining : List MirBlock) (reversed : List MirBlock) (changed : Bool)

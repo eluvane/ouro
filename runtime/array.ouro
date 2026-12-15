@@ -1,0 +1,114 @@
+import "../std/listx.ouro", "../std/string_prims.ouro", "numeric_types.ouro";
+import "word_u64_ops.ouro" as Wide exposing (u64_or);
+
+private intrinsic array_u32_or : U32 -> U32 -> U32 := "ouro.u32.or";
+private intrinsic array_u64_shift_left : U64 -> U32 -> U64 := "ouro.u64.shl";
+
+private inductive PackedArray (Element : Type) (size : Nat) : Type :=
+  | PackedArrayOf : String -> PackedArray Element size;
+
+def Array (Element : Type) (size : Nat) : Type := PackedArray Element size;
+
+def array_bytes (Element : Type) (size : Nat) (table : Array Element size) : String :=
+    match table with | PackedArrayOf bytes => bytes end;
+
+private def array_byte_radix : Nat := 256;
+
+-- of_char_codes takes the low byte, including for the final partial word.
+private def array_word_bytes (width : Nat) (value : Nat) (tail : List Nat) : List Nat :=
+    (fix encode (left : Nat) (bits : Nat) : List Nat :=
+      match left with
+      | Z => tail
+      | S more => match more with
+          | Z => Cons Nat bits tail
+          | S _ => match bits with
+              | Z => append Nat (replicate Nat Z left) tail
+              | S _ => Cons Nat bits (encode more (div_nat bits array_byte_radix))
+              end
+          end
+      end) width value;
+
+private def array_generate_bytes (width size : Nat) (value : Nat -> Nat) : String :=
+    prim_string_of_char_codes
+      ((fix gather (remaining : Nat) (bytes : List Nat) : List Nat :=
+        match remaining with
+        | Z => bytes
+        | S index => gather index (array_word_bytes width (value index) bytes)
+        end) size (Nil Nat));
+
+private def array_repeat_bytes (width size value : Nat) : String :=
+    let cell : String := prim_string_of_char_codes (array_word_bytes width value (Nil Nat)) in
+    -- Decode each byte once so static evaluation does not repeat the word division for every slot.
+    (fix prepare (bytes : List Nat) (prepend : List Nat -> List Nat) : String :=
+      match bytes with
+      | Nil => prim_string_of_char_codes
+          ((fix fill (left : Nat) (result : List Nat) : List Nat := match left with
+            | Z => result | S rest => fill rest (prepend result) end) size (Nil Nat))
+      | Cons byte rest => prepare rest (fun (tail : List Nat) => prepend (Cons Nat byte tail))
+      end) (prim_string_to_char_codes cell) (fun (tail : List Nat) => tail);
+
+def array_generate_u8 (size : Nat) (value : Nat -> Nat) : Array U8 size :=
+    PackedArrayOf U8 size (array_generate_bytes 1 size value);
+
+def array_generate_u16 (size : Nat) (value : Nat -> Nat) : Array U16 size :=
+    PackedArrayOf U16 size (array_generate_bytes 2 size value);
+
+def array_generate_u32 (size : Nat) (value : Nat -> Nat) : Array U32 size :=
+    PackedArrayOf U32 size (array_generate_bytes 4 size value);
+
+def array_generate_u64 (size : Nat) (value : Nat -> Nat) : Array U64 size :=
+    PackedArrayOf U64 size (array_generate_bytes 8 size value);
+
+def array_repeat_u8 (size value : Nat) : Array U8 size :=
+    PackedArrayOf U8 size (array_repeat_bytes 1 size value);
+
+def array_repeat_u16 (size value : Nat) : Array U16 size :=
+    PackedArrayOf U16 size (array_repeat_bytes 2 size value);
+
+def array_repeat_u32 (size value : Nat) : Array U32 size :=
+    PackedArrayOf U32 size (array_repeat_bytes 4 size value);
+
+def array_repeat_u64 (size value : Nat) : Array U64 size :=
+    PackedArrayOf U64 size (array_repeat_bytes 8 size value);
+
+private def array_join_u16 (low high : Nat) : U16 :=
+    u16_or (u16_literal low) (u16_shift_left (u16_literal high) 8);
+
+private def array_join_u32 (low high : U16) : U32 :=
+    array_u32_or (u16_to_u32 low) (u32_shift_left (u16_to_u32 high) 16);
+
+private def array_join_u64 (low high : U32) : U64 :=
+    Wide.u64_or (u32_to_u64 low) (array_u64_shift_left (u32_to_u64 high) 32);
+
+private def array_read_u16_le (bytes : String) (offset : Nat) : U16 :=
+    array_join_u16 (prim_string_byte_at bytes offset) (prim_string_byte_at bytes (S offset));
+
+private def array_read_u32_le (bytes : String) (offset : Nat) : U32 :=
+    array_join_u32 (array_read_u16_le bytes offset) (array_read_u16_le bytes (add offset 2));
+
+private def array_read_u64_le (bytes : String) (offset : Nat) : U64 :=
+    array_join_u64 (array_read_u32_le bytes offset) (array_read_u32_le bytes (add offset 4));
+
+def array_get_u8 (size : Nat) (table : Array U8 size) (index : Nat) : Maybe U8 :=
+    match table with
+    | PackedArrayOf bytes => if ltb_nat index size then
+        Just U8 (u8_literal (prim_string_byte_at bytes index)) else Nothing U8
+    end;
+
+def array_get_u16 (size : Nat) (table : Array U16 size) (index : Nat) : Maybe U16 :=
+    match table with
+    | PackedArrayOf bytes => if ltb_nat index size then
+        Just U16 (array_read_u16_le bytes (mul index 2)) else Nothing U16
+    end;
+
+def array_get_u32 (size : Nat) (table : Array U32 size) (index : Nat) : Maybe U32 :=
+    match table with
+    | PackedArrayOf bytes => if ltb_nat index size then
+        Just U32 (array_read_u32_le bytes (mul index 4)) else Nothing U32
+    end;
+
+def array_get_u64 (size : Nat) (table : Array U64 size) (index : Nat) : Maybe U64 :=
+    match table with
+    | PackedArrayOf bytes => if ltb_nat index size then
+        Just U64 (array_read_u64_le bytes (mul index 8)) else Nothing U64
+    end;

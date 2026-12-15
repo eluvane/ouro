@@ -1,6 +1,6 @@
 -- Second split parser shard; tag contracts must match parser_min and token exactly.
 
-import "parser_min.ouro", "token.ouro", "../std/listx.ouro";
+import "parser_min.ouro", "token.ouro", "../std/listx.ouro", "parse_match_alternatives.ouro";
 
 def parse_b_fun (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
@@ -237,10 +237,12 @@ def parse_b_match (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseRes
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   let arms (scruts : List Expr) (after_subject : List Token) (with_pos : Nat)
       (finish : Expr -> List Token -> Nat -> ParseResult Value) : ParseResult Value :=
+    let rows_context : Value := match scruts with | Nil => VNat 0 | Cons _ more =>
+      match more with | Nil => VListNat (Nil Nat) | Cons _ _ => VNat 0 end end in
     bindParseResult Unit Value (expect_keyword kwWith after_subject with_pos)
       (fun (_ : Unit) (branch_tokens : List Token) (branch_pos : Nat) =>
         bindValue (List (Pair (List (Pair Nat (List Nat))) Expr)) asListRow
-          (parse fuel' MMultiBranches branch_tokens branch_pos extra)
+          (parse fuel' MMultiBranches branch_tokens branch_pos rows_context)
           (fun (rows : List (Pair (List (Pair Nat (List Nat))) Expr))
               (after_branches : List Token) (end_pos : Nat) =>
             bindParseResult Unit Value (expect_keyword kwEnd after_branches end_pos)
@@ -313,18 +315,7 @@ def parse_b_patterns (parse : Nat -> Mode -> List Token -> Nat -> Value -> Parse
 
 def parse_b_multi_branches (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-  if is_bar (peek toks) then
-    bindParseResult Unit Value (expect_bar toks pos) (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-        bindValue (List (Pair(Nat, List Nat))) asListPairNatListNat (parse fuel' MPatterns toks2 pos2 extra)
-          (fun (pats : List (Pair Nat (List Nat))) (toks3 : List Token) (pos3 : Nat) =>
-            bindParseResult Unit Value (expect_fat_arrow toks3 pos3)
-              (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                bindValue Expr asExpr (parse fuel' MExpr toks4 pos4 extra)
-                  (fun (body : Expr) (toks5 : List Token) (pos5 : Nat) =>
-                    bindValue (List (Pair(List (Pair(Nat, List Nat)), Expr))) asListRow (parse fuel' MMultiBranches toks5 pos5 extra)
-                      (fun (rest : List (Pair (List (Pair Nat (List Nat))) Expr)) (toks6 : List Token) (pos6 : Nat) =>
-                        okListRow (Cons(Pair(List (Pair(Nat, List Nat)), Expr), MkPair (List (Pair(Nat, List Nat))) Expr pats body, rest)) toks6 pos6)))))
-  else okListRow (Nil (Pair(List (Pair(Nat, List Nat)), Expr))) toks pos;
+  parse_match_branch_rows parse fuel' toks pos extra;
 
 def parse_b_scrut_list (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=

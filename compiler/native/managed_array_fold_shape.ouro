@@ -1,0 +1,147 @@
+import "managed_for.ouro", "managed_model.ouro", "managed_nat_arithmetic.ouro",
+  "lower_model.ouro", "lower_types.ouro", "mir_model.ouro",
+  "../base.ouro", "../binary_nat_literal.ouro", "../core.ouro", "../file_check_environment.ouro",
+  "../file_check_model.ouro", "../primitive_contracts.ouro", "../primitive_model.ouro",
+  "../../std/listx.ouro";
+
+inductive ManagedArrayFold : Type :=
+  | ManagedArrayFoldOf : PrimitiveWord -> Nat -> CoreTerm -> CoreTerm -> ManagedArrayFold;
+
+def managed_array_intrinsic (environment : CheckEnvironment) (term : CoreTerm) : Maybe PrimitiveId :=
+    let miss : Maybe PrimitiveId := Nothing PrimitiveId in
+    if let CConst id := term then
+      match check_environment_lookup id environment with
+      | Nothing => miss
+      | Just entry => match lower_entry_primitive entry with
+          | Nothing => miss
+          | Just binding => match binding with
+              | PrimitiveExternBinding _ => miss
+              | PrimitiveIntrinsicBinding primitive _ _ spec => match spec with
+                  | Nothing => Just PrimitiveId primitive | Just _ => miss end end end end
+    else miss;
+
+def managed_array_word (environment : CheckEnvironment) (typ : CoreTerm) : Maybe PrimitiveWord :=
+    match managed_array_intrinsic environment typ with
+    | Nothing => Nothing PrimitiveWord
+    | Just primitive => find PrimitiveWord
+        (fun (word : PrimitiveWord) => primitive_id_equal (primitive_word_type word) primitive)
+        [PrimitiveWordU8, PrimitiveWordU16, PrimitiveWordU32, PrimitiveWordU64] end;
+
+private def array_natural_count (family fuel : Nat) (term : CoreTerm) : Maybe Nat :=
+    match managed_nat_literal family fuel term with
+    | Left _ => Nothing Nat
+    | Right unary => match unary with
+        | Just _ => unary
+        | Nothing => if let CApp function zero := term then
+            if binary_nat_same_shape (CConstruct family 0 0) zero then
+              match binary_nat_low_bytes fuel False function zero with | Nothing => Nothing Nat
+              | Just packed => let (MkPair bytes overflow) := packed in
+                  -- PE image sizes fit in 31 bits. Reject larger counts before constructing a host Nat.
+                  if orb overflow (compiler_lt_nat 4 (length Nat bytes)) then Nothing Nat else
+                  if compiler_le_nat 128 (compiler_nth_nat 3 bytes) then Nothing Nat else
+                  Just Nat (foldr Nat Nat (fun (byte : Nat) (high : Nat) =>
+                    add byte (mul 256 high)) 0 bytes)
+              end
+            else Nothing Nat
+          else Nothing Nat end end;
+
+def managed_array_count (compiler : ManagedCompiler) (fuel : Nat) (term : CoreTerm) : Maybe Nat :=
+    match lower_find_role (managed_compiler_entries compiler) PrimitiveNatRole (Nothing Nat) with
+    | Nothing => Nothing Nat
+    | Just family => array_natural_count family fuel term end;
+
+private def array_unary (environment : CheckEnvironment) (expected : PrimitiveId) (term : CoreTerm)
+    : Maybe CoreTerm :=
+    if let CApp head argument := term then
+      match managed_array_intrinsic environment head with | Nothing => Nothing CoreTerm
+      | Just actual => if primitive_id_equal actual expected then Just CoreTerm argument else Nothing CoreTerm end
+    else Nothing CoreTerm;
+
+def managed_array_binary (environment : CheckEnvironment) (expected : PrimitiveId) (term : CoreTerm)
+    : Maybe (Pair CoreTerm CoreTerm) :=
+    if let CApp function right := term then mapMaybe CoreTerm (Pair CoreTerm CoreTerm)
+      (fun (left : CoreTerm) => MkPair CoreTerm CoreTerm left right) (array_unary environment expected function)
+    else Nothing (Pair CoreTerm CoreTerm);
+
+private def array_successors (family : Nat) (base : CoreTerm) : Nat -> CoreTerm :=
+    fix build (count : Nat) : CoreTerm := match count with | Z => base
+      | S rest => CApp (CConstruct family 1 0) (build rest) end;
+
+private def array_read_byte (environment : CheckEnvironment) (word : PrimitiveWord) (family offset : Nat)
+    (term : CoreTerm) : Bool :=
+    match array_unary environment (PrimitiveWordLiteral word) term with | Nothing => False
+    | Just source => match managed_array_binary environment (PrimitiveStringOperation PrimitiveStringByteAt) source with
+        | Nothing => False
+        | Just arguments => let (MkPair bytes index) := arguments in
+            binary_nat_same_shape (CRel 5) bytes &&
+              binary_nat_same_shape (array_successors family (CRel 2) offset) index end end;
+
+private def array_read_high_byte (environment : CheckEnvironment) (word : PrimitiveWord)
+    (family offset : Nat) (term : CoreTerm) : Bool :=
+    match managed_array_binary environment (PrimitiveWordOperation word PrimitiveShiftLeft) term with
+    | Nothing => False
+    | Just arguments => let (MkPair source shift) := arguments in
+        match array_unary environment (PrimitiveWordLiteral PrimitiveWordU32) shift with
+        | Nothing => False
+        | Just bits =>
+            binary_nat_same_shape (array_successors family (CConstruct family 0 0) (mul 8 offset)) bits &&
+              array_read_byte environment word family offset source end end;
+
+private def array_read_word (environment : CheckEnvironment) (word : PrimitiveWord)
+    (family : Nat) : Nat -> CoreTerm -> Bool :=
+    fix read (index : Nat) (term : CoreTerm) : Bool := match index with
+      | Z => array_read_byte environment word family 0 term
+      | S previous => match managed_array_binary environment (PrimitiveWordOperation word PrimitiveBitOr) term with
+          | Nothing => False
+          | Just parts => let (MkPair low high) := parts in
+              array_read_high_byte environment word family index high && read previous low
+          end end;
+
+private def array_fold_update (environment : CheckEnvironment) (fuel family count : Nat)
+    (advance update seed : CoreTerm) : Maybe ManagedArrayFold :=
+    let miss : Maybe ManagedArrayFold := Nothing ManagedArrayFold in
+    if let CLetIn read typ body := update then
+      match managed_array_word environment typ with | Nothing => miss
+      | Just word => let width : Nat := primitive_word_size word in
+          if binary_nat_same_shape (array_successors family (CRel 2) width) advance then
+            if array_read_word environment word family (pred width) read then
+              -- The body retains the element in slot 0, the accumulator in slot 2, and outer captures.
+              if all Nat (fun (hidden : Nat) => managed_for_independent fuel hidden body) [1, 3, 4, 5, 6] then
+                Just ManagedArrayFold (ManagedArrayFoldOf word count seed body)
+              else miss
+            else miss
+          else miss end
+    else miss;
+
+private def array_fold_loop (compiler : ManagedCompiler) (scope : ManagedScope) (fuel family : Nat)
+    (head count seed : CoreTerm) : Maybe ManagedArrayFold :=
+    let miss : Maybe ManagedArrayFold := Nothing ManagedArrayFold in
+    if let CFix _ decreasing arity _ function := head then
+      if andb (eqNat decreasing 0) (eqNat arity 3) then
+        let bound : ManagedScope := Cons (Maybe MirValue) (Nothing MirValue) scope in
+        match managed_for_shape compiler bound fuel function with | Nothing => miss
+        | Just terms => let (MkPair advance update) := terms in
+            if managed_erased_argument compiler bound seed then miss else
+            if managed_for_independent fuel 0 seed then
+              match array_natural_count family fuel count with | Nothing => miss
+              | Just size => array_fold_update (managed_compiler_environment compiler) fuel family size advance update seed end
+            else miss end
+      else miss
+    else miss;
+
+def managed_array_fold_shape (compiler : ManagedCompiler) (scope : ManagedScope) (fuel : Nat)
+    (body : CoreTerm) : Maybe ManagedArrayFold :=
+    let miss : Maybe ManagedArrayFold := Nothing ManagedArrayFold in
+    if let CApp second seed := body then
+      if let CApp first start := (second : CoreTerm) then
+        if let CConstruct family tag parameters := (start : CoreTerm) then
+          if andb (eqNat tag 0) (eqNat parameters 0) then
+            if let CApp fixpoint count := (first : CoreTerm) then
+              if lower_is_role (managed_compiler_entries compiler) (CInd family) PrimitiveNatRole then
+                array_fold_loop compiler scope fuel family fixpoint count seed
+              else miss
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;

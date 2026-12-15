@@ -1,0 +1,44 @@
+import "../compiler/literal_float.ouro", "../std/natx.ouro", "../std/test.ouro";
+
+private def float_test_digits (base : Nat) (digits : List Nat) : Nat :=
+    foldl Nat Nat (fun (value : Nat) (digit : Nat) => add (mul value base) digit) 0 digits;
+
+private def float_test_value (label : String) (wide : Bool) (negative : Bool)
+    (magnitude : Nat) (places : Nat) (bytes : List Nat) : Test :=
+    assert_true label (match literal_float_bits wide negative magnitude places with
+      | Nothing => False | Just bits => eq_nat bits (float_test_digits 256 bytes) end);
+
+private def float_test_reject (label : String) (wide : Bool) (magnitude : Nat) (places : Nat) : Test :=
+    assert_true label (match literal_float_bits wide False magnitude places with
+      | Nothing => True | Just _ => False end);
+
+def literal_float_tests : List Test :=
+    let pi_digits : Nat := float_test_digits 10 [3,1,4,1,5,9,2,6,5,3,5,8,9,7,9,3] in
+    let half_single : Nat := pow_nat 5 150 in
+    let half_double : Nat := pow_nat 5 1075 in
+    let max_single : Nat := sub (pow_nat 2 128) (pow_nat 2 104) in
+    [float_test_value "F32 rounds gravity" False False 981 2 [0x41,0x1C,0xF5,0xC3],
+     float_test_value "F64 rounds pi" True False pi_digits 15 [0x40,0x09,0x21,0xFB,0x54,0x44,0x2D,0x18],
+     float_test_value "F64 retains the sign of zero" True True 0 2 [0x80,0,0,0,0,0,0,0],
+     float_test_value "F32 ties to an even lower significand" False False
+       (S (pow_nat 2 24)) 0 [0x4B,0x80,0,0],
+     float_test_value "F64 ties to an even upper significand" True False
+       (add (pow_nat 2 53) 3) 0 [0x43,0x40,0,0,0,0,0,2],
+     float_test_value "F32 rounds into the next exponent" False False
+       (sub (pow_nat 2 25) 1) 0 [0x4C,0,0,0],
+     float_test_value "F32 rounds half the smallest subnormal to negative zero" False True
+       half_single 150 [0x80,0,0,0],
+     float_test_value "F32 rounds above the subnormal midpoint" False False
+       (S half_single) 150 [1],
+     float_test_value "F32 rounds to the smallest normal" False False
+       (mul (sub (pow_nat 2 24) 1) half_single) 150 [0,0x80,0,0],
+     float_test_value "F64 rounds to the smallest subnormal" True False 5 324 [1],
+     float_test_value "F64 rounds tiny negative values to negative zero" True True 2 324 [0x80,0,0,0,0,0,0,0],
+     float_test_value "F64 accepts the exact subnormal midpoint" True False half_double 1075 [0],
+     float_test_value "F64 distinguishes the next decimal at the input limit" True False (S half_double) 1075 [1],
+     float_test_value "F32 accepts the largest finite value" False False max_single 0 [0x7F,0x7F,0xFF,0xFF],
+     float_test_reject "F32 rejects overflow during rounding" False (add max_single (pow_nat 2 103)) 0,
+     float_test_reject "F64 rejects an overflowing exponent" True (pow_nat 2 1024) 0,
+     float_test_reject "Decimals reject excess fractional places" True 1 1076];
+
+def main : IO Unit := test_run literal_float_tests;

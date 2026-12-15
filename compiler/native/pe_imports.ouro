@@ -118,23 +118,24 @@ def pe_import_table_unchecked (base_rva : Nat) (libraries : List PeLibrary) : Ei
     match libraries with
     | Nil => Right PeError PeImportTable (PeImportTableData ([] : List Nat) ([] : List (Pair Nat Nat)) 0 0 0)
     | Cons _ _ => let library_count : Nat := length PeLibrary libraries in
-      let directory_size : Nat := mul(20, S library_count) in
+      let directory_size : Nat := 20 * S library_count in
       let ilt_offset : Nat := pe_align 8 directory_size in
       let import_count : Nat := length(PeImport, pe_all_imports libraries) in
-      let thunk_size : Nat := mul(8, add import_count library_count) in
-      let iat_offset : Nat := add ilt_offset thunk_size in
-      let names_offset : Nat := add iat_offset thunk_size in
-      let size : Nat := add(names_offset, pe_import_strings_size libraries) in
-      if leb_nat(size, sub pe_max_rva base_rva) then
-        let names_at : Nat := add base_rva names_offset in
-        let ilt_at : Nat := add base_rva ilt_offset in
-        let iat_at : Nat := add base_rva iat_offset in
+      let thunk_size : Nat := 8 * (import_count + library_count) in
+      let iat_offset : Nat := ilt_offset + thunk_size in
+      let names_offset : Nat := iat_offset + thunk_size in
+      let size : Nat := names_offset + pe_import_strings_size libraries in
+      if size <= pe_max_rva - base_rva then
+        let names_at : Nat := base_rva + names_offset in
+        let ilt_at : Nat := base_rva + ilt_offset in
+        let iat_at : Nat := base_rva + iat_offset in
         let (PeImportPartsData descriptors thunks names targets) :=
           pe_encode_import_libraries libraries names_at ilt_at iat_at in
         Right PeError PeImportTable
           (PeImportTableData
-            (pe_join ([descriptors, pe_zeros 20, pe_zeros (sub ilt_offset directory_size), thunks, thunks, names] : List (List Nat)))
-            targets (add base_rva iat_offset) thunk_size directory_size)
+            (pe_join ([descriptors, pe_zeros 20, pe_zeros (ilt_offset - directory_size),
+              thunks, thunks, names] : List (List Nat)))
+            targets iat_at thunk_size directory_size)
       else Left PeError PeImportTable PeImageTooLarge end;
 
 def pe_build_imports (base_rva : Nat) (libraries : List PeLibrary) : Either PeError PeImportTable :=

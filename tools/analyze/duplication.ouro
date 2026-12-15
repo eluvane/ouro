@@ -2,7 +2,7 @@
 -- depth, so binder names never matter; globals compare by interned id, so two
 -- definitions with the same shape over different helpers are not clones.
 -- Exact clones agree on every literal and hole; near clones may differ only
--- in Nat and string literals and hole names, which is the shape a copy/paste
+-- in numeric and string literals and hole names, which is the shape a copy/paste
 -- edit leaves behind.
 
 -- @entry analyze_duplication
@@ -40,8 +40,8 @@ def dup_same_var (x : Nat) (env_x : List Nat) (y : Nat) (env_y : List Nat) : Boo
       if let Cons other tail := right then
         if eq_nat x first then eq_nat y other
         else if eq_nat y other then False else same_depth rest tail
-      else if eq_nat x y then notb (elem Nat eq_nat x left) else False
-    else if eq_nat x y then notb (elem Nat eq_nat y right) else False) env_x env_y;
+      else x == y && notb (elem Nat eq_nat x left)
+    else x == y && notb (elem Nat eq_nat y right)) env_x env_y;
 
 def dup_none : List Nat := [];
 
@@ -56,16 +56,14 @@ def dup_no_scope (xs : List Ast) : List (List Nat) := map(Ast, List Nat, fun (_k
 -- Ids each child of `a` binds, in `ast_children` order. A fix body sees the
 -- telescope parameters and the recursive name.
 def dup_scopes (a : Ast) : List (List Nat) := match a with
-    | AVar _ => Nil (List Nat) | AHole _ => Nil (List Nat) | ASort _ => Nil (List Nat)
-    | ANatLit _ => Nil (List Nat)
+    | AVar _ | AHole _ | ASort _ | ANatLit _ => Nil (List Nat)
     | ARange _ _ _ => dup_three dup_none dup_none dup_none
-    | AStr _ => Nil (List Nat) | ANoBinder => Nil (List Nat) | ANoBranch => Nil (List Nat)
-    | ANoClause => Nil (List Nat)
-    | AApp _ _ => dup_two dup_none dup_none | AAscribe _ _ => dup_two dup_none dup_none
-    | AMatch _ _ => dup_two dup_none dup_none
+    | AStr _ | ANoBinder | ANoBranch => Nil (List Nat)
+    | AOperator _ | ANumeric _ _ _ | ANoClause => Nil (List Nat)
+    | AApp _ _ | AAscribe _ _ | AMatch _ _ => dup_two dup_none dup_none
     | AIf _ _ _ => dup_three dup_none dup_none dup_none
     | AIfLet _ names _ _ _ => dup_three dup_none names dup_none
-    | ACoalesce _ _ => dup_two dup_none dup_none | AHandle _ _ => dup_two dup_none dup_none
+    | ACoalesce _ _ | AHandle _ _ => dup_two dup_none dup_none
     | ALam id _ _ => dup_two(dup_none, dup_one_id id) | APi id _ _ => dup_two(dup_none, dup_one_id id)
     | ABinder id _ _ => dup_two(dup_none, dup_one_id id)
     | ALet id _ _ _ => dup_three dup_none dup_none (dup_one_id id)
@@ -73,6 +71,7 @@ def dup_scopes (a : Ast) : List (List Nat) := match a with
         dup_three dup_none scope scope
     | ABranch _ ids _ _ => dup_two ids dup_none | AClause _ ids _ _ => dup_two ids dup_none
     | APerform _ args => dup_no_scope args | ADo xs => dup_no_scope xs | AList xs => dup_no_scope xs
+    | AInterpolate xs => dup_no_scope xs
     | AListSpread xs _ => Cons (List Nat) dup_none (dup_no_scope xs)
     | ANamedCall _ rows => Cons (List Nat) dup_none
         (map (Pair Nat Ast) (List Nat) (fun (_row : Pair Nat Ast) => dup_none) rows)
@@ -83,23 +82,18 @@ def dup_same_labels : List (Pair Nat Ast) -> List (Pair Nat Ast) -> Bool :=
     | Nil => fun (right : List (Pair Nat Ast)) => if let Nil := right then True else False
     | Cons row rest => fun (right : List (Pair Nat Ast)) =>
         if let Cons other tail := right then
-          if eq_nat (fst Nat Ast row) (fst Nat Ast other) then dup_same_labels rest tail else False
+          eq_nat (fst Nat Ast row) (fst Nat Ast other) && dup_same_labels rest tail
         else False
     end;
 
--- Payloads that must agree even for near clones: sort levels, branch and
--- clause constructors, performed ops. Binder names are scoped, variables are
--- compared through the environments, literals and holes are the loose part.
+-- Near clones must preserve sort levels, pattern constructors, performed
+-- effects and operator codes.
 private def dup_rigid_tag (tag : Nat) : Bool :=
-    if eq_nat tag tag_sort then True
-    else if eq_nat tag tag_branch then True
-    else if eq_nat tag tag_clause then True
-    else if eq_nat tag tag_perform then True
-    else eq_nat tag tag_if_let;
+    tag == tag_sort || tag == tag_branch || tag == tag_clause ||
+    tag == tag_perform || tag == tag_operator || tag == tag_if_let;
 
 private def dup_loose_tag (tag : Nat) : Bool :=
-    if eq_nat tag tag_hole then True
-    else if eq_nat tag tag_nat then True else eq_nat tag tag_str;
+    tag == tag_hole || tag == tag_nat || tag == tag_str;
 
 def dup_same_length_nat : List Nat -> List Nat -> Bool :=
   fix dup_same_length_nat (xs : List Nat) : List Nat -> Bool := match xs with
@@ -124,10 +118,14 @@ def dup_heads_agree (loose : Bool) (a : Ast) (b : Ast) (env_a : List Nat) (env_b
         if let ANamedCall _ other := b then dup_same_labels rows other else False
       else if eq_nat tag tag_var then dup_same_var(ast_payload a, env_a, ast_payload b, env_b)
       else if dup_rigid_tag tag then
-        if eq_nat (ast_payload a) (ast_payload b) then
+        eq_nat (ast_payload a) (ast_payload b) &&
           dup_same_length_nat (dup_pattern_ids a) (dup_pattern_ids b)
-        else False
       else if loose then True
+      else if let ANumeric sign magnitude places := a then
+        if let ANumeric other_sign other_magnitude other_places := b then
+          andb (if sign then other_sign else notb other_sign)
+            (andb (eq_nat magnitude other_magnitude) (eq_nat places other_places))
+        else False
       else if dup_loose_tag tag then eq_nat (ast_payload a) (ast_payload b) else True
     else False;
 
@@ -141,9 +139,8 @@ def dup_zip_children (go : Ast -> Ast -> List Nat -> List Nat -> Bool)
       if let Cons y yr := ys then
         if let Cons scope_x sxr := sx then
           if let Cons scope_y syr := sy then
-            if go x y (append Nat scope_x env_a) (append Nat scope_y env_b) then
+            go x y (append Nat scope_x env_a) (append Nat scope_y env_b) &&
               dup_zip_children xr yr sxr syr env_a env_b
-            else False
           else False
         else False
       else False

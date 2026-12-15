@@ -2,11 +2,12 @@
 -- is retained when candidate bytes arrive over a bounded stdin frame. Import
 -- discovery uses the existing collector; acceptance belongs to the compiler.
 import "../../std/text.ouro", "../../std/io.ouro", "../../std/fs.ouro", "../collect_core.ouro",
-  "../../compiler/driver.ouro", "../../compiler/pipeline_abi.ouro", "../quality/source.ouro";
+  "../../compiler/driver.ouro", "../../compiler/edit_check.ouro", "../../compiler/pipeline_abi.ouro",
+  "../quality/source.ouro";
 
 def fx_check_fuel_seconds : Nat := 60;
 def fx_check_fuel_ms_scale : Nat := 1000;
-def fx_check_fuel : Nat := mul fx_check_fuel_seconds fx_check_fuel_ms_scale;
+def fx_check_fuel : Nat := fx_check_fuel_seconds * fx_check_fuel_ms_scale;
 def fx_check_byte_page : Nat := 128;
 def fx_check_byte_unit : Nat := 256;
 
@@ -115,12 +116,14 @@ def fx_check_fail (message : String) : IO Unit :=
 def fx_check_usage : IO Unit :=
     do eprintln "usage: ouro-fix-check SOURCE STDIN_BYTES";
        eprintln "       ouro-fix-check SOURCE file PATH";
+       eprintln "       ouro-fix-check SOURCE ORIGINAL_BYTES+CANDIDATE_BYTES";
+       eprintln "       ouro-fix-check SOURCE pair-file PATH ORIGINAL_BYTES+CANDIDATE_BYTES";
        exit 2
 
 def fx_check_byte_budget (size : Nat) : Bool :=
-    leb_nat(size, mul(fx_check_byte_page, mul fx_check_byte_unit fx_check_byte_unit))
+    size <= fx_check_byte_page * (fx_check_byte_unit * fx_check_byte_unit)
 
-def fx_check_loaded (root : String) (source : String) : IO Unit :=
+private def fx_check_inputs (root : String) (source : String) (run : Nat -> FxCheckFiles -> IO Unit) : IO Unit :=
     do let! captured := fx_check_capture root source collect_fuel fx_check_budget
          (Nil FxCapturedUnit) (Nil String) root;
        (let (MkPair result remaining) := captured in
@@ -130,30 +133,69 @@ def fx_check_loaded (root : String) (source : String) : IO Unit :=
          | Nil => fx_check_fail "empty import inventory"
          | Cons _ _ => match! fx_check_captured_files root (reverse_lin FxCapturedUnit units) with
              | Left error => fx_check_fail (quality_input_message error)
-             | Right files => match compile_checked_units fx_check_fuel (prim_string_to_char_codes root) files with
-               | CErr error => let (ErrCode code detail) := error in
-                 do println "ouro.fix-check.v1\trejected";
-                    fx_check_fail
-                      (str_join ":" ["compiler rejected source", prim_string_of_nat code, prim_string_of_nat detail])
-               | COk _ => println (str_join "\t" ["ouro.fix-check.v1", prim_string_of_nat (str_len source),
-                   prim_string_of_nat (sub fx_check_budget remaining), "complete"])
-               end
+             | Right files => run (sub fx_check_budget remaining) files
              end
          end
        end)
 
-def fx_check_source_text (root : String) (source : String) : IO Unit :=
-    (if fx_check_byte_budget (str_len source) then fx_check_loaded root source
-    else fx_check_fail "source byte budget exhausted")
+private def fx_check_rejected (error : CompError) : IO Unit :=
+    let (ErrCode code detail) := error in
+    do println "ouro.fix-check.v1\trejected";
+       fx_check_fail (str_join ":" ["compiler rejected source", prim_string_of_nat code, prim_string_of_nat detail])
+
+private def fx_check_accepted (source : String) (units : Nat) : IO Unit :=
+    println (str_join "\t" ["ouro.fix-check.v1", prim_string_of_nat (str_len source),
+      prim_string_of_nat units, "complete"]);
+
+def fx_check_loaded (root : String) (source : String) : IO Unit :=
+    fx_check_inputs root source (fun (count : Nat) (files : FxCheckFiles) =>
+      match compile_checked_units fx_check_fuel (prim_string_to_char_codes root) files with
+      | CErr error => fx_check_rejected error | COk _ => fx_check_accepted source count end);
 
 def fx_check_root (root : String) : IO (Either QualityInputError Unit) := match! quality_read_file root with
     | Left error => io_pure (Either QualityInputError Unit) (Left QualityInputError Unit error)
     | Right _ => io_pure (Either QualityInputError Unit) (Right QualityInputError Unit MkUnit)
     end
 
+private def fx_check_edit (root : String) (original : String) (candidate : String) : IO Unit :=
+    let name : List Nat := prim_string_to_char_codes root in
+    fx_check_inputs root original (fun (count : Nat) (files : FxCheckFiles) =>
+      match check_units_before_edit fx_check_fuel name files with | CErr error => fx_check_rejected error
+      | COk again => do fx_check_accepted original count;
+          match! fx_check_root root with | Left error => fx_check_fail (quality_input_message error)
+          | Right _ => fx_check_inputs root candidate (fun (units : Nat) (changed : FxCheckFiles) =>
+            match check_units_after_edit again fx_check_fuel name changed with
+            | CErr error => fx_check_rejected error | COk _ => fx_check_accepted candidate units end)
+          end
+      end);
+
+def fx_check_source_text (root : String) (source : String) : IO Unit :=
+    (if fx_check_byte_budget (str_len source) then fx_check_loaded root source
+    else fx_check_fail "source byte budget exhausted")
+
+private def fx_check_pair_input (root : String) (first : String) (second : String)
+    (read : Nat -> IO (Either String String)) : IO Unit :=
+    match str_parse_nat first, str_parse_nat second with
+    | Just before, Just after => if andb(fx_check_byte_budget before, fx_check_byte_budget after) then
+        let total : Nat := add before after in
+        match! read total with | Left error => fx_check_fail error
+        | Right frame => if eq_nat total (str_len frame) then
+            fx_check_edit root (str_slice frame 0 before) (str_slice frame before after)
+          else fx_check_fail "incomplete or excess edit bytes"
+        end
+      else fx_check_fail "source byte budget exhausted"
+    | Just _, Nothing => fx_check_fail "invalid edit byte count"
+    | Nothing, Nothing => fx_check_fail "invalid edit byte count"
+    | Nothing, Just _ => fx_check_fail "invalid edit byte count"
+    end;
+
 def fx_check_stdin (root : String) (count : String) : IO Unit := match! fx_check_root root with
     | Left error => fx_check_fail (quality_input_message error)
-    | Right _ => match str_parse_nat count with
+    | Right _ => if let Just sizes := str_split_first count "+" then let (MkPair first second) := sizes in
+        fx_check_pair_input root first second (fun (total : Nat) =>
+          do let! frame := prim_stdin_read_bytes (S total);
+             io_pure (Either String String) (Right String String frame))
+      else match str_parse_nat count with
       | Nothing => fx_check_fail "invalid stdin byte count"
       | Just expected => if fx_check_byte_budget expected then
           do let! text := prim_stdin_read_bytes (S expected);
@@ -161,6 +203,15 @@ def fx_check_stdin (root : String) (count : String) : IO Unit := match! fx_check
              else fx_check_fail "incomplete or excess stdin bytes"
         else fx_check_fail "source byte budget exhausted"
       end
+    end
+
+private def fx_check_edit_file (root : String) (packet : String) (counts : String) : IO Unit :=
+    match! fx_check_root root with | Left error => fx_check_fail (quality_input_message error)
+    | Right _ => if let Just sizes := str_split_first counts "+" then let (MkPair first second) := sizes in
+        fx_check_pair_input root first second (fun (_total : Nat) => match! quality_read_file packet with
+          | Left error => io_pure (Either String String) (Left String String (quality_input_message error))
+          | Right frame => io_pure (Either String String) (Right String String frame) end)
+      else fx_check_fail "invalid edit byte count"
     end
 
 def fx_check_file (root : String) (candidate : String) : IO Unit := match! fx_check_root root with
@@ -179,4 +230,7 @@ def main : IO Unit :=
        else if andb (eq_nat argc 4) (str_eq(nth String "" 2 argv, "file")) then
          fx_check_file (collect_path_normalize (nth String "" 1 argv))
            (collect_path_normalize (nth String "" 3 argv))
+       else if andb (eq_nat argc 5) (str_eq(nth String "" 2 argv, "pair-file")) then
+         fx_check_edit_file (collect_path_normalize (nth String "" 1 argv))
+           (collect_path_normalize (nth String "" 3 argv)) (nth String "" 4 argv)
        else fx_check_usage

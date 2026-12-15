@@ -16,19 +16,17 @@ def cm_work_key (call : ClippyCallFact) : String :=
 
 def cm_work_eligible (call : ClippyCallFact) : Bool :=
     let (CmCall _ _ _ _ role pure cost args _) := call in
-    if andb pure (eq_nat cost 1) then
-      if elem Nat eq_nat role [15,16,17,42,47,50] then
-        if all CmValue cm_value_known args then cm_args_dynamic args else False
-      else False
-    else False;
+    andb pure (eq_nat cost 1)
+      && elem Nat eq_nat role [15,16,17,42,47,50]
+      && all CmValue cm_value_known args
+      && cm_args_dynamic args;
 
 def cm_traversal_eligible (call : ClippyCallFact) : Bool :=
     let (CmCall _ _ _ _ role pure cost args _) := call in
-    if andb pure (eq_nat cost 1) then
-      if elem Nat eq_nat role [18,19,20,22,43,48] then
-        if all CmValue cm_value_known args then notb (cm_value_constant (cm_last_value args)) else False
-      else False
-    else False;
+    andb pure (eq_nat cost 1)
+      && elem Nat eq_nat role [18,19,20,22,43,48]
+      && all CmValue cm_value_known args
+      && notb (cm_value_constant (cm_last_value args));
 
 private def cm_sorted_work (key : ClippyCallFact -> String) (selected : List ClippyCallFact)
     : List (Pair String ClippyCallFact) :=
@@ -194,7 +192,7 @@ def cm_nested_value (call : ClippyCallFact) : CmValue :=
     let role : Nat := cm_call_role call in let args : List CmValue := cm_call_args call in
     if cm_result_contract_role role then cm_arg_at(cm_result_subject_slot role, args)
     else
-      let exact_append : Bool := if eq_nat role 21 then eq_nat(length CmValue args, 3) else False in
+      let exact_append : Bool := eq_nat role 21 && eq_nat(length CmValue args, 3) in
       if exact_append then cm_arg_at(1, args)
       else
         let last : CmValue := cm_last_value args in
@@ -547,7 +545,7 @@ def cm_clone_le (a : CmClone) (b : CmClone) : Bool :=
     match cm_clone_rank_compare(cm_clone_key a, cm_clone_key b) with
     | LT => True | GT => False
     | EQ => match source_name_compare(cm_clone_alpha a, cm_clone_alpha b) with
-      | LT => True | EQ => True | GT => False end
+      | LT | EQ => True | GT => False end
     end;
 
 -- Every non-constructor call must have an available summary, as well as the
@@ -588,8 +586,8 @@ def cm_clone_candidate (unit : ClippySemanticUnit) (apis : CmApiIndex)
     match cm_has_two_calls calls with
     | False => []
     | True => let decl : ScDecl := cm_definition_decl item in
-      let boundary : Bool := if cm_definition_has_policy unit apis decl then True
-        else if cm_boundary unit decl 1 then True else cm_boundary unit decl 3 in
+      let boundary : Bool := cm_definition_has_policy unit apis decl
+          || cm_boundary unit decl 1 || cm_boundary unit decl 3 in
       match boundary with
       | True => []
       | False => match cm_clone_calls_known apis calls with
@@ -612,12 +610,12 @@ def cm_duplicate_proofs (unit : ClippySemanticUnit) : List CmClone -> List CgSPr
     | Cons first rest => match rest with
       | Nil => []
       | Cons second _ => match cm_clone_rank_compare(cm_clone_key first, cm_clone_key second) with
-        | LT => go rest | GT => go rest
+        | LT | GT => go rest
         | EQ => match source_name_compare(cm_clone_alpha first, cm_clone_alpha second) with
-          | LT => go rest | GT => go rest
+          | LT | GT => go rest
           | EQ =>
               let kind : String := match source_name_compare(cm_clone_exact first, cm_clone_exact second) with
-                | EQ => "exact structural" | LT => "alpha-equivalent" | GT => "alpha-equivalent" end in
+                | EQ => "exact structural" | LT | GT => "alpha-equivalent" end in
               let proof : CmSemanticProof := cm_proof_for CmDuplicateProof (cm_clone_decl second) 0 0 0
                 [cm_known_fact CmSameStructure True, cm_known_fact CmContractAgreement True]
                 (prim_string_concat kind (prim_string_concat " duplicate of "

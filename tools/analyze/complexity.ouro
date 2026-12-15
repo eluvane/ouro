@@ -1,5 +1,5 @@
 -- Cyclomatic complexity is one plus branch points, arms, and nested fixes.
--- Matches, if, if let, coalescing, and handlers count as branch points.
+-- Matches, if, if let, short-circuit operators, and handlers count as branch points.
 -- Cognitive complexity adds the nesting level plus one for each branch point
 -- and the nesting level (at least one) for each arm.
 
@@ -7,7 +7,8 @@
 -- @entry cx_cyclomatic
 -- @entry cx_cognitive
 
-import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro",
+  "short_circuit.ouro";
 
 -- cyclomatic, cognitive, parameters, nodes, depth.
 inductive CxMetrics : Type :=
@@ -67,6 +68,11 @@ private def cx_visit_with_fuel (initial_fuel : Nat) : Ast -> Nat -> Nat -> CxAcc
           | ACoalesce operand fallback =>
               let acc2 : CxAcc := descend(operand, S depth, nest, cx_branch_point(acc1, S nest)) in
               descend(fallback, S depth, S nest, acc2)
+          | AApp function argument => match ast_short_circuit_guard function with
+              | Nothing => kids acc1
+              | Just _ => let acc2 : CxAcc := descend function (S depth) nest (cx_branch_point acc1 (S nest)) in
+                  descend argument (S depth) (S nest) acc2
+              end
           | AHandle inner cls =>
               let acc2 : CxAcc := descend(inner, S depth, nest, cx_branch_point(acc1, S nest)) in
               descend(cls, S depth, S nest, acc2)
@@ -79,13 +85,12 @@ private def cx_visit_with_fuel (initial_fuel : Nat) : Ast -> Nat -> Nat -> CxAcc
           | AFix _ binders ret body => let acc2 : CxAcc := descend(binders, S depth, nest, cx_fix acc1) in
               let acc3 : CxAcc := descend ret (S depth) nest acc2 in
               descend(body, S depth, S nest, acc3)
-          | AVar _ => acc1 | AHole _ => acc1 | ASort _ => acc1
-          | ANatLit _ => acc1 | ARange _ _ _ => acc1 | AStr _ => acc1
-          | ANoBinder => acc1 | ANoBranch => acc1 | ANoClause => acc1
-          | AApp _ _ => kids acc1 | ALam _ _ _ => kids acc1 | APi _ _ _ => kids acc1
-          | ALet _ _ _ _ => kids acc1 | AAscribe _ _ => kids acc1 | ABinder _ _ _ => kids acc1
-          | APerform _ _ => kids acc1 | ADo _ => kids acc1 | AList _ => kids acc1
-          | AListSpread _ _ => kids acc1 | ANamedCall _ _ => kids acc1
+          | AVar _ | AHole _ | ASort _ | ANatLit _ => acc1
+          | ARange _ _ _ | AStr _ | AOperator _ | ANumeric _ _ _ => acc1
+          | ANoBinder | ANoBranch | ANoClause => acc1
+          | ALam _ _ _ | APi _ _ _ | ALet _ _ _ _ | AAscribe _ _ | ABinder _ _ _ => kids acc1
+          | APerform _ _ | ADo _ | AList _ | AInterpolate _ => kids acc1
+          | AListSpread _ _ | ANamedCall _ _ => kids acc1
           end
       end) initial_fuel root initial_depth initial_nest initial_acc;
 

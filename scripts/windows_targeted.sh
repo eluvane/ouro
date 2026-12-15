@@ -49,6 +49,39 @@ check_binary64 binary64-abi --abi-cc "$cc"
 check_exit "$work/browser-u64.exe" 42
 "$producer" tests/native_managed/source_numeric_types.ouro "$work/numeric-types.exe"
 check_exit "$work/numeric-types.exe" 42
+"$producer" tests/native_managed/source_typed_literals.ouro "$work/typed-literals.exe"
+check_exit "$work/typed-literals.exe" 42
+"$producer" tests/native_managed/source_operators.ouro "$work/operators.exe"
+check_exit "$work/operators.exe" 42
+"$producer" tests/native_managed/source_static_arrays.ouro "$work/static-arrays.exe"
+check_exit "$work/static-arrays.exe" 42
+"$PYTHON" -c '
+from pathlib import Path
+from struct import unpack_from
+import sys
+payload = bytes((2, 1)) * 256
+image = Path(sys.argv[1]).read_bytes()
+pe, = unpack_from("<I", image, 60)
+count, optional = unpack_from("<H12xH", image, pe + 6)
+sections = pe + 24 + optional
+for offset in range(sections, sections + count * 40, 40):
+    name, size, start, flags = unpack_from("<8s8xII12xI", image, offset)
+    if name.rstrip(b"\0") == b".rdata" and not flags & 0x80000000:
+        if payload in image[start:start + size] and image.count(payload) == 1:
+            break
+else:
+    raise SystemExit("WINDOWS_TARGETED: expected one 512-byte U16 table in read-only .rdata")
+' "$work/static-arrays.exe"
+"$producer" --coil-dispatch build tests/native_execution_contracts/scalar.ouro \
+    --noalloc double_word --tailrec double_word --out "$work/contracts.exe"
+check_exit "$work/contracts.exe" 0
+if "$producer" --coil-dispatch build tests/native_execution_contracts/scalar.ouro \
+        --noalloc main --out "$work/rejected-contract.exe" >"$work/contract.log" 2>&1; then
+    echo "WINDOWS_TARGETED: FAIL noalloc accepted the external call" >&2
+    exit 1
+fi
+grep -F -- "--noalloc main no local body for symbol " "$work/contract.log"
+test ! -e "$work/rejected-contract.exe"
 "$cc" -std=c11 -O1 -I runtime tests/browser/u64_runtime_test.c runtime/ouro_rt.c \
     runtime/browser/u64.c -o "$work/browser-u64-runtime.exe"
 check_exit "$work/browser-u64-runtime.exe" 0

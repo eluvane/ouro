@@ -32,6 +32,9 @@ EXPRS = {
     "EIf": ["Expr", "Expr", "Expr"],
     "EIfLet": ["List Nat", "Expr", "Expr", "Expr"],
     "ECoalesce": ["Expr", "Expr"],
+    "ENumeric": ["Bool", "Nat", "Nat"],
+    "EInterpolate": ["Nat", "Nat", "List Expr"],
+    "EOperator": ["Nat", "Nat"],
 }
 
 
@@ -85,28 +88,37 @@ def observe_tokens (pos : Nat) (tokens : List Token) : String :=
 ''')
 
 
+def operator_tree(code, name, *operands):
+    term = f"EOperator({code},{name})"
+    for operand in operands:
+        term = f"EApp({term},{operand})"
+    return term
+
+
 def rows(seed):
     n = seed % 9 + 1
+    numeric = f"TNumeric True {n} 2"
+    parts = f"([Left Nat Nat {n}, Right Nat Nat {n + 1}] : List (Either Nat Nat))"
+    interpolated = f"TInterpolated {n + 2} {n + 3} {parts}"
     tokens = [f"TIdent {n}", f"TNat {n}", f"TKeyword {n}", f"TType {n}",
               "TColon", "TColonEq", "TArrow", "TFatArrow", "TBar", "TLparen", "TRparen", "TSemi",
               "THole (Nothing Nat)", f"TString {n}", "TComma", "TBraceL", "TBraceR", "TExclam",
               "TEof", "TBind", "TPipe", "TBracketL", "TBracketR", "TDotDot", "TDotDotEq",
-              f"TByteString ([{n}] : List Nat)", "TCoalesce"]
-    observations = []
+              f"TByteString ([{n}] : List Nat)", "TCoalesce", numeric, interpolated, f"TOperator {n} {n + 1}"]
     accessors = []
     expected_tokens = []
     for token in [*tokens, f"THole (Just Nat {n})"]:
         tag = 12 if token.startswith("THole") else tokens.index(token)
-        observations.append((f"show_nat (token_tag ({token}))", str(tag)))
-        for getter, expected_tag in (("Ident", 0), ("Nat", 1), ("Keyword", 2), ("Type", 3), ("String", 13)):
-            observations.append((f"show_maybe Nat show_nat (tokenIs{getter} ({token}))",
-                                 f"just({n})" if tag == expected_tag else "none"))
+        token_rows = [(f"show_nat (token_tag ({token}))", str(tag))]
+        for getter, expected_tag in (("Ident", 0), ("Nat", 1), ("Keyword", 2), ("Type", 3),
+                                     ("String", 13), ("Operator", 29)):
+            token_rows.append((f"show_maybe Nat show_nat (tokenIs{getter} ({token}))",
+                               f"just({n})" if tag == expected_tag else "none"))
         hole = "none" if tag != 12 else ("just(none)" if "Nothing" in token else f"just(just({n}))")
-        observations.append((f"show_maybe (Maybe Nat) (show_maybe Nat show_nat) (tokenIsHole ({token}))", hole))
+        token_rows.append((f"show_maybe (Maybe Nat) (show_maybe Nat show_nat) (tokenIsHole ({token}))", hole))
         binder = f"just({n})" if tag == 0 else ("just(0)" if token == tokens[12] else "none")
-        observations.append((f"show_maybe Nat show_nat (tokenIsBinderName ({token}))", binder))
-        observations.append((f"show_bool (is_binder_name ({token}))", "false" if binder == "none" else "true"))
-        token_rows = observations[-9:]
+        token_rows.append((f"show_maybe Nat show_nat (tokenIsBinderName ({token}))", binder))
+        token_rows.append((f"show_bool (is_binder_name ({token}))", "false" if binder == "none" else "true"))
         expected_tokens.append(":".join(value for _, value in token_rows))
         if not accessors:
             accessors = [expression.replace(f"({token})", "token") for expression, _ in token_rows]
@@ -118,6 +130,8 @@ def rows(seed):
                          "[" + ", ".join(f"error:{n}" for _ in MODES) + "]"))
     cases = [
         ([f"TNat {n}"], f"ENat({n})"), ([f"TIdent {n}"], f"EVar({n})"),
+        ([numeric], f"ENumeric(true,{n},2)"),
+        ([interpolated], f"EInterpolate({n + 2},{n + 3},[EStr({n}), EVar({n + 1})])"),
         (["TNat 1", "TDotDot", "TNat 2"], "ERange(1,2,false)"),
         (["TNat 1", "TDotDotEq", "TNat 2"], "ERange(1,2,true)"),
         (["TType 2"], "ESort(2)"), ([tokens[12]], "EHole(none)"),
@@ -140,14 +154,26 @@ def rows(seed):
         (["TBracketL", "TDotDot", f"TIdent {n}", "TComma", "TBracketR"],
          f"EListSpread([],EVar({n}))"),
     ]
+    product = operator_tree(3, 32, "ENat(2)", "ENat(3)")
+    cases.append((["TNat 1", "TOperator opAdd 31", "TNat 2", "TOperator opMul 32", "TNat 3",
+                   "TOperator opLe 33", "TNat 4"],
+                  operator_tree(8, 33, operator_tree(1, 31, "ENat(1)", product), "ENat(4)")))
+    for separator, code in (("TDotDot", 11), ("TDotDotEq", 12)):
+        callback = f"ELam({n},none,ELam({n + 1},none,EVar({n})))"
+        cases.append((["TKeyword kwFor", f"TIdent {n}", "TKeyword kwIn", "TNat 0", separator,
+                       f"TIdent {n + 2}", "TKeyword kwWith", f"TIdent {n + 1}", "TColonEq",
+                       "TNat 1", "TKeyword kwDo", f"TIdent {n}", "TKeyword kwEnd"],
+                      operator_tree(code, 0, "ENat(0)", f"EVar({n + 2})", "ENat(1)", callback)))
     for body, expected in cases:
         token_list = "([" + ", ".join(f"({token})" for token in [*body, "TSemi"]) + "] : List Token)"
         observations.append((f"observe_tokens {n} {token_list}", f"{expected}:{n + len(body)}:[11]"))
     for body in ([], ["TNat 1", "TDotDot"], ["TNat 1", "TDotDotEq"],
                  ["TNat 1", "TArrow"], ["TLparen", "TNat 1"], ["TKeyword kwFun"],
-                 [f"TIdent {n}", "TCoalesce"]):
+                 [f"TIdent {n}", "TCoalesce"], ["TNat 1", "TOperator opAdd 31"]):
         token_list = "([" + ", ".join(f"({token})" for token in body) + "] : List Token)"
         observations.append((f"observe_tokens {n} {token_list}", f"error:{n + len(body)}"))
+    chain = "([TNat 1, TOperator opLt 34, TNat 2, TOperator opEq 35, TNat 3] : List Token)"
+    observations.append((f"observe_tokens {n} {chain}", f"error:{n + 3}"))
     observations.append((f"observe_expr 40 (ESpan {n} {n + 3} (ESpan {n + 1} {n + 2} (ENat {n})))",
                          f"ESpan({n},{n + 3},ESpan({n + 1},{n + 2},ENat({n})))"))
     # The public source fuel also bounds lexing. Exercise the resolver's own

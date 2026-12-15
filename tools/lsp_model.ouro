@@ -72,8 +72,8 @@ def lsp_put_checked (s : Lsp) (uri : String) (text : String) (version : Maybe Ls
     let old : String := lsp_text s uri in
     let retained : Nat := sub(lsp_docs_bytes s, str_len old) in
     let text_bytes : Nat := str_len text in
-    let total : Nat := add retained text_bytes in
-    if andb (leb_nat text_bytes lsp_max_document_bytes) (leb_nat total lsp_max_open_bytes) then
+    let total : Nat := retained + text_bytes in
+    if andb (text_bytes <= lsp_max_document_bytes) (total <= lsp_max_open_bytes) then
       Just Lsp (MkLsp (map_insert (Maybe String) uri (Just String text) (lsp_docs s)) total
           (lsp_root s) (lsp_down s) (lsp_navigation_cache s) (lsp_set_version s uri version))
     else Nothing Lsp;
@@ -124,8 +124,8 @@ def word_end (line : String) : Nat -> Nat -> Nat :=
 
 def lsp_word_bounds (line : String) (col : Nat) : Pair Nat Nat :=
     let n : Nat := str_len line in
-    if leb_nat col n then
-      let first : Nat := word_start line col in MkPair Nat Nat first (word_end line (sub n col) col)
+    if col <= n then
+      let first : Nat := word_start line col in MkPair Nat Nat first (word_end line (n - col) col)
     else MkPair Nat Nat Z Z;
 
 def word_in_line (line : String) (col : Nat) : String :=
@@ -170,7 +170,7 @@ private def lsp_private_name (name : String) : List FxTok -> Bool :=
               else False
             | Nil => False
             end in
-          if declared_here then True else scan rest
+          declared_here || scan rest
       | Nil => False
       end;
 
@@ -182,7 +182,7 @@ private def lsp_parameter_type_follows : List FxTok -> Bool :=
     fix scan (tokens : List FxTok) : Bool := match tokens with
       | Nil => False
       | Cons token rest =>
-          if fx_is_word token ":" then True else if fx_is_ident token then scan rest else False
+          fx_is_word token ":" || (fx_is_ident token && scan rest)
       end;
 
 -- The symbol index has no lexical scopes. Skip a selection if a local binder may own the name.
@@ -197,19 +197,18 @@ private def lsp_reference_unshadowed (name : String) (line : Nat) (column : Nat)
           else if andb (fx_has_code previous fx_c_semi) (lsp_declaration_start token rest) then
             scan rest token (fx_has_code token fx_c_import) False False False
           else let spelling_matches : Bool := fx_is_word token name in
-            let is_binder : Bool := if spelling_matches then
-                orb in_pattern
-                  (orb (fx_has_code previous fx_c_fun) (orb (fx_has_code previous fx_c_fix)
-                      (andb parameter_names (lsp_parameter_type_follows rest))))
-              else False in
+            let is_binder : Bool := spelling_matches &&
+              orb in_pattern
+                (orb (fx_has_code previous fx_c_fun) (orb (fx_has_code previous fx_c_fix)
+                    (andb parameter_names (lsp_parameter_type_follows rest)))) in
             let imported : Bool := orb in_import (fx_has_code token fx_c_import) in
             let before : Nat := fx_tok_col token in
             let after : Nat := add before (sub (fx_tok_end token) (fx_tok_start token)) in
             let token_line : Nat := fx_tok_line token in
             let on_word : Bool := andb spelling_matches
-              (andb (eq_nat token_line line) (andb (leb_nat before column) (leb_nat column after))) in
+              (andb (token_line == line) (andb (before <= column) (column <= after))) in
             if on_word then notb (orb imported (orb shadowed is_binder))
-            else if ltb_nat line token_line then False
+            else if line < token_line then False
             else let is_arrow : Bool := fx_is_word token "=>" in
               let pattern : Bool := if orb (fx_is_word token ":")
                   (orb (fx_is_word token ":=") (orb is_arrow (fx_is_word token "<-"))) then False
@@ -232,8 +231,8 @@ def lsp_selection_reference (text : String) (line : Nat) (col : Nat) (name : Str
 
 -- Completion uses the prefix up to the cursor, not the whole identifier.
 def prefix_in_line (line : String) (col : Nat) : String :=
-    if leb_nat(col, str_len line) then
-      let first : Nat := word_start line col in str_slice line first (sub col first)
+    if col <= str_len line then
+      let first : Nat := word_start line col in str_slice line first (col - first)
     else "";
 
 
@@ -452,9 +451,8 @@ private def completion_definition_line (source_line : String) : Bool :=
           | Z => column
           | S rest => if is_ws (prim_string_byte_at source_line column) then skip rest (S column) else column
           end) (str_len source_line) Z in
-      if is_ws (prim_string_byte_at source_line (add first 3)) then
+      is_ws (prim_string_byte_at source_line (add first 3)) &&
         str_eq (str_slice source_line first 3) "def"
-      else False
     else False;
 
 def completion_result (text : String) (line : Nat) (col : Nat) (syms : List Sym) : Json :=
@@ -573,8 +571,8 @@ def lsp_initialize_result : Json :=
     JObj fields;
 
 def lsp_message_id_valid (id : Json) : Bool := match id with
-    | JNull => True | JNum _ => True | JStr _ => True
-    | JBool _ => False | JArr _ => False | JObj _ => False
+    | JNull | JNum _ | JStr _ => True
+    | JBool _ | JArr _ | JObj _ => False
     end;
 
 def lsp_message_error_id (msg : Json) : Json :=
@@ -589,9 +587,8 @@ def lsp_message_valid (msg : Json) : Bool :=
       let params_ok : Bool := match json_obj_get msg "params" with
         | Nothing => True
         | Just params => match params with
-          | JArr _ => True | JObj _ => True
-          | JNull => False | JBool _ => False
-          | JNum _ => False | JStr _ => False
+          | JArr _ | JObj _ => True
+          | JNull | JBool _ | JNum _ | JStr _ => False
           end
         end in
       andb (str_eq(json_field_str msg "jsonrpc" "", "2.0"))
@@ -665,7 +662,7 @@ def diag_of_line (line : String) : Maybe (Pair Loc Json) :=
 -- Failed checks with no remaining local diagnostic still publish CHECK_FAIL.
 def diag_here (path : String) (l : Loc) : Bool :=
     let (MkLoc p _ _) := l in
-    if str_null p then True else str_ends path p;
+    str_null p || str_ends path p;
 
 def diag_keep (path : String) (m : Maybe (Pair Loc Json)) : List Json := match m with
     | Nothing => Nil Json
@@ -692,7 +689,7 @@ def lsp_diagnostic_utf16 (lines : List String) (diagnostic : Json) : Json :=
     match first with
     | Nothing => lsp_invalid_diagnostic_position diagnostic
     | Just first_col =>
-        let last_text : String := if eq_nat first_line last_line then first_text else lsp_line_at lines last_line in
+        let last_text : String := if first_line == last_line then first_text else lsp_line_at lines last_line in
         match lsp_utf16_column last_text (json_field_nat finish "character" Z) True with
         | Nothing => lsp_invalid_diagnostic_position diagnostic
         | Just last_col => JObj (map (Pair String Json) (Pair String Json)
@@ -793,12 +790,12 @@ private def lsp_module_cache_fits (source_weight : Nat) (symbols : List Sym) (im
     let text_weight : Nat :=
       add(source_weight, add(lsp_module_cache_base_weight, lsp_cache_text_weight imports)) in
     (fix fits (rows : List Sym) (weight : Nat) : Bool :=
-      if leb_nat weight lsp_module_cache_limit then match rows with
+      if weight <= lsp_module_cache_limit then match rows with
         | Nil => True
         | Cons symbol rest => let d : DocDecl := sym_decl symbol in
             let header : Nat := add(str_len (decl_kind d), str_len (decl_name d)) in
             let body : Nat := add(str_len (decl_sig d), lsp_cache_text_weight (decl_docs d)) in
-            fits rest (add(weight, add(lsp_module_cache_symbol_weight, add header body)))
+            fits rest (weight + (lsp_module_cache_symbol_weight + (header + body)))
         end
       else False) symbols text_weight;
 
@@ -814,7 +811,7 @@ private def lsp_module_cache_miss (path : String) (text : String)
     let entry : LspModuleIndex := lsp_extract_module path text in
     let (MkLspModuleIndex _ _ symbols imports) := entry in
     let source_weight : Nat := add(str_len path, str_len text) in
-    let admitted : List LspModuleIndex := if leb_nat source_weight lsp_module_cache_limit then
+    let admitted : List LspModuleIndex := if source_weight <= lsp_module_cache_limit then
         if lsp_module_cache_fits source_weight symbols imports then
           Cons LspModuleIndex entry (take LspModuleIndex 63 older)
         else older

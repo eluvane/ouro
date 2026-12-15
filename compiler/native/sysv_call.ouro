@@ -24,9 +24,9 @@ def sysv_argument_register (index : Nat) : Maybe X64Register :=
               | S _ => Nothing X64Register end end end end end end;
 
 def sysv_stack_offset (index : Nat) (base : Nat) : Either SysvCallError X64Displacement :=
-    match leb_nat 6 index with | False => Left SysvCallError X64Displacement (SysvArgumentOutOfRange index)
-    | True => let offset : Nat := add base (mul (sub index 6) 8) in
-      match leb_nat offset pe_max_rva with
+    match 6 <= index with | False => Left SysvCallError X64Displacement (SysvArgumentOutOfRange index)
+    | True => let offset : Nat := base + (index - 6) * 8 in
+      match offset <= pe_max_rva with
       | False => Left SysvCallError X64Displacement (SysvOffsetOutOfRange offset)
       | True => Right SysvCallError X64Displacement (codegen_disp offset) end end;
 
@@ -37,13 +37,13 @@ def sysv_frame_layout (function : MirFunction) (rooted : Bool) : Either SysvCall
         match block with | MirBlockDef _ instructions _ =>
           maxNat other (foldr MirInstruction Nat (fun (instruction : MirInstruction) (n : Nat) =>
             maxNat n (codegen_call_arity instruction)) 0 instructions) end) 0 blocks in
-      let outgoing : Nat := mul (sub count 6) 8 in
+      let outgoing : Nat := (count - 6) * 8 in
       let start : Nat := if rooted then maxNat 32 outgoing else outgoing in
       let (CodegenFrameOf slots_end slots) := codegen_slot_layout (append MirLocal args locals) start in
       let occupied : Nat := if rooted then add slots_end 24 else slots_end in
       -- CALL enters at 8 mod 16. The allocation aligns RSP before nested calls.
-      let allocation : Nat := sub (pe_align 16 (add occupied 8)) 8 in
-      match ltb_nat allocation sysv_frame_allocation_limit with
+      let allocation : Nat := pe_align 16 (occupied + 8) - 8 in
+      match allocation < sysv_frame_allocation_limit with
       | False => Left SysvCallError CodegenFrame (SysvFrameTooLarge allocation)
       | True => Right SysvCallError CodegenFrame (CodegenFrameOf allocation slots) end end;
 

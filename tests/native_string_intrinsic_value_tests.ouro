@@ -8,15 +8,17 @@ import "../compiler/native/managed_string_ops.ouro" exposing (ManagedBytesCopy, 
 import "../compiler/native/managed_string_search.ouro" exposing (managed_string_find_bytes, managed_string_order_loop);
 import "../compiler/native/managed_string_replace.ouro" exposing (managed_string_replace_scan);
 
-def intrinsic_value_items (signature : CoreTerm) (operation : PrimitiveStringOp)
-    (annotation : CoreTerm) (body : CoreTerm) : List FileItem :=
+private def intrinsic_value_declarations (signature : CoreTerm) (operation : PrimitiveStringOp) : List FileItem :=
     [FInd (MkIndDecl 1 ([] : List Param) ([] : List CoreTerm) 0
        ([MkCtor(2, CInd 1), MkCtor(3, CPi(CInd 1, CInd 1))] : List Ctor)),
      FRepresentation(1, lower_role_key PrimitiveNatRole primitive_role_keys),
      FIntrinsic(4, CSort 0, primitive_key PrimitiveStringType, Nothing CoreTerm),
      FDef(7, CSort 0, CConst 4),
-     FIntrinsic(5, signature, primitive_key (PrimitiveStringOperation operation), Nothing CoreTerm),
-     FDef 6 annotation body];
+     FIntrinsic(5, signature, primitive_key (PrimitiveStringOperation operation), Nothing CoreTerm)];
+
+def intrinsic_value_items (signature : CoreTerm) (operation : PrimitiveStringOp)
+    (annotation : CoreTerm) (body : CoreTerm) : List FileItem :=
+    append FileItem (intrinsic_value_declarations signature operation) [FDef 6 annotation body];
 
 def intrinsic_value_result (result : Either NativeLowerError ManagedResult) : String :=
     match result with
@@ -31,7 +33,7 @@ def intrinsic_value_result (result : Either NativeLowerError ManagedResult) : St
     | Right lowered => match lowered with | ManagedResultOf _ state => match state with
       | ManagedStateOf _ functions _ _ _ _ _ => prim_string_of_nat (length MirFunction functions) end end end;
 
-def intrinsic_value_lower (items : List FileItem) : String :=
+private def intrinsic_value_with (items : List FileItem) (inspect : ManagedCompiler -> CoreTerm -> String) : String :=
     match check_declarations CheckExactCore keep_checking (mul 16 250) items with
     | DeclarationsErr _ _ _ => "declarations-rejected"
     | DeclarationsOk entries =>
@@ -42,8 +44,60 @@ def intrinsic_value_lower (items : List FileItem) : String :=
             (check_environment_from_entries (checked_program_entries program)) in
           match managed_global_body compiler (mul 16 250) 6 with
           | Left _ => "body-rejected"
-          | Right body => intrinsic_value_result (managed_expression compiler (mul 16 250) ([] : List (Maybe MirValue)) body
-              (ManagedStateOf(100, [] : List MirFunction, [] : List MirData, [] : List Nat, [] : List Nat, lower_empty_state 0, NativeOriginsDisabled))) end end end;
+          | Right body => inspect compiler body end end end;
+
+def intrinsic_value_lower (items : List FileItem) : String :=
+    intrinsic_value_with items (fun (compiler : ManagedCompiler) (body : CoreTerm) =>
+      intrinsic_value_result (managed_expression compiler (mul 16 250) [] body
+        (ManagedStateOf 100 [] [] [] [] (lower_empty_state 0) NativeOriginsDisabled)));
+
+private def intrinsic_static_bytes : List Nat := [0, 255, 0, 42];
+
+private def intrinsic_static_reads : List FileItem :=
+    let string : CoreTerm := CConst 4 in
+    let natural : CoreTerm := CInd 1 in
+    let wrapper : CoreTerm := CInd 40 in
+    let read_type : CoreTerm := CPi string (CPi natural natural) in
+    let read (id : Nat) (bytes index : CoreTerm) : CoreTerm := CApp (CApp (CConst id) bytes) index in
+    let get : CoreTerm := read 44 (CConst 42) (CRel 0) in
+    append FileItem (intrinsic_value_declarations read_type PrimitiveStringByteAt)
+      [FInd (MkIndDecl 40 [] [] 0 [MkCtor 41 (CPi string wrapper)]),
+       FDef 42 wrapper (CApp (CConstruct 40 0 0) (CStrBytes intrinsic_static_bytes 4)),
+       FDef 43 read_type (CLam string (CLam natural (read 5 (CRel 1) (CRel 0)))),
+       FDef 44 (CPi wrapper (CPi natural natural)) (CLam wrapper (CLam natural
+         (CCase (MkCaseInfo 40 0 [1]) (CLam wrapper natural) (CRel 1)
+           [CLam string (read 43 (CRel 0) (CRel 1))]))),
+       FDef 6 (CPi natural natural)
+         (CLam natural (CLetIn get natural (read 44 (CConst 42) (CRel 0))))];
+
+private def intrinsic_static_read_shape (compiler : ManagedCompiler) (body : CoreTerm) : String :=
+    let initial : ManagedState := ManagedStateOf 100 [] [MirDataDef 80 True intrinsic_static_bytes]
+      [] [] (lower_empty_state 0) NativeOriginsDisabled in
+    match managed_expression compiler (mul 16 250) [] body initial with
+    | Left err => intrinsic_value_result (Left NativeLowerError ManagedResult err)
+    | Right result => let (ManagedResultOf _ state) := result in
+        let (ManagedStateOf _ functions data pending _ _ _) := state in
+        let readonly : List MirData := filter MirData (fun (object : MirData) =>
+          let (MirDataDef _ writable bytes) := object in andb (notb writable) (pe_bytes_equal bytes intrinsic_static_bytes)) data in
+        match lower_single MirData readonly with | Left _ => "payload-count"
+        | Right object => let id : Nat := mir_data_id object in
+          let blocks : List MirBlock := concat_map MirFunction MirBlock (fun (fn : MirFunction) =>
+            let (MirFunctionDef _ _ _ _ _ _ body_blocks) := fn in body_blocks) functions in
+          let instructions : List MirInstruction := concat_map MirBlock MirInstruction
+            (fun (block : MirBlock) => let (MirBlockDef _ code _) := block in code) blocks in
+          let loads : List MirInstruction := concat_map MirBlock MirInstruction (fun (block : MirBlock) =>
+            let (MirBlockDef _ code _) := block in filter MirInstruction (fun (ins : MirInstruction) =>
+              if let MirLoadAt _ owner _ := ins then
+                if let MirUse local := (owner : MirValue) then any MirInstruction (fun (item : MirInstruction) =>
+                  if let MirAddress pointer symbol := item then andb (eqNat pointer local) (eqNat symbol id)
+                  else False) code else False
+              else False) code) blocks in
+          let boxed (ins : MirInstruction) : Bool := if let MirManagedAlloc _ _ _ descriptor _ := ins then
+            orb (eqNat descriptor (managed_descriptor compiler 1)) (eqNat descriptor (managed_descriptor compiler 6))
+            else False in
+          if andb (eqNat (length MirInstruction loads) 2)
+            (andb (nullb Nat pending) (notb (any MirInstruction boxed instructions))) then "ok" else "read-shape"
+        end end;
 
 def intrinsic_unary_signature : CoreTerm := CPi(CConst 4, CInd 1);
 def intrinsic_binary_signature : CoreTerm := CPi(CConst 4, CPi(CConst 4, CConst 4));
@@ -74,10 +128,10 @@ def intrinsic_equal_readonly (locals : List MirLocal) (instruction : MirInstruct
     match instruction with
     | MirLoadAt _ owner _ => match mir_type_of_value locals owner with
         | Left _ => False | Right typ => mir_type_equal typ MirManagedPtr end
-    | MirMove _ _ => True | MirBinaryOp _ _ _ _ => True | MirCompare _ _ _ _ => True
-    | MirConvert _ _ _ => False | MirLoad _ _ _ => False | MirStore _ _ _ => False
-    | MirStoreAt _ _ _ => False | MirAddress _ _ => False | MirPointerAdd _ _ _ => False
-    | MirCall _ _ _ _ => False | MirManagedAlloc _ _ _ _ _ => False | MirManagedContext _ => False end;
+    | MirMove _ _ | MirBinaryOp _ _ _ _ | MirCompare _ _ _ _ => True
+    | MirConvert _ _ _ | MirLoad _ _ _ | MirStore _ _ _ => False
+    | MirStoreAt _ _ _ | MirAddress _ _ | MirPointerAdd _ _ _ => False
+    | MirCall _ _ _ _ | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => False end;
 
 private def intrinsic_bytes_check (function : MirFunction) (check : List MirLocal -> List MirInstruction -> Bool) : Bool :=
     match function with | MirFunctionDef _ _ arguments remaining _ _ blocks =>
@@ -171,6 +225,8 @@ private def intrinsic_copy_shape (copy : ManagedBytesCopy) (expected : List Nat)
 
 def main : IO Unit :=
     startup_test_run (append StartupTest [
+      startup_test_eq "two reads use one read-only byte payload without allocating the string or record"
+        (intrinsic_value_with intrinsic_static_reads intrinsic_static_read_shape) "ok",
       startup_test_assert "substring search validates both exits and reads only through managed owners"
         (intrinsic_find_valid MkUnit),
       startup_test_assert "string order reads two unsigned bytes without combining flags per byte"

@@ -21,13 +21,13 @@ inductive NativeCliCommand : Type :=
   | NativeCliBuild : NativeBuildRequest -> NativeCliCommand
   | NativeCliRun : NativeBuildRequest -> List String -> NativeCliCommand
   | NativeCliProgramCheck : String -> Nat -> Maybe String -> NativeCliCommand
-  | NativeCliProgramBuild : String -> String -> NativeCliCommand
+  | NativeCliProgramBuild : String -> NativeBuildRequest -> NativeCliCommand
   | NativeCliProgramRun : String -> String -> List String -> NativeCliCommand;
 
 def native_cli_usage : String :=
     str_concat
-      "usage:\n  coil doctor\n  coil check FILE [fuel] [--emit-checked-program FILE]\n  coil build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]\n  coil run FILE.ouro [PROGRAM_ARG ...]\n"
-      "  coil check --program NAME [fuel] [--emit-checked-program FILE]\n  coil build --program NAME [--backend native] [--target x86_64-windows] [--out FILE]\n  coil run --program NAME [PROGRAM_ARG ...]\n";
+      "usage:\n  coil doctor\n  coil check FILE [fuel] [--emit-checked-program FILE]\n  coil build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]\n  coil run FILE.ouro [PROGRAM_ARG ...]\n"
+      "  coil check --program NAME [fuel] [--emit-checked-program FILE]\n  coil build --program NAME [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]\n  coil run --program NAME [PROGRAM_ARG ...]\n";
 
 def native_cli_toolchain_sibling : String := "ouro-toolchain.exe";
 
@@ -127,14 +127,12 @@ private def native_cli_one_edit : List Nat -> List Nat -> Bool :=
     | Nil, Cons _ rest => nullb Nat rest
     | Cons _ rest, Nil => nullb Nat rest
     | Cons x xs, Cons y ys => if eq_nat x y then one_edit xs ys
-      else if list_eq Nat eq_nat xs ys then True
-      else if list_eq Nat eq_nat xs expected then True
-      else if list_eq Nat eq_nat typed ys then True
-      else if let Cons next_x rest_x := (xs : List Nat) then
-        if let Cons next_y rest_y := (ys : List Nat) then
-          andb(eq_nat x next_y, andb(eq_nat y next_x, list_eq Nat eq_nat rest_x rest_y))
-        else False
-      else False
+      else list_eq Nat eq_nat xs ys || list_eq Nat eq_nat xs expected || list_eq Nat eq_nat typed ys ||
+        (if let Cons next_x rest_x := (xs : List Nat) then
+          if let Cons next_y rest_y := (ys : List Nat) then
+            andb(eq_nat x next_y, andb(eq_nat y next_x, list_eq Nat eq_nat rest_x rest_y))
+          else False
+        else False)
     end;
 
 private def native_cli_unknown_command (word : String) (forwarded : List String) : String :=
@@ -213,7 +211,8 @@ private def native_cli_build_result (source : String) (args : Args)
       (args_opt_or args "target" native_build_default_target) source
       (args_opt_or args "out" "") native_build_default_entry with
     | Left error => Left NativeCliError NativeCliCommand (NativeCliBuildRejected error)
-    | Right request => Right NativeCliError NativeCliCommand (built request)
+    | Right request => Right NativeCliError NativeCliCommand (built (native_build_at_source request source
+        (NativeBuildContractsOf (args_opt args "noalloc") (args_opt args "tailrec"))))
     end;
 
 def native_cli_build_words (args : Args) : Either NativeCliError NativeCliCommand :=
@@ -263,7 +262,7 @@ private def native_cli_check_args (program : Maybe String) (words : List String)
 
 private def native_cli_build_args (program : Maybe String) (words : List String)
     : Either NativeCliError NativeCliCommand :=
-    match native_cli_options words (["--backend", "--target", "--out"] : List String) (Nil String) with
+    match native_cli_options words (["--backend", "--target", "--out", "--noalloc", "--tailrec"] : List String) (Nil String) with
     | Left error => Left NativeCliError NativeCliCommand error
     | Right _ => let args : Args := args_parse_bools(Nil String, words) in
       match program with
@@ -271,7 +270,7 @@ private def native_cli_build_args (program : Maybe String) (words : List String)
       | Just name => match args_positional args with
         | Cons extra _ => Left NativeCliError NativeCliCommand (NativeCliUnexpectedArgument extra)
         | Nil => native_cli_build_result name args (fun (request : NativeBuildRequest) =>
-            NativeCliProgramBuild name (native_build_request_out request))
+            NativeCliProgramBuild name request)
         end
       end
     end;

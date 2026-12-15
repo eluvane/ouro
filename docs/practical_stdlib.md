@@ -157,11 +157,17 @@ value such as `--enabled=false` with `cli_required_bool`.
 ## Line/data processors
 
 `std/lines.ouro` reads input into memory before operating on a `List String`.
-The stdin helpers use `read_all` from `std/io.ouro`. It appends each nonempty
-byte chunk, including a short chunk, and stops on an empty read or after
-65,536 calls requesting up to 4,096 bytes each. At the limit it returns
-the accumulated bytes, up to 256 MiB, without a truncation status. The file
-helpers use the checked file-read path.
+Its stdin helpers call `read_all` from `std/io.ouro`, which accepts up to
+256 MiB in 65,536 reads of up to 4,096 bytes. If all reads return data,
+`read_all` reads one more byte to check for EOF. Remaining input produces
+a diagnostic on stderr and exit status 73. The file helpers use checked reads.
+
+Use `read_all_bounded max_reads` to choose a read budget and retain the bytes
+for either outcome. Its result has type `IO StdinReadResult`. An empty read
+produces `StdinReadEnd bytes`. Exhausting the budget produces
+`StdinReadLimit bytes` and leaves the next byte for a later read. For example,
+given `abc` followed by EOF, `read_all_bounded 1` returns
+`StdinReadLimit "abc"`. A second call returns `StdinReadEnd ""`.
 
 This expression drops blank lines and lines whose trimmed text starts
 with `#`. It then sums the natural numbers in `input : String`.

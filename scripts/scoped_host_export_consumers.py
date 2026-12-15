@@ -178,10 +178,11 @@ def _require_consumers(routes, required, units):
 
 
 def current_backend_scoped_aliases(text, units, canonical_units, sources, *, installed=False):
-    required = frozenset(alias for alias, _name, _owners in BACKEND_EXPORT_ROUTES)
+    optional = frozenset(("extract_term_with_bindings",))
+    required = frozenset(alias for alias, _name, _owners in BACKEND_EXPORT_ROUTES) - optional
     _require_consumers(BACKEND_EXPORT_ROUTES, required, units)
     return scoped_host_export_aliases(text, units, canonical_units, BACKEND_ROOT, sources,
-                                      BACKEND_EXPORT_ROUTES, "_be", installed=installed)
+                                      BACKEND_EXPORT_ROUTES, "_be", installed=installed, optional=optional)
 
 
 def current_native_scoped_aliases(text, units, canonical_units, entry, sources, *, installed=False,

@@ -367,12 +367,8 @@ def source_tokens(source: str) -> list[tuple[str, str, int, bool]]:
             tokens.append(("w", match.group(0), line, index > 0 and source[index - 1] == "."))
             index = match.end()
             continue
-        if source.startswith("=>", index):
-            tokens.append(("s", "=>", line, False))
-            index += 2
-            continue
-        if source.startswith(":=", index):
-            tokens.append(("s", ":=", line, False))
+        if source.startswith(("=>", ":=", "||"), index):
+            tokens.append(("s", source[index:index + 2], line, False))
             index += 2
             continue
         tokens.append(("s", source[index], line, False))
@@ -435,6 +431,7 @@ def binder_and_matches(
     binders: set[str] = set()
     matches: list[tuple[int, list[str]]] = []
     pattern_at: set[int] = set()
+    conditional_fields: dict[int, set[str]] = {}
     index = 0
     count = len(tokens)
     while index < count:
@@ -445,7 +442,17 @@ def binder_and_matches(
             cursor = index + 1
             if cursor < count and tokens[cursor][1] == "!":
                 cursor += 1
-            if cursor < count and tokens[cursor][0] == "w":
+            if index and tokens[index - 1][1] == "if" and cursor < count and tokens[cursor][0] == "w":
+                cursor += 1
+                while cursor + 1 < count and tokens[cursor][1] == "." and tokens[cursor + 1][0] == "w":
+                    cursor += 2
+                start = cursor
+                while cursor < count and tokens[cursor][0] == "w":
+                    cursor += 1
+                if cursor < count and tokens[cursor][1] == ":=":
+                    conditional_fields[index - 1] = {tokens[pos][1] for pos in range(start, cursor)}
+                    pattern_at.update(range(start, cursor))
+            elif cursor < count and tokens[cursor][0] == "w":
                 binders.add(tokens[cursor][1])
         if kind == "w" and text in ("fix", "as") and not dotted and index + 1 < count and tokens[index + 1][0] == "w":
             binders.add(tokens[index + 1][1])
@@ -502,7 +509,7 @@ def binder_and_matches(
                         elif look_kind == "s" and look_text == ")":
                             parentheses = max(0, parentheses - 1)
                             expect_constructor = False
-                        elif look_kind == "s" and look_text == "=>" and parentheses == 0:
+                        elif look_kind == "s" and look_text in ("=>", "|") and parentheses == 0:
                             break
                         elif look_kind == "w":
                             if not (expect_constructor and look_text in constructors):
@@ -513,10 +520,20 @@ def binder_and_matches(
             matches.append((line, arms))
         index += 1
     uses = []
+    conditions: list[tuple[int, bool]] = []
     for index, (kind, text, line, dotted) in enumerate(tokens):
+        if kind == "w" and not dotted:
+            if text == "if":
+                conditions.append((index, False))
+            elif text == "then" and conditions:
+                conditions[-1] = (conditions[-1][0], True)
+            elif text == "else" and conditions:
+                conditions.pop()
         if kind != "w" or dotted or index in pattern_at or text in KEYWORDS or text in DECL_WORDS:
             continue
         if index + 1 < count and tokens[index + 1][1] in (":", ":="):
+            continue
+        if any(active and text in conditional_fields.get(start, ()) for start, active in conditions):
             continue
         uses.append((text, line))
     return binders, uses, matches
@@ -855,6 +872,18 @@ def self_test() -> int:
             "CLIPPY_IMPORT_OMISSION kind=contract call=cm_skip_import_path path=std/process.ouro stub=True"
         ]:
             failures.append("contract drift was not reported exactly: " + repr(contracts))
+    grouped = "match state with | Ready | Queued => enabled || remote_flag | Failed _ => False end"
+    binders, uses, matches = binder_and_matches(source_tokens(grouped), {"Ready", "Queued", "Failed"})
+    if matches != [(1, ["Ready", "Queued", "Failed"])] or "Queued" in binders or ("remote_flag", 1) not in uses:
+        failures.append("grouped patterns or logical OR changed the constructors, binders or references")
+    conditional = (
+        "if let S previous := previous then\n"
+        "  if let Cons first rest := previous then first else previous\n"
+        "else previous"
+    )
+    binders, uses, _ = binder_and_matches(source_tokens(conditional), {"S", "Cons"})
+    if binders or uses != [("S", 1), ("previous", 1), ("Cons", 2), ("previous", 3)]:
+        failures.append("if let fields escaped the then branch or hid a constructor: " + repr(uses))
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         (root / "std").mkdir()

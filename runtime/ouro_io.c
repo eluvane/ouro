@@ -560,7 +560,7 @@ static ouro_v *f_u32_sub(ouro_env *env, ouro_v *left)
 }
 
 enum scalar_kind {
-	SC_I8, SC_I16, SC_U16, SC_I64, SC_F32, SC_F64, SC_I32, SC_U32, SC_U8, SC_U64
+	SC_I8, SC_I16, SC_U16, SC_I64, SC_F32, SC_F64, SC_I32, SC_U32, SC_U8, SC_U64, SC_USIZE
 };
 
 static const struct {
@@ -571,7 +571,7 @@ static const struct {
 	[SC_I8]  = {"i8", 8, 1},   [SC_I16] = {"i16", 16, 1}, [SC_U16] = {"u16", 16, 0},
 	[SC_I64] = {"i64", 64, 1}, [SC_F32] = {"f32", 32, 0}, [SC_F64] = {"f64", 64, 0},
 	[SC_I32] = {"i32", 32, 1}, [SC_U32] = {"u32", 32, 0}, [SC_U8] = {"u8", 8, 0},
-	[SC_U64] = {"u64", 64, 0}
+	[SC_U64] = {"u64", 64, 0}, [SC_USIZE] = {"usize", 64, 0}
 };
 
 static uint64_t scalar_mask(enum scalar_kind kind)
@@ -742,6 +742,12 @@ static ouro_v *scalar_from_nat(ouro_env *env, ouro_v *value)
 	return word_from_nat(value, scalar_mask(kind) ^ scalar_sign(kind));
 }
 
+static ouro_v *scalar_literal(ouro_env *env, ouro_v *value)
+{
+	enum scalar_kind kind = (enum scalar_kind)env->v->n;
+	return ouro_nat_u64(ouro_nat_low64(value) & scalar_mask(kind));
+}
+
 static ouro_v *scalar_to_nat(ouro_env *env, ouro_v *value)
 {
 	(void)scalar_bits((enum scalar_kind)env->v->n, value);
@@ -806,6 +812,8 @@ static ouro_v *scalar_primitive(const char *name)
 		if (strncmp(name, scalar_kinds[k].key, length) != 0 || name[length] != '.')
 			continue;
 		suffix = name + length + 1;
+		if (!floating && strcmp(suffix, "literal") == 0)
+			return ouro_clos(scalar_literal, ouro_cons(ouro_nat((unsigned long)k), NULL));
 		if (!floating && strcmp(suffix, "from_nat.checked") == 0)
 			return ouro_clos(scalar_from_nat, ouro_cons(ouro_nat((unsigned long)k), NULL));
 		if (!floating && strcmp(suffix, "to_nat.bits") == 0)
@@ -1724,13 +1732,44 @@ static ouro_v *f_str_eq(ouro_env *env, ouro_v *a)
 	return ouro_clos(f_str_eq_b, ouro_cons(a, 0));
 }
 
+static const char *string_find_bytes(const char *s, size_t size, const char *pat, size_t width)
+{
+	const char *limit;
+	const char *candidate = s;
+	if (width == 0)
+		return s;
+	if (width > size)
+		return 0;
+	if (width == 1)
+		return (const char *)memchr(s, (unsigned char)pat[0], size);
+	limit = s + (size - width + 1U);
+	while ((candidate = (const char *)memchr(candidate, (unsigned char)pat[0],
+						 (size_t)(limit - candidate))) != 0) {
+		if (memcmp(candidate + 1, pat + 1, width - 1U) == 0)
+			return candidate;
+		candidate++;
+	}
+	return 0;
+}
+
+static const char *require_string_input_bytes(ouro_v *value, unsigned long *len, char **owned)
+{
+	const char *bytes = checked_string_input_bytes(value, len, owned);
+	if (bytes == 0) {
+		fputs("ouro run: cannot read string bytes\n", stderr);
+		exit(70);
+	}
+	return bytes;
+}
+
 static ouro_v *str_starts_run(ouro_env *env, ouro_v *pre_v)
 {
+	unsigned long size, width;
 	char *owned_s = 0;
 	char *owned_pre = 0;
-	const char *s = string_input_cstr(env->v, &owned_s);
-	const char *pre = string_input_cstr(pre_v, &owned_pre);
-	int ok = s != 0 && pre != 0 && strncmp(s, pre, strlen(pre)) == 0;
+	const char *s = require_string_input_bytes(env->v, &size, &owned_s);
+	const char *pre = require_string_input_bytes(pre_v, &width, &owned_pre);
+	int ok = width <= size && memcmp(s, pre, width) == 0;
 	free(owned_s);
 	free(owned_pre);
 	return v_bool(ok);
@@ -1744,14 +1783,12 @@ static ouro_v *f_str_starts(ouro_env *env, ouro_v *s)
 
 static ouro_v *str_ends_run(ouro_env *env, ouro_v *suf_v)
 {
+	unsigned long size, width;
 	char *owned_s = 0;
 	char *owned_suf = 0;
-	const char *s = string_input_cstr(env->v, &owned_s);
-	const char *suf = string_input_cstr(suf_v, &owned_suf);
-	size_t s_len = s != 0 ? strlen(s) : 0;
-	size_t suf_len = suf != 0 ? strlen(suf) : 0;
-	int ok = s != 0 && suf != 0 && s_len >= suf_len &&
-		 memcmp(s + s_len - suf_len, suf, suf_len) == 0;
+	const char *s = require_string_input_bytes(env->v, &size, &owned_s);
+	const char *suf = require_string_input_bytes(suf_v, &width, &owned_suf);
+	int ok = width <= size && memcmp(s + (size - width), suf, width) == 0;
 	free(owned_s);
 	free(owned_suf);
 	return v_bool(ok);
@@ -1763,41 +1800,26 @@ static ouro_v *f_str_ends(ouro_env *env, ouro_v *s)
 	return ouro_clos(str_ends_run, ouro_cons(s, 0));
 }
 
-static ouro_v *str_contains_run(ouro_env *env, ouro_v *pat_v)
+static int string_find_value(ouro_v *input, ouro_v *pattern, unsigned long *offset)
 {
 	unsigned long size = 0;
 	unsigned long width = 0;
 	char *owned_s = 0;
 	char *owned_pat = 0;
-	const char *s = checked_string_input_bytes(env->v, &size, &owned_s);
-	const char *pat = checked_string_input_bytes(pat_v, &width, &owned_pat);
-	int ok = 0;
-	if (s == 0 || pat == 0) {
-		free(owned_s);
-		free(owned_pat);
-		fputs("ouro run: string search allocation failed\n", stderr);
-		exit(70);
-	}
-	if (width == 0)
-		ok = 1;
-	else if (width == 1)
-		ok = memchr(s, (unsigned char)pat[0], (size_t)size) != 0;
-	else if (width <= size) {
-		const char *candidate = s;
-		const char *limit = s + (size - width + 1UL);
-
-		while ((candidate = (const char *)memchr(candidate,
-				(unsigned char)pat[0], (size_t)(limit - candidate))) != 0) {
-			if (memcmp(candidate + 1, pat + 1, (size_t)(width - 1UL)) == 0) {
-				ok = 1;
-				break;
-			}
-			candidate++;
-		}
-	}
+	const char *s = require_string_input_bytes(input, &size, &owned_s);
+	const char *pat = require_string_input_bytes(pattern, &width, &owned_pat);
+	const char *found = string_find_bytes(s, size, pat, width);
+	int ok = found != 0;
+	if (ok && offset != 0)
+		*offset = (unsigned long)(found - s);
 	free(owned_s);
 	free(owned_pat);
-	return v_bool(ok);
+	return ok;
+}
+
+static ouro_v *str_contains_run(ouro_env *env, ouro_v *pat_v)
+{
+	return v_bool(string_find_value(env->v, pat_v, 0));
 }
 
 static ouro_v *f_str_contains(ouro_env *env, ouro_v *s)
@@ -1808,16 +1830,8 @@ static ouro_v *f_str_contains(ouro_env *env, ouro_v *s)
 
 static ouro_v *str_index_run(ouro_env *env, ouro_v *pat_v)
 {
-	char *owned_s = 0;
-	char *owned_pat = 0;
-	const char *s = string_input_cstr(env->v, &owned_s);
-	const char *pat = string_input_cstr(pat_v, &owned_pat);
-	const char *found = s != 0 && pat != 0 ? strstr(s, pat) : 0;
-	ouro_v *result = found != 0 ? v_just(ouro_nat((unsigned long)(found - s))) :
-					 v_nothing();
-	free(owned_s);
-	free(owned_pat);
-	return result;
+	unsigned long offset;
+	return string_find_value(env->v, pat_v, &offset) ? v_just(ouro_nat(offset)) : v_nothing();
 }
 
 static ouro_v *f_str_index(ouro_env *env, ouro_v *s)
@@ -1830,6 +1844,10 @@ static ouro_v *string_list_cons_slice(const char *s, size_t start, size_t end,
 				       ouro_v *tail)
 {
 	ouro_v *cell[2];
+	if (end - start > INT_MAX) {
+		fputs("ouro run: string segment exceeds host capacity\n", stderr);
+		exit(70);
+	}
 	cell[0] = ouro_str_copy_prefix(s + start, (unsigned long)(end - start));
 	cell[1] = tail;
 	return ouro_ctor(1, 2, cell);
@@ -1837,24 +1855,29 @@ static ouro_v *string_list_cons_slice(const char *s, size_t start, size_t end,
 
 static ouro_v *str_split_run(ouro_env *env, ouro_v *sep_v)
 {
+	unsigned long size;
 	char *owned = 0;
-	const char *s = string_input_cstr(env->v, &owned);
-	unsigned long sep = nat_u(sep_v);
+	const char *s = require_string_input_bytes(env->v, &size, &owned);
+	uint64_t sep;
 	ouro_v *list = ouro_ctor(0, 0, 0);
-	size_t end;
+	size_t end = size;
 	size_t i;
-	if (s == 0)
-		return list_cons_str("", list);
-	if (sep > 255UL) {
-		list = list_cons_str(s, list);
-		free(owned);
-		return list;
+	if (!ouro_nat_to_u64(sep_v, &sep)) {
+		/* A successor chain can push a packed Nat past UINT64_MAX. */
+		while (sep_v != 0 && sep_v->tag == 1 && sep_v->n == 1)
+			sep_v = OURO_F(sep_v, 0);
+		if (sep_v == 0 || sep_v->tag != OURO_TAG_BIG_NAT || sep_v->n < 2) {
+			fputs("ouro run: invalid string split separator\n", stderr);
+			exit(70);
+		}
+		sep = UINT8_MAX + 1U;
 	}
-	end = strlen(s);
-	for (i = end; i > 0; i--) {
-		if ((unsigned char)s[i - 1] == (unsigned char)sep) {
-			list = string_list_cons_slice(s, i, end, list);
-			end = i - 1;
+	if (sep <= UINT8_MAX) {
+		for (i = end; i > 0; i--) {
+			if ((unsigned char)s[i - 1] == sep) {
+				list = string_list_cons_slice(s, i, end, list);
+				end = i - 1;
+			}
 		}
 	}
 	list = string_list_cons_slice(s, 0, end, list);
@@ -1870,53 +1893,48 @@ static ouro_v *f_str_split(ouro_env *env, ouro_v *s)
 
 static ouro_v *str_replace_run(ouro_env *env, ouro_v *rep_v)
 {
+	unsigned long s_len, pat_len, rep_len;
 	char *owned_s = 0;
 	char *owned_pat = 0;
 	char *owned_rep = 0;
-	const char *s = string_input_cstr(ouro_get(env, 1), &owned_s);
-	const char *pat = string_input_cstr(ouro_get(env, 0), &owned_pat);
-	const char *rep = string_input_cstr(rep_v, &owned_rep);
-	size_t s_len;
-	size_t pat_len;
-	size_t rep_len;
+	const char *s = require_string_input_bytes(ouro_get(env, 1), &s_len, &owned_s);
+	const char *pat = require_string_input_bytes(ouro_get(env, 0), &pat_len, &owned_pat);
+	const char *rep = require_string_input_bytes(rep_v, &rep_len, &owned_rep);
 	size_t count = 0;
-	size_t out_len;
+	size_t out_len = s_len;
+	const char *end = s + s_len;
 	const char *scan;
 	const char *found;
 	char *out;
 	char *dst;
 	ouro_v *result;
-	if (s == 0 || pat == 0 || rep == 0 || pat[0] == 0) {
-		result = owned_str(s != 0 ? s : "");
-		goto done;
+	if (pat_len != 0) {
+		for (scan = s; (found = string_find_bytes(scan, (size_t)(end - scan), pat, pat_len)) != 0;
+		     scan = found + pat_len)
+			count++;
 	}
-	s_len = strlen(s);
-	pat_len = strlen(pat);
-	for (scan = s; (found = strstr(scan, pat)) != 0; scan = found + pat_len)
-		count++;
-	if (count == 0) {
-		result = ouro_str_copy_prefix(s, (unsigned long)s_len);
-		goto done;
-	}
-	rep_len = strlen(rep);
-	if (rep_len >= pat_len) {
+	if (rep_len > pat_len && count != 0) {
 		size_t growth = rep_len - pat_len;
-		if (growth != 0 && count > (SIZE_MAX - s_len - 1U) / growth) {
-			result = owned_str("");
-			goto done;
-		}
-		out_len = s_len + count * growth;
-	} else {
-		out_len = s_len - count * (pat_len - rep_len);
+		if (s_len > INT_MAX || count > ((size_t)INT_MAX - s_len) / growth)
+			goto too_long;
+		out_len += count * growth;
+	} else if (pat_len > rep_len) {
+		out_len -= count * (pat_len - rep_len);
+	}
+	if (out_len > INT_MAX)
+		goto too_long;
+	if (count == 0) {
+		result = ouro_str_copy_prefix(s, s_len);
+		goto done;
 	}
 	out = (char *)malloc(out_len + 1U);
 	if (out == 0) {
-		result = owned_str("");
-		goto done;
+		fputs("ouro run: string replacement allocation failed\n", stderr);
+		exit(70);
 	}
 	dst = out;
 	scan = s;
-	while ((found = strstr(scan, pat)) != 0) {
+	while ((found = string_find_bytes(scan, (size_t)(end - scan), pat, pat_len)) != 0) {
 		size_t prefix_len = (size_t)(found - scan);
 		memcpy(dst, scan, prefix_len);
 		dst += prefix_len;
@@ -1924,7 +1942,7 @@ static ouro_v *str_replace_run(ouro_env *env, ouro_v *rep_v)
 		dst += rep_len;
 		scan = found + pat_len;
 	}
-	memcpy(dst, scan, s_len - (size_t)(scan - s) + 1U);
+	memcpy(dst, scan, (size_t)(end - scan));
 	result = ouro_str_copy_prefix(out, (unsigned long)out_len);
 	free(out);
 done:
@@ -1932,6 +1950,9 @@ done:
 	free(owned_pat);
 	free(owned_rep);
 	return result;
+too_long:
+	fputs("ouro run: string replacement exceeds host capacity\n", stderr);
+	exit(70);
 }
 
 static ouro_v *f_str_replace_pat(ouro_env *env, ouro_v *pat)
@@ -1979,14 +2000,12 @@ static int string_ws(unsigned char c)
 
 static ouro_v *f_str_tokens(ouro_env *env, ouro_v *s_v)
 {
+	unsigned long size;
 	char *owned = 0;
-	const char *s = string_input_cstr(s_v, &owned);
+	const char *s = require_string_input_bytes(s_v, &size, &owned);
 	ouro_v *list = ouro_ctor(0, 0, 0);
-	size_t i;
+	size_t i = size;
 	(void)env;
-	if (s == 0)
-		return list;
-	i = strlen(s);
 	while (i > 0) {
 		size_t end;
 		while (i > 0 && string_ws((unsigned char)s[i - 1]))
@@ -2428,25 +2447,32 @@ static ouro_v *f_fs_rename(ouro_env *env, ouro_v *src)
 static ouro_v *stdin_bytes_run(ouro_env *env, ouro_v *u)
 {
 	unsigned long want = nat_u(env->v);
-	char *buf;
+	unsigned char byte;
+	unsigned char *buf;
 	size_t got;
 	ouro_v *r;
 	(void)u;
 	if (want == 0)
 		return owned_str("");
-	if (want == 1) {
-		unsigned char byte = 0;
-
-		got = fread(&byte, 1, 1, stdin);
-		return ouro_packed(&byte, (unsigned long)got);
+	if (want > INT_MAX) {
+		fputs("ouro run: stdin_read_bytes: requested size exceeds the string limit\n", stderr);
+		exit(70);
 	}
-	buf = (char *)malloc(want + 1UL);
-	if (buf == 0)
-		return owned_str("");
+	buf = want == 1 ? &byte : (unsigned char *)malloc((size_t)want);
+	if (buf == 0) {
+		fputs("ouro run: stdin_read_bytes: allocation failed\n", stderr);
+		exit(70);
+	}
 	got = fread(buf, 1, (size_t)want, stdin);
-	buf[got] = 0;
-	r = ouro_packed((const unsigned char *)buf, (unsigned long)got);
-	free(buf);
+	if (ferror(stdin)) {
+		if (buf != &byte)
+			free(buf);
+		fputs("ouro run: stdin_read_bytes: read failed\n", stderr);
+		exit(73);
+	}
+	r = ouro_packed(buf, (unsigned long)got);
+	if (buf != &byte)
+		free(buf);
 	return r;
 }
 

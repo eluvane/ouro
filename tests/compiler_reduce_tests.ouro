@@ -185,7 +185,8 @@ def reduce_normal_open_fix : ReduceTest :=
       CLam reduce_test_nat (CLam reduce_test_nat (CApp(CApp(self, CRel 1), CRel 0))) in
     reduce_normal_expect "fix unfolding preserves the scope of an open prefix argument"
       (normalize_fix_application (fun (term : CoreTerm) => Normalized CoreTerm term)
-        1 50 1 2 annotation body ([open_argument] : List CoreTerm) reduce_test_zero (CRel 7))
+        1 (check_environment_from_entries reduce_test_signature)
+        50 1 2 annotation body ([open_argument] : List CoreTerm) reduce_test_zero (CRel 7))
       (CApp(CApp(unfolded, open_argument), reduce_test_zero));
 
 def reduce_normal_tests : List ReduceTest :=
@@ -197,7 +198,8 @@ def reduce_normal_tests : List ReduceTest :=
     let fix_application (fuel : Nat) (index : Nat) (prefix : CoreTerm) (argument : CoreTerm)
         : NormalizeResult CoreTerm :=
       normalize_fix_application (fun (term : CoreTerm) => Normalized CoreTerm term)
-        fuel 50 index 2 (CPi reduce_test_nat (CPi reduce_test_nat reduce_test_nat)) fix_body
+        fuel (check_environment_from_entries reduce_normal_signature)
+        50 index 2 (CPi reduce_test_nat (CPi reduce_test_nat reduce_test_nat)) fix_body
         ([prefix] : List CoreTerm) argument (CRel 7) in
     [ reduce_normal_exhaust CoreTerm "normalize zero fuel has no term"
         (reduce_normal_reduce 0 reduce_test_zero)
@@ -322,6 +324,19 @@ def reduce_normal_tests : List ReduceTest :=
         (CApp(CApp(fix_body, applied_constructor), CRel 1))
     , reduce_normal_exhaust CoreTerm "fix needs fuel for the structural constructor head"
         (fix_application 1 0 applied_constructor (CRel 1))
+    , reduce_normal_expect "fix waits for the field of a partial successor"
+        (fix_application 1 0 (CConstruct 10 1 0) (CRel 1)) (CRel 7)
+    , reduce_normal_expect "fix waits after the uniform parameter of a box"
+        (fix_application 2 0 (CApp (CConstruct 30 0 1) reduce_test_nat) (CRel 1)) (CRel 7)
+    , reduce_normal_expect "fix unfolds after the uniform parameter and field of a box"
+        (fix_application 3 0 (CApp (CApp (CConstruct 30 0 1) reduce_test_nat) reduce_test_zero) (CRel 1))
+        (CApp (CApp fix_body (CApp (CApp (CConstruct 30 0 1) reduce_test_nat) reduce_test_zero)) (CRel 1))
+    , reduce_normal_fault CoreTerm "fix rejects inconsistent constructor parameters" NormalizeFixArgument
+        (fix_application 2 0 (CConstruct 30 0 0) (CRel 1))
+    , reduce_normal_fault CoreTerm "fix rejects an unknown constructor" NormalizeFixArgument
+        (fix_application 2 0 (CConstruct 10 2 0) (CRel 1))
+    , reduce_normal_fault CoreTerm "fix rejects an extra argument to zero" NormalizeFixArgument
+        (fix_application 2 0 (CApp reduce_test_zero reduce_test_zero) (CRel 1))
     , reduce_normal_open_fix
     , reduce_normal_expect "fix stays stuck when the selected prefix argument is neutral"
         (fix_application 1 0 (CRel 1) reduce_test_zero) (CRel 7)
@@ -424,4 +439,26 @@ def reduce_normal_work_tests : List ReduceTest :=
         (conv_checked_limited_indexed 0 2 sig product product) True
     ];
 
-def main : IO Unit := reduce_tests_run (append ReduceTest reduce_normal_tests reduce_normal_work_tests);
+private def reduce_indexed_constructor_tests : List ReduceTest :=
+    let alias (typ : CoreTerm) : CoreTerm := CApp (CConst 33) typ in
+    let indexed (parameter : CoreTerm) : CoreTerm := CApp (CApp (CInd 34) parameter) reduce_test_zero in
+    let fields : CoreTerm := CPi (CRel 0) (alias (indexed (CRel 1))) in
+    let family : IndDecl := MkIndDecl 34 [MkParam 35 (CSort 0)] [reduce_test_nat] 0
+      [MkCtor 36 (CPi (CSort 0) (alias fields))] in
+    let sig : CheckEnvironment := check_environment_from_entries
+      [MkIndEntry 34 family, MkEntry 33 (CPi (CSort 1) (CSort 1)) (Just CoreTerm (CLam (CSort 1) (CRel 0))),
+       MkIndEntry 10 checker_test_nat_decl] in
+    let apply_fix (domain value : CoreTerm) : CoreTerm :=
+      CApp (CFix 50 0 1 (CPi domain reduce_test_nat) (CLam domain reduce_test_zero)) value in
+    let constructor : CoreTerm := CApp (CConstruct 34 0 1) reduce_test_nat in
+    let result : CoreTerm := indexed reduce_test_nat in
+    let partial : CoreTerm := apply_fix (CPi reduce_test_nat result) constructor in
+    let complete : CoreTerm := apply_fix result (CApp constructor reduce_test_zero) in
+    [reduce_normal_expect "fix waits for the field of an aliased constructor product"
+        (whnf_checked_indexed 100 sig partial) partial,
+     reduce_normal_expect "fix unfolds at an aliased indexed family result"
+        (whnf_checked_indexed 100 sig complete) reduce_test_zero];
+
+def main : IO Unit :=
+    reduce_tests_run (append ReduceTest reduce_normal_tests
+      (append ReduceTest reduce_indexed_constructor_tests reduce_normal_work_tests));

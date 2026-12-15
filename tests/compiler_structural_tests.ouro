@@ -176,6 +176,11 @@ def structural_test_match_order : List Test :=
     let expected (arities : List Nat) (bodies : List Surface) : Surface :=
       SCase (MkCaseInfo 7 0 arities) (SLam 0 (SInd 7) (SVar 5)) (SVar 3) bodies in
     let same : Surface -> Surface -> Bool := compiler_test_surface_equal 20 in
+    let logical (op : Nat) : Surface :=
+      vsurf_or_hole (lower_run 8 roles (Just Surface (SInd 8)) (Nothing Nat) [MkPair Nat Surface 74 (SInd 8)]
+        (LExpr (EApp (EApp (EOperator op Z) (EVar 42)) (EVar 74)))) in
+    let decision : List Surface -> Surface :=
+      SCase (MkCaseInfo 8 0 [0, 0]) (SLam 0 (SInd 8) (SInd 8)) (SConstruct 8 1 0) in
     [ assert_true "packed match orders 32 reversed branches with their declared arities"
         structural_test_wide_match
     , assert_true "arity search keeps the first duplicate and treats a missing index as zero"
@@ -188,12 +193,20 @@ def structural_test_match_order : List Test :=
     , assert_true "Nat selection skips a repeated family and accepts interleaved rows"
         (same (lower_nat_env roles 1) one)
     , assert_true "range roles preserve constructor indices and the inclusive bound"
-        (same (vsurf_or_hole (lower_xvrange roles 0 1 True))
+        (same (vsurf_or_hole (lower_xvrange 0 roles (Nothing Nat) [] 0 1 True))
           (SApp (SApp (SApp (SApp (SConstruct 3 0 0) zero) one) one) (SConstruct 8 1 0)))
     , assert_true "if accepts a two-constructor Bool role and preserves branch order"
         (same (vsurf_or_hole (lower_run 8 roles (Just Surface (SInd 2)) (Nothing Nat) []
           (LExpr (EIf (EVar 41) (ENat 0) (ENat 1)))))
           (SCase (MkCaseInfo 8 0 [0, 0]) (SLam 0 (SInd 8) (SInd 2)) (SConstruct 8 0 0) [zero, one]))
+    , assert_true "and places its right input only in the True branch"
+        (same (logical opAnd) (decision [SVar 74, SConstruct 8 1 0]))
+    , assert_true "or places its right input only in the False branch"
+        (same (logical opOr) (decision [SConstruct 8 0 0, SVar 74]))
+    , assert_true "a complete match rejects an extra constructor of another family"
+        (same (finish_match roles (Just Surface (SInd 8)) (SVar 3) (ReadyMatch 8 0 [] (SInd 8))
+          [MkPair Nat Surface 41 (SVar 6), MkPair Nat Surface 42 (SVar 7), MkPair Nat Surface 43 (SVar 8)])
+          (SConst 0))
     , assert_true "packed match keeps the first branch per index and skips shadowed names"
         (same (lower rows) (expected [1, 2, 0] [SHole 0, SVar 61, SHole 0]))
     , assert_true "packed match reserves every constructor slot for an incomplete branch list"
@@ -964,6 +977,8 @@ def structural_test_named_calls : List Test :=
     , assert_true "direct AST positional argument after a label is rejected"
         (structural_named_rejected
           [MkPair Nat Expr 2 (EVar 40), MkPair Nat Expr 0 (EVar 41)])
+    , assert_true "fresh binders clear the Nat implementation name of an operator"
+        (if let Just name := spread_max_expr 8 (EApp (EOperator 3 97) (EVar 40)) then eqNat name 97 else False)
     , assert_true "duplicate named label is rejected"
         (structural_named_rejected
           [MkPair Nat Expr 2 (EVar 40), MkPair Nat Expr 2 (EVar 41)])

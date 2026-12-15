@@ -90,22 +90,63 @@ def normalize_stuck_application (function : CoreTerm) (argument : CoreTerm) : No
     | CCase _ _ _ _ => Normalized(CoreTerm, CApp function argument)
     | CFix _ _ _ _ _ => Normalized(CoreTerm, CApp function argument) end;
 
--- Keep the fuel boundary of app_spine_checked, including the terminal head.
-private def fix_argument_has_constructor_head : Nat -> CoreTerm -> NormalizeResult Bool :=
-  fix check_head (fuel : Nat) (term : CoreTerm) : NormalizeResult Bool := match fuel with
+-- A partial constructor is a function. Unfolding on it would distinguish
+-- it from its eta expansion after substitution.
+private def fix_constructor_result (fuel family : Nat) (term : CoreTerm) : NormalizeResult Bool :=
+    normalize_bind Spine Bool (app_spine_checked fuel term) (fun (spine : Spine) =>
+      let (MkSpine target _) := spine in
+      let valid : Bool := if let CInd name := (target : CoreTerm) then eqNat name family else False in
+      if valid then Normalized Bool True else NormalizeMalformed Bool NormalizeFixArgument);
+
+private def fix_constructor_fields (reduce : CoreTerm -> NormalizeResult CoreTerm)
+    (fuel family : Nat) : Nat -> CoreTerm -> NormalizeResult Bool :=
+  fix consume (count : Nat) (current : CoreTerm) : NormalizeResult Bool :=
+    let invalid : NormalizeResult Bool := NormalizeMalformed Bool NormalizeFixArgument in
+    let inspect (head : CoreTerm) : NormalizeResult Bool :=
+      match head with
+      | CPi _ codomain => match count with
+          | Z => Normalized Bool False
+          | S rest => consume rest codomain end
+      | CInd name => if andb (eqNat count Z) (eqNat name family) then Normalized Bool True else invalid
+      | CApp _ _ => if eqNat count Z then fix_constructor_result fuel family head else invalid
+      | CRel _ => invalid | CSort _ => invalid | CLam _ _ => invalid | CLetIn _ _ _ => invalid
+      | CConst _ => invalid | CConstruct _ _ _ => invalid | CCase _ _ _ _ => invalid
+      | CFix _ _ _ _ _ => invalid | CStrBytes _ _ => invalid | CStrLit _ _ => invalid
+      end in
+    let product : Bool := if let CPi _ _ := current then True else False in
+    let family_head : Bool := if let CInd _ := current then True else False in
+    if orb product family_head then inspect current
+    else normalize_bind CoreTerm Bool (reduce current) inspect;
+
+private def fix_constructor_ready (reduce : CoreTerm -> NormalizeResult CoreTerm)
+    (sig : CheckEnvironment) (fuel family index nparams supplied : Nat) : NormalizeResult Bool :=
+    let invalid : NormalizeResult Bool := NormalizeMalformed Bool NormalizeFixArgument in
+    if let Just decl := (check_environment_ind family sig : Maybe IndDecl) then
+      let (MkIndDecl _ params _ _ ctors) := decl in
+      if eqNat nparams (length Param params) then
+        if let Just ctor := (compiler_nth Ctor ctors index : Maybe Ctor) then
+          let (MkCtor _ typ) := ctor in
+          fix_constructor_fields reduce fuel family supplied typ
+        else invalid
+      else invalid
+    else invalid;
+
+private def fix_argument_ready (reduce : CoreTerm -> NormalizeResult CoreTerm) (sig : CheckEnvironment)
+    (fuel : Nat) (value : CoreTerm) : NormalizeResult Bool :=
+  (fix check_head (budget : Nat) (term : CoreTerm) (supplied : Nat) : NormalizeResult Bool := match budget with
     | Z => NormalizeExhausted Bool
-    | S remaining => match term with | CApp function _ => check_head remaining function
-        | CConstruct _ _ _ => Normalized Bool True
+    | S remaining => match term with | CApp function _ => check_head remaining function (S supplied)
+        | CConstruct family index nparams => fix_constructor_ready reduce sig fuel family index nparams supplied
         | CRel _ => Normalized Bool False | CSort _ => Normalized Bool False
         | CPi _ _ => Normalized Bool False | CLam _ _ => Normalized Bool False
         | CLetIn _ _ _ => Normalized Bool False | CConst _ => Normalized Bool False
         | CInd _ => Normalized Bool False | CCase _ _ _ _ => Normalized Bool False
         | CFix _ _ _ _ _ => Normalized Bool False
         | CStrBytes _ _ => Normalized Bool False | CStrLit _ _ => Normalized Bool False end
-    end;
+    end) fuel value Z;
 
 def normalize_fix_application (reduce : CoreTerm -> NormalizeResult CoreTerm)
-    (fuel : Nat) (name : Nat) (rec_arg : Nat) (arity : Nat)
+    (fuel : Nat) (sig : CheckEnvironment) (name : Nat) (rec_arg : Nat) (arity : Nat)
     (annotation : CoreTerm) (body : CoreTerm) (arguments : List CoreTerm)
     (argument : CoreTerm) (stuck : CoreTerm) : NormalizeResult CoreTerm :=
     let selected : Maybe CoreTerm :=
@@ -117,8 +158,8 @@ def normalize_fix_application (reduce : CoreTerm -> NormalizeResult CoreTerm)
     match selected with | Nothing => Normalized CoreTerm stuck
     | Just structural => normalize_bind CoreTerm CoreTerm (reduce structural)
           (fun (value : CoreTerm) =>
-            normalize_bind Bool CoreTerm (fix_argument_has_constructor_head fuel value)
-              (fun (has_constructor_head : Bool) => match has_constructor_head with
+            normalize_bind Bool CoreTerm (fix_argument_ready reduce sig fuel value)
+              (fun (ready : Bool) => match ready with
                 | False => Normalized CoreTerm stuck
                 | True =>
                     -- Arguments are already in the caller's scope. Lifting
@@ -150,7 +191,7 @@ def normalize_application (reduce : CoreTerm -> NormalizeResult CoreTerm)
                       | Nothing => normalize_stuck_application function argument
                       | Just value => Normalized CoreTerm value end)
                 | YesFix name rec_arg arity annotation body =>
-                    normalize_fix_application reduce fuel name rec_arg arity annotation body
+                    normalize_fix_application reduce fuel sig name rec_arg arity annotation body
                       arguments argument (CApp function argument)
                 end
             end)

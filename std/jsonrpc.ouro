@@ -168,7 +168,7 @@ private def rpc_duplicate_members (fields : List (Pair String Json)) : Bool :=
     (fix scan (remaining : List (Pair String Json)) (seen : List String) : Bool := match remaining with
       | Nil => False
       | Cons field rest => match field with | MkPair key _ =>
-          if mem String prim_string_eq key seen then True else scan rest (Cons String key seen)
+          mem String prim_string_eq key seen || scan rest (Cons String key seen)
         end
       end) fields (Nil String);
 
@@ -186,9 +186,7 @@ private def rpc_decode_id (value : Json) : Either RpcDecodeError RpcId := match 
     | JNum lexeme =>
       if json_number_valid lexeme then Right RpcDecodeError RpcId (RpcNumberId lexeme)
       else Left RpcDecodeError RpcId (RpcInvalidMember "id")
-    | JBool _ => Left RpcDecodeError RpcId (RpcInvalidMember "id")
-    | JArr _ => Left RpcDecodeError RpcId (RpcInvalidMember "id")
-    | JObj _ => Left RpcDecodeError RpcId (RpcInvalidMember "id")
+    | JBool _ | JArr _ | JObj _ => Left RpcDecodeError RpcId (RpcInvalidMember "id")
     end;
 
 private def rpc_decode_params (value : Maybe Json) : Either RpcDecodeError RpcParams := match value with
@@ -196,17 +194,13 @@ private def rpc_decode_params (value : Maybe Json) : Either RpcDecodeError RpcPa
     | Just params => match params with
       | JArr items => Right RpcDecodeError RpcParams (RpcPositionalParams items)
       | JObj fields => Right RpcDecodeError RpcParams (RpcNamedParams fields)
-      | JNull => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
-      | JBool _ => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
-      | JNum _ => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
-      | JStr _ => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
+      | JNull | JBool _ | JNum _ | JStr _ => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
       end
     end;
 
 private def rpc_error_code_valid (lexeme : String) : Bool :=
     let start : Nat := if eq_nat (json_ch_at lexeme 0) 45 then 1 else 0 in
-    if eq_nat (json_consume_digits lexeme start) (prim_string_length lexeme) then json_number_valid lexeme
-    else False;
+    eq_nat (json_consume_digits lexeme start) (prim_string_length lexeme) && json_number_valid lexeme;
 
 private def rpc_decode_error_object (value : Json) : Either RpcDecodeError RpcErrorObject :=
     if let JObj fields := value then
@@ -274,8 +268,8 @@ private def rpc_decode_message (value : Json) : Either RpcDecodeError RpcMessage
     else Left RpcDecodeError RpcMessage RpcExpectedObject;
 
 private def rpc_message_is_call (message : RpcMessage) : Bool := match message with
-    | RpcRequest _ _ _ => True | RpcNotification _ _ => True
-    | RpcSuccess _ _ => False | RpcErrorResponse _ _ => False
+    | RpcRequest _ _ _ | RpcNotification _ _ => True
+    | RpcSuccess _ _ | RpcErrorResponse _ _ => False
     end;
 
 private def rpc_decode_batch (items : List Json) : Either RpcDecodeError RpcEnvelope := match items with
@@ -357,8 +351,8 @@ def rpc_correlate_responses (pending : List String) (envelope : RpcEnvelope)
     let correlate : RpcCorrelationState -> RpcMessage -> Either RpcCorrelationError RpcCorrelationState :=
       fun (state : RpcCorrelationState) (message : RpcMessage) => match message with
         | RpcSuccess id _ => rpc_correlate_id state id | RpcErrorResponse id _ => rpc_correlate_id state id
-        | RpcRequest _ _ _ => Left RpcCorrelationError RpcCorrelationState RpcExpectedResponse
-        | RpcNotification _ _ => Left RpcCorrelationError RpcCorrelationState RpcExpectedResponse
+        | RpcRequest _ _ _ | RpcNotification _ _ =>
+            Left RpcCorrelationError RpcCorrelationState RpcExpectedResponse
         end in
     let initial : RpcCorrelationState := RpcPendingIds pending (Nil String) in
     let result : Either RpcCorrelationError RpcCorrelationState := match envelope with

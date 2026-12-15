@@ -134,6 +134,13 @@ bindings, case fields, and nested binders cannot stand in for an input that has
 not been introduced. A nonrecursive body may still return a function without
 an explicit lambda prefix.
 
+Reduction unfolds a fixpoint only when the selected argument reduces to
+a fully applied constructor. The checker counts uniform parameters and
+fields using the constructor type in the checked environment. A partial
+constructor such as `S` must stay neutral, just like `fun (n : Nat) => S n`.
+Otherwise substituting a fixpoint into two eta-equal terms could make
+only one of them reduce.
+
 An immediately applied nested fixpoint may inherit a strict-subterm witness
 from its initial structural argument. The application must supply at least its
 declared arity, and that argument must already be smaller than the enclosing

@@ -26,6 +26,7 @@ def mutations(seed: int) -> list[Mutation]:
     rows = [
         Mutation("lex-trailing-invalid", prefix + f"def {name} : Nat := {number};\n@", ("CErr code=11",)),
         Mutation("lex-unterminated-string", prefix + f'def {name} : String := "unfinished', ("CErr code=11",)),
+        Mutation("lex-empty-interpolation", prefix + f'def {name} : String := f"{{}}";', ("CErr code=11",)),
         Mutation("lex-bare-operator", prefix + "-", ("CErr code=11",)),
         Mutation("lex-fuel", prefix + f"def {name} : Nat := {number};", ("CErr code=12",), fuel=0),
         Mutation("checker-fuel", """inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
@@ -49,6 +50,8 @@ def {name} : Nat := (Full Nat {number}) ?? True;
                  + f"axiom {name} : Z;", ("CErr code=42",)),
         Mutation("sort-expected", prefix + f"def {name} : Z := Z;", ("CErr code=42",)),
         Mutation("unknown-intrinsic", prefix + f'intrinsic {name} : Type := "ouro.unknown.{seed}";', ("CErr code=47",)),
+        Mutation("static-opaque-value", prefix + f"axiom opaque : Nat;\nstatic def {name} : Nat := opaque;",
+                 ("CErr code=47",)),
         Mutation("duplicate-intrinsic-type", prefix + f'intrinsic {name} : Type := "ouro.string";', ("CErr code=45",)),
         Mutation("do-case-branch-type", prefix + IDENTITY_IO + f"""def {name} (flag : Bool) : IO Nat :=
   do let! value := match flag with

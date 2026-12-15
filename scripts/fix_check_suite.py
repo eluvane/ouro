@@ -51,8 +51,14 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(mode, "stderr")) fputs("unexpected diagnostic\n", stderr);
   if (!strcmp(mode, "damaged")) { puts("complete"); return 0; }
+  const char *count = argv[2];
+  const char *split = strchr(count, '+');
+  if (split) {
+    printf("ouro.fix-check.v1\t%.*s\t1\tcomplete\n", (int)(split - count), count);
+    count = split + 1;
+  }
   printf("ouro.fix-check.v1\t%s\t%s\tcomplete\n%s",
-         !strcmp(mode, "bytes") ? "0" : argv[2],
+         !strcmp(mode, "bytes") ? "0" : count,
          !strcmp(mode, "zero-units") ? "0" : !strcmp(mode, "noncanonical") ? "01" : "1",
          !strcmp(mode, "trailing") ? "extra\n" : "");
   return 0;
@@ -74,7 +80,7 @@ def run_suite(fixer: Path, out: Path) -> None:
     env["PYTHON"] = env["PYTHON3"] = str(out / "python-unavailable")
     rows = []
 
-    def invoke(name, command, *, source=None, success=True, contains="", worker_rejected=False):
+    def invoke(name, command, *, source=None, success=True, contains="", worker_rejected=False, failure_stdout=b""):
         result = subprocess.run([str(part) for part in command], cwd=out, env=env,
                                 input=source, capture_output=True, timeout=150)
         text = (result.stdout + result.stderr).decode("utf-8", errors="strict")
@@ -85,7 +91,7 @@ def run_suite(fixer: Path, out: Path) -> None:
             assert result.returncode == 1 and result.stderr, rows[-1]
             assert result.stdout.replace(b"\r\n", b"\n") == b"ouro.fix-check.v1\trejected\n", rows[-1]
         elif not success:
-            assert not result.stdout and result.stderr, rows[-1]
+            assert result.stdout.replace(b"\r\n", b"\n") == failure_stdout and result.stderr, rows[-1]
         assert contains in text, rows[-1]
         print("FIX_CHECK_OK", name, flush=True)
         return result
@@ -164,6 +170,37 @@ def run_suite(fixer: Path, out: Path) -> None:
         assert not result.stdout and not result.stderr and path.read_text(encoding="utf-8") == expected
         result = invoke("worker-full-closure", [worker, path, len(expected.encode())], source=expected.encode())
         assert result.stdout.decode().replace("\r\n", "\n") == f"ouro.fix-check.v1\t{len(expected.encode())}\t4\tcomplete\n"
+        original_bytes, edited_bytes = source.encode(), expected.encode()
+        counts = f"{len(original_bytes)}+{len(edited_bytes)}"
+        accepted = f"ouro.fix-check.v1\t{len(original_bytes)}\t4\tcomplete\n"
+        receipts = accepted + f"ouro.fix-check.v1\t{len(edited_bytes)}\t4\tcomplete\n"
+        packet = original_bytes + edited_bytes
+        result = invoke("worker-check-edit", [worker, path, counts], source=packet)
+        assert result.stdout.decode().replace("\r\n", "\n") == receipts
+        edit_file = out / "edit-frame"
+        edit_file.write_bytes(packet)
+        result = invoke("worker-file-edit", [worker, path, "pair-file", edit_file, counts])
+        assert result.stdout.decode().replace("\r\n", "\n") == receipts
+        broken = expected.replace(":= left;", ":= missing;").encode()
+        candidate_rejection = (accepted + "ouro.fix-check.v1\trejected\n").encode()
+        invoke("worker-invalid-edit", [worker, path, f"{len(original_bytes)}+{len(broken)}"],
+               source=original_bytes + broken, success=False, contains="compiler rejected source",
+               failure_stdout=candidate_rejection)
+        (directory / "new-import.ouro").write_text(UNIT + "def bad : Unit := missing;\n", encoding="utf-8")
+        changed_import = b'import "new-import.ouro";\ndef main : Unit := UnitValue;\n'
+        invoke("worker-changed-import", [worker, path, f"{len(original_bytes)}+{len(changed_import)}"],
+               source=original_bytes + changed_import, success=False, contains="compiler rejected source",
+               failure_stdout=candidate_rejection)
+        invoke("worker-rejected-original", [worker, path, f"{len(broken)}+{len(edited_bytes)}"],
+               source=broken + edited_bytes, success=False, contains="compiler rejected source", worker_rejected=True)
+        assumed = (UNIT + "axiom external_value : Unit;\ndef static : Unit := UnitValue;\n"
+                   "def candidate_result : Unit := external_value;\n").encode()
+        made_static = assumed.replace(b"def candidate_result", b"static def candidate_result")
+        invoke("worker-new-static-requirement", [worker, path, f"{len(assumed)}+{len(made_static)}"],
+               source=assumed + made_static, success=False, contains="compiler rejected source:47:",
+               failure_stdout=f"ouro.fix-check.v1\t{len(assumed)}\t1\tcomplete\nouro.fix-check.v1\trejected\n".encode())
+        invoke("worker-short-edit", [worker, path, counts], source=packet[:-1], success=False,
+               contains="incomplete or excess edit bytes")
         result = invoke("worker-file-mode", [worker, path, "file", path])
         assert result.stdout.decode().replace("\r\n", "\n") == f"ouro.fix-check.v1\t{len(expected.encode())}\t4\tcomplete\n"
         overlay_root = directory / "overlay-root.ouro"

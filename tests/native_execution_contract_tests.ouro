@@ -1,0 +1,85 @@
+import "../compiler/native/execution_contracts.ouro", "../compiler/native/mir.ouro", "../compiler/native/mir_tail_loop.ouro",
+  "../compiler/native/mir_model.ouro", "../std/test.ouro";
+
+private def execution_test_call (target : Nat) : MirInstruction :=
+    MirCall MirNoGc (Nothing Nat) (MirDirect target) ([] : List MirValue);
+
+private def execution_test_function (id : Nat) (calls : List MirInstruction) : MirFunction :=
+    MirFunctionDef id [102] ([] : List MirLocal) ([] : List MirLocal) (Nothing MirType) 0
+      [MirBlockDef 0 calls (MirReturn (Nothing MirValue))];
+
+private def execution_test_program (functions : List MirFunction) : MirProgram :=
+    MirProgramDef functions ([] : List MirData) ([] : List MirLibrary) 1;
+
+private def execution_test_result (rule : NativeExecutionRule) (functions : List MirFunction)
+    : Either NativeExecutionFailure Unit :=
+    execution_contract_check mir_default_limits (execution_test_program functions) rule 1;
+
+private def execution_test_ok (rule : NativeExecutionRule) (functions : List MirFunction) : Bool :=
+    match execution_test_result rule functions with | Right _ => True | Left _ => False end;
+
+private def execution_test_diamond : List MirFunction :=
+    [execution_test_function 1 [execution_test_call 2, execution_test_call 3],
+     execution_test_function 2 [execution_test_call 4], execution_test_function 3 [execution_test_call 4],
+     execution_test_function 4 []];
+
+private def execution_test_cycle : List MirFunction :=
+    [execution_test_function 1 [execution_test_call 2], execution_test_function 2 [execution_test_call 1]];
+
+private def execution_test_indirect : MirInstruction :=
+    MirCall MirNoGc (Nothing Nat) (MirIndirect (MirSignatureOf ([] : List MirType) (Nothing MirType))
+      (MirUse 0)) ([] : List MirValue);
+
+private def execution_test_violation (rule : NativeExecutionRule) (functions : List MirFunction)
+    (expected : NativeExecutionFailure -> Bool) : Bool :=
+    match execution_test_result rule functions with | Right _ => False | Left error => expected error end;
+
+private def execution_test_lowered_tail : Bool :=
+    let tail : MirFunction := MirFunctionDef 2 [119] [MirLocalDef 0 MirU32] [MirLocalDef 1 MirU32]
+      (Just MirType MirU32) 0 [MirBlockDef 0 [MirCall MirNoGc (Just Nat 1) (MirDirect 2) [MirUse 0]]
+        (MirReturn (Just MirValue (MirUse 1)))] in
+    let program : MirProgram := execution_test_program [execution_test_function 1 [], tail] in
+    match mir_validate mir_default_limits program with | Left _ => False
+    | Right checked => match mir_tail_loop_program mir_default_limits checked with | Left _ => False
+      | Right candidate => match candidate with | Nothing => False
+        | Just optimized => match mir_validate mir_default_limits optimized with | Left _ => False
+          | Right _ => match execution_contract_check mir_default_limits optimized NativeTailRec 2 with
+            | Left _ => False | Right _ => True end end end end end;
+
+def native_execution_contract_tests : List Test :=
+    let opaque (error : NativeExecutionFailure) : Bool :=
+      if let NativeExecutionMissing id := (error : NativeExecutionFailure) then eq_nat id 8 else False in
+    let recursive (error : NativeExecutionFailure) : Bool :=
+      if let NativeExecutionRecursive id := (error : NativeExecutionFailure) then eq_nat id 1 else False in
+    let indirect (error : NativeExecutionFailure) : Bool :=
+      if let NativeExecutionIndirect id := (error : NativeExecutionFailure) then eq_nat id 1 else False in
+    let allocation (error : NativeExecutionFailure) : Bool :=
+      if let NativeExecutionAllocation id := (error : NativeExecutionFailure) then eq_nat id 2 else False in
+    let foreign : List MirFunction := [execution_test_function 1 [execution_test_call 8]] in
+    let unknown : List MirFunction := [execution_test_function 1 [execution_test_indirect]] in
+    let allocating : List MirFunction := [execution_test_function 1 [execution_test_call 2],
+      execution_test_function 2 [MirManagedAlloc 0 8 9 10 (MirUse 1)]] in
+    let loop : MirFunction := MirFunctionDef 1 [102] ([] : List MirLocal) ([] : List MirLocal)
+      (Nothing MirType) 0 [MirBlockDef 0 [] (MirJump 0)] in
+    [assert_true "noalloc permits a cycle of local allocation-free functions"
+       (execution_test_ok NativeNoAlloc execution_test_cycle),
+     assert_true "noalloc follows allocation through direct calls"
+       (execution_test_violation NativeNoAlloc allocating allocation),
+     assert_true "noalloc rejects an external NoGc call" (execution_test_violation NativeNoAlloc foreign opaque),
+     assert_true "noalloc rejects an indirect NoGc call" (execution_test_violation NativeNoAlloc unknown indirect),
+     assert_true "tailrec checks a shared callee once" (execution_test_ok NativeTailRec execution_test_diamond),
+     assert_true "tailrec accepts a verified self-call rewritten to a loop" execution_test_lowered_tail,
+     assert_true "tailrec accepts a loop backedge" (execution_test_ok NativeTailRec [loop]),
+     assert_true "tailrec rejects direct recursive frames"
+       (execution_test_violation NativeTailRec [execution_test_function 1 [execution_test_call 1]] recursive),
+     assert_true "tailrec rejects a mutually recursive cycle"
+       (execution_test_violation NativeTailRec execution_test_cycle recursive),
+     assert_true "tailrec rejects an opaque callback" (execution_test_violation NativeTailRec unknown indirect),
+     assert_true "tailrec checks allocation runtime calls" (execution_test_violation NativeTailRec allocating opaque),
+     assert_true "an empty work budget fails closed"
+       (match execution_contract_check (MirLimitsWith 0 0 0) (execution_test_program execution_test_diamond)
+          NativeNoAlloc 1 with | Right _ => False | Left cause =>
+            if let NativeExecutionBudget := (cause : NativeExecutionFailure) then True else False end)];
+
+-- @entry main
+def main : IO Unit := test_run native_execution_contract_tests

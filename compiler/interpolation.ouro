@@ -1,0 +1,68 @@
+import "source_text.ouro", "../std/listx.ouro", "../std/natx.ouro";
+
+def interpolation_start (byte : Nat) (rest : List Nat) : Bool :=
+    if eq_nat byte 102 then source_starts [source_ch_double_quote] rest else False;
+
+def InterpolationPart : Type := Either (List Nat) (List Nat);
+
+inductive InterpolationScan : Type :=
+  | InterpolationScanned : List InterpolationPart -> List Nat -> InterpolationScan
+  | InterpolationMalformed : InterpolationScan
+  | InterpolationExhausted : InterpolationScan;
+
+private def interpolation_flush (literal : List Nat) (pieces : List InterpolationPart)
+    : List InterpolationPart := match literal with | Nil => pieces
+    | Cons _ _ => Cons InterpolationPart (Left (List Nat) (List Nat) (reverse_lin Nat literal)) pieces end;
+
+def interpolation_scan (valid_name : List Nat -> Bool) (fuel : Nat) (after_quote : List Nat)
+    : InterpolationScan :=
+    (fix scan (left : Nat) (src : List Nat) (field : Bool) (buffer : List Nat)
+        (pieces : List InterpolationPart) : InterpolationScan := match left with
+      | Z => InterpolationExhausted
+      | S remaining => match src with | Nil => InterpolationMalformed
+        | Cons byte rest => if field then
+            if source_is_ident_char byte then scan remaining rest True (Cons Nat byte buffer) pieces
+            else if eq_nat byte 125 then
+              let name : List Nat := reverse_lin Nat buffer in
+              if valid_name name then scan remaining rest False (Nil Nat)
+                  (Cons InterpolationPart (Right (List Nat) (List Nat) name) pieces)
+              else InterpolationMalformed
+            else InterpolationMalformed
+          else if eq_nat byte source_ch_double_quote then
+            let finished : List InterpolationPart := interpolation_flush buffer pieces in
+            match finished with
+            | Nil => InterpolationScanned [Left (List Nat) (List Nat) (Nil Nat)] rest
+            | Cons _ _ => InterpolationScanned (reverse_lin InterpolationPart finished) rest
+            end
+          else if eq_nat byte source_ch_backslash then match rest with
+            | Nil => InterpolationMalformed
+            | Cons escaped tail => match source_string_escape escaped tail buffer with
+              | Nothing => InterpolationMalformed
+              | Just decoded => let (MkPair next after) := decoded in scan remaining after False next pieces end
+            end
+          else if eq_nat byte 123 then match rest with
+            | Nil => InterpolationMalformed
+            | Cons first tail => if eq_nat first 123 then scan remaining tail False (Cons Nat byte buffer) pieces
+                else if source_is_ident_start first then
+                  scan remaining tail True [first] (interpolation_flush buffer pieces)
+                else InterpolationMalformed end
+          else if eq_nat byte 125 then match rest with
+            | Nil => InterpolationMalformed
+            | Cons next tail => if eq_nat next 125 then scan remaining tail False (Cons Nat byte buffer) pieces
+                else InterpolationMalformed end
+          else scan remaining rest False (Cons Nat byte buffer) pieces
+        end
+      end) fuel after_quote False (Nil Nat) (Nil InterpolationPart);
+
+def interpolation_intern (State : Type) (identifier : State -> List Nat -> Pair Nat State)
+    (literal : State -> List Nat -> Pair Nat State) (initial : State) (parts : List InterpolationPart)
+    : Pair (List (Either Nat Nat)) State :=
+    (fix go (rest : List InterpolationPart) (state : State) (reversed : List (Either Nat Nat))
+        : Pair (List (Either Nat Nat)) State := match rest with
+      | Nil => MkPair (List (Either Nat Nat)) State (reverse_lin (Either Nat Nat) reversed) state
+      | Cons part tail => match part with
+        | Left bytes => let (MkPair id next) := literal state bytes in
+            go tail next (Cons (Either Nat Nat) (Left Nat Nat id) reversed)
+        | Right name => let (MkPair id next) := identifier state name in
+            go tail next (Cons (Either Nat Nat) (Right Nat Nat id) reversed) end
+      end) parts initial (Nil (Either Nat Nat));

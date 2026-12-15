@@ -1,0 +1,113 @@
+import "ast.ouro", "base.ouro", "parser_min.ouro", "token.ouro", "../std/listx.ouro";
+
+private def comparison_precedence : Nat := 3;
+
+private def operator_precedence (op : Nat) : Nat :=
+    if eqNat op Z then Z else if compiler_lt_nat op opMul then 4
+    else if compiler_lt_nat op opLt then 5
+    else if compiler_le_nat op opEq then comparison_precedence
+    else if eqNat op opAnd then 2 else if eqNat op opOr then 1 else Z;
+
+private def comparison_ahead (tokens : List Token) : Bool :=
+    if let TOperator op _ := (peek tokens : Token) then eqNat (operator_precedence op) comparison_precedence else False;
+
+def parse_operator_expr (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (tokens : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
+    let first : ParseResult Value := parse fuel MApp tokens pos extra in
+    match first with
+    | PErr _ => first
+    | POk value rest past =>
+        if let TOperator _ _ := (peek rest : Token) then if let VExpr lhs := (value : Value) then
+          (fix chain (budget : Nat) (minimum : Nat) (left : Expr) (input : List Token) (at : Nat) : ParseResult Value :=
+            match input with | Nil => okExpr left input at
+            | Cons token tail => if let TOperator op name := (token : Token) then
+                let rank : Nat := operator_precedence op in
+                if eqNat rank Z then PErr Value at
+                else if compiler_lt_nat rank minimum then okExpr left input at
+                else match budget with | Z => PErr Value at
+                | S next => bindValue Expr asExpr (parse next MApp tail (S at) extra)
+                    (fun (right : Expr) (after : List Token) (end_pos : Nat) =>
+                      bindValue Expr asExpr (chain next (S rank) right after end_pos)
+                        (fun (operand : Expr) (following : List Token) (following_pos : Nat) =>
+                          let combined : Expr := EApp (EApp (EOperator op name) left) operand in
+                          let chained : Bool := if eqNat rank comparison_precedence then comparison_ahead following else False in
+                          if chained then PErr Value following_pos else chain next minimum combined following following_pos))
+                end
+              else okExpr left input at end) fuel 1 lhs rest past
+        else PErr Value pos else first
+    end;
+
+private def for_group_depth (tag depth : Nat) : Nat :=
+    if orb (eqNat tag tagLparen) (orb (eqNat tag tagBracketL) (eqNat tag tagBraceL)) then S depth
+    else if orb (eqNat tag tagRparen) (orb (eqNat tag tagBracketR) (eqNat tag tagBraceR)) then pred depth
+    else depth;
+
+-- The ordinary atom parser consumes literal ranges such as f(0..4). Slice the
+-- lower bound at its outer delimiter so grouped ranges keep that behavior.
+private def parse_for_start (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (tokens : List Token) (pos : Nat) (extra : Value) : ParseResult (Pair Nat Expr) :=
+    (fix scan (budget : Nat) (input : List Token) (prefix : List Token) (depth : Nat) (at : Nat) : ParseResult (Pair Nat Expr) :=
+      match budget with | Z => PErr (Pair Nat Expr) at
+      | S next => match input with | Nil => PErr (Pair Nat Expr) at
+        | Cons token tail =>
+            let tag : Nat := token_tag token in
+            let advance (group_depth : Nat) : ParseResult (Pair Nat Expr) :=
+              scan next tail (Cons Token token prefix) group_depth (S at) in
+            let array_end : Bool := if eqNat tag tagKeyword then eqNat (token_nat_payload token) kwWith else False in
+            if andb (eqNat depth Z) (orb array_end (orb (eqNat tag tagDotDot) (eqNat tag tagDotDotEq))) then
+              match parse fuel MExpr (reverse_lin Token prefix) pos extra with
+              | PErr failed => if eqNat failed at then advance depth else PErr (Pair Nat Expr) failed
+              | POk value pending end_pos => match pending with
+                | Cons _ _ => PErr (Pair Nat Expr) end_pos
+                | Nil => if let VExpr start := (value : Value) then
+                    let op : Nat := if array_end then opForArray
+                      else if eqNat tag tagDotDotEq then opForInclusive else opFor in
+                    POk (Pair Nat Expr) (MkPair Nat Expr op start) tail (S at)
+                  else PErr (Pair Nat Expr) end_pos end
+              end
+            else if eqNat tag tagEof then PErr (Pair Nat Expr) at
+            else if eqNat tag tagKeyword then
+              let key : Nat := token_nat_payload token in
+              if eqNat key kwDef then PErr (Pair Nat Expr) at
+              else if orb (eqNat key kwFor) (eqNat key kwMatch) then advance (S depth)
+              else if eqNat key kwEnd then advance (pred depth) else advance depth
+            else advance (for_group_depth tag depth)
+        end end) fuel tokens (Nil Token) Z pos;
+
+private def parse_for_accumulator (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel index : Nat) (bounds : Expr) (tokens : List Token) (pos : Nat) (extra : Value)
+    : ParseResult Value :=
+    bindParseResult Nat Value (expect_ident tokens pos)
+      (fun (acc : Nat) (after_name : List Token) (assign_pos : Nat) =>
+        if eqNat acc index then PErr Value pos else
+        bindParseResult Unit Value (expect_colon_eq after_name assign_pos)
+          (fun (_assign : Unit) (initial_tokens : List Token) (initial_pos : Nat) =>
+            bindValue Expr asExpr (parse fuel MExpr initial_tokens initial_pos extra)
+              (fun (initial : Expr) (after_initial : List Token) (do_pos : Nat) =>
+                bindParseResult Unit Value (expect_keyword kwDo after_initial do_pos)
+                  (fun (_do : Unit) (body_tokens : List Token) (body_pos : Nat) =>
+                    bindValue Expr asExpr (parse fuel MExpr body_tokens body_pos extra)
+                      (fun (body : Expr) (after_body : List Token) (end_pos : Nat) =>
+                        bindParseResult Unit Value (expect_keyword kwEnd after_body end_pos)
+                          (fun (_end : Unit) (tail : List Token) (past : Nat) =>
+                            let step : Expr := ELam index (Nothing Expr) (ELam acc (Nothing Expr) body) in
+                            okExpr (EApp (EApp bounds initial) step) tail past))))));
+
+def parse_for_expr (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (tokens : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
+    bindParseResult Nat Value (expect_ident tokens pos)
+      (fun (index : Nat) (after_name : List Token) (in_pos : Nat) =>
+        bindParseResult Unit Value (expect_keyword kwIn after_name in_pos)
+          (fun (_in : Unit) (start_tokens : List Token) (start_pos : Nat) =>
+            bindParseResult (Pair Nat Expr) Value (parse_for_start parse fuel start_tokens start_pos extra)
+              (fun (range : Pair Nat Expr) (stop_tokens : List Token) (stop_pos : Nat) =>
+                let (MkPair op start) := range in
+                let source : Expr := EApp (EOperator op Z) start in
+                if eqNat op opForArray then
+                  parse_for_accumulator parse fuel index source stop_tokens stop_pos extra
+                else
+                bindValue Expr asExpr (parse fuel MExpr stop_tokens stop_pos extra)
+                  (fun (stop : Expr) (after_stop : List Token) (with_pos : Nat) =>
+                    bindParseResult Unit Value (expect_keyword kwWith after_stop with_pos)
+                      (fun (_with : Unit) (acc_tokens : List Token) (acc_pos : Nat) =>
+                        parse_for_accumulator parse fuel index (EApp source stop) acc_tokens acc_pos extra)))));

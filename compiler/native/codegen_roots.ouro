@@ -9,12 +9,12 @@ private def codegen_root_stores : Nat -> Nat -> List CodegenAtom -> List Codegen
     match count with | Z => tail
     | S rest => Cons CodegenAtom (CodegenInstruction
         (X64Store X64Bits64 (X64Base X64Rsp (codegen_disp offset)) X64Rax))
-        (stores rest (add 8 offset) tail) end;
+        (stores rest (8 + offset) tail) end;
 
 -- Keep out-of-range displacements visible to the encoder. The indexed MOV
 -- preserves the zero flag from SUB. The backedge includes the JNE itself.
 private def codegen_root_run (start last count : Nat) (tail : List CodegenAtom) : List CodegenAtom :=
-    if andb (leb_nat 8 count) (leb_nat last pe_max_rva) then
+    if andb (8 <= count) (last <= pe_max_rva) then
       let step : X64Instruction := X64ArithmeticImm32 X64Bits32 X64Subtract X64R10 (pe_word32 1) in
       let store : X64Instruction :=
         X64Store X64Bits64 (X64Indexed X64Rsp X64R10 X64Scale8 (codegen_disp start)) X64Rax in
@@ -59,14 +59,14 @@ def codegen_shadow_enter (program : MirProgram) (id : Nat) (allocation : Nat)
     (slots : List CodegenSlot) : Either NativeCodegenError (List CodegenAtom) :=
     match codegen_has_root_slot slots with | False => codegen_ready ([] : List CodegenAtom) | True =>
       codegen_with_shadow_symbol (List CodegenAtom) program id (fun (runtime_id : Nat) (descriptor : Nat) =>
-        let offset : Nat := sub allocation 24 in
+        let offset : Nat := allocation - 24 in
         codegen_join ([
           ([CodegenSymbolAddress(runtime_id, False)] : List CodegenAtom),
           codegen_raw ([X64Load X64Bits64 X64R10 (X64Base(X64Rax, codegen_disp 8)),
             X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp offset)) X64R10] : List X64Instruction),
           ([CodegenSymbolAddress descriptor False] : List CodegenAtom),
-          codegen_raw ([X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp (add offset 8))) X64Rax,
-            X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp (add offset 16))) X64Rsp,
+          codegen_raw ([X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp (offset + 8))) X64Rax,
+            X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp (offset + 16))) X64Rsp,
             X64Lea(X64R10, X64Base(X64Rsp, codegen_disp offset))] : List X64Instruction),
           ([CodegenSymbolAddress(runtime_id, False)] : List CodegenAtom),
           codegen_raw ([X64Store X64Bits64 (X64Base(X64Rax, codegen_disp 8)) X64R10] : List X64Instruction)]
@@ -75,7 +75,7 @@ def codegen_shadow_enter (program : MirProgram) (id : Nat) (allocation : Nat)
 def codegen_shadow_leave (program : MirProgram) (allocation : Nat) (slots : List CodegenSlot)
     (block : Nat) (site : Nat) : List CodegenAtom :=
     match codegen_has_root_slot slots with | False => ([] : List CodegenAtom) | True =>
-      let offset : Nat := sub allocation 24 in
+      let offset : Nat := allocation - 24 in
       let valid : CodegenLabel := CodegenSiteLabel block site 16 in
       codegen_join ([
         ([CodegenSymbolAddress(codegen_runtime_id program, False)] : List CodegenAtom),
@@ -100,25 +100,43 @@ def codegen_runtime_descriptors (program : MirProgram) : List Nat :=
 
 -- The whitelist is written once on entry, before any body call. Addresses use
 -- ordinary symbol LEAs, so descriptor data needs no absolute-address fixups.
+private def codegen_initialize_descriptors (runtime_id count : Nat) (objects descriptors : List Nat)
+    : List CodegenAtom :=
+    append CodegenAtom ([CodegenSymbolAddress(runtime_id, False),
+        CodegenInstruction (X64Mov X64Bits64 X64R10 X64Rax),
+        CodegenInstruction (X64MovImm32(X64Rax, pe_word32 count)),
+        CodegenInstruction (X64Store X64Bits64 (X64Base(X64R10, codegen_disp 32)) X64Rax)] : List CodegenAtom)
+      ((fix initialize (symbols : List Nat) (offset : Nat) : List CodegenAtom :=
+        match symbols with | Nil => ([] : List CodegenAtom) | Cons symbol rest => append CodegenAtom
+          ([CodegenSymbolAddress symbol False,
+            CodegenInstruction (X64Store X64Bits64 (X64Base(X64R10, codegen_disp offset)) X64Rax),
+            CodegenInstruction (X64MovImm32 X64Rax (pe_word32
+              (match mir_has symbol objects with | True => 1 | False => 2 end))),
+            CodegenInstruction (X64Store X64Bits64 (X64Base(X64R10, codegen_disp (offset + 8))) X64Rax)]
+                : List CodegenAtom)
+          (initialize(rest, offset + 16)) end) descriptors 40);
+
+private def codegen_budget_offset_for (count : Nat) : Nat := 40 + 16 * count;
+
+inductive CodegenRuntimeLayout : Type :=
+  | CodegenRuntimeAt : Nat -> Nat -> (Nat -> List CodegenAtom) -> CodegenRuntimeLayout;
+
+def codegen_runtime_layout (program : MirProgram) : CodegenRuntimeLayout :=
+    let runtime_id : Nat := codegen_runtime_id program in
+    if mir_managed_enabled program then
+      let (MirProgramDef _ _ _ entry) := program in
+      let objects : List Nat := mir_managed_descriptors program in
+      let descriptors : List Nat := codegen_runtime_descriptors_with program objects runtime_id in
+      let count : Nat := length Nat descriptors in
+      CodegenRuntimeAt runtime_id (codegen_budget_offset_for count) (fun (id : Nat) =>
+        if eq_nat id entry then codegen_initialize_descriptors runtime_id count objects descriptors else [])
+    else CodegenRuntimeAt runtime_id (codegen_budget_offset_for 0) (fun (_ : Nat) => ([] : List CodegenAtom));
+
 def codegen_runtime_initialize (program : MirProgram) (id : Nat) : List CodegenAtom :=
-    match program with | MirProgramDef _ _ _ entry =>
-      match andb(eq_nat id entry, mir_managed_enabled program) with | False => ([] : List CodegenAtom) | True =>
-        let objects : List Nat := mir_managed_descriptors program in
-        let runtime_id : Nat := codegen_runtime_id program in
-        let descriptors : List Nat := codegen_runtime_descriptors_with program objects runtime_id in
-        append CodegenAtom ([CodegenSymbolAddress(runtime_id, False),
-            CodegenInstruction (X64Mov X64Bits64 X64R10 X64Rax),
-            CodegenInstruction (X64MovImm32(X64Rax, pe_word32 (length Nat descriptors))),
-            CodegenInstruction (X64Store X64Bits64 (X64Base(X64R10, codegen_disp 32)) X64Rax)] : List CodegenAtom)
-          ((fix initialize (symbols : List Nat) (offset : Nat) : List CodegenAtom :=
-            match symbols with | Nil => ([] : List CodegenAtom) | Cons symbol rest => append CodegenAtom
-              ([CodegenSymbolAddress symbol False,
-                CodegenInstruction (X64Store X64Bits64 (X64Base(X64R10, codegen_disp offset)) X64Rax),
-                CodegenInstruction (X64MovImm32 X64Rax (pe_word32
-                  (match mir_has symbol objects with | True => 1 | False => 2 end))),
-                CodegenInstruction (X64Store X64Bits64 (X64Base(X64R10, codegen_disp (add offset 8))) X64Rax)]
-                    : List CodegenAtom)
-              (initialize(rest, add offset 16)) end) descriptors 40) end end;
+    let (MirProgramDef _ _ _ entry) := program in
+    if eq_nat id entry then
+      let (CodegenRuntimeAt _ _ initialize) := codegen_runtime_layout program in initialize id
+    else [];
 
 def codegen_shadow_data : List MirFunction -> Nat -> List MirData :=
   fix descriptors (functions : List MirFunction) (symbol : Nat) : List MirData :=
@@ -136,17 +154,11 @@ def codegen_shadow_data : List MirFunction -> Nat -> List MirData :=
 
 -- The five-word prefix and descriptor entries retain their offsets. The
 -- trailing budget and private-heap owner words both start at zero.
-private def codegen_budget_offset_for (descriptors : List Nat) : Nat :=
-    add(40, mul(16, length Nat descriptors));
-
-private def codegen_heap_offset_for (descriptors : List Nat) : Nat :=
-    add(8, codegen_budget_offset_for descriptors);
-
 def codegen_runtime_budget_offset (program : MirProgram) : Nat :=
-    codegen_budget_offset_for (codegen_runtime_descriptors program);
+    codegen_budget_offset_for (length Nat (codegen_runtime_descriptors program));
 
 def codegen_runtime_heap_offset (program : MirProgram) : Nat :=
-    codegen_heap_offset_for (codegen_runtime_descriptors program);
+    8 + codegen_runtime_budget_offset program;
 
 def codegen_runtime_data (program : MirProgram) : List MirData :=
     match mir_managed_enabled program with | False => ([] : List MirData) | True =>
@@ -154,5 +166,5 @@ def codegen_runtime_data (program : MirProgram) : List MirData :=
         let runtime_id : Nat := codegen_runtime_id program in
         let descriptors : List Nat :=
           codegen_runtime_descriptors_with program (mir_managed_descriptors program) runtime_id in
-        Cons MirData (MirDataDef runtime_id True (pe_zeros (add(8, codegen_heap_offset_for descriptors))))
+        Cons MirData (MirDataDef runtime_id True (pe_zeros (16 + codegen_budget_offset_for (length Nat descriptors))))
           (codegen_shadow_data(functions, S runtime_id)) end end;

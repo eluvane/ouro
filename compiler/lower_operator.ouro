@@ -1,0 +1,140 @@
+import "lower_numeric.ouro", "lower_for.ouro", "lower_array.ouro", "token.ouro";
+
+private def operator_reversed (op : Nat) : Bool := orb (eqNat op opGt) (eqNat op opGe);
+
+private def operator_call (name : Nat) (left right : Surface) : Surface :=
+    if eqNat name Z then SConst Z else SApp (SApp (SConst name) left) right;
+
+private def operator_is_role (env : LowerEnv) (role : Nat) (typ : Surface) : Bool :=
+    if eqNat role Z then False else
+    let direct : Nat := if let SInd id := typ then id else Z in
+    if eqNat direct role then True else
+      if let SConst id := typ then eqNat (env_literal_type_id env id) role else False;
+
+private def operator_nat_signature (env : LowerEnv) (op name : Nat) : Bool :=
+    let family : Nat := env_natRoleId env in
+    let result : Nat := if compiler_lt_nat op opLt then family else env_boolRoleId env in
+    if let Just signature := lookup_decl_type env name then
+      if let SPi _ first tail := signature then
+        if let SPi _ second codomain := tail then
+          andb (operator_is_role env family first)
+            (andb (operator_is_role env family second) (operator_is_role env result codomain))
+        else False
+      else False
+    else False;
+
+private def operator_ordered (env : LowerEnv) (fresh less equal : Nat)
+    (typ left right : Surface) (reverse : Bool) : Surface :=
+    let family : Nat := env_boolRoleId env in
+    if orb (eqNat family Z) (orb (eqNat less Z) (eqNat equal Z)) then SConst Z else
+    let a : Surface := SVar fresh in
+    let b : Surface := SVar (S fresh) in
+    let test : Surface := if reverse then operator_call less b a else operator_call less a b in
+    SLet fresh left typ (SLet (S fresh) right typ
+      (SCase (MkCaseInfo family 0 [0, 0])
+        (mk_match_motive family 0 (Nil Surface) (SInd family)) test
+        [SConstruct family 0 0, operator_call equal a b]));
+
+private def operator_apply (env : LowerEnv) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (op name : Nat) (typ left right : Surface) : Surface :=
+    let reverse : Bool := operator_reversed op in
+    let call (id : Nat) : Surface :=
+      if reverse then operator_call id right left else operator_call id left right in
+    match literal_expected_word env (Just Surface typ) with
+    | Nothing =>
+        if operator_is_role env (env_natRoleId env) typ then
+          if operator_nat_signature env op name then call name else SConst Z
+        else SConst Z
+    | Just word =>
+        let row : List Nat := drop Nat (mul 7 (primitive_word_code word)) (env_operator_ids env) in
+        if compiler_lt_nat op opLt then call (nth_nat_or_zero row (pred op))
+        else if eqNat op opEq then call (nth_nat_or_zero row 6)
+        else if compiler_lt_nat op opLe then call (nth_nat_or_zero row 5)
+        else operator_ordered env (literal_nat_fresh env self locals)
+          (nth_nat_or_zero row 5) (nth_nat_or_zero row 6) typ left right reverse
+    end;
+
+private def operator_expected (env : LowerEnv) (op : Nat) (expected : Maybe Surface) : Maybe Surface :=
+    if compiler_le_nat opLt op then Nothing Surface else
+    if let Just typ := expected then
+      if let SApp family element := typ then
+        if andb (compiler_le_nat opDiv op) (operator_is_role env (env_maybeId env) family)
+          then Just Surface element else Nothing Surface
+      else if operator_is_role env (env_natRoleId env) typ then expected
+      else if let Just _ := literal_expected_word env expected then expected
+      else Nothing Surface
+    else Nothing Surface;
+
+private def operator_literal (expr : Expr) : Bool :=
+    let term : Expr := lower_unspan expr in
+    let natural : Bool := if let ENat _ := term then True else False in
+    if natural then True else if let ENumeric _ _ _ := term then True else False;
+
+private def lower_binary_operator
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (expected : Maybe Surface) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (op name : Nat) (left right : Expr) : Surface :=
+    let lower (hint : Maybe Surface) (expr : Expr) : Surface :=
+      vsurf_or_hole (lower_run fuel env hint self locals (LExpr expr)) in
+    let hint : Maybe Surface := operator_expected env op expected in
+    let swap : Bool := match hint with | Just _ => False
+      | Nothing => if operator_literal left then notb (operator_literal right) else False end in
+    let first : Surface := lower hint (if swap then right else left) in
+    let inferred : Maybe Surface := match hint with | Just _ => hint
+      | Nothing => surface_type_hint env locals fuel1k first end in
+    match inferred with | Nothing => SConst Z
+    | Just typ =>
+        let second : Surface := lower inferred (if swap then left else right) in
+        operator_apply env self locals op name typ
+          (if swap then second else first) (if swap then first else second)
+    end;
+
+private def lower_boolean_operator
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (op : Nat) (left right : Expr) : Surface :=
+    let family : Nat := env_boolRoleId env in
+    let ctors : List CtorInfo := env_ctors env in
+    let arities : List Nat := [0, 0] in
+    if eqNat family Z then SConst Z else
+    if andb (eqNat (nparams_of_ind family ctors) Z) (arities_match_ind family arities ctors) then
+      let boolean : Surface := SInd family in
+      let lower (expr : Expr) : Surface := vsurf_or_hole
+        (lower_run fuel env (Just Surface boolean) self locals (LExpr expr)) in
+      let branches : List Surface := if eqNat op opAnd then [lower right, SConstruct family 1 0]
+        else [SConstruct family 0 0, lower right] in
+      SCase (MkCaseInfo family 0 arities) (mk_match_motive family 0 [] boolean) (lower left) branches
+    else SConst Z;
+
+private def operator_head (expr : Expr) : Maybe (Pair Nat Nat) :=
+    if let EOperator op name := expr then
+      Just (Pair Nat Nat) (MkPair Nat Nat op name) else Nothing (Pair Nat Nat);
+
+def lower_operator_application
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (expected : Maybe Surface) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (function argument : Expr) : Maybe Surface :=
+    if let EApp head left := lower_unspan function then
+      let prefix : Expr := lower_unspan head in
+      match operator_head prefix with | Just selected => let (MkPair op name) := selected in
+        if operator_short_circuit op then
+          Just Surface (lower_boolean_operator lower_run fuel env self locals op left argument)
+        else if orb (eqNat op Z) (compiler_lt_nat opEq op) then Nothing Surface
+        else Just Surface (lower_binary_operator lower_run fuel env expected self locals op name left argument)
+      | Nothing => if let EApp earlier stop := prefix then
+        match operator_head (lower_unspan earlier) with
+        | Just selected => let (MkPair op name) := selected in
+            if eqNat op opForArray then
+              Just Surface (lower_array_fold lower_run fuel env expected self locals name stop left argument)
+            else Nothing Surface
+        | Nothing => if let EApp marker start := lower_unspan earlier then
+            if let EOperator op _ := lower_unspan marker then
+              if orb (eqNat op opFor) (eqNat op opForInclusive) then
+                Just Surface (lower_for lower_run fuel env expected self locals (eqNat op opForInclusive)
+                  start stop left argument)
+              else Nothing Surface
+            else Nothing Surface
+          else Nothing Surface
+        end
+      else Nothing Surface end
+    else Nothing Surface;

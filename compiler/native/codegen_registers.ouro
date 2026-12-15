@@ -14,15 +14,14 @@ private inductive CodegenRegisterAccess : Type :=
   | CodegenRegisterAbsent : CodegenRegisterAccess;
 
 private def codegen_register_binary (operation : MirBinary) : Bool := match operation with
-    | MirAdd => True | MirSub => True | MirMul => True | MirAnd => True | MirOr => True | MirXor => True
-    | MirDiv => False | MirRem => False | MirShl => False | MirShr => False end;
+    | MirAdd | MirSub | MirMul | MirAnd | MirOr | MirXor => True
+    | MirDiv | MirRem | MirShl | MirShr => False end;
 
 private def codegen_register_instruction (instruction : MirInstruction) : Bool := match instruction with
     | MirMove _ _ => True | MirBinaryOp _ operation _ _ => codegen_register_binary operation
-    | MirConvert _ _ _ => True | MirLoad _ _ _ => True | MirLoadAt _ _ _ => True
-    | MirCompare _ _ _ _ => False | MirStore _ _ _ => False | MirStoreAt _ _ _ => False
-    | MirAddress _ _ => False | MirPointerAdd _ _ _ => False | MirCall _ _ _ _ => False
-    | MirManagedAlloc _ _ _ _ _ => False | MirManagedContext _ => False end;
+    | MirConvert _ _ _ | MirLoad _ _ _ | MirLoadAt _ _ _ => True
+    | MirCompare _ _ _ _ | MirStore _ _ _ | MirStoreAt _ _ _ | MirAddress _ _ | MirPointerAdd _ _ _
+    | MirCall _ _ _ _ | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => False end;
 
 -- Bound the lookahead even in a large block. Every call ends the span.
 def codegen_register_span (instructions : List (Pair MirInstruction (List Nat)))
@@ -64,7 +63,7 @@ def codegen_register_starts_with (lookup_slot : CodegenSlotLookup) (terminal : M
           | Right slot => match slot with | CodegenSlotAt _ ty _ =>
             match orb (mir_integer ty) (mir_type_float ty) with | False => False | True =>
               match codegen_register_access dest terminal tail with
-              | CodegenRegisterRead => True | CodegenRegisterWrite => False | CodegenRegisterAbsent => False end
+              | CodegenRegisterRead => True | CodegenRegisterWrite | CodegenRegisterAbsent => False end
             end end end end end end;
 
 def codegen_register_value (bindings : List CodegenRegisterBinding) (value : MirValue) : Maybe X64Register :=
@@ -88,7 +87,7 @@ def codegen_register_load_with (lookup_slot : CodegenSlotLookup) (bindings : Lis
 
 private def codegen_register_exits (terminal : Maybe MirTerminator) : Bool :=
     match terminal with | Nothing => False | Just term => match term with
-      | MirJump _ => False | MirBranch _ _ _ => False | MirReturn _ => True | MirTrap => True end end;
+      | MirJump _ | MirBranch _ _ _ => False | MirReturn _ | MirTrap => True end end;
 
 -- The scalar span owns R8 and R9, which are volatile under Win64.
 private def codegen_register_available (bindings : List CodegenRegisterBinding) : Maybe X64Register :=
@@ -122,7 +121,7 @@ def codegen_register_step (read_once : Nat -> Bool) (terminal : Maybe MirTermina
         let target : Maybe X64Register := match orb (mir_integer ty) (mir_type_float ty) with | False => Nothing X64Register | True =>
           match codegen_register_access dest terminal following with
           | CodegenRegisterRead => codegen_register_available kept
-          | CodegenRegisterWrite => Nothing X64Register | CodegenRegisterAbsent => Nothing X64Register end end in
+          | CodegenRegisterWrite | CodegenRegisterAbsent => Nothing X64Register end end in
         match target with | Nothing => CodegenRegisterStepOf kept target stores
         | Just reg => CodegenRegisterStepOf (Cons CodegenRegisterBinding (CodegenRegisterAt slot reg) kept) target stores
         end end end;
@@ -134,3 +133,108 @@ def codegen_register_flush (read_once : Nat -> Bool) (terminal : Maybe MirTermin
         match binding with | CodegenRegisterAt slot reg => match slot with | CodegenSlotAt id _ _ =>
           match read_once id with | True => ([] : List CodegenAtom)
           | False => codegen_save_slot slot reg end end end) bindings end;
+
+inductive CodegenLoopUpdate : Type :=
+  | CodegenLoopUpdateOf : CodegenSlot -> MirBinary -> MirValue -> CodegenLoopUpdate;
+
+inductive CodegenRegisterLoop : Type :=
+  | CodegenRegisterLoopOf : Nat -> Nat -> Nat -> MirComparison -> Nat -> MirValue ->
+      CodegenLoopUpdate -> Maybe CodegenLoopUpdate -> CodegenRegisterLoop;
+
+private def codegen_loop_update (lookup_slot : CodegenSlotLookup) (dest : Nat) (instruction : MirInstruction)
+    : Maybe CodegenLoopUpdate :=
+    let absent : Maybe CodegenLoopUpdate := Nothing CodegenLoopUpdate in
+    if let MirBinaryOp _ operation left right := (instruction : MirInstruction) then
+      if andb (codegen_register_matches dest left) (codegen_register_binary operation) then
+        if let Right slot := (lookup_slot dest : Either NativeCodegenError CodegenSlot) then
+          let (CodegenSlotAt _ ty _) := slot in
+          if orb (mir_type_equal ty MirU32) (mir_type_equal ty MirU64) then
+            Just CodegenLoopUpdate (CodegenLoopUpdateOf slot operation right)
+          else absent
+        else absent
+      else absent
+    else absent;
+
+private def CodegenLoopUpdates : Type := Pair CodegenLoopUpdate (Maybe CodegenLoopUpdate);
+
+-- A scalar Runtime.loop copies the arithmetic result into its state cell.
+-- The temporary can be omitted only if that copy is its only reader.
+private def codegen_loop_pair (lookup_slot : CodegenSlotLookup) (read_once : Nat -> Bool)
+    (first second : MirInstruction) : Maybe CodegenLoopUpdates :=
+    let absent : Maybe CodegenLoopUpdates := Nothing CodegenLoopUpdates in
+    if let Just i := mir_destination first then
+      if let MirMove dest source := (second : MirInstruction) then
+        if andb (codegen_register_matches i source) (andb (notb (eq_nat i dest)) (read_once i)) then
+          if let Just update := codegen_loop_update lookup_slot dest first then
+            Just CodegenLoopUpdates (MkPair CodegenLoopUpdate (Maybe CodegenLoopUpdate) update (Nothing CodegenLoopUpdate))
+          else absent
+        else absent
+      else if let Just j := mir_destination second then
+        if notb (eq_nat i j) then
+          if let Just a := codegen_loop_update lookup_slot i first then
+            if let Just b := codegen_loop_update lookup_slot j second then
+              Just CodegenLoopUpdates (MkPair CodegenLoopUpdate (Maybe CodegenLoopUpdate) a (Just CodegenLoopUpdate b))
+            else absent
+          else absent
+        else absent
+      else absent
+    else absent;
+
+private def CodegenLoopBodies : Type := NatIndex (Pair Nat CodegenLoopUpdates);
+
+private def codegen_loop_candidate (lookup_slot : CodegenSlotLookup) (read_once : Nat -> Bool)
+    (bodies : CodegenLoopBodies) (block : MirBlock) : CodegenLoopBodies :=
+    let (MirBlockDef id instructions term) := block in
+    if let MirJump target := (term : MirTerminator) then
+      if let Cons first more := (instructions : List MirInstruction) then
+        if let Cons second tail := (more : List MirInstruction) then
+          if nullb MirInstruction tail then
+            if let Just updates := codegen_loop_pair lookup_slot read_once first second then
+              nat_index_set (Pair Nat CodegenLoopUpdates) id (MkPair Nat CodegenLoopUpdates target updates) bodies
+            else bodies
+          else bodies
+        else bodies
+      else bodies
+    else bodies;
+
+private def codegen_loop_blocks (bodies : CodegenLoopBodies) (read_once : Nat -> Bool)
+    (plans : NatIndex CodegenRegisterLoop) (block : MirBlock) : NatIndex CodegenRegisterLoop :=
+    let (MirBlockDef header instructions term) := block in
+    if let MirBranch condition body finish := (term : MirTerminator) then
+      if let Cons test rest := (instructions : List MirInstruction) then
+        if let MirCompare flag operation left right := (test : MirInstruction) then
+          if let MirUse counter := (left : MirValue) then
+            let distinct : Bool := notb (orb (eq_nat header body) (orb (eq_nat header finish) (eq_nat body finish))) in
+            if andb distinct (andb (nullb MirInstruction rest) (andb (codegen_register_matches flag condition) (read_once flag))) then
+              if let Just target := nat_index_lookup (Pair Nat CodegenLoopUpdates) bodies body then
+                let (MkPair back updates) := target in
+                if eq_nat back header then
+                  let (MkPair first second) := updates in
+                  let (CodegenLoopUpdateOf a _ _) := first in let (CodegenSlotAt i _ _) := a in
+                  let carried : Bool := match second with
+                    | Nothing => andb (eq_nat counter i) (notb (codegen_register_matches i right))
+                    | Just update => let (CodegenLoopUpdateOf b _ _) := update in let (CodegenSlotAt j _ _) := b in
+                      orb (eq_nat counter i) (eq_nat counter j) end in
+                  if carried then
+                    let plan : CodegenRegisterLoop := CodegenRegisterLoopOf header body finish operation counter right first second in
+                    nat_index_set CodegenRegisterLoop body plan (nat_index_set CodegenRegisterLoop header plan plans)
+                  else plans
+                else plans
+              else plans
+            else plans
+          else plans
+        else plans
+      else plans
+    else plans;
+
+def codegen_register_loops (lookup_slot : CodegenSlotLookup) (read_once : Nat -> Bool) (blocks : List MirBlock)
+    : Nat -> Maybe CodegenRegisterLoop :=
+    let no_loop (_ : Nat) : Maybe CodegenRegisterLoop := Nothing CodegenRegisterLoop in
+    if nullb MirBlock (drop MirBlock 2 blocks) then no_loop else
+    let bodies : CodegenLoopBodies := foldl MirBlock CodegenLoopBodies (codegen_loop_candidate lookup_slot read_once)
+      (NatIndexEmpty (Pair Nat CodegenLoopUpdates)) blocks in
+    match bodies with | NatIndexEmpty => no_loop
+    | NatIndexNode _ _ _ _ _ =>
+      let plans : NatIndex CodegenRegisterLoop := foldl MirBlock (NatIndex CodegenRegisterLoop)
+        (codegen_loop_blocks bodies read_once) (NatIndexEmpty CodegenRegisterLoop) blocks in
+      nat_index_lookup CodegenRegisterLoop plans end;

@@ -1,0 +1,72 @@
+import "../compiler/native/managed_terms.ouro", "native_word_checked_fixtures.ouro", "native_for_align_fixtures.ouro",
+  "compiler_startup_test_support.ouro", "compiler_program_lookup.ouro";
+import "../std/listx.ouro" exposing (lookup, any, foldl);
+
+private def for_fixture_source : String :=
+    r#"inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
+       representation Nat := "ouro.nat";
+       def bound : Nat := S (S Z);
+       def ascending : Nat := for index in 0..bound with total := Z do index end;
+       def descending : Nat := for index in bound..0 with total := Z do index end;
+       def dynamic (first last : Nat) : Nat := for index in first..last with total := Z do index end;
+       def swap : Nat := (fix loop (remaining : Nat) (index : Nat) (total : Nat) : Nat :=
+         match remaining with | Z => total | S prior => loop prior total index end) bound Z (S Z);
+       def nested_call : Nat := (fix loop (remaining : Nat) (index : Nat) (total : Nat) : Nat :=
+         match remaining with | Z => total
+         | S prior => loop prior (S index) (loop prior index total) end) bound Z Z;"#;
+
+private def for_fixture_boxes (compiler : ManagedCompiler) (block : MirBlock) : Bool :=
+    let (MirBlockDef _ instructions _) := block in
+    any MirInstruction (fun (instruction : MirInstruction) =>
+      if let MirManagedAlloc _ _ _ descriptor _ := (instruction : MirInstruction) then
+        orb (eqNat descriptor (managed_descriptor compiler 2)) (eqNat descriptor (managed_descriptor compiler 3))
+      else False) instructions;
+
+private def for_fixture_backedge (block : MirBlock) : Bool :=
+    let (MirBlockDef id _ terminator) := block in
+    if let MirJump target := (terminator : MirTerminator) then ltb_nat target id else False;
+
+private def for_fixture_blocks (compiler : ManagedCompiler) (name : String) (check : List MirBlock -> Bool) : Bool :=
+    match compiler_test_name (managed_compiler_program compiler) name with
+    | Nothing => False | Just id =>
+      match managed_global_function compiler 3000 id (checked_word_state 0) with
+      | Left _ => False | Right state => let (ManagedStateOf _ functions _ _ _ _ _) := state in
+        match mir_find_function (managed_global_symbol compiler id) functions with | Nothing => False | Just function =>
+          let (MirFunctionDef _ _ _ _ _ _ blocks) := function in check blocks
+        end end end;
+
+private def for_fixture_layout (compiler : ManagedCompiler) (name : String) (looped : Bool) : Bool :=
+    for_fixture_blocks compiler name (fun (blocks : List MirBlock) =>
+      let jumps : Bool := any MirBlock for_fixture_backedge blocks in
+      let boxes : Bool := any MirBlock (for_fixture_boxes compiler) blocks in
+      if looped then andb jumps (notb boxes) else andb (notb jumps) boxes);
+
+private def for_fixture_swap (block : MirBlock) : Bool :=
+    if for_fixture_backedge block then
+      let (MirBlockDef _ instructions _) := block in
+      let origin (values : List (Pair Nat Nat)) (slot : Nat) : Nat :=
+        match lookup Nat Nat eqNat slot values with | Nothing => slot | Just source => source end in
+      let values : List (Pair Nat Nat) := foldl MirInstruction (List (Pair Nat Nat))
+        (fun (slots : List (Pair Nat Nat)) (instruction : MirInstruction) =>
+          if let MirMove dest value := (instruction : MirInstruction) then
+            if let MirUse source := (value : MirValue) then
+              Cons (Pair Nat Nat) (MkPair Nat Nat dest (origin slots source)) slots else slots
+          else slots) [] instructions in
+      any (Pair Nat Nat) (fun (pair : Pair Nat Nat) => let (MkPair dest source) := pair in
+        andb (notb (eqNat dest source))
+          (andb (eqNat (origin values dest) source) (eqNat (origin values source) dest))) values
+    else False;
+
+def native_for_tests (_ : Unit) : List StartupTest :=
+    match compile_checked_source 3000 (prim_string_to_char_codes for_fixture_source) with
+    | CErr _ => [startup_test_assert "range loop fixture source checks" False]
+    | COk program => match lower_recheck_program 3000 program with
+      | Left _ => [startup_test_assert "range loop fixture passes native recheck" False]
+      | Right checked => let compiler : ManagedCompiler := checked_word_compiler checked in
+        [startup_test_assert "ascending range uses a backedge without recursive closures" (for_fixture_layout compiler "ascending" True),
+         startup_test_assert "descending range uses a backedge without recursive closures" (for_fixture_layout compiler "descending" True),
+         startup_test_assert "backedge updates preserve both values when index and accumulator swap"
+           (for_fixture_blocks compiler "swap" (any MirBlock for_fixture_swap)),
+         startup_test_assert "a second recursive call in the update retains its closure" (for_fixture_layout compiler "nested_call" False),
+         startup_test_assert "range alignment requires the exact remaining distance" (native_for_align_check checked)]
+      end end;

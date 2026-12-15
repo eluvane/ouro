@@ -36,26 +36,36 @@ def find_handler_clause (op : Nat) (stack : List (List (Pair Nat (Pair (List Nat
         else go rest) clauses
     else Nothing (Pair(Nat, Pair(List Nat, Expr)))) stack;
 
-def resume_value_expr (fuel : Nat) (k : Nat) : Expr -> Maybe Expr :=
+def resume_value_expr_scoped (is_ctor : Nat -> Bool) (fuel : Nat) (k : Nat) : Expr -> Maybe Expr :=
   fix resume_value_expr (body : Expr) : Maybe Expr := match body with
     | ESpan _ _ inner => resume_value_expr inner | EFallible _ _ _ _ => Nothing Expr
     | EOpen _ inner => resume_value_expr inner | ENamedCall _ _ => Nothing Expr
     | EApp f value =>
         if let Just k2 := expr_as_var f then
           if eqNat k k2 then
-            if expr_uses_var fuel k value then Nothing Expr else Just Expr value
+            if expr_uses_var_scoped is_ctor fuel k value then Nothing Expr else Just Expr value
           else Nothing Expr
         else Nothing Expr
     | EVar _ => Nothing Expr | EHole _ => Nothing Expr | ESort _ => Nothing Expr
     | ENat _ => Nothing Expr | ERange _ _ _ => Nothing Expr | EStr _ => Nothing Expr
     | ELam _ _ _ => Nothing Expr | EPi _ _ _ => Nothing Expr | ELet _ _ _ _ => Nothing Expr
     | EAscribe _ _ => Nothing Expr | EMatch _ _ => Nothing Expr | EIf _ _ _ => Nothing Expr
+    | EOperator _ _ => Nothing Expr
+    | ENumeric _ _ _ => Nothing Expr | EInterpolate _ _ _ => Nothing Expr
     | EIfLet _ _ _ _ => Nothing Expr | ECoalesce _ _ => Nothing Expr
     | EFix _ _ _ _ => Nothing Expr | EEffectRow _ _ => Nothing Expr
     | EPerform _ _ => Nothing Expr | EDo _ => Nothing Expr | EDoBind _ _ => Nothing Expr
     | EList _ => Nothing Expr | EListSpread _ _ => Nothing Expr | EHandle _ _ => Nothing Expr
     | EBranch _ _ _ => Nothing Expr | ENoBranch => Nothing Expr | EBinder _ _ _ => Nothing Expr
     | ENoBinder => Nothing Expr | EMultiMatch _ _ => Nothing Expr end;
+
+def resume_value_expr : Nat -> Nat -> Expr -> Maybe Expr := resume_value_expr_scoped (fun (_ : Nat) => True);
+
+private def handler_ctor (env : LowerEnv) (name : Nat) : Bool :=
+    if let Just _ := lookup_ctor name (env_ctors env) then True else False;
+
+private def handler_ctor_limit (env : LowerEnv) : Nat :=
+    spread_max_names (map CtorInfo Nat ctor_nameId (env_ctors env));
 
 def pure_handler_clause (env : LowerEnv) (clauses : List (Pair Nat (Pair (List Nat) Expr)))
     : Maybe (Pair Nat (Pair (List Nat) Expr)) :=
@@ -73,34 +83,39 @@ def operation_handler_clauses (env : LowerEnv) (clauses : List (Pair Nat (Pair (
     if is_pure_handler_op env op then init else clauses
   else Nil (Pair(Nat, Pair(List Nat, Expr)));
 
-def looks_pure_expr : Nat -> Expr -> Bool :=
-  fix looks_pure_expr (fuel : Nat) (e : Expr) : Bool := match fuel with | Z => False
-    | S fuel' => match e with
+private def rewrite_all_pure (test : Expr -> Bool) : List Expr -> Bool :=
+  fix go (items : List Expr) : Bool := match items with | Nil => True
+    | Cons item rest => if test item then go rest else False end;
+
+-- A loop or overloaded operator may run an action. Inspect its head before
+-- using a literal argument or a step lambda to eliminate the enclosing bind.
+def looks_pure_expr (fuel : Nat) (expr : Expr) : Bool :=
+  (fix go (budget : Nat) (e : Expr) (has_pure_arg : Bool) : Bool := match budget with | Z => False
+    | S next =>
+      let pure : Expr -> Bool := fun (child : Expr) => go next child False in
+      match e with
         | EStr _ => True | ENat _ => True | ERange _ _ _ => True
         | ESort _ => True | ELam _ _ _ => True
-        | EApp f a => orb(looks_pure_expr fuel' f, looks_pure_expr fuel' a)
-        | EList elems =>
-            (fix go (xs : List Expr) : Bool :=
-              if let Cons x xs' := xs then andb(looks_pure_expr fuel' x, go xs')
-              else True) elems
+        | EApp f a => go next f (if has_pure_arg then True else pure a)
+        | EList elems => if has_pure_arg then True else rewrite_all_pure pure elems
         | EListSpread elems tail =>
-            andb ((fix go (xs : List Expr) : Bool :=
-                if let Cons x xs' := xs then andb(looks_pure_expr fuel' x, go xs')
-                else True) elems)
-              (looks_pure_expr fuel' tail)
-        | ELet _ _ value body => andb(looks_pure_expr fuel' value, looks_pure_expr fuel' body)
-        | EVar _ => False | EHole _ => False | EPi _ _ _ => False
-        | EAscribe _ _ => False | EMatch _ _ => False | EIf _ _ _ => False
-        | EIfLet _ _ _ _ => False | ECoalesce _ _ => False | EFix _ _ _ _ => False
-        | EEffectRow _ _ => False | EPerform _ _ => False | EDo _ => False
-        | EDoBind _ _ => False | EHandle _ _ => False | EBranch _ _ _ => False
-        | ENoBranch => False | EBinder _ _ _ => False | ENoBinder => False
-        | EMultiMatch _ _ => False | ESpan _ _ inner => looks_pure_expr fuel' inner
-        | EFallible _ _ _ _ => False | EOpen _ inner => looks_pure_expr fuel' inner
-        | ENamedCall _ _ => False end
-    end;
+            if has_pure_arg then True else andb (rewrite_all_pure pure elems) (pure tail)
+        | ELet _ _ value body => if has_pure_arg then True else andb (pure value) (pure body)
+        | EVar _ => has_pure_arg | EHole _ => has_pure_arg | EPi _ _ _ => has_pure_arg
+        | EAscribe _ _ => has_pure_arg | EMatch _ _ => has_pure_arg | EIf _ _ _ => has_pure_arg
+        | EOperator _ _ => False
+        | ENumeric _ _ _ => True
+        | EInterpolate _ _ pieces => if has_pure_arg then True else rewrite_all_pure pure pieces
+        | EIfLet _ _ _ _ => has_pure_arg | ECoalesce _ _ => has_pure_arg | EFix _ _ _ _ => has_pure_arg
+        | EEffectRow _ _ => has_pure_arg | EPerform _ _ => has_pure_arg | EDo _ => has_pure_arg
+        | EDoBind _ _ => has_pure_arg | EHandle _ _ => has_pure_arg | EBranch _ _ _ => has_pure_arg
+        | ENoBranch => has_pure_arg | EBinder _ _ _ => has_pure_arg | ENoBinder => has_pure_arg
+        | EMultiMatch _ _ => has_pure_arg | ESpan _ _ inner => go next inner has_pure_arg
+        | EFallible _ _ _ _ => has_pure_arg | EOpen _ inner => go next inner has_pure_arg
+        | ENamedCall _ _ => has_pure_arg end
+    end) fuel expr False;
 
-def flatten_do_after_rewrite : Nat -> List Expr -> Expr :=
+private def flatten_handler_do (is_ctor : Nat -> Bool) (reserved : Nat) : Nat -> List Expr -> Expr :=
   fix flatten_do_after_rewrite (fuel : Nat) (stmts : List Expr) : Expr := match fuel with
     | Z => EDo stmts
     | S fuel' => match stmts with | Nil => EDo (Nil Expr)
@@ -108,13 +123,15 @@ def flatten_do_after_rewrite : Nat -> List Expr -> Expr :=
             | EDoBind name value =>
                 if looks_pure_expr fuel' value then match rest with
                   | Nil => value
-                  | Cons _ _ => flatten_do_after_rewrite fuel' (subst_expr_list fuel' name value rest) end
+                  | Cons _ _ => flatten_do_after_rewrite fuel' (subst_do_statements is_ctor reserved fuel' name value rest) end
                 else EDo stmts
             | EVar _ => EDo stmts | EHole _ => EDo stmts | ESort _ => EDo stmts
             | ENat _ => EDo stmts | ERange _ _ _ => EDo stmts | EStr _ => EDo stmts
             | EList _ => EDo stmts | EListSpread _ _ => EDo stmts | EApp _ _ => EDo stmts
             | ELam _ _ _ => EDo stmts | EPi _ _ _ => EDo stmts | ELet _ _ _ _ => EDo stmts
             | EAscribe _ _ => EDo stmts | EMatch _ _ => EDo stmts | EIf _ _ _ => EDo stmts
+            | EOperator _ _ => EDo stmts
+            | ENumeric _ _ _ => EDo stmts | EInterpolate _ _ _ => EDo stmts
             | EIfLet _ _ _ _ => EDo stmts | ECoalesce _ _ => EDo stmts
             | EFix _ _ _ _ => EDo stmts | EEffectRow _ _ => EDo stmts
             | EPerform _ _ => EDo stmts | EDo _ => EDo stmts | EHandle _ _ => EDo stmts
@@ -127,24 +144,26 @@ def flatten_do_after_rewrite : Nat -> List Expr -> Expr :=
         end
     end;
 
+def flatten_do_after_rewrite : Nat -> List Expr -> Expr := flatten_handler_do (fun (_ : Nat) => True) Z;
+
 def rewrite_perform_parts
-    (fuel : Nat) (args : List Expr) (body : Expr) (parts : Pair (List Nat) Nat) : Expr :=
+    (env : LowerEnv) (fuel : Nat) (args : List Expr) (body : Expr) (parts : Pair (List Nat) Nat) : Expr :=
   let (MkPair arg_names k) := parts in
-  if same_nat_expr_length arg_names args then
-    if let Just value := resume_value_expr fuel k (subst_handler_args fuel arg_names args body)
-    then value else EHole (Nothing Nat)
+  if memNat k arg_names then EHole (Nothing Nat)
+  else if let Just value := resume_value_expr_scoped (handler_ctor env) fuel k body then
+    subst_handler_args_scoped (handler_ctor env) (handler_ctor_limit env) fuel arg_names args value
   else EHole (Nothing Nat);
 
 def rewrite_perform_clause
-    (fuel : Nat) (args : List Expr) (clause : Pair Nat (Pair (List Nat) Expr)) : Expr :=
+    (env : LowerEnv) (fuel : Nat) (args : List Expr) (clause : Pair Nat (Pair (List Nat) Expr)) : Expr :=
   let (MkPair _ payload) := clause in
   let (MkPair binders body) := payload in
-  if let Just parts := split_last_nat binders then rewrite_perform_parts fuel args body parts
+  if let Just parts := split_last_nat binders then rewrite_perform_parts env fuel args body parts
   else EHole (Nothing Nat);
 
-def rewrite_perform_result (fuel : Nat) (op : Nat) (args : List Expr)
+def rewrite_perform_result (env : LowerEnv) (fuel : Nat) (op : Nat) (args : List Expr)
     (stack : List (List (Pair Nat (Pair (List Nat) Expr)))) : Expr :=
-  if let Just clause := find_handler_clause op stack then rewrite_perform_clause fuel args clause
+  if let Just clause := find_handler_clause op stack then rewrite_perform_clause env fuel args clause
   else EPerform op args;
 
 def rewrite_handle_result
@@ -179,6 +198,8 @@ def rewrite_handler_branches (rewrite : Expr -> Expr) (branches : Expr) : Expr :
     | EStr _ => ENoBranch | EApp _ _ => ENoBranch | ELam _ _ _ => ENoBranch
     | EPi _ _ _ => ENoBranch | ELet _ _ _ _ => ENoBranch | EAscribe _ _ => ENoBranch
     | EMatch _ _ => ENoBranch | EIf _ _ _ => ENoBranch | EIfLet _ _ _ _ => ENoBranch
+    | EOperator _ _ => ENoBranch
+    | ENumeric _ _ _ => ENoBranch | EInterpolate _ _ _ => ENoBranch
     | ECoalesce _ _ => ENoBranch | EFix _ _ _ _ => ENoBranch | EEffectRow _ _ => ENoBranch
     | EPerform _ _ => ENoBranch | EDo _ => ENoBranch | EDoBind _ _ => ENoBranch
     | EList _ => ENoBranch | EListSpread _ _ => ENoBranch | EHandle _ _ => ENoBranch
@@ -213,6 +234,10 @@ def rewrite_handlers : Nat -> LowerEnv -> List (List (Pair Nat (Pair (List Nat) 
               (rewrite_handlers fuel' env stack yes) (rewrite_handlers fuel' env stack no)
         | EIfLet pattern subject yes no => EIfLet pattern (rewrite_handlers fuel' env stack subject)
               (rewrite_handlers fuel' env stack yes) (rewrite_handlers fuel' env stack no)
+        | EOperator _ _ => e
+        | ENumeric _ _ _ => e
+        | EInterpolate yes no pieces => EInterpolate yes no
+              (map Expr Expr (fun (item : Expr) => rewrite_handlers fuel' env stack item) pieces)
         | ECoalesce operand fallback => ECoalesce (rewrite_handlers fuel' env stack operand)
               (rewrite_handlers fuel' env stack fallback)
         | EFix fn binders ret body => EFix fn (rewrite_handlers fuel' env stack binders)
@@ -223,9 +248,9 @@ def rewrite_handlers : Nat -> LowerEnv -> List (List (Pair Nat (Pair (List Nat) 
               (fix go (xs : List Expr) : List Expr :=
                 if let Cons x xs' := xs then Cons(Expr, rewrite_handlers fuel' env stack x, go xs')
                 else Nil Expr) args in
-            rewrite_perform_result fuel' op args' stack
+            rewrite_perform_result env fuel' op args' stack
         | EDo es =>
-            flatten_do_after_rewrite fuel' ((fix go (xs : List Expr) : List Expr :=
+            flatten_handler_do (handler_ctor env) (handler_ctor_limit env) fuel' ((fix go (xs : List Expr) : List Expr :=
                 if let Cons x xs' := xs then Cons(Expr, rewrite_handlers fuel' env stack x, go xs')
                 else Nil Expr) es)
         | EDoBind n action => EDoBind(n, rewrite_handlers fuel' env stack action)
@@ -241,15 +266,22 @@ def rewrite_handlers : Nat -> LowerEnv -> List (List (Pair Nat (Pair (List Nat) 
             if let Just setup := handler_rewrite_setup env stack clauses then
               let (MkPair next_stack payload) := setup in
               let (MkPair pure_clause pure_body) := payload in
+              let protected : Expr := protect_handler_computation (handler_ctor env) (handler_ctor_limit env)
+                fuel' next_stack comp in
               rewrite_handle_result pure_clause
-                (rewrite_handlers fuel' env next_stack comp) (rewrite_handlers fuel' env stack pure_body)
+                (rewrite_handlers fuel' env next_stack protected) (rewrite_handlers fuel' env stack pure_body)
             else EHandle comp clauses
         | EBranch packed body rest =>
             EBranch packed (rewrite_handlers fuel' env stack body) (rewrite_handlers fuel' env stack rest)
         | ENoBranch => ENoBranch
         | EBinder n ty rest =>
             EBinder n (rewrite_handlers fuel' env stack ty) (rewrite_handlers fuel' env stack rest)
-        | ENoBinder => ENoBinder | EMultiMatch scruts rows => EMultiMatch scruts rows
+        | ENoBinder => ENoBinder | EMultiMatch scruts rows =>
+            let visit : Expr -> Expr := fun (child : Expr) => rewrite_handlers fuel' env stack child in
+            EMultiMatch (map Expr Expr visit scruts)
+              (map (Pair (List (Pair Nat (List Nat))) Expr) (Pair (List (Pair Nat (List Nat))) Expr)
+                (fun (row : Pair (List (Pair Nat (List Nat))) Expr) => let (MkPair patterns rhs) := row in
+                  MkPair (List (Pair Nat (List Nat))) Expr patterns (visit rhs)) rows)
         | ESpan first past inner => ESpan first past (rewrite_handlers fuel' env stack inner)
         | EFallible container failure success body =>
             EFallible (rewrite_handlers fuel' env stack container)
@@ -294,6 +326,10 @@ def expr_needs_handler : Nat -> Expr -> Bool :=
               (orb (expr_needs_handler fuel2 yes) (expr_needs_handler fuel2 no))
         | EIfLet _ subject yes no => orb (expr_needs_handler fuel2 subject)
               (orb (expr_needs_handler fuel2 yes) (expr_needs_handler fuel2 no))
+        | EOperator _ _ => False
+        | ENumeric _ _ _ => False
+        | EInterpolate _ _ pieces => expr_list_needs_handler
+              (fun (_requested : Nat) (item : Expr) => expr_needs_handler fuel2 item) fuel2 pieces
         | ECoalesce operand fallback =>
             orb (expr_needs_handler fuel2 operand) (expr_needs_handler fuel2 fallback)
         | EFix _ binders ret body => orb (expr_needs_handler fuel2 binders)

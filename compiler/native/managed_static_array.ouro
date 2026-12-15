@@ -1,0 +1,225 @@
+import "managed_model.ouro", "managed_terms_common.ouro", "managed_closures.ouro",
+  "managed_string_access.ouro", "managed_strings.ouro", "mir_model.ouro", "lower_model.ouro",
+  "lower_ops.ouro", "pe_model.ouro", "../file_check_environment.ouro", "../file_check_model.ouro",
+  "../file_elab_lookup.ouro", "../primitive_model.ouro", "../primitive_contracts.ouro",
+  "../core.ouro", "../erasure.ouro", "../../std/listx.ouro";
+
+def managed_static_payload (bytes : List Nat) (state : ManagedState)
+    : Either NativeLowerError (Pair Nat ManagedState) :=
+    let (ManagedStateOf _ _ objects _ _ _ _) := state in
+    (fix find_bytes (data : List MirData) : Either NativeLowerError (Pair Nat ManagedState) :=
+      match data with
+      | Nil => lower_map (Pair Nat ManagedState) (Pair Nat ManagedState)
+          (fun (fresh : Pair Nat ManagedState) => let (MkPair id next) := fresh in
+            MkPair Nat ManagedState id (managed_add_data (MirDataDef id False bytes) next))
+          (managed_fresh_symbol state)
+      | Cons object rest => let (MirDataDef id writable contents) := object in
+          if writable then find_bytes rest else if pe_bytes_equal contents bytes then
+            Right NativeLowerError (Pair Nat ManagedState) (MkPair Nat ManagedState id state)
+          else find_bytes rest end) objects;
+
+private def managed_static_load (bytes : List Nat) (offset : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    match bytes with
+    -- MIR data objects must contain at least one byte.
+    | Nil => managed_string_value (managed_bits MirU8 0) state
+    | Cons _ _ => lower_bind (Pair Nat ManagedState) ManagedResult (managed_static_payload bytes state)
+        (fun (data : Pair Nat ManagedState) => let (MkPair symbol saved) := data in
+          managed_then (managed_address symbol saved) (fun base next =>
+            managed_fresh MirU8 (fun (local : Nat) => MirLoadAt local base offset) next)) end;
+
+def managed_string_byte_at (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm arguments)
+      (fun (operands : Pair CoreTerm CoreTerm) => let (MkPair string index) := operands in
+        if let CStrBytes bytes _ := (string : CoreTerm) then
+          lower_bind Nat ManagedResult (managed_string_literal_count bytes) (fun (count : Nat) =>
+            managed_then (step scope index state) (fun value next =>
+              managed_byte_at_length compiler (managed_bits MirUSize count) value (managed_static_load bytes) next))
+        else managed_string_operands step scope (managed_string_byte_at_value compiler) string index state);
+
+private inductive ManagedByteUse : Type :=
+  | ManagedNoByteUse : ManagedByteUse
+  | ManagedReadBytes : Nat -> ManagedByteUse
+  | ManagedOtherByteUse : ManagedByteUse;
+
+private def managed_merge_byte_uses (left right : ManagedByteUse) : ManagedByteUse :=
+    match left with
+    | ManagedNoByteUse => right
+    | ManagedOtherByteUse => ManagedOtherByteUse
+    | ManagedReadBytes id => match right with
+      | ManagedNoByteUse => left | ManagedOtherByteUse => right
+      | ManagedReadBytes other => if eqNat id other then left else ManagedOtherByteUse end end;
+
+private def managed_byte_uses : Nat -> Nat -> CoreTerm -> ManagedByteUse :=
+  fix uses (fuel : Nat) (slot : Nat) (term : CoreTerm) : ManagedByteUse := match fuel with
+    | Z => ManagedOtherByteUse
+    | S next => match term with
+      | CRel index => if eqNat slot index then ManagedOtherByteUse else ManagedNoByteUse
+      | CApp head argument =>
+          let children (_ : Unit) : ManagedByteUse :=
+            managed_merge_byte_uses (uses next slot head) (uses next slot argument) in
+          if let CApp function operand := (head : CoreTerm) then
+            if let CConst id := (function : CoreTerm) then
+              if let CRel index := (operand : CoreTerm) then
+                if eqNat slot index then managed_merge_byte_uses (ManagedReadBytes id) (uses next slot argument)
+                else children MkUnit
+              else children MkUnit
+            else children MkUnit
+          else children MkUnit
+      | CLetIn value _ body => managed_merge_byte_uses (uses next slot value) (uses next (S slot) body)
+      | CLam _ body => uses next (S slot) body
+      | CCase _ _ scrutinee branches =>
+          foldl CoreTerm ManagedByteUse (fun (seen : ManagedByteUse) (branch : CoreTerm) =>
+            managed_merge_byte_uses seen (uses next slot branch)) (uses next slot scrutinee) branches
+      | CSort _ | CInd _ | CConst _ | CConstruct _ _ _ | CStrBytes _ _ => ManagedNoByteUse
+      | CPi _ _ | CFix _ _ _ _ _ | CStrLit _ _ => ManagedOtherByteUse end end;
+
+-- Each level forwards the byte owner only to the same reader. Three levels cover eight-byte loads.
+private def managed_byte_reader (compiler : ManagedCompiler) : Nat -> Entry -> Bool :=
+  fix reader (depth : Nat) (entry : Entry) : Bool :=
+    match entry with
+    | MkBoundEntry _ _ binding => if let PrimitiveIntrinsicBinding id _ _ _ := (binding : PrimitiveBinding) then
+        primitive_id_equal id (PrimitiveStringOperation PrimitiveStringByteAt) else False
+    | MkEntry _ _ definition => match depth with | Z => False | S next =>
+        if let Just head := (definition : Maybe CoreTerm) then
+          if let CLam _ inner := (head : CoreTerm) then
+            if let CLam _ body := (inner : CoreTerm) then
+              if let ManagedReadBytes id := (managed_byte_uses 16 1 body : ManagedByteUse) then
+                if let Just callee := (check_environment_lookup id (managed_compiler_environment compiler) : Maybe Entry) then
+                  reader next callee else False
+              else False
+            else False
+          else False
+        else False end
+    | MkIndEntry _ _ | MkRoleEntry _ => False end;
+
+private inductive ManagedByteCase : Type :=
+  | ManagedByteCaseAt : Nat -> Nat -> Nat -> CoreTerm -> ManagedByteCase;
+
+private def managed_reads_field (compiler : ManagedCompiler) (table_slot : Nat) (body : CoreTerm) : Bool :=
+    if let ManagedNoByteUse := (managed_byte_uses 32 (S table_slot) body : ManagedByteUse) then
+      if let ManagedReadBytes id := (managed_byte_uses 32 0 body : ManagedByteUse) then
+        if let Just reader := (check_environment_lookup id (managed_compiler_environment compiler) : Maybe Entry) then
+          managed_byte_reader compiler 3 reader else False
+      else False
+    else False;
+
+private def managed_byte_case (head : CoreTerm) : Nat -> Maybe ManagedByteCase :=
+    (fix peel (function : CoreTerm) (arity : Nat) : Maybe ManagedByteCase := match arity with
+      | S rest => if let CLam annotation body := function then
+          if is_sort_ann annotation then Nothing ManagedByteCase else peel body rest
+        else Nothing ManagedByteCase
+      | Z => let miss : Maybe ManagedByteCase := Nothing ManagedByteCase in
+          if let CCase info _ scrutinee branches := function then
+            let (MkCaseInfo family parameters arities) := info in
+            if let CRel slot := (scrutinee : CoreTerm) then
+              if eq_nat_list arities [1] then
+                match lower_single CoreTerm branches with | Left _ => miss | Right branch =>
+                  if let CLam annotation arm := (branch : CoreTerm) then
+                    if is_sort_ann annotation then miss else
+                      Just ManagedByteCase (ManagedByteCaseAt slot family parameters arm)
+                  else miss end
+              else miss
+            else miss
+          else miss end) head;
+
+private def managed_record_field (fuel family parameters : Nat) (instance : CoreTerm) : Maybe CoreTerm :=
+    let miss : Maybe CoreTerm := Nothing CoreTerm in
+    if let Normalized spine := (app_spine_checked fuel instance : NormalizeResult Spine) then
+      let (MkSpine head args) := spine in
+      if let CConstruct actual tag count := (head : CoreTerm) then
+        if andb (eqNat family actual) (andb (eqNat tag 0) (eqNat count parameters)) then
+          match lower_single CoreTerm (drop CoreTerm parameters args) with
+          | Left _ => miss | Right field => if let CStrBytes _ _ := (field : CoreTerm) then Just CoreTerm field else miss end
+        else miss
+      else miss
+    else miss;
+
+def managed_static_projection_bytes (compiler : ManagedCompiler) (fuel projection table string : Nat)
+    : Maybe (List Nat) :=
+    let miss : Maybe (List Nat) := Nothing (List Nat) in
+    match managed_global_body compiler fuel projection with
+    | Left _ => miss
+    | Right function =>
+        if let CLam annotation inner := (function : CoreTerm) then
+          if is_sort_ann annotation then
+            match managed_byte_case inner 2 with
+            | Nothing => miss
+            | Just view => let (ManagedByteCaseAt slot family parameters result) := view in
+                if andb (eqNat slot 0) (andb (eqNat parameters 2) (eqTerm fuel result (CRel 0))) then
+                  match managed_global_body compiler fuel table with
+                  | Left _ => miss
+                  | Right instance => match managed_record_field fuel family parameters instance with
+                      | Nothing => miss
+                      | Just field => if let CStrBytes bytes id := (field : CoreTerm) then
+                          if eqNat string id then Just (List Nat) bytes else miss
+                        else miss
+                      end
+                  end
+                else miss
+            end
+          else miss
+        else miss
+    end;
+
+private def managed_table_argument (compiler : ManagedCompiler) (fuel : Nat)
+    (head : CoreTerm) (args : List CoreTerm) : Maybe (Pair Nat Nat) :=
+    let miss : Maybe (Pair Nat Nat) := Nothing (Pair Nat Nat) in
+    if let Just candidate := (managed_byte_case head (length CoreTerm args) : Maybe ManagedByteCase) then
+      let (ManagedByteCaseAt slot family parameters _) := candidate in
+      if let Just arg := (compiler_nth CoreTerm (reverse_lin CoreTerm args) slot : Maybe CoreTerm) then
+        if let CConst table := (arg : CoreTerm) then
+          if let Just value := (check_environment_const table (managed_compiler_environment compiler) : Maybe CoreTerm) then
+            mapMaybe CoreTerm (Pair Nat Nat) (fun (_ : CoreTerm) => MkPair Nat Nat slot table)
+              (managed_record_field fuel family parameters value)
+          else miss
+        else miss
+      else miss
+    else miss;
+
+private def managed_static_projection (compiler : ManagedCompiler) (scope : ManagedScope) (fuel id : Nat)
+    (head : CoreTerm) (args : List CoreTerm) : Maybe (Pair CoreTerm (List CoreTerm)) :=
+    let miss : Maybe (Pair CoreTerm (List CoreTerm)) := Nothing (Pair CoreTerm (List CoreTerm)) in
+    if let Just candidate := (managed_table_argument compiler fuel head args : Maybe (Pair Nat Nat)) then
+      let (MkPair slot table) := candidate in
+      if any CoreTerm (managed_erased_argument compiler scope) args then miss else
+      match managed_global_body compiler fuel id, managed_global_body compiler fuel table with
+      | Right prepared, Right instance =>
+          if let Just checked := (managed_byte_case prepared (length CoreTerm args) : Maybe ManagedByteCase) then
+            let (ManagedByteCaseAt checked_slot family parameters body) := checked in
+            if andb (eqNat slot checked_slot) (managed_reads_field compiler slot body) then
+              if let Just bytes := (managed_record_field fuel family parameters instance : Maybe CoreTerm) then
+                let position : Nat := sub (length CoreTerm args) (S slot) in
+                let rest : List CoreTerm := append CoreTerm (take CoreTerm position args) (drop CoreTerm (S position) args) in
+                -- Remove the inner case binder before substituting for the table parameter.
+                Just (Pair CoreTerm (List CoreTerm)) (MkPair CoreTerm (List CoreTerm)
+                  (subst_rec (subst bytes body) slot (CConst table)) rest)
+              else miss
+            else miss
+          else miss
+      | Left _, Right _ => miss | Right _, Left _ => miss | Left _, Left _ => miss end
+    else miss;
+
+def managed_static_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (fuel : Nat) (entry : Entry) (args : List CoreTerm)
+    (ordinary : Unit -> Either NativeLowerError ManagedResult) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    if let MkEntry id _ definition := entry then
+      if let Just head := (definition : Maybe CoreTerm) then
+        match args with | Nil => ordinary MkUnit | Cons first rest =>
+          if let CStrBytes _ _ := (first : CoreTerm) then
+            if andb (eqNat (length CoreTerm rest) 1) (managed_byte_reader compiler 3 entry) then
+              match managed_global_body compiler fuel id with | Left _ => ordinary MkUnit | Right prepared =>
+                match managed_noescape_body compiler scope fuel prepared args with
+                | Nothing => ordinary MkUnit | Just body => managed_apply_body step scope (subst_rec body 1 first) rest state
+                end end
+            else ordinary MkUnit
+          else if andb (leb_nat (length CoreTerm args) 4)
+              (any CoreTerm (fun (arg : CoreTerm) => if let CConst _ := arg then True else False) args) then
+            match managed_static_projection compiler scope fuel id head args with
+            | Nothing => ordinary MkUnit | Just rewritten => let (MkPair body remaining) := rewritten in
+                managed_apply_body step scope body remaining state end
+          else ordinary MkUnit end
+      else ordinary MkUnit
+    else ordinary MkUnit;

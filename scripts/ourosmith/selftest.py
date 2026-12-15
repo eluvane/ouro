@@ -1236,6 +1236,7 @@ class HarnessTests(unittest.TestCase):
             RunResult("ok", 2, "", "EVAL_FAIL: require exactly one of --eval / --print", 0, 0),
             RunResult("ok", 2, "", "EVAL_FAIL: missing", 0, 0),
             RunResult("ok", 1, "", "CErr code=2", 0, 0),
+            RunResult("ok", 0, parity.nat_output(1), "", 0, 0),
         ])
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -1265,7 +1266,7 @@ class HarnessTests(unittest.TestCase):
                 parity.run_checks(run, directory, saved=saved)
             locate.assert_called_once_with()
             redundant.assert_not_called()
-            self.assertEqual(steps, ["eval-reference"] * 2 + ["eval-negative"] * 4)
+            self.assertEqual(steps, ["eval-reference"] * 2 + ["eval-negative"] * 4 + ["eval-byte-search"])
 
     def test_recursive_surface_shrinking_keeps_scope_and_cleanliness(self):
         from ourosmith.surface import gen

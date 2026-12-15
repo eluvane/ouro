@@ -2,7 +2,7 @@
 
 IO helpers wrap the checked primitives in `std/runtime.ouro`. That module imports the checked GC runtime for native `IO Unit` entries. See [Effects and IO](../effects_design.md#runtime-surface) for runtime behavior.
 
-[Module index](README.md) · 26 declarations
+[Module index](README.md) · 28 declarations
 
 ## def io_unit
 
@@ -155,11 +155,27 @@ def read_all_fuel : Nat
 
 The byte limit for `read_all` is `read_chunk * read_all_fuel`.
 
+## inductive StdinReadResult
+
+```ouro
+inductive StdinReadResult : Type
+```
+
+## def read_all_bounded
+
+```ouro
+def read_all_bounded (max_reads : Nat) : IO StdinReadResult
+```
+
+StdinReadEnd records an empty read. StdinReadLimit returns the bytes read in max_reads calls and leaves the next byte in the stream. Short nonempty reads count as calls.
+
 ## def read_all_go
 
 ```ouro
-def read_all_go : Nat -> String -> IO String
+def read_all_go (fuel : Nat) (prefix : String) : IO String
 ```
+
+Append at most fuel reads to prefix. Use read_all_bounded when the caller needs the stop reason.
 
 ## def read_all
 
@@ -167,4 +183,4 @@ def read_all_go : Nat -> String -> IO String
 def read_all : IO String
 ```
 
-Read until the runtime returns an empty block or the read budget runs out. Budget exhaustion returns the collected bytes without a truncation flag.
+At the read limit, probe one byte for EOF. Excess input exits with status 73.

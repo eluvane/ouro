@@ -23,9 +23,7 @@ def cs_direct_contract (api : CmApi) (origin : CsOrigin) : CsFunctionContract :=
     | CsLiteralOrigin _ _ => CsContract (sc_decl_module decl) (sc_decl_name decl)
         CsComplete CsPure CsUnknownResult origin
         (cs_parameter_facts(cm_api_arity api, Nothing Nat)) (Just Nat 0) (Just Bool False) 0
-    | CsUnknownOrigin => cs_unknown decl CsUnsupported
-    | CsGlobalValueOrigin _ => cs_unknown decl CsUnsupported
-    | CsDelegateOrigin _ _ => cs_unknown decl CsUnsupported
+    | CsUnknownOrigin | CsGlobalValueOrigin _ | CsDelegateOrigin _ _ => cs_unknown decl CsUnsupported
     end;
 
 -- Names are shared intern IDs in the current sorted, unique registry.
@@ -96,8 +94,7 @@ def cs_infer (units : List SrcUnit) : Nat -> Nat -> CsAnalysis -> CsAnalysis :=
     match cm_api_lookup(name, cs_cache state) with
     | Nothing => state
     | Just api => match cs_status (cm_api_summary api) with
-      | CsComplete => cs_hit state | CsUnsupported => cs_hit state
-      | CsCycle => cs_hit state | CsDepth => cs_hit state | CsBudget => cs_hit state
+      | CsComplete | CsUnsupported | CsCycle | CsDepth | CsBudget => cs_hit state
       | CsActive => cs_fail api CsCycle state
       | CsPending => match depth with
         | Z => cs_fail api CsDepth state
@@ -112,8 +109,8 @@ def cs_infer (units : List SrcUnit) : Nat -> Nat -> CsAnalysis -> CsAnalysis :=
                   | Just body => cs_local_origin cm_type_alias_fuel (cm_api_arity api) 0 [] body end in
                 match origin with
                 | CsUnknownOrigin => cs_fail api CsUnsupported next
-                | CsArgumentOrigin _ => cs_save name (cs_direct_contract api origin) next
-                | CsLiteralOrigin _ _ => cs_save name (cs_direct_contract api origin) next
+                | CsArgumentOrigin _ | CsLiteralOrigin _ _ =>
+                    cs_save name (cs_direct_contract api origin) next
                 | CsGlobalValueOrigin target =>
                     let contract : CsFunctionContract := cs_global_value_contract units api target (cs_cache next) in
                     if cs_complete contract then cs_save name contract next

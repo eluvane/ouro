@@ -1,6 +1,6 @@
 -- Bounded, pure Nat constants and local Maybe values. A Maybe has no scalar
 -- ABI here: only its known constructor is eliminated, with its exact payload.
-import "lower_loop.ouro", "../../std/types.ouro", "../file_check_model.ouro", "../primitive_model.ouro",
+import "lower_loop.ouro", "lower_binary_nat.ouro", "../../std/types.ouro", "../file_check_model.ouro", "../primitive_model.ouro",
   "lower_model.ouro", "lower_types.ouro", "../primitive_registry_base.ouro", "../primitive_roles.ouro",
   "../primitive_contracts.ouro", "x64.ouro", "mir_model.ouro", "../file_check_environment.ouro",
   "lower_boundary.ouro", "../file_check_result.ouro", "../file_elab_core.ouro",
@@ -25,13 +25,31 @@ def lower_nat_fits (word : PrimitiveWord) (value : LowerNatValue) : Bool :=
       if orb overflow (primitive_word_float word) then False else
         match x64_word64_bytes bits with | Left _ => False | Right bytes =>
           let size : Nat := primitive_word_size word in
-          if all Nat (fun (byte : Nat) => eqNat byte 0) (drop Nat size bytes) then
-            if primitive_word_signed word then ltb_nat (nth Nat 0 (sub size 1) bytes) 128 else True
-          else False end end;
+          all Nat (fun (byte : Nat) => eqNat byte 0) (drop Nat size bytes) &&
+            (if primitive_word_signed word then ltb_nat (nth Nat 0 (size - 1) bytes) 128 else True) end end;
 
 def lower_nat_word (word : PrimitiveWord) (value : LowerNatValue) : Maybe MirValue :=
     match lower_nat_fits word value with | False => Nothing MirValue
     | True => match value with | LowerNatBits bits _ => Just(MirValue, MirBits(lower_word word, bits)) end end;
+
+def lower_word_low_bits (word : PrimitiveWord) (value : LowerNatValue) : MirValue :=
+    let (LowerNatBits bits _) := value in
+    let (X64Words64 low _) := bits in
+    let (X64Bytes32 first second _ _) := low in
+    let zero : X64Word32 := X64Bytes32 0 0 0 0 in
+    let size : Nat := primitive_word_size word in
+    MirBits (lower_word word)
+      (if eqNat size 1 then X64Words64 (X64Bytes32 first 0 0 0) zero
+       else if eqNat size 2 then X64Words64 (X64Bytes32 first second 0 0) zero
+       else if eqNat size 4 then X64Words64 low zero else bits);
+
+def lower_compact_nat (entries : List Entry) (family fuel : Nat) (term : CoreTerm) : Maybe LowerNatValue :=
+    if let CApp function argument := (term : CoreTerm) then
+      if let CConstruct actual _ _ := (argument : CoreTerm) then
+        if eqNat actual family then lower_binary_nat_value entries fuel True function argument
+        else Nothing LowerNatValue
+      else Nothing LowerNatValue
+    else Nothing LowerNatValue;
 
 def lower_constant_whnf (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm) : Either NativeLowerError CoreTerm :=
     lower_check CoreTerm 0 (check_from_normalize(CoreTerm, whnf_checked_indexed fuel sig term));
@@ -50,7 +68,10 @@ def lower_nat_decode_indexed (sig : CheckEnvironment) (environment : List LowerB
     : Nat -> CoreTerm -> Either NativeLowerError LowerNatValue :=
   fix decode (fuel : Nat) (term : CoreTerm) : Either NativeLowerError LowerNatValue :=
     match fuel with | Z => Left NativeLowerError LowerNatValue LowerResourceExhausted
-    | S next => lower_bind CoreTerm LowerNatValue (lower_constant_whnf next sig term) (fun (normal : CoreTerm) =>
+    | S next =>
+      if let Just value := lower_compact_nat (check_environment_entries sig) family next term then
+        Right NativeLowerError LowerNatValue value
+      else lower_bind CoreTerm LowerNatValue (lower_constant_whnf next sig term) (fun (normal : CoreTerm) =>
       lower_bind (Pair(CoreTerm, List CoreTerm)) LowerNatValue (lower_spine next normal ([] : List CoreTerm))
         (fun (spine : Pair CoreTerm (List CoreTerm)) => match spine with | MkPair head args =>
           match lower_term_view head with
@@ -77,6 +98,18 @@ def lower_nat_decode (entries : List Entry) (environment : List LowerBinding) (f
     (fuel : Nat) (term : CoreTerm) : Either NativeLowerError LowerNatValue :=
     lower_nat_decode_indexed (check_environment_from_entries entries) environment family fuel term;
 
+def lower_word_literal (fuel : Nat) (sig : CheckEnvironment) (environment : List LowerBinding)
+    (word : PrimitiveWord) (args : List CoreTerm) (expected : LowerType) (state : LowerState)
+    : Either NativeLowerError LowerResult :=
+    if primitive_word_float word then Left NativeLowerError LowerResult (LowerUnsupportedPrimitive (PrimitiveWordLiteral word))
+    else lower_bind LowerType LowerResult (lower_word_type fuel sig word) (fun (typ : LowerType) =>
+      lower_bind Unit LowerResult (lower_type_same fuel expected typ) (fun (_ : Unit) =>
+        lower_bind Nat LowerResult (lower_role_identity (check_environment_entries sig) PrimitiveNatRole) (fun (natural : Nat) =>
+          lower_bind CoreTerm LowerResult (lower_single CoreTerm args) (fun (term : CoreTerm) =>
+            lower_map LowerNatValue LowerResult (fun (value : LowerNatValue) =>
+              LowerResultOf expected (Just MirValue (lower_word_low_bits word value)) state)
+              (lower_nat_decode_indexed sig environment natural fuel term)))));
+
 inductive LowerMaybeResult : Type :=
   | LowerMaybeOf : CoreTerm -> LowerType -> Maybe MirValue -> LowerState -> LowerMaybeResult;
 
@@ -88,8 +121,8 @@ def lower_maybe_word_type (fuel : Nat) (sig : CheckEnvironment) (annotation : Co
             (primitive_environment (check_environment_entries sig)) (primitive_roles_environment (check_environment_entries sig)) normal))
         (fun (abi : PrimitiveAbiValue) => match abi with
           | PrimitiveAbiWord _ => lower_classify_type fuel sig normal
-          | PrimitiveAbiPointer _ => Left NativeLowerError LowerType (LowerUnsupportedType normal)
-          | PrimitiveAbiFunction _ => Left NativeLowerError LowerType (LowerUnsupportedType normal) end));
+          | PrimitiveAbiPointer _ | PrimitiveAbiFunction _ =>
+              Left NativeLowerError LowerType (LowerUnsupportedType normal) end));
 
 def lower_from_nat (fuel : Nat) (sig : CheckEnvironment) (environment : List LowerBinding)
     (family : Nat) (word : PrimitiveWord) (args : List CoreTerm) (state : LowerState)
@@ -119,7 +152,7 @@ def lower_maybe_constructor (fuel : Nat) (step : LowerStep) (sig : CheckEnvironm
     (family : Nat) (actual : Nat) (index : Nat) (params : Nat) (args : List CoreTerm) (state : LowerState)
     : Either NativeLowerError LowerMaybeResult :=
     lower_bind Unit LowerMaybeResult
-      (lower_require(andb(eqNat actual family, andb(eqNat params 1, leb_nat index 1)), LowerUnsupportedTerm 8))
+      (lower_require(andb(eqNat actual family, andb(eqNat params 1, index <= 1)), LowerUnsupportedTerm 8))
       (fun (_ : Unit) => match args with | Nil => Left NativeLowerError LowerMaybeResult (LowerInvalidCall 0)
         | Cons annotation rest => lower_bind LowerType LowerMaybeResult (lower_maybe_word_type fuel sig annotation)
             (fun (typ : LowerType) => let core : CoreTerm := CApp(CInd family, lower_type_core typ) in
@@ -169,7 +202,7 @@ def lower_local_type (fuel : Nat) (sig : CheckEnvironment) (annotation : CoreTer
         | PrimitiveShapeAtom head_tag id => match andb (eqNat tag 5)
             (andb(eqNat head_tag 3, lower_is_role (check_environment_entries sig) head PrimitiveMaybeRole)) with
           | True => LowerLocalMaybe normal id | False => LowerLocalScalar end
-        | PrimitiveShapePair _ _ _ => LowerLocalScalar | PrimitiveShapeOther => LowerLocalScalar end
+        | PrimitiveShapePair _ _ _ | PrimitiveShapeOther => LowerLocalScalar end
       | PrimitiveShapeOther => LowerLocalScalar end) (lower_normalize fuel sig annotation);
 
 def lower_let (fuel : Nat) (step : LowerStep) (sig : CheckEnvironment) (environment : List LowerBinding)

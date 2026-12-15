@@ -36,9 +36,9 @@ def abs_zero : Nat := S Z;
 def abs_pos : Nat := 2;
 def abs_top : Nat := 3;
 
-def abs_is_zero (v : Nat) : Bool := eq_nat v abs_zero;
+def abs_is_zero (v : Nat) : Bool := v == abs_zero;
 
-def abs_is_pos (v : Nat) : Bool := eq_nat v abs_pos;
+def abs_is_pos (v : Nat) : Bool := v == abs_pos;
 
 -- Keep an explicit top entry: deleting a shadowed name would expose both an
 -- older let fact and the constructor defaults in abs_class_var.
@@ -48,7 +48,7 @@ def abs_mask (names : List Nat) (env : List (Pair Nat Nat)) : List (Pair Nat Nat
 def abs_global (env : List (Pair Nat Nat)) (id : Nat) : Bool :=
     if let Nothing := lookup Nat Nat eq_nat id env then True else False;
 
-def abs_join (left : Nat) (right : Nat) : Nat := if eq_nat left right then left else abs_top;
+def abs_join (left : Nat) (right : Nat) : Nat := if left == right then left else abs_top;
 
 def abs_class_var (ids : AbsIds) (env : List (Pair Nat Nat)) (id : Nat) : Nat :=
     lookup Nat Nat eq_nat id env ??
@@ -69,6 +69,7 @@ def abs_app (ids : AbsIds) (env : List (Pair Nat Nat)) (f : Ast) : Nat :=
 def abs_eval_in (ids : AbsIds) : Ast -> List (Pair Nat Nat) -> Nat :=
   fix abs_eval_in (a : Ast) (env : List (Pair Nat Nat)) : Nat := match a with
     | ANatLit n => abs_lit n | ARange _ _ _ => abs_pos | AList xs => abs_list xs
+    | AInterpolate _ => abs_top
     | AListSpread xs tail => match xs with | Nil => abs_eval_in tail env | Cons _ _ => abs_pos end
     | ANamedCall _ _ => abs_top
     | AVar id => abs_class_var ids env id
@@ -81,11 +82,10 @@ def abs_eval_in (ids : AbsIds) : Ast -> List (Pair Nat Nat) -> Nat :=
     | ACoalesce _ _ => abs_top
     | ABranch _ names body rest => let value : Nat := abs_eval_in(body, abs_mask names env) in
         if ast_is tag_no_branch rest then value else abs_join(value, abs_eval_in rest env)
-    | AHole _ => abs_top | ASort _ => abs_top | AStr _ => abs_top
-    | ALam _ _ _ => abs_top | APi _ _ _ => abs_top | ABinder _ _ _ => abs_top
-    | ANoBinder => abs_top | AFix _ _ _ _ => abs_top | ANoBranch => abs_top
-    | APerform _ _ => abs_top | AHandle _ _ => abs_top | AClause _ _ _ _ => abs_top
-    | ANoClause => abs_top | ADo _ => abs_top
+    | AHole _ | ASort _ | AStr _ | AOperator _ | ANumeric _ _ _ => abs_top
+    | ALam _ _ _ | APi _ _ _ | ABinder _ _ _ | ANoBinder => abs_top
+    | AFix _ _ _ _ | ANoBranch => abs_top
+    | APerform _ _ | AHandle _ _ | AClause _ _ _ _ | ANoClause | ADo _ => abs_top
     end;
 
 def abs_eval (ids : AbsIds) (a : Ast) : Nat := abs_eval_in ids a (Nil (Pair Nat Nat));
@@ -132,8 +132,8 @@ def abs_walk (ids : AbsIds) : Ast -> List (Pair Nat Nat) -> List AbsIssue :=
           | AIfLet _ names subject yes no => abs_append (descend subject env)
                 (abs_append (descend yes (abs_mask names env)) (descend no env))
           | ACoalesce operand fallback => abs_append(descend operand env, descend fallback env)
-          | AVar _ => abs_inil | AHole _ => abs_inil | ASort _ => abs_inil
-          | ANatLit _ => abs_inil | ARange _ _ _ => abs_inil | AStr _ => abs_inil
+          | AVar _ | AHole _ | ASort _ | ANatLit _ => abs_inil
+          | ARange _ _ _ | AStr _ | AOperator _ | ANumeric _ _ _ => abs_inil
           | ALam id ann body => abs_append(descend ann env, descend(body, abs_mask(singleton Nat id, env)))
           | APi id dom cod => abs_append(descend dom env, descend(cod, abs_mask(singleton Nat id, env)))
           | AAscribe e t => abs_append(descend e env, descend t env)
@@ -151,8 +151,9 @@ def abs_walk (ids : AbsIds) : Ast -> List (Pair Nat Nat) -> List AbsIssue :=
           | ANoClause => abs_inil
           | ADo xs => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) xs
           | AList xs => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) xs
-          | AListSpread _ _ => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) (ast_children a)
-          | ANamedCall _ _ => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) (ast_children a)
+          | AInterpolate xs => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) xs
+          | AListSpread _ _ | ANamedCall _ _ =>
+              concat_map Ast AbsIssue (fun (x : Ast) => descend x env) (ast_children a)
           end
       end) (ast_size root) root initial_env;
 
@@ -162,17 +163,14 @@ def abs_body_value (ids : AbsIds) (root : Ast) : Nat :=
     (fix result_value (a : Ast) (env : List (Pair Nat Nat)) : Nat := match a with
       | AAscribe e _ => result_value e env
       | ALam id _ body => result_value(body, abs_mask(singleton Nat id, env))
-      | AVar _ => abs_eval_in ids a env | ANatLit _ => abs_eval_in ids a env
-      | ARange _ _ _ => abs_eval_in ids a env | AList _ => abs_eval_in ids a env
-      | AListSpread _ _ => abs_eval_in ids a env | ANamedCall _ _ => abs_eval_in ids a env
-      | AApp _ _ => abs_eval_in ids a env | ALet _ _ _ _ => abs_eval_in ids a env
-      | AMatch _ _ => abs_eval_in ids a env | AIf _ _ _ => abs_eval_in ids a env
-      | AIfLet _ _ _ _ _ => abs_eval_in ids a env | ACoalesce _ _ => abs_eval_in ids a env
-      | AHole _ => abs_top | ASort _ => abs_top | AStr _ => abs_top
-      | APi _ _ _ => abs_top | ABinder _ _ _ => abs_top | ANoBinder => abs_top
-      | AFix _ _ _ _ => abs_top | ABranch _ _ _ _ => abs_top | ANoBranch => abs_top
-      | APerform _ _ => abs_top | AHandle _ _ => abs_top | AClause _ _ _ _ => abs_top
-      | ANoClause => abs_top | ADo _ => abs_top
+      | AVar _ | ANatLit _ | ARange _ _ _ | AList _ => abs_eval_in ids a env
+      | AInterpolate _ | AListSpread _ _ | ANamedCall _ _ => abs_eval_in ids a env
+      | AApp _ _ | ALet _ _ _ _ | AMatch _ _ => abs_eval_in ids a env
+      | AIf _ _ _ | AIfLet _ _ _ _ _ | ACoalesce _ _ => abs_eval_in ids a env
+      | AHole _ | ASort _ | AStr _ | AOperator _ | ANumeric _ _ _ => abs_top
+      | APi _ _ _ | ABinder _ _ _ | ANoBinder => abs_top
+      | AFix _ _ _ _ | ABranch _ _ _ _ | ANoBranch => abs_top
+      | APerform _ _ | AHandle _ _ | AClause _ _ _ _ | ANoClause | ADo _ => abs_top
       end) root (Nil (Pair Nat Nat));
 
 -- assert_pos: the definition carries a contract asserting a positive or

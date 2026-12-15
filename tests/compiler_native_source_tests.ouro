@@ -2,9 +2,31 @@
 -- through the source preprocessors used before declaration parsing.
 
 import "../compiler/canonical_source.ouro",
+  "../compiler/canonical_model.ouro", "../compiler/lexer.ouro", "../compiler/pipeline_abi.ouro",
+  "interpolation_tests.ouro", "operator_token_laws.ouro", "operator_parser_tests.ouro",
+  "match_alternative_laws.ouro",
   "../compiler/preprocess_record_text.ouro",
   "../compiler/preprocess_import.ouro",
   "analyze/precision/assertions.ouro";
+
+private def numeric_token_spelling (negative : Bool) (magnitude : Nat) (scale : Nat) (expected : String) : Bool :=
+    match cs_token_codes [] [] (TNumeric negative magnitude scale) with
+    | CanonicalBytesOk codes => prim_string_eq(prim_string_of_char_codes codes, expected)
+    | CanonicalBytesErr _ _ => False end;
+
+private def static_canonical_roundtrip : Bool :=
+    let compact : String := "static def x:Nat:=Z;" in
+    let check (text : String) : Bool :=
+      let bytes : List Nat := prim_string_to_char_codes text in
+      if let LexOk tokens state := (lex_all 80 bytes : LexResult) then
+        let (MkIntern ids _ strings _) := state in
+        let is_static : Bool := match tokens with | Nil => False | Cons token _ =>
+          if let TKeyword key := token then eqNat key kwStatic else False end in
+        match canonical_bytes_from ids strings (canonical_from_lexed bytes tokens) with
+        | CanonicalBytesOk output => andb is_static (prim_string_eq (prim_string_of_char_codes output) compact)
+        | CanonicalBytesErr _ _ => False end
+      else False in
+    andb (check "static def x : Nat := Z;") (check compact);
 
 def native_source_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-canonical/intrinsic-keyword-bytes"
@@ -12,6 +34,13 @@ def native_source_laws : List (Pair String Bool) :=
          | CanonicalBytesOk codes => prim_string_eq(prim_string_of_char_codes codes, "intrinsic")
          | CanonicalBytesErr _ _ => False
          end)
+    , MkPair String Bool "numeric-canonical/negative-whole" (numeric_token_spelling True 5 0 "-5")
+    , MkPair String Bool "numeric-canonical/leading-zeros" (numeric_token_spelling False 7 3 "0.007")
+    , MkPair String Bool "numeric-canonical/trailing-zero" (numeric_token_spelling True 120 1 "-12.0")
+    , MkPair String Bool "numeric-canonical/integer-requires-nat-token"
+        (match cs_token_codes [] [] (TNumeric False 3 0) with
+         | CanonicalBytesErr code _ => eqNat code cs_err_numeric | CanonicalBytesOk _ => False end)
+    , MkPair String Bool "static-canonical/declaration-roundtrip" static_canonical_roundtrip
     , MkPair String Bool "coalesce/canonical-operator-bytes"
         (match cs_token_codes [] [] TCoalesce with
          | CanonicalBytesOk codes => prim_string_eq(prim_string_of_char_codes codes, "??")
@@ -89,4 +118,7 @@ def native_source_laws : List (Pair String Bool) :=
     ];
 
 -- @entry main
-def main : IO Unit := precision_run "compiler-native-source" native_source_laws;
+def main : IO Unit := precision_run "compiler-native-source"
+    (append (Pair String Bool) native_source_laws (append (Pair String Bool) interpolation_source_laws
+      (append (Pair String Bool) operator_source_laws
+        (append (Pair String Bool) operator_parser_laws match_alternative_laws))));

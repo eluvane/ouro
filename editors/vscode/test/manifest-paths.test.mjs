@@ -37,3 +37,26 @@ test("the TextMate grammar paths are files", async () => {
 		),
 	);
 });
+
+test("the grammar matches fold headers, comparison operators and signed literals", async () => {
+	const entry = manifest.contributes.grammars.find((grammar) => grammar.scopeName === "source.ouro");
+	assert.ok(entry);
+	const { repository } = JSON.parse(await readFile(new URL(entry.path, extensionRoot), "utf8"));
+	const symbols = ["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "..", "..=", "<-", "->", "=>", "|>", "&&", "||", "|"];
+	assert.deepEqual(symbols.join(" ").match(new RegExp(repository.operator.match, "gu")), symbols);
+	const control = repository.keyword.patterns
+		.filter((rule) => rule.name === "keyword.control.ouro")
+		.map((rule) => new RegExp(rule.match, "u"));
+	const isControl = (source) => control.some((pattern) => pattern.test(source));
+	assert.equal(isControl("for index' in 0..n"), true);
+	assert.equal(isControl("for value in table with total := 0 do total + value end"), true);
+	assert.deepEqual("| A _ | B _ => a&&b||c|>f".match(new RegExp(repository.operator.match, "gu")), [
+		"|", "|", "=>", "&&", "||", "|>",
+	]);
+	assert.equal(isControl("for index instead"), false);
+	assert.equal(isControl("Map.for index in list"), false);
+	assert.equal(isControl("?for index in list"), false);
+	assert.deepEqual("x-25; f -25; x*-0.25; 0..=2; -0xFF; x-0b10_01".match(new RegExp(repository.number.match, "gu")), [
+		"25", "-25", "-0.25", "0", "2", "-0xFF", "0b10_01",
+	]);
+});

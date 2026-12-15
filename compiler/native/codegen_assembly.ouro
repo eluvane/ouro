@@ -11,7 +11,7 @@ def codegen_atom_instruction (atom : CodegenAtom) : Maybe X64Instruction := matc
     | CodegenSymbolAddress _ imported => Just X64Instruction
         (match imported with | True => X64Load X64Bits64 X64Rax (X64Rip (codegen_disp 0))
           | False => X64Lea(X64Rax, X64Rip (codegen_disp 0)) end)
-    | CodegenMark _ => Nothing X64Instruction | CodegenBoundary _ _ => Nothing X64Instruction end;
+    | CodegenMark _ | CodegenBoundary _ _ => Nothing X64Instruction end;
 
 def codegen_encode_maybe (instruction : Maybe X64Instruction) : Either NativeCodegenError (List Nat) :=
     match instruction with | Nothing => Right(NativeCodegenError, List Nat, [] : List Nat)
@@ -35,14 +35,14 @@ def codegen_measure : List CodegenAtom -> Nat -> Either NativeCodegenError Codeg
     | Cons atom rest => match codegen_encode_maybe (codegen_atom_instruction atom) with
       | Left err => Left NativeCodegenError CodegenLayout err
       | Right bytes => let size : Nat := length Nat bytes in
-        match leb_nat(size, sub pe_max_rva offset) with
+        match size <= pe_max_rva - offset with
         | False => Left NativeCodegenError CodegenLayout NativeCodeTooLarge
         | True => mapRight NativeCodegenError CodegenLayout CodegenLayout
             (fun (layout : CodegenLayout) => match layout with | CodegenLayoutOf labels measured =>
               CodegenLayoutOf (if let CodegenMark label := (atom : CodegenAtom) then
                    Cons CodegenLabelAt (CodegenLabelOffset label offset) labels else labels)
                 (Cons CodegenMeasured (CodegenMeasuredAtom atom bytes) measured) end)
-            (measure(rest, add(offset, size))) end end end;
+            (measure(rest, offset + size)) end end end;
 
 def codegen_labels (atoms : List CodegenAtom) (offset : Nat)
     : Either NativeCodegenError (List CodegenLabelAt) :=
@@ -62,32 +62,29 @@ def codegen_encode_atom (labels : List CodegenLabelAt) (offset : Nat) (atom : Co
     : Either NativeCodegenError (List Nat) := match atom with
     | CodegenJump label => match codegen_find_label label labels with
       | Left err => Left NativeCodegenError (List Nat) err | Right target =>
-        codegen_encode_maybe (Just(X64Instruction, X64JumpRelative (codegen_relative(target, add offset 5)))) end
+        codegen_encode_maybe (Just(X64Instruction, X64JumpRelative (codegen_relative(target, offset + 5)))) end
     | CodegenJumpIf condition label => match codegen_find_label label labels with
       | Left err => Left NativeCodegenError (List Nat) err | Right target =>
-        codegen_encode_maybe (Just(X64Instruction, X64JumpIf(condition, codegen_relative(target, add offset 6)))) end
-    | CodegenInstruction _ => codegen_encode_maybe (codegen_atom_instruction atom)
-    | CodegenDirectCall _ => codegen_encode_maybe (codegen_atom_instruction atom)
-    | CodegenImportCall _ => codegen_encode_maybe (codegen_atom_instruction atom)
-    | CodegenSymbolAddress _ _ => codegen_encode_maybe (codegen_atom_instruction atom)
-    | CodegenMark _ => Right(NativeCodegenError, List Nat, [] : List Nat)
-    | CodegenBoundary _ _ => Right(NativeCodegenError, List Nat, [] : List Nat) end;
+        codegen_encode_maybe (Just(X64Instruction, X64JumpIf(condition, codegen_relative(target, offset + 6)))) end
+    | CodegenInstruction _ | CodegenDirectCall _ | CodegenImportCall _ | CodegenSymbolAddress _ _ =>
+        codegen_encode_maybe (codegen_atom_instruction atom)
+    | CodegenMark _ | CodegenBoundary _ _ => Right(NativeCodegenError, List Nat, [] : List Nat) end;
 
 def codegen_atom_fixups (offset : Nat) (atom : CodegenAtom) : List PeFixup := match atom with
-    | CodegenDirectCall id => ([PeRel32(PeText, add offset 1, add offset 5, PeSymbolTarget id)] : List PeFixup)
-    | CodegenImportCall id => ([PeRel32(PeText, add offset 2, add offset 6, PeImportTarget id)] : List PeFixup)
-    | CodegenSymbolAddress id imported => ([PeRel32 PeText (add offset 3) (add offset 7)
+    | CodegenDirectCall id => ([PeRel32(PeText, offset + 1, offset + 5, PeSymbolTarget id)] : List PeFixup)
+    | CodegenImportCall id => ([PeRel32(PeText, offset + 2, offset + 6, PeImportTarget id)] : List PeFixup)
+    | CodegenSymbolAddress id imported => ([PeRel32 PeText (offset + 3) (offset + 7)
         (match imported with | True => PeImportTarget id | False => PeSymbolTarget id end)] : List PeFixup)
-    | CodegenInstruction _ => ([] : List PeFixup) | CodegenJump _ => ([] : List PeFixup) | CodegenJumpIf _ _ => ([] : List PeFixup)
-    | CodegenMark _ => ([] : List PeFixup) | CodegenBoundary _ _ => ([] : List PeFixup) end;
+    | CodegenInstruction _ | CodegenJump _ | CodegenJumpIf _ _
+    | CodegenMark _ | CodegenBoundary _ _ => ([] : List PeFixup) end;
 
 def codegen_prepend (base : Nat) (offset : Nat) (atom : CodegenAtom)
     (bytes : List Nat) (encoded : CodegenEncoded) : CodegenEncoded :=
     match encoded with | CodegenEncodedParts tail fixups calls =>
-      let absolute : Nat := add base offset in
+      let absolute : Nat := base + offset in
       CodegenEncodedParts (append Nat bytes tail) (append PeFixup (codegen_atom_fixups absolute atom) fixups)
         (if let CodegenBoundary block site := (atom : CodegenAtom) then
-           Cons NativeCallSite (NativeCallAt block site (add pe_section_alignment absolute)) calls
+           Cons NativeCallSite (NativeCallAt block site (pe_section_alignment + absolute)) calls
          else calls) end;
 
 def codegen_emit_atoms (labels : List CodegenLabelAt) (base : Nat)
@@ -97,7 +94,7 @@ def codegen_emit_atoms (labels : List CodegenLabelAt) (base : Nat)
         (CodegenEncodedParts([] : List Nat, [] : List PeFixup, [] : List NativeCallSite))
     | Cons atom rest => match codegen_encode_atom labels offset atom with
       | Left err => Left NativeCodegenError CodegenEncoded err | Right bytes =>
-        match codegen_emit_atoms(rest, add(offset, length Nat bytes)) with
+        match codegen_emit_atoms(rest, offset + length Nat bytes) with
         | Left err => Left NativeCodegenError CodegenEncoded err | Right encoded =>
           Right NativeCodegenError CodegenEncoded (codegen_prepend base offset atom bytes encoded) end end end;
 
@@ -110,18 +107,14 @@ def codegen_emit_measured (labels : List CodegenLabelAt) (base : Nat)
         (CodegenEncodedParts([] : List Nat, [] : List PeFixup, [] : List NativeCallSite))
     | Cons item rest => match item with | CodegenMeasuredAtom atom saved =>
       let encoded : Either NativeCodegenError (List Nat) := match atom with
-        | CodegenJump _ => codegen_encode_atom labels offset atom
-        | CodegenJumpIf _ _ => codegen_encode_atom labels offset atom
-        | CodegenInstruction _ => Right NativeCodegenError (List Nat) saved
-        | CodegenDirectCall _ => Right NativeCodegenError (List Nat) saved
-        | CodegenImportCall _ => Right NativeCodegenError (List Nat) saved
-        | CodegenSymbolAddress _ _ => Right NativeCodegenError (List Nat) saved
-        | CodegenMark _ => Right NativeCodegenError (List Nat) saved
-        | CodegenBoundary _ _ => Right NativeCodegenError (List Nat) saved end in
+        | CodegenJump _ | CodegenJumpIf _ _ => codegen_encode_atom labels offset atom
+        | CodegenInstruction _ | CodegenDirectCall _ | CodegenImportCall _
+        | CodegenSymbolAddress _ _ | CodegenMark _ | CodegenBoundary _ _ =>
+            Right NativeCodegenError (List Nat) saved end in
       match encoded with | Left err => Left NativeCodegenError CodegenEncoded err
       | Right bytes => mapRight NativeCodegenError CodegenEncoded CodegenEncoded
           (codegen_prepend base offset atom bytes)
-          (emit(rest, add(offset, length Nat bytes))) end end end;
+          (emit(rest, offset + length Nat bytes)) end end end;
 
 def codegen_assemble (atoms : List CodegenAtom) (base : Nat) (initial : Nat) : Either NativeCodegenError CodegenEncoded :=
     match codegen_measure atoms initial with | Left err => Left NativeCodegenError CodegenEncoded err

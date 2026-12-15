@@ -60,19 +60,16 @@ private def join_dependency (env : CheckEnvironment) (fuel id : Nat) (accept : N
 private def join_conversion (env : CheckEnvironment) (fuel id : Nat)
     (argument : CoreTerm) (operation : PrimitiveStringOp) : Bool :=
     join_dependency env fuel id (fun (target : Nat) (body : CoreTerm) =>
-      if eqTerm fuel body (CLam argument (CApp (CConst target) (CRel 0))) then
-        join_intrinsic env target (PrimitiveStringOperation operation)
-      else False);
+      eqTerm fuel body (CLam argument (CApp (CConst target) (CRel 0))) &&
+        join_intrinsic env target (PrimitiveStringOperation operation));
 
 private def join_flatten (env : CheckEnvironment) (fuel family id : Nat) : Bool :=
     let list : CoreTerm := join_list family 0 in
     join_dependency env fuel id (fun (concat_id : Nat) (body : CoreTerm) =>
-      if eqTerm fuel body (CLam (CSort 0) (mk_app (CConst concat_id) [list, CRel 0, CLam list (CRel 0)])) then
+      eqTerm fuel body (CLam (CSort 0) (mk_app (CConst concat_id) [list, CRel 0, CLam list (CRel 0)])) &&
         join_dependency env fuel concat_id (fun (append_id : Nat) (definition : CoreTerm) =>
-          if eqTerm fuel definition (join_map_template family (Just Nat append_id)) then
-            join_body_is env fuel append_id (join_append_template family)
-          else False)
-      else False);
+          eqTerm fuel definition (join_map_template family (Just Nat append_id)) &&
+            join_body_is env fuel append_id (join_append_template family)));
 
 -- The first five references supply candidate IDs. The full comparison also
 -- checks the type argument and both occurrences of the encoder.
@@ -87,17 +84,12 @@ private def join_definition (env : CheckEnvironment) (fuel family natural : Nat)
       let encoded : CoreTerm := mk_app (CConst map_id) [text, bytes, CConst encode, CRel 0] in
       let separated : CoreTerm := mk_app (CConst separate) [bytes, CApp (CConst encode) (CRel 1), encoded] in
       let result : CoreTerm := CApp (CConst decode) (mk_app (CConst flatten_id) [CInd natural, separated]) in
-      if eqTerm fuel body (CLam text (CLam (CApp (CInd family) text) result)) then
-        if join_conversion env fuel decode bytes PrimitiveStringOfCodes then
-          if join_conversion env fuel encode text PrimitiveStringToCodes then
-            if join_body_is env fuel map_id (join_map_template family (Nothing Nat)) then
-              if join_body_is env fuel separate (join_intersperse_template family) then
-                join_flatten env fuel family flatten_id
-              else False
-            else False
-          else False
-        else False
-      else False
+      eqTerm fuel body (CLam text (CLam (CApp (CInd family) text) result)) &&
+        (join_conversion env fuel decode bytes PrimitiveStringOfCodes &&
+          (join_conversion env fuel encode text PrimitiveStringToCodes &&
+            (join_body_is env fuel map_id (join_map_template family (Nothing Nat)) &&
+              (join_body_is env fuel separate (join_intersperse_template family) &&
+                join_flatten env fuel family flatten_id))))
     else False else False else False else False else False;
 
 private def join_candidate (compiler : ManagedCompiler) (fuel id : Nat) (items body : CoreTerm) : Bool :=
@@ -120,7 +112,7 @@ def managed_join_recognize (compiler : ManagedCompiler) (fuel : Nat) (annotation
     if let CPi text rest := annotation then
       if let CConst id := (text : CoreTerm) then
         if let CPi items result := (rest : CoreTerm) then
-          if eqTerm fuel result text then join_candidate compiler fuel id items body else False
+          eqTerm fuel result text && join_candidate compiler fuel id items body
         else False
       else False
     else False;

@@ -47,7 +47,7 @@ def fx_disjoint : List FxEdit -> Nat -> List FxEdit -> List FxEdit :=
 
 def fx_plan_edits (es : List FxEdit) : List FxEdit := fx_disjoint(fx_sort_edits es, Z, Nil FxEdit);
 
-def fx_slice (src : String) (from : Nat) (to : Nat) : String := str_slice src from (sub to from);
+def fx_slice (src : String) (from : Nat) (to : Nat) : String := str_slice src from (to - from);
 
 -- Slots hold runs of 1, 2, 4, and more pieces. Older runs occupy higher slots.
 private def fx_push_apply_chunk : List (Maybe String) -> String -> List (Maybe String) :=
@@ -83,9 +83,7 @@ def fx_decl_words : List String :=
     [ "def", "inductive", "axiom", "effect", "import", "record", "mutual", "module" ];
 
 def fx_is_decl_start (t : FxTok) : Bool :=
-    if fx_tok_bol t then
-      if fx_is_ident t then elem String str_eq (fx_tok_text t) fx_decl_words else False
-    else False;
+    fx_tok_bol t && (fx_is_ident t && elem String str_eq (fx_tok_text t) fx_decl_words);
 
 def fx_push_seg (cur : List FxTok) (acc : List (List FxTok)) : List (List FxTok) :=
     if let Nil := cur then acc else Cons(List FxTok, reverse_lin FxTok cur, acc);
@@ -147,7 +145,7 @@ def fx_step_code (c : Nat) (b : Nat) (m : Nat) (l : Nat) : FxStep := match c wit
 -- (kind zero) are compared, so symbols and literals skip both string checks.
 def fx_tok_refers (t : FxTok) (name : String) (dotted : String) : Bool := match fx_tok_kind t with
     | S _ => False
-    | Z => if str_eq(fx_tok_text t, name) then True else str_starts(fx_tok_text t, dotted)
+    | Z => str_eq(fx_tok_text t, name) || str_starts(fx_tok_text t, dotted)
     end;
 
 def fx_uses_go (name : String) (dotted : String) : List FxTok -> Nat -> Nat -> Nat -> Bool :=
@@ -211,9 +209,9 @@ def fx_simple_app_go : List FxTok -> Nat -> Bool :=
       else if fx_is_kind t fx_k_sym then
         match depth with | Z => False | S _ => go rest depth end
       else
-        if orb (fx_is_word t "fun") (orb (fx_is_word t "match")
+        if orb (fx_has_code t fx_c_block) (orb (fx_is_word t "fun")
               (orb (fx_is_word t "let") (orb (fx_is_word t "fix")
-              (orb(fx_is_word t "do", fx_is_word t "handle"))))) then
+              (fx_is_word t "do")))) then
           False
         else go rest depth
     end;
@@ -255,7 +253,7 @@ def fx_maybe_head (ts : List FxTok) : Maybe FxTok :=
 
 -- Constructor-like: starts uppercase or is a known constructor name.
 def fx_ctor_like (ctors : List String) (name : String) : Bool :=
-    if is_upper (str_head name) then True else elem String str_eq name ctors;
+    is_upper (str_head name) || elem String str_eq name ctors;
 
 def fx_is_discard (name : String) : Bool := str_starts name "_";
 
@@ -275,7 +273,7 @@ def fx_ctor_of_line (line : String) : Maybe String :=
     let marker : Nat := fx_indent_go (str_codes line) Z in
     if eqNat (prim_string_byte_at line marker) ch_pipe then
       let start : Nat := S marker in
-      let words : List String := str_words (str_slice line start (sub(str_len line, start))) in
+      let words : List String := str_words (str_slice line start (str_len line - start)) in
       let name : String := head String "" words in
       let sig : String := nth String "" (S Z) words in
       if andb (str_eq sig ":") (andb(notb (str_null name), is_ident_start (str_head name))) then

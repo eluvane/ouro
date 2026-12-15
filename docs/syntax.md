@@ -150,6 +150,63 @@ def copy : Nat -> Nat := fun x => x;
 def copied : Nat := let value : Nat := Z in copy value;
 ```
 
+Use `static def` for a closed value that must be computed during compilation.
+The compiler checks the original program, evaluates the definition, and
+checks the resulting value against its type. Later definitions can use it
+by name. An explicit type is optional when the body supplies enough type
+information. End the preceding declaration with `;` before starting
+`static def`. Elsewhere, `static` is an ordinary identifier.
+
+```ouro
+import "std/prelude.ouro";
+
+static def row_size : Nat := mul 8 4;
+static def widths := Cons Nat row_size (Nil Nat);
+```
+
+Static results can contain constructor data and checked string literals.
+The compiler rejects function results and dependencies on axioms, externs
+or runtime actions, including dependencies in unused bindings. Evaluation
+uses the [checker resource limits](kernel_design.md#resource-limits).
+Exhaustion is a compile error. Backends receive the computed value in the
+ordinary representation for its type.
+
+### Packed static arrays
+
+[The array module](../runtime/array.ouro) provides immutable, fixed-length
+arrays of unsigned machine integers. The length is part of the type.
+
+```ouro
+import "runtime/array.ouro", "runtime/operators.ouro";
+
+def generate_table (size : Nat) : Array U16 size := array_repeat_u16 size 258;
+static def table : Array U16 256 := generate_table 256;
+def lookup (index : Nat) : Maybe U16 := array_get_u16 256 table index;
+def total : U16 := for value in table with sum := 0 do sum + value end;
+
+static def squares : Array U8 4 := array_generate_u8 4 (fun (i : Nat) => mul i i);
+```
+
+Use the suffix `u8`, `u16`, `u32` or `u64` for all three functions.
+`array_generate_u16` takes a length and a function from a zero-based
+`Nat` index to a `Nat` value. `array_repeat_u16` takes a length and a
+single `Nat` value. Both keep the low 16 bits. The other widths follow
+the same rule. `array_get_u16` requires the matching length and returns
+`Nothing` for an index at or beyond that length.
+
+The loop visits each element once in increasing index order. The element
+has type `U16` here. An empty array returns the initial accumulator. The
+sum above wraps at 16 bits and returns `512`. The source type must be
+visible as `Array Element size`. If you select individual imports, include
+`array_bytes` from the array module. The loop uses this projection once.
+`array_bytes U16 256 table` returns the packed bytes as a `String`.
+
+The table above has a 512-byte little-endian payload. The size excludes
+code, alignment and any metadata. See [native lowering](architecture.md#machine-words)
+for the conditions on direct reads.
+
+### Local type annotations
+
 You can also annotate a lambda binder or local value directly.
 
 ```ouro
@@ -274,6 +331,23 @@ index. `Refl Nat Z` fixes that index to `Z`, so the same body fails against
 [conversion](kernel_design.md#conversion-and-cumulativity).
 For example, a reducible definition of zero can stand for `Z`.
 
+### Sharing a match result
+
+For a single subject, separate constructor patterns with `|` before
+the arrow to give them one result.
+
+```ouro
+import "std/types.ouro";
+
+def at_most (order : Ordering) : Bool :=
+    match order with | LT | EQ => True | GT => False end;
+```
+
+In a group, write `_` for each constructor field, as in
+`| Nothing | Just _ => False`. Use a separate row to name a field.
+Every constructor of the subject must occur exactly once. A group
+cannot contain a constructor of another type.
+
 ### Matching several values
 
 Separate subjects and corresponding patterns with commas. The compiler
@@ -294,7 +368,7 @@ def both (a b : Bool) : Bool :=
 
 See [`multimatch.ouro`](../samples/examples/multimatch.ouro) for a recursive
 case and a three-subject match. A field wildcard `_` ignores one field.
-Constructor alternatives and a catch-all row are outside this syntax.
+Matches with several subjects do not support grouped alternatives or a catch-all row.
 
 ### Destructuring and conditionals
 
@@ -569,7 +643,7 @@ point cannot require erased arguments from the host.
 
 ## Numbers and strings
 
-Natural-number literals elaborate to the current `Nat` representation:
+An unsigned integer literal defaults to `Nat` when no machine type is expected.
 
 ```ouro
 def two : Nat := 2;
@@ -584,27 +658,80 @@ also be separated by single interior underscores. A base prefix requires at
 least one digit. A leading, doubled, or trailing underscore, a digit outside
 the selected base, and an identifier suffix are rejected as malformed numeric
 tokens; for example `1__0`, `0x_F`, `0b2`, and `12u32`. The spelling `_1`
-remains an identifier under the existing identifier grammar. These literals do
-not select a machine integer type or perform a narrowing conversion. Typed
-numeric suffixes are not supported.
+remains an identifier under the existing identifier grammar. Typed numeric
+suffixes are unsupported.
 
 For native code, import [numeric types](../runtime/numeric_types.ouro).
-Use a checked conversion for a natural number and a ratio for a fraction.
-For example, a file in the repository root can define
+An annotated definition, a typed `let` or a known parameter type can supply
+the machine type. For example, a file in the repository root can define
 
 ```ouro
 import "runtime/numeric_types.ouro";
 
-def small_count : Maybe U16 := u16_from_nat 500;
+def count : U16 := 500;
+def temperature : I8 := -25;
+def gravity : F32 := 9.81;
+def pi : F64 := 3.141592653589793;
+def mask : U32 := 0xFF00FF;
 def difference (a b : I64) : I64 := i64_sub a b;
-def fraction (numerator denominator : I32) : F64 :=
-    f64_ratio numerator denominator;
+def small_count (n : Nat) : Maybe U16 := u16_from_nat n;
 ```
 
-`u16_from_nat` returns `Nothing` above 65535. `i64_sub` wraps on overflow.
-Use `i64_sub_checked` for a `Maybe I64` result. Decimal fractions have no
-literal syntax. See [machine words](architecture.md#machine-words) for
-the supported operations and calling conventions.
+An integer literal must fit the expected type. For example, `256` for
+`U8` and `-129` for `I8` fail during compilation. The minus sign must
+touch the first digit. Fractions require a decimal digit on both sides
+of the point and an expected `F32` or `F64`. The conversion rounds directly
+to the target width, with ties to even. It preserves negative zero and
+rejects overflow and more than 1075 fractional digits. Exponent notation
+is unsupported.
+
+For computed inputs, `u16_from_nat` returns `Nothing` above 65535.
+`i64_sub` wraps on overflow. Use `i64_sub_checked` for a `Maybe I64` result.
+See [machine words](architecture.md#machine-words) for the supported
+operations and calling conventions.
+
+### Arithmetic and comparisons
+
+```ouro
+import "runtime/operators.ouro", "std/natx.ouro";
+
+def area (width height : U32) : U32 := width * height;
+def gravity : F32 := 9.81 * 2.0;
+def divide (x y : I16) : Maybe I16 := x / y;
+def fits (x : U32) : Bool := x <= 255;
+def total (n : Nat) : Nat := n * (n + 1) / 2;
+```
+
+Function application binds first. The next groups, from tighter to looser,
+are `* / %`, then `+ -`, then `< > <= >= ==`, then `&&`, then `||`.
+All bind more tightly than `|>` and `??`. Arithmetic and logical operators
+associate to the left. Comparisons return `Bool` and cannot be chained.
+Write `a < b && b < c` for a pair of tests. Write `x - 1` or `x-1` for subtraction.
+In `f -1`, the negative literal is an argument to `f`.
+
+Both sides of `&&` and `||` must typecheck as `Bool`. Evaluation starts
+on the left. `False && rhs` returns `False` and `True || rhs` returns `True`
+without evaluating `rhs`.
+
+Arithmetic and comparison operands must have the same numeric type. A result annotation or a
+typed operand can supply the type of a literal. For a comparison of two
+machine literals, annotate one operand, as in `(1 : U8) < 2`. There are
+no implicit conversions between widths, signedness or floating-point types.
+
+* With [the machine operators](../runtime/operators.ouro), integer
+  `+`, `-` and `*` wrap to the declared width. Integer `/` and `%`
+  return `Maybe`. Zero divisors and the signed minimum divided by `-1`
+  give `Nothing` for both operations. Signed division truncates toward zero.
+* `F32` and `F64` support `+ - * /` and the comparisons. A comparison
+  involving NaN gives `False`, including `<=` and `>=`. There is no floating
+  remainder operator.
+* For `Nat`, the operators use ordinary visible definitions.
+  [The prelude](../std/prelude.ouro) supplies `add`, `sub` and `mul`.
+  [Nat helpers](../std/natx.ouro) also supply `div_nat`, `mod_nat`,
+  `ltb_nat`, `leb_nat` and `eq_nat`. Subtraction stops at zero.
+  For a zero divisor, the quotient is zero and the remainder is the dividend.
+
+### Ranges and loops
 
 With the nominal `Nat`, `NatRangeBound`, and `NatRange` representations from
 `std/range.ouro`, `0..10` constructs an exclusive range and `0..=10` an
@@ -620,7 +747,34 @@ unregistered declarations cannot receive a range literal. See
 [finite Nat ranges](practical_stdlib.md#finite-nat-ranges) for iteration and
 bounded collection.
 
+A `for` expression accepts computed `Nat` endpoints. It returns the final
+accumulator. The body supplies the next value of the same type.
+
+```ouro
+import "std/natx.ouro";
+
+def sum (n : Nat) : Nat :=
+    for i in 0..n with total := 0 do total + i end;
+
+def digits (first last : Nat) : Nat :=
+    for i in first..=last with value := 0 do value * 10 + i end;
+```
+
+`sum 10` is `45`. `digits 3 1` is `321`. The step is one toward the
+second endpoint. Equal endpoints perform zero iterations with `..` and
+one with `..=`. The two binder names must differ. Their scope is the body
+only. `for` starts a loop when followed by an identifier and `in`.
+The expression requires the registered `Nat` family. It does not construct
+an intermediate list or require a `NatRange` value.
+
 ### Characters, strings, and bytes
+
+String search uses byte offsets, including bytes after an embedded NUL.
+For example, `str_index "a\u{0}b" "b"` returns `Just 2` and
+`str_contains "a\u{0}b" "b"` returns `True`. The empty pattern matches at
+offset zero. Prefix, suffix, split, token and replacement operations also
+use the full byte length. Older C hosts could stop at the first NUL.
+To search just that prefix, slice the string at its first NUL before searching.
 
 | Spelling | Type | Value |
 | --- | --- | --- |
@@ -732,6 +886,28 @@ externs, and Runtime operations.
 
 The [runtime contract](effects_design.md#runtime-surface) covers host IO and
 embedded-NUL limits.
+
+### Interpolated strings
+
+Write `f"...{name}..."` to insert a value into a string. Import
+`std/string_prims.ouro` for the String operations.
+
+```ouro
+def build_summary (files : Nat) (target : String) (cached : Bool) : String :=
+    f"{target} files={files} cached={cached}";
+```
+
+`build_summary 12 "win64" True` returns `"win64 files=12 cached=true"`.
+Write one identifier directly between the braces. The compiler resolves
+it in the current scope and checks its type. A `String` field contributes
+its contents, `Nat` uses decimal digits, and `Bool` uses `true` or
+`false`. Plain aliases of these types work as well. Bind an expression
+to a local name before interpolating it. Other field types produce a
+compile error.
+
+Use `{{` and `}}` for literal braces. Ordinary string escapes also work.
+The prefix must touch the opening quote. In `f "text"`, `f` is a function
+applied to the ordinary string `"text"`.
 
 ## Lists
 

@@ -1,0 +1,104 @@
+import "../compiler/native/managed_array_fold.ouro", "../compiler/native/managed_terms.ouro",
+  "../compiler/native/mir_types.ouro", "compiler_program_lookup.ouro",
+  "compiler_startup_test_support.ouro", "native_word_checked_fixtures.ouro";
+
+private def array_fold_fixture_source : String :=
+    r#"inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
+       representation Nat := "ouro.nat";
+       intrinsic String : Type := "ouro.string";
+       intrinsic at_byte : String -> Nat -> Nat := "ouro.string.byte_at";
+       intrinsic U16 : Type := "ouro.u16";
+       intrinsic U32 : Type := "ouro.u32";
+       intrinsic half : Nat -> U16 := "ouro.u16.literal";
+       intrinsic bits : Nat -> U32 := "ouro.u32.literal";
+       intrinsic join_bits : U16 -> U16 -> U16 := "ouro.u16.or";
+       intrinsic shift : U16 -> U32 -> U16 := "ouro.u16.shl";
+       intrinsic plus : U16 -> U16 -> U16 := "ouro.u16.add.wrap";
+       inductive PackedArray (Element : Type) (size : Nat) : Type :=
+         | PackedArrayOf : String -> PackedArray Element size;
+       def Array (Element : Type) (size : Nat) : Type := PackedArray Element size;
+       def array_bytes (Element : Type) (size : Nat) (table : Array Element size) : String :=
+         match table with | PackedArrayOf bytes => bytes end;
+       static def words : Array U16 3 := PackedArrayOf U16 3 "abcdef";
+       def fold_sum : U16 := for value in words with total := 0 do total + value end;
+       static def short_words : Array U16 3 := PackedArrayOf U16 3 "ab";
+       def short_fold : U16 := for value in short_words with total := 0 do total + value end;
+       static def empty_words : Array U16 0 := PackedArrayOf U16 0 "";
+       def empty_fold : U16 := for value in empty_words with total := 13 do total + value end;"#;
+
+private def array_fold_fixture_payload (symbol : Nat) (objects : List MirData) : Bool :=
+    any MirData (fun (object : MirData) => let (MirDataDef id writable contents) := object in
+      andb (eqNat id symbol) (andb (notb writable) (pe_bytes_equal contents [97, 98, 99, 100, 101, 102]))) objects;
+
+private def array_fold_fixture_address (base : Nat) (objects : List MirData) (block : MirBlock) : Bool :=
+    let (MirBlockDef _ instructions _) := block in
+    any MirInstruction (fun (instruction : MirInstruction) =>
+      if let MirAddress local symbol := instruction then andb (eqNat local base) (array_fold_fixture_payload symbol objects)
+      else False) instructions;
+
+private def array_fold_fixture_stride (cursor : Nat) (instruction : MirInstruction) : Bool :=
+    if let MirBinaryOp dest operation prior stride := instruction then
+      if let MirAdd := (operation : MirBinary) then
+        if let MirBits typ word := (stride : MirValue) then
+          match x64_word64_bytes word with | Left _ => False | Right bytes =>
+            andb (andb (eqNat cursor dest) (checked_word_use cursor prior))
+              (andb (mir_type_equal typ MirUSize) (pe_bytes_equal bytes [2, 0, 0, 0, 0, 0, 0, 0])) end
+        else False
+      else False
+    else False;
+
+private def array_fold_fixture_loop (objects : List MirData) (locals : List MirLocal) (blocks : List MirBlock)
+    (block : MirBlock) : Bool :=
+    let (MirBlockDef id instructions terminator) := block in
+    if let MirJump target := (terminator : MirTerminator) then
+      if andb (ltb_nat target id) (eqNat (length MirInstruction instructions) 3) then
+        any MirInstruction (fun (instruction : MirInstruction) =>
+          if let MirLoadAt loaded owner offset := instruction then
+            if let MirUse base := (owner : MirValue) then
+              if let MirUse cursor := (offset : MirValue) then
+                match mir_type_of_local locals loaded with | Left _ => False | Right typ =>
+                  andb (mir_type_equal typ MirU16) (andb (any MirBlock (array_fold_fixture_address base objects) blocks)
+                    (andb (any MirInstruction (array_fold_fixture_stride cursor) instructions)
+                      (any MirInstruction (fun (update : MirInstruction) =>
+                        if let MirBinaryOp acc operation prior value := update then
+                          if let MirAdd := (operation : MirBinary) then andb (checked_word_use acc prior) (checked_word_use loaded value)
+                          else False else False) instructions))) end
+              else False
+            else False
+          else False) instructions
+      else False
+    else False;
+
+private def array_fold_fixture_sum (compiler : ManagedCompiler) : Bool :=
+    match compiler_test_name (managed_compiler_program compiler) "fold_sum" with
+    | Nothing => False | Just id => match managed_global_function compiler 3000 id (checked_word_state 0) with
+        | Left _ => False | Right state => let (ManagedStateOf _ functions objects _ _ _ _) := state in
+            match mir_find_function (managed_global_symbol compiler id) functions with | Nothing => False | Just function =>
+              let (MirFunctionDef _ _ args locals _ _ blocks) := function in
+              any MirBlock (array_fold_fixture_loop objects (append MirLocal args locals) blocks) blocks end end end;
+
+private def array_fold_fixture_uses_seed (compiler : ManagedCompiler) (name : String) (empty : Bool) : Bool :=
+    match compiler_test_name (managed_compiler_program compiler) name with
+    | Nothing => False | Just id => match managed_global_body compiler 3000 id with
+        | Left _ => False | Right term => if let CLetIn value annotation body := (term : CoreTerm) then
+            let ordinary (_ : Unit) : Either NativeLowerError ManagedResult := Left NativeLowerError ManagedResult (LowerInvalidCall id) in
+            let seed (_ : ManagedScope) (term : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+              let matches : Bool := if let CApp _ initial := (body : CoreTerm) then eqTerm 3000 initial term else False in
+              if matches then Right NativeLowerError ManagedResult (ManagedResultOf (MirUse id) state)
+              else Left NativeLowerError ManagedResult (LowerBodyMismatch id) in
+            match managed_array_fold_let compiler seed (Nil (Maybe MirValue)) 3000 value annotation body ordinary (checked_word_state 0) with
+            | Left err => if let LowerInvalidCall origin := (err : NativeLowerError) then andb (notb empty) (eqNat origin id) else False
+            | Right result => let (ManagedResultOf out state) := result in let (ManagedStateOf _ _ objects _ _ _ _) := state in
+                andb empty (andb (nullb MirData objects) (checked_word_use id out)) end
+          else False end end;
+
+def native_array_fold_tests (_ : Unit) : List StartupTest :=
+    match compile_checked_source 3000 (prim_string_to_char_codes array_fold_fixture_source) with
+    | CErr _ => [startup_test_assert "array loop fixture source checks" False]
+    | COk program => match lower_recheck_program 3000 program with
+        | Left _ => [startup_test_assert "array loop fixture passes native recheck" False]
+        | Right checked => let compiler : ManagedCompiler := checked_word_compiler checked in
+            [startup_test_assert "static U16 fold loads one word and advances two bytes per addition" (array_fold_fixture_sum compiler),
+             startup_test_assert "a short payload retains ordinary checked indexing" (array_fold_fixture_uses_seed compiler "short_fold" False),
+             startup_test_assert "an empty array fold returns its seed without a data object" (array_fold_fixture_uses_seed compiler "empty_fold" True)]
+        end end;

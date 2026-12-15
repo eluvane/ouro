@@ -285,6 +285,9 @@ def driver_test_diagnostic_laws : List DriverLaw :=
           (prim_string_concat driver_test_range_roles "def value : NatRange := 0..10;")
       , driver_test_good "inclusive descending Nat range literal reaches checker"
           (prim_string_concat driver_test_range_roles "def value : NatRange := 10..=0;")
+      , driver_test_good "large range endpoints reach the checker beneath local binders"
+          (prim_string_concat driver_test_range_roles
+            "def value (x : Nat) (f : Nat -> Nat) : NatRange := 0x100000..=0x100;")
       , driver_test_good "range literal accepts transparent expected alias"
           (prim_string_concat driver_test_range_roles
             "def Alias : Type := NatRange; def value : Alias := 0..=10;")
@@ -468,6 +471,21 @@ def driver_test_diagnostic_laws : List DriverLaw :=
       , driver_test_good "record field destructure accepts a handled subject"
           (prim_string_concat driver_test_record
             "def point : Point := { x, y }; effect Pick where | choose : Point -> Point def value : Nat := let { x } : Point := handle perform choose(point) with | choose (p) k => k p | pure v => v end in x; ")
+      , driver_test_good "handler match preserves the clause and argument scopes at both constructors"
+          (prim_string_concat
+            "inductive SameAt (x : Nat) : Nat -> Type := | SameAtRefl : SameAt x x; effect Scoped where | choose : Nat -> Nat "
+            (prim_string_concat
+              "def answer (outer tag : Nat) : Nat := handle (let outer : Nat := S (S Z) in perform choose(outer)) with "
+              (prim_string_concat
+                "| choose (argument) k => k (match tag with | Z => outer | S outer => argument end) | pure value => value end; "
+                "def zero_case : SameAt Z (answer Z Z) := SameAtRefl Z; def succ_case : SameAt (S (S Z)) (answer Z (S Z)) := SameAtRefl (S (S Z));")))
+      , driver_test_bad "handler rejects a continuation rebound as an operation argument" 2
+          "effect Scoped where | choose : Nat -> Nat def answer : Nat := handle perform choose(Z) with | choose (k) k => k Z | pure value => value end;"
+      , driver_test_good "handler keeps repeated argument names and anonymous arguments"
+          (prim_string_concat "effect Scoped where | choose : Nat -> Nat -> Nat "
+            (prim_string_concat
+              "def repeated : Nat := handle perform choose(Z, S Z) with | choose (x, x) k => k x | pure r => r end; "
+              "def discarded : Nat := handle perform choose(Z, S Z) with | choose (_, _) k => k Z | pure r => r end;"))
       , driver_test_good "record field destructure accepts a nested destructure subject"
           (prim_string_concat driver_test_record
             "def point : Point := { x := Z, y := S Z }; def value : Nat := let { x } : Point := let { y } : Point := point in point in x; ")
@@ -1751,6 +1769,7 @@ def driver_trace_cause_tag (cause : Maybe LowerRootCause) : Nat :=
       | LowerListHeadPlaceholder => 3 | LowerListExpectedNotList => 4
       end
     | LowerRootNamedHole _ => 5
+    | LowerRootNumeric => 6
     end
   end;
 
@@ -2120,7 +2139,7 @@ def driver_trace_decl_slots
       | Just actual =>
           match actual with
           | LowerRootNamedHole marker => eqNat marker expected_body
-          | LowerRootList _ => False
+          | LowerRootList _ | LowerRootNumeric => False
           end
       end in
     andb(eqNat name expected_name,

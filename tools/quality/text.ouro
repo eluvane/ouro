@@ -13,14 +13,14 @@ def qt_n16 : Nat := 16;
 def qt_n32 : Nat := 32;
 def qt_n64 : Nat := 64;
 def qt_n128 : Nat := 128;
-def qt_n256 : Nat := mul qt_n16 qt_n16;
-def qt_n1024 : Nat := mul qt_n32 qt_n32;
-def qt_n4096 : Nat := mul qt_n64 qt_n64;
-def qt_n64k : Nat := mul qt_n256 qt_n256;
-def qt_hi_surrogate : Nat := mul 216 qt_n256;
-def qt_lo_surrogate : Nat := mul 220 qt_n256;
+def qt_n256 : Nat := qt_n16 * qt_n16;
+def qt_n1024 : Nat := qt_n32 * qt_n32;
+def qt_n4096 : Nat := qt_n64 * qt_n64;
+def qt_n64k : Nat := qt_n256 * qt_n256;
+def qt_hi_surrogate : Nat := 216 * qt_n256;
+def qt_lo_surrogate : Nat := 220 * qt_n256;
 
-def qt_is_word (c : Nat) : Bool := orb(is_alnum c, orb(eq_nat c ch_under, eq_nat c ch_squote));
+def qt_is_word (c : Nat) : Bool := orb(is_alnum c, orb(c == ch_under, c == ch_squote));
 
 def qt_is_ident_start (c : Nat) : Bool := is_ident_start c;
 
@@ -28,83 +28,78 @@ def qt_is_ident_cont (c : Nat) : Bool := is_ident_cont c;
 
 def qt_starts_at (s : String) (pos : Nat) (pat : String) : Bool :=
     let plen : Nat := prim_string_length pat in
-    if leb_nat(add pos plen, prim_string_length s) then
+    pos + plen <= prim_string_length s &&
       (fix go (fuel : Nat) (i : Nat) : Bool := match fuel with
         | Z => True
-        | S fuel2 => if eq_nat(prim_string_byte_at(s, add pos i), prim_string_byte_at pat i) then
-            go(fuel2, add i 1)
-          else False
-        end) plen 0
-    else False;
+        | S fuel2 => prim_string_byte_at s (pos + i) == prim_string_byte_at pat i && go fuel2 (i + 1)
+        end) plen 0;
 
 def qt_word_bound (s : String) (pos : Nat) : Bool :=
     match pos with | Z => True | S prev => notb (qt_is_word (prim_string_byte_at s prev)) end;
 
 def qt_word_end (s : String) (pos : Nat) : Bool :=
-    if ltb_nat(pos, prim_string_length s) then notb (qt_is_word (prim_string_byte_at s pos)) else True;
+    if pos < prim_string_length s then notb (qt_is_word (prim_string_byte_at s pos)) else True;
 
 def qt_at_word (s : String) (pos : Nat) (word : String) : Bool :=
-    let stop : Nat := add(pos, prim_string_length word) in
-    if qt_starts_at s pos word then andb(qt_word_bound s pos, qt_word_end s stop) else False;
+    let stop : Nat := pos + prim_string_length word in
+    qt_starts_at s pos word && andb(qt_word_bound s pos, qt_word_end s stop);
 
 -- An apostrophe continuing an identifier is not a character-literal opener.
 -- Call only outside a quoted region; quote bodies are consumed by the shared
 -- skipper below. This also handles repeated primes and qualified names.
 def qt_starts_quote (s : String) (pos : Nat) : Bool :=
-    if ltb_nat(pos, prim_string_length s) then
+    if pos < prim_string_length s then
       let c : Nat := prim_string_byte_at s pos in
-      if eq_nat c 34 then True
-      else if eq_nat c 39 then
-        match pos with
-        | Z => True | S previous => notb (qt_is_ident_cont (prim_string_byte_at s previous)) end
-      else False
+      c == 34 || (c == 39 &&
+        (match pos with
+         | Z => True | S previous => notb (qt_is_ident_cont (prim_string_byte_at s previous)) end))
     else False;
 
 def qt_raw_past (source : String) (start : Nat) : Maybe Nat :=
-    let body : Nat := add start 3 in
-    match prim_string_index (prim_string_slice source body (sub(prim_string_length source, body))) "\"#" with
-    | Nothing => Nothing Nat | Just relative => Just(Nat, add(add body relative, 2)) end;
+    let body : Nat := start + 3 in
+    match prim_string_index (prim_string_slice source body (prim_string_length source - body)) "\"#" with
+    | Nothing => Nothing Nat | Just relative => Just Nat (body + relative + 2) end;
 
 def qt_utf8_len (lead : Nat) : Nat := byte_utf8_width lead;
 
 def qt_utf8_decode_at (s : String) (pos : Nat) : Nat :=
     let b0 : Nat := prim_string_byte_at s pos in
     let len : Nat := qt_utf8_len b0 in
-    if eq_nat len 1 then b0
-    else if eq_nat len 2 then add(mul(sub b0 192, qt_n64), sub(prim_string_byte_at(s, add pos 1), qt_n128))
-    else if eq_nat len 3 then
-      let b1 : Nat := sub(prim_string_byte_at(s, add pos 1), qt_n128) in
-      let b2 : Nat := sub(prim_string_byte_at(s, add pos 2), qt_n128) in
-      add(mul(add(mul(sub b0 224, qt_n64), b1), qt_n64), b2)
-    else if eq_nat len 4 then
-      let b1 : Nat := sub(prim_string_byte_at(s, add pos 1), qt_n128) in
-      let b2 : Nat := sub(prim_string_byte_at(s, add pos 2), qt_n128) in
-      let b3 : Nat := sub(prim_string_byte_at(s, add pos 3), qt_n128) in
-      add(mul(add(mul(add(mul(sub b0 240, qt_n64), b1), qt_n64), b2), qt_n64), b3)
+    if len == 1 then b0
+    else if len == 2 then (b0 - 192) * qt_n64 + (prim_string_byte_at(s, pos + 1) - qt_n128)
+    else if len == 3 then
+      let b1 : Nat := prim_string_byte_at(s, pos + 1) - qt_n128 in
+      let b2 : Nat := prim_string_byte_at(s, pos + 2) - qt_n128 in
+      ((b0 - 224) * qt_n64 + b1) * qt_n64 + b2
+    else if len == 4 then
+      let b1 : Nat := prim_string_byte_at(s, pos + 1) - qt_n128 in
+      let b2 : Nat := prim_string_byte_at(s, pos + 2) - qt_n128 in
+      let b3 : Nat := prim_string_byte_at(s, pos + 3) - qt_n128 in
+      (((b0 - 240) * qt_n64 + b1) * qt_n64 + b2) * qt_n64 + b3
     else b0;
 
 def qt_hex4_bytes (cp : Nat) : List Nat :=
-    [ hex_digit (div_nat cp qt_n4096)
-    , hex_digit (div_nat(mod_nat cp qt_n4096, qt_n256))
-    , hex_digit (div_nat(mod_nat cp qt_n256, qt_n16))
-    , hex_digit (mod_nat cp qt_n16)
+    [ hex_digit (cp / qt_n4096)
+    , hex_digit (cp % qt_n4096 / qt_n256)
+    , hex_digit (cp % qt_n256 / qt_n16)
+    , hex_digit (cp % qt_n16)
     ];
 
 def qt_py_escape_cp (cp : Nat) : List Nat :=
-    if eq_nat cp 34 then [92, 34]
-    else if eq_nat cp 92 then [92, 92]
-    else if eq_nat cp 10 then [92, 110]
-    else if eq_nat cp 13 then [92, 114]
-    else if eq_nat cp 9 then [92, 116]
-    else if eq_nat cp 8 then [92, 98]
-    else if eq_nat cp 12 then [92, 102]
-    else if orb(ltb_nat cp qt_n32, eq_nat cp 127) then Cons Nat 92 (Cons Nat 117 (qt_hex4_bytes cp))
-    else if ltb_nat cp qt_n128 then [cp]
-    else if ltb_nat cp qt_n64k then Cons Nat 92 (Cons Nat 117 (qt_hex4_bytes cp))
+    if cp == 34 then [92, 34]
+    else if cp == 92 then [92, 92]
+    else if cp == 10 then [92, 110]
+    else if cp == 13 then [92, 114]
+    else if cp == 9 then [92, 116]
+    else if cp == 8 then [92, 98]
+    else if cp == 12 then [92, 102]
+    else if orb(cp < qt_n32, cp == 127) then Cons Nat 92 (Cons Nat 117 (qt_hex4_bytes cp))
+    else if cp < qt_n128 then [cp]
+    else if cp < qt_n64k then Cons Nat 92 (Cons Nat 117 (qt_hex4_bytes cp))
     else
-      let rest : Nat := sub cp qt_n64k in
-      let hi : Nat := add(div_nat rest qt_n1024, qt_hi_surrogate) in
-      let lo : Nat := add(mod_nat rest qt_n1024, qt_lo_surrogate) in
+      let rest : Nat := cp - qt_n64k in
+      let hi : Nat := rest / qt_n1024 + qt_hi_surrogate in
+      let lo : Nat := rest % qt_n1024 + qt_lo_surrogate in
       append Nat (Cons Nat 92 (Cons Nat 117 (qt_hex4_bytes hi)))
         (Cons Nat 92 (Cons Nat 117 (qt_hex4_bytes lo)));
 
@@ -113,15 +108,15 @@ def qt_py_escape (s : String) : String :=
     let reversed : List Nat := (fix go (fuel : Nat) (pos : Nat) (rev : List Nat) : List Nat :=
         match fuel with
         | Z => rev
-        | S fuel2 => if ltb_nat pos size then
+        | S fuel2 => if pos < size then
             let b0 : Nat := prim_string_byte_at s pos in
-            if ltb_nat b0 qt_n128 then go fuel2 (add pos 1) (rev_append Nat (qt_py_escape_cp b0) rev)
+            if b0 < qt_n128 then go fuel2 (pos + 1) (rev_append Nat (qt_py_escape_cp b0) rev)
             else
               let len : Nat := qt_utf8_len b0 in
-              let step : Nat := if eq_nat len 0 then 1 else len in
-              go fuel2 (add pos step) (rev_append Nat (qt_py_escape_cp (qt_utf8_decode_at s pos)) rev)
+              let step : Nat := if len == 0 then 1 else len in
+              go fuel2 (pos + step) (rev_append Nat (qt_py_escape_cp (qt_utf8_decode_at s pos)) rev)
           else rev
-        end) (add size 1) 0 [] in
+        end) (size + 1) 0 [] in
     prim_string_of_char_codes (Cons Nat 34 (rev_append Nat reversed [34]));
 
 -- Preserve bytes after an embedded NUL. The C host stops at NUL in split
@@ -130,31 +125,31 @@ def qt_split_lines (s : String) : List String :=
   if prim_string_contains s (prim_string_of_char_codes [0]) then
     reverse_lin String ((fix go (fuel : Nat) (pos : Nat) (start : Nat) (rev : List String) : List String :=
         match fuel with
-        | Z => Cons String (prim_string_slice s start (sub pos start)) rev
-        | S fuel2 => if ltb_nat(pos, prim_string_length s) then
+        | Z => Cons String (prim_string_slice s start (pos - start)) rev
+        | S fuel2 => if pos < prim_string_length s then
             let c : Nat := prim_string_byte_at s pos in
-            let after : Nat := add pos 1 in
-            if eq_nat c 10 then
-              go fuel2 after after (Cons String (prim_string_slice s start (sub pos start)) rev)
-            else if eq_nat c 13 then
-              let next : Nat := if eq_nat(prim_string_byte_at s after, 10) then add after 1 else after in
-              go fuel2 next next (Cons String (prim_string_slice s start (sub pos start)) rev)
+            let after : Nat := pos + 1 in
+            if c == 10 then
+              go fuel2 after after (Cons String (prim_string_slice s start (pos - start)) rev)
+            else if c == 13 then
+              let next : Nat := if prim_string_byte_at s after == 10 then after + 1 else after in
+              go fuel2 next next (Cons String (prim_string_slice s start (pos - start)) rev)
             else go fuel2 after start rev
-          else Cons String (prim_string_slice s start (sub pos start)) rev
-        end) (add(prim_string_length s, 1)) 0 0 [])
+          else Cons String (prim_string_slice s start (pos - start)) rev
+        end) (prim_string_length s + 1) 0 0 [])
   else if prim_string_contains s "\r" then
     prim_string_split (prim_string_replace (prim_string_replace s "\r\n" "\n") "\r" "\n") 10
   else prim_string_split s 10;
 
 def qt_strip (s : String) : String :=
     let len : Nat := prim_string_length s in
-    let start : Nat := byte_skip_space s (add len 1) 0 in
+    let start : Nat := byte_skip_space s (len + 1) 0 in
     let stop : Nat := (fix back (fuel : Nat) (p : Nat) : Nat := match fuel with
         | Z => p
-        | S fuel2 => if leb_nat p start then p
-          else if byte_is_space (prim_string_byte_at(s, sub p 1)) then back(fuel2, sub p 1) else p
-        end) (add len 1) len in
-    prim_string_slice s start (sub stop start);
+        | S fuel2 => if p <= start then p
+          else if byte_is_space (prim_string_byte_at(s, p - 1)) then back(fuel2, p - 1) else p
+        end) (len + 1) len in
+    prim_string_slice s start (stop - start);
 
 def qt_find_from (s : String) (pat : String) (start : Nat) : Maybe Nat :=
     let slen : Nat := prim_string_length s in
@@ -162,10 +157,10 @@ def qt_find_from (s : String) (pat : String) (start : Nat) : Maybe Nat :=
     match plen with | Z => Just Nat start | S _ =>
         (fix go (fuel : Nat) (i : Nat) : Maybe Nat := match fuel with
           | Z => Nothing Nat
-          | S fuel2 => if leb_nat(add i plen, slen) then
-              if qt_starts_at s i pat then Just Nat i else go(fuel2, add i 1)
+          | S fuel2 => if i + plen <= slen then
+              if qt_starts_at s i pat then Just Nat i else go(fuel2, i + 1)
             else Nothing Nat
-          end) (add slen 1) start
+          end) (slen + 1) start
     end;
 
 def qt_find (s : String) (pat : String) : Maybe Nat := qt_find_from s pat 0;
@@ -187,19 +182,19 @@ def qt_find_unquoted (s : String) (pat : String) : Maybe Nat :=
     | S _ => if prim_string_contains s pat then
         (fix go (fuel : Nat) (i : Nat) (quote : Nat) (esc : Bool) : Maybe Nat := match fuel with
           | Z => Nothing Nat
-          | S fuel2 => if ltb_nat i slen then
+          | S fuel2 => if i < slen then
               let c : Nat := prim_string_byte_at s i in
-              if ltb_nat 0 quote then
-                if esc then go fuel2 (add i 1) quote False
-                else if eq_nat c 92 then go fuel2 (add i 1) quote True
-                else if eq_nat c quote then go fuel2 (add i 1) 0 False else go fuel2 (add i 1) quote False
+              if 0 < quote then
+                if esc then go fuel2 (i + 1) quote False
+                else if c == 92 then go fuel2 (i + 1) quote True
+                else if c == quote then go fuel2 (i + 1) 0 False else go fuel2 (i + 1) quote False
               else if qt_starts_at s i "r#\"" then
                 match qt_raw_past s i with | Nothing => Nothing Nat | Just past => go fuel2 past 0 False end
-              else if qt_starts_quote s i then go fuel2 (add i 1) c False
-              else if andb (leb_nat(add i plen, slen)) (qt_starts_at s i pat) then Just Nat i
-              else go fuel2 (add i 1) 0 False
+              else if qt_starts_quote s i then go fuel2 (i + 1) c False
+              else if andb (i + plen <= slen) (qt_starts_at s i pat) then Just Nat i
+              else go fuel2 (i + 1) 0 False
             else Nothing Nat
-          end) (add slen 1) 0 0 False
+          end) (slen + 1) 0 0 False
       else Nothing Nat
     end;
 
@@ -211,72 +206,69 @@ def qt_contains (s : String) (pat : String) : Bool :=
     match qt_find s pat with | Nothing => False | Just _ => True end;
 
 def qt_count_char (s : String) (c : Nat) (stop : Nat) : Nat :=
-    (fix go (fuel : Nat) (i : Nat) (acc : Nat) : Nat := match fuel with
-      | Z => acc
-      | S fuel2 => if ltb_nat i stop then
-          let next : Nat := if eq_nat(prim_string_byte_at s i, c) then add acc 1 else acc in
-          go fuel2 (add i 1) next
-        else acc
-      end) (add stop 1) 0 0;
+    for i in 0..stop with count := 0 do
+      if prim_string_byte_at s i == c then S count else count
+    end;
 
 def qt_rfind_char (s : String) (c : Nat) (stop : Nat) : Maybe Nat :=
     (fix go (fuel : Nat) (i : Nat) : Maybe Nat := match fuel with
       | Z => Nothing Nat
       | S fuel2 => match i with
         | Z => Nothing Nat
-        | S prev => if eq_nat(prim_string_byte_at s prev, c) then Just Nat prev else go fuel2 prev
+        | S prev => if prim_string_byte_at s prev == c then Just Nat prev else go fuel2 prev
         end
-      end) (add stop 1) stop;
+      end) (stop + 1) stop;
 
 def qt_line_col (s : String) (index : Nat) : Pair Nat Nat :=
-    let line : Nat := add(qt_count_char s 10 index, 1) in
+    let line : Nat := qt_count_char s 10 index + 1 in
     match qt_rfind_char s 10 index with
-    | Nothing => MkPair Nat Nat line (add index 1)
-    | Just bol => MkPair Nat Nat line (sub index bol)
+    | Nothing => MkPair Nat Nat line (index + 1)
+    | Just bol => MkPair Nat Nat line (index - bol)
     end;
 
 def qt_skip_while (keep : Nat -> Bool) (s : String) (start : Nat) : Nat :=
     (fix go (fuel : Nat) (i : Nat) : Nat := match fuel with
       | Z => i
-      | S fuel2 => if ltb_nat(i, prim_string_length s) then
-          if keep (prim_string_byte_at s i) then go(fuel2, add i 1) else i
+      | S fuel2 => if i < prim_string_length s then
+          if keep (prim_string_byte_at s i) then go(fuel2, i + 1) else i
         else i
-      end) (add(prim_string_length s, 1)) start;
+      end) (prim_string_length s + 1) start;
 
 def qt_ident_end (s : String) (start : Nat) : Nat := qt_skip_while qt_is_ident_cont s start;
 
 def qt_ident_at (s : String) (pos : Nat) : Maybe String :=
-    if ltb_nat(pos, prim_string_length s) then
+    if pos < prim_string_length s then
       if qt_is_ident_start (prim_string_byte_at s pos) then
-        let stop : Nat := qt_ident_end(s, add pos 1) in
-        Just(String, prim_string_slice s pos (sub stop pos))
+        let stop : Nat := qt_ident_end(s, pos + 1) in
+        Just(String, prim_string_slice s pos (stop - pos))
       else Nothing String
     else Nothing String;
 
-def qt_skip_ws (s : String) (pos : Nat) : Nat := byte_skip_space s (add(prim_string_length s, 1)) pos;
+def qt_skip_ws (s : String) (pos : Nat) : Nat := byte_skip_space s (prim_string_length s + 1) pos;
 
 def qt_drop_prefix (s : String) (pre : String) : String :=
     if prim_string_starts s pre then
-      prim_string_slice s (prim_string_length pre) (sub(prim_string_length s, prim_string_length pre))
+      let offset : Nat := prim_string_length pre in
+      prim_string_slice s offset (prim_string_length s - offset)
     else s;
 
 def qt_to_lower (s : String) : String :=
     prim_string_of_char_codes (map Nat Nat to_lower (prim_string_to_char_codes s));
 
-def qt_max (a : Nat) (b : Nat) : Nat := if ltb_nat a b then b else a;
+def qt_max (a : Nat) (b : Nat) : Nat := if a < b then b else a;
 
 def qt_min1 (n : Nat) : Nat := qt_max n 1;
 
-def qt_chars_all (p : Nat -> Bool) (s : String) : Bool := eq_nat (qt_skip_while p s 0) (prim_string_length s);
+def qt_chars_all (p : Nat -> Bool) (s : String) : Bool := qt_skip_while p s 0 == prim_string_length s;
 
 def qt_parse_nat (s : String) : Maybe Nat :=
     let len : Nat := prim_string_length s in
     match len with | Z => Nothing Nat | S _ =>
         (fix go (fuel : Nat) (i : Nat) (acc : Nat) : Maybe Nat := match fuel with
           | Z => Just Nat acc
-          | S fuel2 => if eq_nat i len then Just Nat acc
+          | S fuel2 => if i == len then Just Nat acc
             else
               let c : Nat := prim_string_byte_at s i in
-              if is_digit c then go(fuel2, add i 1, add(mul acc 10, sub c 48)) else Nothing Nat
-          end) (add len 1) 0 0
+              if is_digit c then go(fuel2, i + 1, acc * 10 + (c - 48)) else Nothing Nat
+          end) (len + 1) 0 0
     end;

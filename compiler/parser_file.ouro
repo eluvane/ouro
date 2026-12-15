@@ -331,10 +331,33 @@ def parse_def_decl (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseRe
                     (append DefParam (def_params_of_pairs marked_params) metadata)
                     after_params colon_pos))));
 
+private def parse_static_def (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
+  let (MkPair after_static def_pos) := bump toks pos in
+  bindParseResult Unit Decl (expect_keyword kwDef after_static def_pos)
+    (fun (_def : Unit) (after_def : List Token) (name_pos : Nat) =>
+      bindParseResult Nat Decl (expect_ident after_def name_pos)
+        (fun (name : Nat) (after_name : List Token) (type_pos : Nat) =>
+          let inferred : Bool := eqNat (token_tag (peek after_name)) tagColonEq in
+          let annotation : ParseResult Expr := if inferred then
+            POk Expr (EHole (Nothing Nat)) after_name type_pos
+          else bindParseResult Unit Expr (expect_colon after_name type_pos)
+            (fun (_colon : Unit) (after : List Token) (start : Nat) => parse_expr parse fuel after start) in
+          bindParseResult Expr Decl annotation
+            (fun (typ : Expr) (after_type : List Token) (assign_pos : Nat) =>
+              bindParseResult Unit Decl (expect_colon_eq after_type assign_pos)
+                (fun (_assign : Unit) (after_assign : List Token) (body_pos : Nat) =>
+                  bindParseResult Expr Decl (parse_expr parse fuel after_assign body_pos)
+                    (fun (body : Expr) (after_body : List Token) (semi_pos : Nat) =>
+                      bindParseResult Unit Decl (skip_optional_semi after_body semi_pos)
+                        (fun (_semi : Unit) (rest : List Token) (end_pos : Nat) =>
+                          POk Decl (DDef name typ body Z [DefStaticEvaluation inferred]) rest end_pos))))));
+
 -- @bound(cyclo <= 40)
 private def parse_decl_keyword (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (kw : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
     if eqNat kw kwDef then parse_def_decl parse fuel toks pos
+    else if eqNat kw kwStatic then parse_static_def parse fuel toks pos
     else if eqNat kw kwAxiom then bindParseResult Unit Decl (expect_keyword kwAxiom toks pos)
         (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
           bindParseResult Nat Decl (expect_ident toks2 pos2)

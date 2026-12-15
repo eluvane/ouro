@@ -1,0 +1,68 @@
+import "../compiler/file_elab.ouro",
+  "../compiler/file_check_model.ouro", "../compiler/core.ouro", "../compiler/base.ouro", "../std/test.ouro",
+  "compiler_core_test_decls.ouro";
+
+private def edit_fixture (body : CoreTerm) : List FileItem :=
+    [FAxiom 10 (CSort 0), FAxiom 11 (CConst 10), FDef 12 (CConst 10) body];
+
+private def edit_accepts (result : DeclarationResult) : Bool :=
+    if let DeclarationsOk _ := result then True else False;
+
+private def edit_same_result (expected : Nat) (actual : Pair Nat DeclarationResult) : Bool :=
+    let (MkPair reused result) := actual in andb (eqNat expected reused) (edit_accepts result);
+
+private def edit_failed_at (expected : Nat) (name : Nat) (actual : Pair Nat DeclarationResult) : Bool :=
+    let (MkPair reused result) := actual in
+    if eqNat expected reused then
+      if let DeclarationsErr rejected _ _ := result then eqNat name rejected else False
+    else False;
+
+private def edit_test_fuel : Nat := 200;
+
+private def edit_rejected_original : Bool :=
+    let (MkPair result again) := check_module_for_edit edit_test_fuel [] (edit_fixture (CConst 10)) in
+    if edit_accepts result then False else edit_same_result 0 (recheck_declarations again edit_test_fuel [] (edit_fixture (CConst 11)));
+
+private def edit_reordered_import : List FileItem :=
+    [FAxiom 11 (CConst 10), FAxiom 10 (CSort 0), FDef 12 (CConst 10) (CConst 11)];
+
+private def edit_exhaustion (saved : EditDeclarationCheck) (items : List FileItem) : Bool :=
+    let fresh : DeclarationResult := check_module 2 [] items in
+    if let DeclarationsErr name _ _ := fresh then
+      edit_failed_at 0 name (recheck_declarations saved 2 [] items)
+    else False;
+
+private def edit_recursive (name : Nat) : List FileItem :=
+    [FInd checker_test_nat_decl, FDef 40 (CPi checker_test_nat checker_test_nat) (checker_test_copy name)];
+
+private def edit_inductive_cases : List Test :=
+    let fuel : Nat := edit_test_fuel in
+    let (MkPair result again) := check_module_for_edit fuel [] (edit_recursive 50) in
+    let changed : FileItem := FInd (MkIndDecl 10 [] [] 0 [MkCtor 11 checker_test_nat]) in
+    [ assert_true "checked recursive declarations share the entire prefix"
+        (andb (edit_accepts result) (edit_same_result 2 (recheck_declarations again fuel [] (edit_recursive 50)))),
+      assert_true "fixpoint binder names are part of the checked Core"
+        (edit_same_result 1 (recheck_declarations again fuel [] (edit_recursive 51))),
+      assert_true "a changed constructor inventory invalidates the family"
+        (edit_same_result 0 (recheck_declarations again fuel [] [changed])) ];
+
+def main : IO Unit :=
+    let fuel : Nat := edit_test_fuel in
+    let original : List FileItem := edit_fixture (CConst 11) in
+    let (MkPair initial again) := check_module_for_edit fuel [12] original in
+    test_run (append Test [
+      assert_true "original passes the complete module check" (edit_accepts initial),
+      assert_true "unchanged declarations share all checks" (edit_same_result 3 (recheck_declarations again fuel [12] original)),
+      assert_true "a changed body is rechecked after the shared prefix"
+        (edit_failed_at 2 12 (recheck_declarations again fuel [12] (edit_fixture (CConst 10)))),
+      assert_true "reordered imports cannot use an old environment"
+        (edit_failed_at 0 11 (recheck_declarations again fuel [] edit_reordered_import)),
+      assert_true "duplicate required names still reject an unchanged module"
+        (edit_failed_at 3 12 (recheck_declarations again fuel [12, 12] original)),
+      assert_true "deleting a required declaration is rejected"
+        (edit_failed_at 1 12 (recheck_declarations again fuel [12] [FAxiom 10 (CSort 0)])),
+      assert_true "different fuel starts from the empty environment"
+        (edit_same_result 0 (recheck_declarations again (S fuel) [12] original)),
+      assert_true "exhaustion reports the same failure as a fresh check" (edit_exhaustion again original),
+      assert_true "a rejected original cannot seed a replay" edit_rejected_original
+    ] edit_inductive_cases);

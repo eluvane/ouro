@@ -31,7 +31,7 @@ usage() {
 		"  ouro1 test [PATH...]" \
 		"  ouro1 doc [--check] [--out DIR] FILE..." \
 		"  ouro1 lsp   (language server on stdio)" \
-		"  ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" \
+		"  ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]" \
 		"  ouro1 build FILE.ouro --target wasm32 (--export NAME | --abi FILE) --out DIR [browser toolchain options]" \
 		"  ouro1 build [--profile dev|release]" "  ouro1 run FILE.ouro" \
 		"  ouro1 build|check|run --program NAME ..." \
@@ -237,6 +237,10 @@ ensure_native_build() {
 		"$ROOT/tools/native_build_core.ouro" \
 		"$ROOT/tools/native_build_args.ouro" \
 		"$ROOT/tools/native_build_programs.ouro" \
+		"$ROOT/tools/native_build_execution_contracts.ouro" \
+		"$ROOT/compiler/native/execution_contracts.ouro" \
+		"$ROOT/compiler/native/mir_reachable.ouro" \
+		"$ROOT/compiler/native/codegen.ouro" \
 		"$ROOT/tools/native_cli_args.ouro" \
 		"$ROOT/tools/pkg/seal.ouro" \
 		"$ROOT/tools/collect_core.ouro" \
@@ -429,10 +433,13 @@ EOF
 		out=""
 		backend="native"
 		target="x86_64-windows"
+		noalloc=""
+		tailrec=""
+		build_usage="usage: ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]"
 		seen_build_options=""
 		while [ "$#" -gt 0 ]; do
 			case "$1" in
-			--backend|--target|--out)
+			--backend|--target|--out|--noalloc|--tailrec)
 				case "${2:-}" in
 				''|-*) echo "ouro1: $1 requires a value" >&2; exit 2 ;;
 				esac
@@ -444,6 +451,8 @@ EOF
 				--backend) backend=${2:-} ;;
 				--target) target=${2:-} ;;
 				--out) out=${2:-} ;;
+				--noalloc) noalloc=$2 ;;
+				--tailrec) tailrec=$2 ;;
 				esac
 				shift 2 || exit 2
 				;;
@@ -452,25 +461,25 @@ EOF
 				exit 2
 				;;
 			--*)
-				echo "usage: ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" >&2
+				echo "$build_usage" >&2
 				exit 2
 				;;
 			*.ouro)
 				if [ -n "$file" ]; then
-					echo "usage: ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" >&2
+					echo "$build_usage" >&2
 					exit 2
 				fi
 				file=$1
 				shift
 				;;
 			*)
-				echo "usage: ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" >&2
+				echo "$build_usage" >&2
 				exit 2
 				;;
 			esac
 		done
 		if [ -z "$file" ]; then
-			echo "usage: ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" >&2
+			echo "$build_usage" >&2
 			exit 2
 		fi
 		if [ "$backend" != native ]; then
@@ -491,6 +500,12 @@ EOF
 			out="$ROOT/_build/native/${stem}.exe"
 		fi
 		ensure_native_build || exit 1
+		if [ -n "$noalloc$tailrec" ]; then
+			set -- --coil-dispatch build "$(normalize_ouro_source "$file")" --out "$out"
+			if [ -n "$noalloc" ]; then set -- "$@" --noalloc "$noalloc"; fi
+			if [ -n "$tailrec" ]; then set -- "$@" --tailrec "$tailrec"; fi
+			exec "$NATIVE_BUILD" "$@"
+		fi
 		native_build_program "$file" "$out"
 		exit $?
 		;;

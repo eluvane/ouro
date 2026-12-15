@@ -1,6 +1,6 @@
 -- Declaration-aware checker plan over exact emitted bodies.
 
-import "pipeline_abi.ouro", "pipeline_surface.ouro", "file_check_model.ouro", "file_check_environment.ouro",
+import "pipeline_abi.ouro", "pipeline_surface.ouro", "lower_env.ouro", "file_check_model.ouro", "file_check_environment.ouro",
   "source_text.ouro", "primitive_model.ouro";
 
 inductive PlanPiView : Type :=
@@ -122,6 +122,8 @@ def def_unspan : Expr -> Expr :=
     | ENat _ => part | ERange _ _ _ => part | EApp _ _ => part | ELam _ _ _ => part
     | EPi _ _ _ => part | ELet _ _ _ _ => part | EAscribe _ _ => part
     | EMatch _ _ => part | EIf _ _ _ => part | EIfLet _ _ _ _ => part
+    | EOperator _ _ => part
+    | ENumeric _ _ _ => part | EInterpolate _ _ _ => part
     | ECoalesce _ _ => part | EFix _ _ _ _ => part | EEffectRow _ _ => part
     | EPerform _ _ => part | EDo _ => part | EHandle _ _ => part
     | EBranch _ _ _ => part | ENoBranch => part | EBinder _ _ _ => part
@@ -129,10 +131,11 @@ def def_unspan : Expr -> Expr :=
     | EDoBind _ _ => part | EList _ => part | EFallible _ _ _ _ => part
     | EOpen _ _ => part | EListSpread _ _ => part | ENamedCall _ _ => part end;
 
-def checked_def_metadata (params : List DefParam) (signature : Expr) (body : Expr) : Bool :=
+private def checked_def_parameters (params : List DefParam) (signature : Expr) (body : Expr) : Bool :=
   (fix go (items : List DefParam) (type_part : Expr) (value_part : Expr) : Bool := match items with
     | Nil => True
     | Cons param rest => match param with
+        | DefStaticEvaluation _ => False
         | DefParamOf label binder default => match default with | Just _ => False
             | Nothing => match def_unspan type_part with
                 | EPi type_binder _ codomain => match def_unspan value_part with
@@ -144,6 +147,8 @@ def checked_def_metadata (params : List DefParam) (signature : Expr) (body : Exp
                     | ENat _ => False | ERange _ _ _ => False | EApp _ _ => False
                     | EPi _ _ _ => False | ELet _ _ _ _ => False | EAscribe _ _ => False
                     | EMatch _ _ => False | EIf _ _ _ => False | EIfLet _ _ _ _ => False
+                    | EOperator _ _ => False
+                    | ENumeric _ _ _ => False | EInterpolate _ _ _ => False
                     | ECoalesce _ _ => False | EFix _ _ _ _ => False | EEffectRow _ _ => False
                     | EPerform _ _ => False | EDo _ => False | EHandle _ _ => False
                     | EBranch _ _ _ => False | ENoBranch => False | EBinder _ _ _ => False
@@ -155,6 +160,8 @@ def checked_def_metadata (params : List DefParam) (signature : Expr) (body : Exp
                 | ENat _ => False | ERange _ _ _ => False | EApp _ _ => False
                 | ELam _ _ _ => False | ELet _ _ _ _ => False | EAscribe _ _ => False
                 | EMatch _ _ => False | EIf _ _ _ => False | EIfLet _ _ _ _ => False
+                | EOperator _ _ => False
+                | ENumeric _ _ _ => False | EInterpolate _ _ _ => False
                 | ECoalesce _ _ => False | EFix _ _ _ _ => False | EEffectRow _ _ => False
                 | EPerform _ _ => False | EDo _ => False | EHandle _ _ => False
                 | EBranch _ _ _ => False | ENoBranch => False | EBinder _ _ _ => False
@@ -165,6 +172,14 @@ def checked_def_metadata (params : List DefParam) (signature : Expr) (body : Exp
             end
         end
     end) params signature body;
+
+def checked_def_metadata (params : List DefParam) (signature : Expr) (body : Expr) : Bool :=
+    match static_def_marker params with | Just _ => True
+    | Nothing => checked_def_parameters params signature body end;
+
+def static_inferred_annotation (env : LowerEnv) (fuel : Nat) (body : Surface) : Surface :=
+    match surface_type_hint env (Nil (Pair Nat Surface)) fuel body with
+    | Just annotation => annotation | Nothing => SHole Z end;
 
 def build_ind_decl (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm) (fuel : Nat) (env : LowerEnv) (name : Nat)
@@ -266,8 +281,12 @@ private def build_definitions_with_annotations
             let add_definition (annotation : Surface) (next : Maybe (List (Pair Nat Surface)))
                 : DefinitionBuild :=
               let signature : CoreTerm := plan_elaborate_surface elaborate fuel annotation in
-              match andb (checked_def_metadata params ty source_body)
-                  (checked_def_prefix marked (length DefParam params) signature) with
+              let declared : Nat := if let Just _ := static_def_marker params then Z else length DefParam params in
+              let complete : Bool := if static_def_infers_type params then
+                notb (surface_hint_has_placeholder (Nil (Pair Nat Surface)) fuel annotation)
+                else True in
+              match andb complete (andb (checked_def_metadata params ty source_body)
+                  (checked_def_prefix marked declared signature)) with
               | False => DefinitionBuildErr name
               | True => match cores with | Nil => DefinitionBuildErr name
                   | Cons pair core_rest => match pair with
@@ -283,7 +302,10 @@ private def build_definitions_with_annotations
                   end
               end in
             match annotations with
-            | Nothing => add_definition (lower_expr_env2 env (Nothing Surface) ty) annotations
+            | Nothing => add_definition
+                (if static_def_infers_type params then static_inferred_annotation env fuel
+                    (lower_expr_env2 env (Nothing Surface) source_body)
+                 else lower_expr_env2 env (Nothing Surface) ty) annotations
             | Just prepared => match prepared with | Nil => DefinitionBuildErr name
                 | Cons annotated following => match annotated with
                     | MkPair annotation_name annotation => match eqNat annotation_name name with

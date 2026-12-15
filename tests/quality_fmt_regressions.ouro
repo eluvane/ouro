@@ -77,6 +77,39 @@ def quality_fmt_regressions : List Test :=
           "def chosen : Nat := Z |> S; -- keep := => |>\ndef arm : Nat :=\n  match color with\n  | Red => 0\n  end;\ndef text : String := \"x:=y=>z|>w\";\n")
     , assert_true "indented literal keeps its opening quote and escaped source bytes"
         (quality_fmt_expected quality_fmt_indented_literal quality_fmt_indented_literal)
+    , assert_true "formatting preserves interpolation text and decimal spelling"
+        (quality_fmt_expected
+          "def s : String:=f\"{{v}} {count}:=  |>\";\ndef n : F64:=-0.250;\n"
+          "def s : String := f\"{{v}} {count}:=  |>\";\ndef n : F64 := -0.250;\n")
+    , assert_true "infix spacing preserves signed arguments and adjacent subtraction"
+        (quality_fmt_expected
+          "f -25; f-25; (-2); x*-2; then-2; end-1; b\"v\"-2; f\"{x}\"-3; '-'-4; ?x-5; (?)-6;\n"
+          "f -25; f - 25; (-2); x * -2; then-2; end - 1; b\"v\" - 2; f\"{x}\" - 3; '-' - 4; ?x - 5; (?) - 6;\n")
+    , assert_true "comparison and arithmetic spacing keeps arrows and ranges intact"
+        (quality_fmt_expected
+          "a<b; c>d; e<=f; g>=h; i==j; a+b*c/d%e; for i in 0..n with total:=0 do total+i end;\ndo x <- step; x; a -> b; 3..=-1; -- keep a<=b\n"
+          "a < b; c > d; e <= f; g >= h; i == j; a + b * c / d % e; for i in 0..n with total := 0 do total + i end;\ndo x <- step; x; a -> b; 3..=-1; -- keep a<=b\n")
+    , assert_true "logical operators, arm alternatives and forward pipes have distinct spacing"
+        (quality_fmt_expected
+          "match item with|A _|B _=>x<y&&ready\n  ||fallback|C=>False end|>final; -- ||keep\n"
+          "match item with | A _ | B _ => x < y && ready\n  || fallback | C => False end |> final; -- ||keep\n")
+    , assert_true "array fold formatting preserves the array expression and literal bytes"
+        (quality_fmt_expected
+          "for value in table with ok:=True do ok&&accept value end; \"a||b&&c\";\n"
+          "for value in table with ok := True do ok && accept value end; \"a||b&&c\";\n")
+    , assert_true "certification distinguishes logical operators from separated punctuation"
+        (andb (notb (fmt_same_tokens (fx_lex "a||b") (fx_lex "a| |b")))
+          (notb (fmt_same_tokens (fx_lex "a&&b") (fx_lex "a& &b"))))
+    , assert_true "operator bytes inside multiline raw strings and comments retain their spelling"
+        (quality_fmt_expected "r#\"a+b\nc < d-1\"#; -- x*y\nz==1;\n" "r#\"a+b\nc < d-1\"#; -- x*y\nz == 1;\n")
+    , assert_true "token certification distinguishes compound operators and negative arguments"
+        (andb (notb (fmt_same_tokens (fx_lex "f -25") (fx_lex "f-25")))
+          (andb (notb (fmt_same_tokens (fx_lex "a<=b") (fx_lex "a< =b")))
+            (notb (fmt_same_tokens (fx_lex "0..=n") (fx_lex "0.. =n")))))
+    , assert_true "literal prefixes and decimal points cannot split during formatting"
+        (andb (notb (fmt_same_tokens (fx_lex "f\"{v}\"") (fx_lex "f \"{v}\"")))
+          (andb (notb (fmt_same_tokens (fx_lex "-25") (fx_lex "- 25")))
+            (notb (fmt_same_tokens (fx_lex "0.25") (fx_lex "0 . 25")))))
     , assert_true "call-like bytes inside a raw literal keep the original layout"
         (let source : String := "def text : String := r#\"inner(\nkeep verbatim\"#;\n" in
           quality_fmt_expected source source)

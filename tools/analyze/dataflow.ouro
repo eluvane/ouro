@@ -30,8 +30,8 @@ def df_count_uses (target : Nat) : Ast -> Nat := fun (root : Ast) =>
       | S remaining => let descend (child : Ast) : Nat := df_count_uses remaining child in
           match a with
           | AVar id => if eq_nat id target then S Z else Z
-          | AHole _ => Z | ASort _ => Z | ANatLit _ => Z
-          | ARange _ _ _ => Z | AStr _ => Z
+          | AHole _ | ASort _ | ANatLit _ => Z
+          | ARange _ _ _ | AStr _ | AOperator _ | ANumeric _ _ _ => Z
           | AApp f x => add(descend f, descend x)
           | ALam id ann body => add (descend ann) (if eq_nat id target then Z else descend body)
           | APi id dom cod => add (descend dom) (if eq_nat id target then Z else descend cod)
@@ -57,8 +57,8 @@ def df_count_uses (target : Nat) : Ast -> Nat := fun (root : Ast) =>
               add (if mem Nat eq_nat target ids then Z else descend body) (descend rest)
           | ANoClause => Z
           | ADo xs => ast_sum (map Ast Nat descend xs) | AList xs => ast_sum (map Ast Nat descend xs)
-          | AListSpread _ _ => ast_sum (map Ast Nat descend (ast_children a))
-          | ANamedCall _ _ => ast_sum (map Ast Nat descend (ast_children a))
+          | AInterpolate xs => ast_sum (map Ast Nat descend xs)
+          | AListSpread _ _ | ANamedCall _ _ => ast_sum (map Ast Nat descend (ast_children a))
           end
       end) (ast_size root) root;
 
@@ -125,15 +125,13 @@ def df_param_issues (discards : List Nat) : Ast -> Ast -> List DfIssue :=
                   if andb (df_reportable discards id) (andb(eq_nat count Z, notb (df_typed_use ty id))) then
                     df_icons(IUnusedParam id, df_inil) else df_inil)
                 (df_fix_param_uses binders ret body)
-          | AVar _ => df_inil | AHole _ => df_inil | ASort _ => df_inil
-          | ANatLit _ => df_inil | ARange _ _ _ => df_inil | AStr _ => df_inil
-          | AApp _ _ => df_inil | APi _ _ _ => df_inil | ALet _ _ _ _ => df_inil
-          | ABinder _ _ _ => df_inil | ANoBinder => df_inil | ABranch _ _ _ _ => df_inil
-          | ANoBranch => df_inil | AMatch _ _ => df_inil | AIf _ _ _ => df_inil
-          | AIfLet _ _ _ _ _ => df_inil | ACoalesce _ _ => df_inil | APerform _ _ => df_inil
-          | AHandle _ _ => df_inil | AClause _ _ _ _ => df_inil | ANoClause => df_inil
-          | ADo _ => df_inil | AList _ => df_inil | AListSpread _ _ => df_inil
-          | ANamedCall _ _ => df_inil
+          | AVar _ | AHole _ | ASort _ | ANatLit _ => df_inil
+          | ARange _ _ _ | AStr _ | AOperator _ | ANumeric _ _ _ => df_inil
+          | AApp _ _ | APi _ _ _ | ALet _ _ _ _ => df_inil
+          | ABinder _ _ _ | ANoBinder | ABranch _ _ _ _ | ANoBranch => df_inil
+          | AMatch _ _ | AIf _ _ _ | AIfLet _ _ _ _ _ | ACoalesce _ _ => df_inil
+          | APerform _ _ | AHandle _ _ | AClause _ _ _ _ | ANoClause => df_inil
+          | ADo _ | AList _ | AListSpread _ _ | AInterpolate _ | ANamedCall _ _ => df_inil
           end
       end) (ast_size root) expected_type root;
 
@@ -145,14 +143,14 @@ def df_value_issues (discards : List Nat) : Ast -> List DfIssue := fun (root : A
       | S remaining => let descend (child : Ast) : List DfIssue := df_value_issues remaining child in
           match a with
           | AHole id => df_icons(IHoleFlow id, df_inil)
-          | AVar _ => df_inil | ASort _ => df_inil | ANatLit _ => df_inil
-          | ARange _ _ _ => df_inil | AStr _ => df_inil
+          | AVar _ | ASort _ | ANatLit _ => df_inil
+          | ARange _ _ _ | AStr _ | AOperator _ | ANumeric _ _ _ => df_inil
           | AApp f x => df_append(descend f, descend x)
           | ALam _ _ body => descend body | APi _ _ _ => df_inil
           | ALet id _ v body =>
               df_append (df_let_issues discards id v body) (df_append(descend v, descend body))
           | AAscribe e _ => descend e
-          | ABinder _ _ _ => df_inil | ANoBinder => df_inil
+          | ABinder _ _ _ | ANoBinder => df_inil
           | AFix _ _ _ body => descend body
           | ABranch _ _ body rest => df_append(descend body, descend rest)
           | ANoBranch => df_inil
@@ -165,8 +163,8 @@ def df_value_issues (discards : List Nat) : Ast -> List DfIssue := fun (root : A
           | AClause _ _ body rest => df_append(descend body, descend rest)
           | ANoClause => df_inil
           | ADo xs => concat_map Ast DfIssue descend xs | AList xs => concat_map Ast DfIssue descend xs
-          | AListSpread _ _ => concat_map Ast DfIssue descend (ast_children a)
-          | ANamedCall _ _ => concat_map Ast DfIssue descend (ast_children a)
+          | AInterpolate xs => concat_map Ast DfIssue descend xs
+          | AListSpread _ _ | ANamedCall _ _ => concat_map Ast DfIssue descend (ast_children a)
           end
       end) (ast_size root) root;
 

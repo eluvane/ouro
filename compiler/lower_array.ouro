@@ -1,0 +1,68 @@
+import "lower_for.ouro", "lower_numeric.ouro";
+
+private def array_offset (family : Nat) (base : Surface) : Nat -> Surface :=
+    fix advance (count : Nat) : Surface := match count with
+      | Z => base
+      | S rest => SApp (SConstruct family 1 0) (advance rest)
+      end;
+
+private def array_read_word (env : LowerEnv) (family : Nat) (ids : List Nat)
+    (word : PrimitiveWord) (bytes offset : Surface) : Surface :=
+    let read : Nat := nth_nat_or_zero ids 1 in
+    let byte (index : Nat) : Surface :=
+      literal_constructor env word (SApp (SApp (SConst read) bytes) (array_offset family offset index)) in
+    if eqNat read Z then SConst Z else
+    if primitive_word_equal word PrimitiveWordU8 then byte Z else
+    let slot : Nat := if primitive_word_equal word PrimitiveWordU16 then 2
+      else if primitive_word_equal word PrimitiveWordU32 then 4 else 6 in
+    let combine : Nat := nth_nat_or_zero ids slot in
+    let shift : Nat := nth_nat_or_zero ids (S slot) in
+    if orb (eqNat combine Z) (eqNat shift Z) then SConst Z else
+    (fix gather (remaining : Nat) (index : Nat) (value : Surface) : Surface :=
+      match remaining with | Z => value
+      | S rest =>
+          let count : Surface := literal_constructor env PrimitiveWordU32
+            (array_offset family (SConstruct family 0 0) (mul 8 index)) in
+          let high : Surface := SApp (SApp (SConst shift) (byte index)) count in
+          gather rest (S index) (SApp (SApp (SConst combine) value) high)
+      end) (pred (primitive_word_size word)) 1 (byte Z);
+
+private def array_element_word (env : LowerEnv) (element : Surface) : Maybe PrimitiveWord :=
+    match literal_expected_word env (Just Surface element) with
+    | Nothing => Nothing PrimitiveWord
+    | Just word => if any PrimitiveWord (primitive_word_equal word)
+        [PrimitiveWordU8, PrimitiveWordU16, PrimitiveWordU32, PrimitiveWordU64]
+      then Just PrimitiveWord word else Nothing PrimitiveWord
+    end;
+
+private def array_fold_terms (env : LowerEnv) (projection : Nat) (word : PrimitiveWord)
+    (element size table : Surface) (family fresh : Nat) (result body seed : Surface) : Surface :=
+    let ids : List Nat := env_array_ids env in
+    let project : Nat := if eqNat projection Z then nth_nat_or_zero ids 0 else projection in
+    let string : Nat := env_stringTyId env in
+    if orb (eqNat project Z) (eqNat string Z) then SConst Z else
+    let bytes : Nat := add 6 fresh in
+    let value : Surface := SApp (SApp (SApp (SConst project) element) size) table in
+    let item : Surface := array_read_word env family ids word (SVar bytes) (SVar fresh) in
+    let update : Surface := SLet (S bytes) item element body in
+    let advance : Surface := array_offset family (SVar fresh) (primitive_word_size word) in
+    SLet bytes value (SConst string)
+      (for_fold family fresh result update advance False size (SConstruct family 0 0) seed);
+
+def lower_array_fold
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat -> List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (expected : Maybe Surface) (self : Maybe Nat) (locals : List (Pair Nat Surface))
+    (projection : Nat) (source initial callback : Expr) : Surface :=
+    let table : Surface := vsurf_or_hole (lower_run fuel env (Nothing Surface) self locals (LExpr source)) in
+    if let Just typ := surface_type_hint env locals fuel table then
+      if let SApp applied size := typ then
+        if let SApp head element := applied then
+          if let SConst _ := head then
+            if let Just word := array_element_word env element then
+              lower_for_each lower_run fuel env expected self locals [source] initial callback element
+                (add 7) (array_fold_terms env projection word element size table)
+            else SConst Z
+          else SConst Z
+        else SConst Z
+      else SConst Z
+    else SConst Z;

@@ -1,0 +1,127 @@
+import "parser_min.ouro", "source_name_index.ouro", "../std/listx.ouro";
+
+private def match_body_unspan : Expr -> Expr :=
+  fix peel (expr : Expr) : Expr := if let ESpan _ _ child := expr then peel child else expr;
+
+private def match_body_children (expr : Expr) (pending : List Expr) : List Expr :=
+    let optional (annotation : Maybe Expr) (tail : List Expr) : List Expr :=
+      match annotation with | Nothing => tail | Just typ => Cons Expr typ tail end in
+    let two (first second : Expr) : List Expr := Cons Expr first (Cons Expr second pending) in
+    let three (first second third : Expr) : List Expr := Cons Expr first (two second third) in
+    match expr with
+    | EVar _ => pending | EHole _ => pending | ESort _ => pending | ENat _ => pending
+    | EStr _ => pending | ERange _ _ _ => pending | ENumeric _ _ _ => pending | EOperator _ _ => pending
+    | ENoBranch => pending | ENoBinder => pending
+    | EApp fn arg => two fn arg | EPi _ typ body => two typ body | EAscribe value typ => two value typ
+    | EMatch subject branches => two subject branches | EBranch _ body more => two body more
+    | EBinder _ typ more => two typ more | EFallible container _ _ body => two container body
+    | ECoalesce lhs rhs => two lhs rhs
+    | ELam _ ann body => optional ann (Cons Expr body pending)
+    | ELet _ ann value body => optional ann (two value body)
+    | EFix _ binders result body => three binders result body | EIf test yes no => three test yes no
+    | EIfLet _ value yes no => three value yes no
+    | EEffectRow typ _ => Cons Expr typ pending | EDoBind _ value => Cons Expr value pending
+    | EOpen _ body => Cons Expr body pending | ESpan _ _ body => Cons Expr body pending
+    | EPerform _ args => append Expr args pending | EDo steps => append Expr steps pending
+    | EList items => append Expr items pending | EInterpolate _ _ pieces => append Expr pieces pending
+    | EListSpread items tail => append Expr items (Cons Expr tail pending)
+    | ENamedCall fn args => Cons Expr fn
+        (foldr (Pair Nat Expr) (List Expr) (fun (item : Pair Nat Expr) (tail : List Expr) =>
+          let (MkPair _ value) := item in Cons Expr value tail) pending args)
+    | EHandle input clauses => Cons Expr input
+        (foldr (Pair Nat (Pair (List Nat) Expr)) (List Expr)
+          (fun (clause : Pair Nat (Pair (List Nat) Expr)) (tail : List Expr) =>
+            let (MkPair _ arm) := clause in let (MkPair _ body) := arm in Cons Expr body tail) pending clauses)
+    | EMultiMatch inputs rows => append Expr inputs
+        (foldr (Pair (List (Pair Nat (List Nat))) Expr) (List Expr)
+          (fun (row : Pair (List (Pair Nat (List Nat))) Expr) (tail : List Expr) =>
+            let (MkPair _ body) := row in Cons Expr body tail) pending rows)
+    end;
+
+private def match_body_fits (budget : Nat) (body : Expr) : Bool :=
+    -- Nested groups can share a body. Count each use, and skip source span wrappers.
+    (fix visit (left : Nat) (pending : List Expr) : Bool := match pending with
+      | Nil => True
+      | Cons expr rest => match left with | Z => False
+        | S next => visit next (match_body_children (match_body_unspan expr) rest) end
+      end) budget [body];
+
+private def match_row_heads (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (single : Bool) (patterns : List (Pair Nat (List Nat)))
+    (tokens : List Token) (pos : Nat) (extra : Value)
+    (finish : Bool -> List (Pair Nat (List Nat)) -> List Token -> Nat -> ParseResult Value) : ParseResult Value :=
+    if is_bar (peek tokens) then
+      if single then match patterns with | Nil => PErr Value pos | Cons first rest => match rest with
+        | Cons _ _ => PErr Value pos
+        | Nil =>
+            let unnamed (pattern : Pair Nat (List Nat)) : Bool :=
+              let (MkPair _ fields) := pattern in all Nat (eqNat Z) fields in
+            if unnamed first then
+              (fix read (left : Nat) (reversed : List (Pair Nat (List Nat))) (input : List Token) (at : Nat)
+                  : ParseResult Value := match left with | Z => PErr Value at
+                | S next => bindParseResult Unit Value (expect_bar input at)
+                    (fun (_ : Unit) (after_bar : List Token) (name_pos : Nat) =>
+                      bindValue (Pair Nat (List Nat)) asPairNatListNat (parse next MPattern after_bar name_pos extra)
+                        (fun (pattern : Pair Nat (List Nat)) (after_pattern : List Token) (past : Nat) =>
+                          if unnamed pattern then
+                            let heads : List (Pair Nat (List Nat)) := Cons (Pair Nat (List Nat)) pattern reversed in
+                            if is_bar (peek after_pattern) then read next heads after_pattern past
+                            else finish True (reverse_lin (Pair Nat (List Nat)) heads) after_pattern past
+                          else PErr Value name_pos))
+                end) fuel [first] tokens pos
+            else PErr Value pos
+        end end
+      else PErr Value pos
+    else finish False patterns tokens pos;
+
+private def match_row_name (patterns : List (Pair Nat (List Nat))) : Nat :=
+    match patterns with | Nil => Z | Cons head tail => match tail with | Cons _ _ => Z
+      | Nil => let (MkPair name _) := head in name end end;
+
+private def match_names_unique (names : List Nat) : Bool :=
+    (fix check (remaining : List Nat) (seen : SourceNameIndex) : Bool :=
+      match remaining with | Nil => True | Cons name rest => if eqNat name Z then False else
+        match source_name_index_lookup [name] seen with | Just _ => False
+        | Nothing => check rest (source_name_index_insert [name] name seen) end end) names SourceNameIndexEmpty;
+
+def parse_match_branch_rows (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (tokens : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
+    if is_bar (peek tokens) then
+      -- A single subject carries prior names until the first group checks all rows.
+      -- Flag 1 marks its suffix. Flag 0 marks a match with several subjects.
+      let earlier : Maybe (List Nat) := asListNat extra in
+      let single : Bool := match earlier with | Just _ => True
+        | Nothing => match asNat extra with | Nothing => False | Just flag => eqNat flag 1 end end in
+      let rhs (shared : Bool) (heads : List (Pair Nat (List Nat))) (arrow : List Token) (at : Nat) : ParseResult Value :=
+        bindParseResult Unit Value (expect_fat_arrow arrow at) (fun (_ : Unit) (start : List Token) (rhs_pos : Nat) =>
+          bindValue Expr asExpr (parse fuel MExpr start rhs_pos extra) (fun (body : Expr) (rest : List Token) (next : Nat) =>
+            let finish (tail : List (Pair (List (Pair Nat (List Nat))) Expr)) (after : List Token) (past : Nat)
+                : ParseResult Value :=
+              let push (columns : List (Pair Nat (List Nat))) : List (Pair (List (Pair Nat (List Nat))) Expr) ->
+                  List (Pair (List (Pair Nat (List Nat))) Expr) :=
+                Cons (Pair (List (Pair Nat (List Nat))) Expr) (MkPair (List (Pair Nat (List Nat))) Expr columns body) in
+              if shared then
+                let rows : List (Pair (List (Pair Nat (List Nat))) Expr) :=
+                  foldr (Pair Nat (List Nat)) (List (Pair (List (Pair Nat (List Nat))) Expr))
+                    (fun (head : Pair Nat (List Nat)) => push [head]) tail heads in
+                match earlier with | Nothing => okListRow rows after past
+                | Just names =>
+                    let all_names : List Nat := foldr (Pair (List (Pair Nat (List Nat))) Expr) (List Nat)
+                      (fun (row : Pair (List (Pair Nat (List Nat))) Expr) (more : List Nat) =>
+                        let (MkPair patterns _) := row in Cons Nat (match_row_name patterns) more) names rows in
+                    if match_names_unique all_names then okListRow rows after past else PErr Value at
+                end
+              else okListRow (push heads tail) after past in
+            let more (context : Value) : ParseResult Value :=
+              bindValue (List (Pair (List (Pair Nat (List Nat))) Expr)) asListRow
+                (parse fuel MMultiBranches rest next context) finish in
+            if shared then
+              if match_body_fits (div_nat fuel (length (Pair Nat (List Nat)) heads)) body then more (VNat 1)
+              else PErr Value rhs_pos
+            else match earlier with | Nothing => more extra
+              | Just names => more (VListNat (Cons Nat (match_row_name heads) names)) end)) in
+      bindParseResult Unit Value (expect_bar tokens pos) (fun (_ : Unit) (after_bar : List Token) (name_pos : Nat) =>
+        bindValue (List (Pair Nat (List Nat))) asListPairNatListNat (parse fuel MPatterns after_bar name_pos extra)
+          (fun (pats : List (Pair Nat (List Nat))) (after : List Token) (past : Nat) =>
+            match_row_heads parse fuel single pats after past extra rhs))
+    else okListRow (Nil (Pair (List (Pair Nat (List Nat))) Expr)) tokens pos;

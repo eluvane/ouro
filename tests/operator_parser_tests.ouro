@@ -1,0 +1,89 @@
+import "../compiler/parser.ouro", "../compiler/source_spans.ouro", "../compiler/lexer.ouro", "../std/string_prims.ouro";
+import "language_ergonomics/where_parser_laws.ouro" as Shapes exposing
+    (where_parses_shape, where_rejected_at, where_parser_fuel);
+
+private def operator_source_shape (name source : String) (expected : Expr) : Pair String Bool :=
+    let tokens := lex_all where_parser_fuel (prim_string_to_char_codes source) in
+    MkPair String Bool name (if let LexOk items _ := (tokens : LexResult) then
+      where_parses_shape parse items expected (pred (length Token items)) else False);
+
+private def operator_source_error (name source : String) (position : Nat) : Pair String Bool :=
+    let tokens := lex_all where_parser_fuel (prim_string_to_char_codes source) in
+    MkPair String Bool name (if let LexOk items _ := (tokens : LexResult) then
+      where_rejected_at parse items position else False);
+
+private def binary_shape (op name : Nat) (left right : Expr) : Expr :=
+    EApp (EApp (EOperator op name) left) right;
+
+private def for_shape (op index acc : Nat) (start stop initial body : Expr) : Expr :=
+    let bounds : Expr := EApp (EApp (EOperator op Z) start) stop in
+    EApp (EApp bounds initial) (ELam index (Nothing Expr) (ELam acc (Nothing Expr) body));
+
+private def for_parser_routes : Bool :=
+    let tokens := lex_all where_parser_fuel
+      (prim_string_to_char_codes "for i in 0..3 with total := 0 do total + i end") in
+    let expected : Expr := for_shape opFor 1 2 (ENat 0) (ENat 3) (ENat 0)
+      (binary_shape opAdd 3 (EVar 2) (EVar 1)) in
+    if let LexOk items _ := (tokens : LexResult) then
+      let past : Nat := pred (length Token items) in
+      andb (where_parses_shape (close_parse parse_a parse_b) items expected past)
+        (where_parses_shape parse_spanned items expected past)
+    else False;
+
+def operator_parser_laws : List (Pair String Bool) :=
+    [ operator_source_shape "operators/multiply-before-add" "2 + 3 * 4"
+        (binary_shape opAdd 1 (ENat 2) (binary_shape opMul 2 (ENat 3) (ENat 4)))
+    , operator_source_shape "operators/grouped-add" "(2 + 3) * 4"
+        (binary_shape opMul 2 (binary_shape opAdd 1 (ENat 2) (ENat 3)) (ENat 4))
+    , operator_source_shape "operators/left-associative" "9 - 4 - 1"
+        (binary_shape opSub 1 (binary_shape opSub 1 (ENat 9) (ENat 4)) (ENat 1))
+    , operator_source_shape "operators/application-before-multiply" "f x * 2"
+        (binary_shape opMul 3 (EApp (EVar 1) (EVar 2)) (ENat 2))
+    , operator_source_shape "operators/arithmetic-before-comparison" "2 + 3 == 5"
+        (binary_shape opEq 2 (binary_shape opAdd 1 (ENat 2) (ENat 3)) (ENat 5))
+    , operator_source_shape "operators/grouped-comparisons" "(0 < 1) == (1 < 2)"
+        (binary_shape opEq 2 (binary_shape opLt 1 (ENat 0) (ENat 1))
+          (binary_shape opLt 1 (ENat 1) (ENat 2)))
+    , operator_source_shape "operators/comparisons-before-logic" "a < b && b <= c || d"
+        (binary_shape opOr Z (binary_shape opAnd Z (binary_shape opLt 2 (EVar 1) (EVar 3))
+          (binary_shape opLe 4 (EVar 3) (EVar 5))) (EVar 6))
+    , operator_source_shape "operators/and-before-or" "a || b && c"
+        (binary_shape opOr Z (EVar 1) (binary_shape opAnd Z (EVar 2) (EVar 3)))
+    , operator_source_shape "operators/grouped-or" "a && (b || c)"
+        (binary_shape opAnd Z (EVar 1) (binary_shape opOr Z (EVar 2) (EVar 3)))
+    , operator_source_shape "operators/logic-left-associative" "a && b && c"
+        (binary_shape opAnd Z (binary_shape opAnd Z (EVar 1) (EVar 2)) (EVar 3))
+    , operator_source_shape "operators/logic-before-pipe-and-coalesce" "a || b |> f ?? c"
+        (ECoalesce (EApp (EVar 3) (binary_shape opOr Z (EVar 1) (EVar 2))) (EVar 4))
+    , operator_source_error "operators/chained-comparisons" "1 < 2 <= 3" 3
+    , operator_source_error "operators/chained-comparisons-after-and" "1 < 2 && 2 < 3 <= 4" 7
+    , operator_source_error "operators/missing-logical-operand" "a && || b" 2
+    , operator_source_error "operators/missing-operand" "1 +" 2
+    , operator_source_shape "for/array-values" "for value in table with total := 0 do total + value end"
+        (EApp (EApp (EApp (EOperator opForArray Z) (EVar 2)) (ENat 0))
+          (ELam 1 (Nothing Expr) (ELam 3 (Nothing Expr) (binary_shape opAdd 4 (EVar 3) (EVar 1)))))
+    , operator_source_shape "for/dynamic-bounds"
+        "for i in lo + 1..hi * 2 with total := 0 do total + i end"
+        (for_shape opFor 1 6 (binary_shape opAdd 3 (EVar 2) (ENat 1))
+          (binary_shape opMul 5 (EVar 4) (ENat 2)) (ENat 0)
+          (binary_shape opAdd 3 (EVar 6) (EVar 1)))
+    , operator_source_shape "for/inclusive"
+        "for i in 0..=2 with total := 7 do total + i end"
+        (for_shape opForInclusive 1 2 (ENat 0) (ENat 2) (ENat 7)
+          (binary_shape opAdd 3 (EVar 2) (EVar 1)))
+    , operator_source_shape "for/range-in-lower-bound"
+        "for i in len(0..3)..=9 with n := 0 do n end"
+        (for_shape opForInclusive 1 3 (EApp (EVar 2) (ERange 0 3 False)) (ENat 9) (ENat 0) (EVar 3))
+    , operator_source_shape "for/nested-loop-lower-bound"
+        "for i in for j in 0..2 with x := 0 do x end ..4 with y := 0 do y end"
+        (for_shape opFor 1 4 (for_shape opFor 2 3 (ENat 0) (ENat 2) (ENat 0) (EVar 3))
+          (ENat 4) (ENat 0) (EVar 4))
+    , operator_source_shape "for/let-lower-bound"
+        "for i in let r := 0..3 in len r ..9 with n := 0 do n end"
+        (for_shape opFor 1 4 (ELet 2 (Nothing Expr) (ERange 0 3 False) (EApp (EVar 3) (EVar 2)))
+          (ENat 9) (ENat 0) (EVar 4))
+    , operator_source_shape "for/ordinary-range-argument" "f 0..10" (EApp (EVar 1) (ERange 0 10 False))
+    , MkPair String Bool "for/packed-and-spanned" for_parser_routes
+    , operator_source_error "for/duplicate-binder" "for i in 0..3 with i := 0 do i end" 7
+    , operator_source_error "for/missing-end" "for i in 0..2 with total := 0 do total" 12
+    ];

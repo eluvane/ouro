@@ -88,7 +88,7 @@ def mir_conversion_valid (conversion : MirConversion) (source : MirType) (dest :
         (andb(notb (mir_type_signed source), ltb_nat(mir_type_bits source, mir_type_bits dest)))
     | MirSignExtend => andb(integers, andb(mir_type_signed source, ltb_nat(mir_type_bits source, mir_type_bits dest)))
     | MirReinterpret => if integers then eq_nat (mir_type_bits source) (mir_type_bits dest)
-      else if mir_float_bits_pair source dest then True else mir_float_bits_pair dest source
+      else mir_float_bits_pair source dest || mir_float_bits_pair dest source
     | MirIntToFloat => andb (mir_type_equal source MirI32) (mir_type_float dest)
     | MirRawToBits => andb(mir_type_equal source MirRawPtr, mir_type_equal dest MirUSize)
     | MirRawFromBits => andb(mir_type_equal source MirUSize, mir_type_equal dest MirRawPtr) end;
@@ -109,11 +109,9 @@ private def mir_check_binary_with (lookup : MirLocalLookup) (id : Nat) (operatio
     match lookup id with | Left err => Left MirError Unit err | Right ty =>
       let right_type : MirType := if let MirShl := operation then MirU32
         else if let MirShr := operation then MirU32 else ty in
-      let valid : Bool := if mir_integer ty then True else match operation with
-        | MirAdd => mir_type_float ty | MirSub => mir_type_float ty
-        | MirMul => mir_type_float ty | MirDiv => mir_type_float ty
-        | MirAnd => False | MirOr => False | MirXor => False
-        | MirRem => False | MirShl => False | MirShr => False end in
+      let valid : Bool := mir_integer ty || (match operation with
+        | MirAdd | MirSub | MirMul | MirDiv => mir_type_float ty
+        | MirAnd | MirOr | MirXor | MirRem | MirShl | MirShr => False end) in
       mir_checks ([mir_require(valid, MirTypeMismatch id),
         mir_expect_value_with lookup id ty left, mir_expect_value_with lookup id right_type right]
         : List (Either MirError Unit)) end;
@@ -126,8 +124,8 @@ private def mir_check_compare_with (lookup : MirLocalLookup) (id : Nat) (operati
     (left : MirValue) (right : MirValue) : Either MirError Unit :=
     match lookup id with | Left err => Left MirError Unit err | Right dest =>
       match mir_type_of_value_with lookup left with | Left err => Left MirError Unit err | Right ty =>
-        let equality : Bool := match operation with | MirEqual => True | MirNotEqual => True
-          | MirLess => False | MirLessEqual => False | MirGreater => False | MirGreaterEqual => False end in
+        let equality : Bool := match operation with | MirEqual | MirNotEqual => True
+          | MirLess | MirLessEqual | MirGreater | MirGreaterEqual => False end in
         mir_checks ([mir_require(mir_type_equal dest MirU8, MirTypeMismatch id),
           mir_require(orb(equality, orb(mir_integer ty, mir_type_float ty)), MirTypeMismatch id),
           mir_expect_value_with lookup id ty right] : List (Either MirError Unit)) end end;
@@ -215,7 +213,7 @@ private def mir_check_block_types_with (program : MirProgram) (lookup : MirLocal
         mir_each(Nat, fun (id : Nat) => mir_require(mir_has id ids, MirUnknownBlock id), mir_successors block),
         match term with | MirBranch condition _ _ => mir_expect_value_with lookup function MirU8 condition
         | MirReturn value => mir_check_return_with lookup function result value
-        | MirJump _ => Right MirError Unit MkUnit | MirTrap => Right MirError Unit MkUnit end]
+        | MirJump _ | MirTrap => Right MirError Unit MkUnit end]
         : List (Either MirError Unit)) end;
 
 def mir_check_block_types (program : MirProgram) (locals : List MirLocal) (function : Nat)

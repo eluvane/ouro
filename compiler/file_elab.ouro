@@ -8,7 +8,7 @@
 import "file_refine.ouro", "constructor_closures.ouro", "primitive_roles.ouro", "file_elab_lookup.ouro",
   "file_check_environment.ouro", "file_check_model.ouro", "file_check_result.ouro", "file_elab_infer.ouro",
   "file_elab_term.ouro", "file_elab_positive.ouro", "file_elab_core.ouro", "primitive_model.ouro",
-  "file_check_work.ouro", "primitive_check.ouro";
+  "file_check_work.ouro", "primitive_check.ouro", "../std/listx.ouro";
 
 -- FileItem/FileResult live in file_check_model.ouro so the pipeline can build
 -- an ordered plan and pass it to this checker without an untyped C-side AST walk.
@@ -323,11 +323,8 @@ private def missing_selected_name : List FileItem -> List Nat -> Maybe Nat :=
         | Cons item rest => scan rest (remove_selected_name (file_item_name item) required) end
     end;
 
-def check_indexed_module_with
-    (check_one : CheckMode -> Nat -> CheckEnvironment -> FileItem -> IndexedDeclarationResult)
-    (fuel : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
-    let result : DeclarationResult :=
-      check_indexed_declarations_with check_one CheckSourceCore keep_checking fuel [] items in
+private def check_module_coverage (required : List Nat) (items : List FileItem)
+    (result : DeclarationResult) : DeclarationResult :=
     match result with | DeclarationsErr _ _ _ => result
     | DeclarationsOk _ =>
         if selected_names_in_order items required then result
@@ -336,6 +333,12 @@ def check_indexed_module_with
             (CheckMalformedCore (CheckUnboundGlobal missing))
         end
     end;
+
+def check_indexed_module_with
+    (check_one : CheckMode -> Nat -> CheckEnvironment -> FileItem -> IndexedDeclarationResult)
+    (fuel : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
+    check_module_coverage required items
+      (check_indexed_declarations_with check_one CheckSourceCore keep_checking fuel [] items);
 
 def check_declarations (mode : CheckMode) (poll : Nat -> CheckDirective)
     (fuel : Nat) (items : List FileItem) : DeclarationResult :=
@@ -347,6 +350,124 @@ def check_module_with (check_one : CheckMode -> Nat -> List Entry -> FileItem ->
 
 def check_module (fuel : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
     check_indexed_module_with check_indexed_declaration fuel required items;
+
+-- The checked entry lists share tails. Rebuild only the index at the resume point.
+private def CheckedDeclarationStep : Type := Pair FileItem (List Entry);
+
+private inductive EditCheckHistory : Type :=
+  | EditFresh : EditCheckHistory
+  | EditCheckedPrefix : Nat -> List CheckedDeclarationStep -> EditCheckHistory;
+
+def EditDeclarationCheck : Type := EditCheckHistory;
+
+private def fresh_edit_check (fuel : Nat) (required : List Nat) (items : List FileItem) : Pair Nat DeclarationResult :=
+    MkPair Nat DeclarationResult 0 (check_module fuel required items);
+
+-- Conversion ignores fixpoint binder names. Reusing an entry must preserve its exact Core.
+private def reuse_term_compare : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool :=
+  fix compare (fuel : Nat) (left : CoreTerm) (right : CoreTerm) : NormalizeResult Bool := match fuel with
+    | Z => NormalizeExhausted Bool
+    | S next =>
+        let child (_depth : Nat) (a : CoreTerm) (b : CoreTerm) : NormalizeResult Bool := compare next a b in
+        if let CFix name _ _ _ _ := left then
+          if let CFix other _ _ _ _ := right then
+            if eqNat name other then eq_term_step child next left right else Normalized Bool False
+          else Normalized Bool False
+        else eq_term_step child next left right
+    end;
+
+private def reuse_term_equal (fuel : Nat) (left : CoreTerm) (right : CoreTerm) : Bool :=
+    if let Normalized equal := reuse_term_compare fuel left right then equal else False;
+
+private def reuse_sequence_equal (A : Type) (same : A -> A -> Bool) : List A -> List A -> Bool :=
+  fix compare (left : List A) (right : List A) : Bool := match left with
+    | Nil => if let Nil := right then True else False
+    | Cons x xs => if let Cons y ys := right then if same x y then compare xs ys else False else False
+    end;
+
+private def reuse_inductive_equal (same : CoreTerm -> CoreTerm -> Bool) (left : IndDecl) (right : IndDecl) : Bool :=
+    let (MkIndDecl name params indices sort ctors) := left in
+    let (MkIndDecl other binders types level constructors) := right in
+    let parameter (a : Param) (b : Param) : Bool :=
+      let (MkParam key typ) := a in let (MkParam id annotation) := b in
+      if eqNat key id then same typ annotation else False in
+    let constructor (a : Ctor) (b : Ctor) : Bool :=
+      let (MkCtor key typ) := a in let (MkCtor id annotation) := b in
+      if eqNat key id then same typ annotation else False in
+    if andb(eqNat name other, eqNat sort level) then
+      if reuse_sequence_equal Param parameter params binders then
+        if reuse_sequence_equal CoreTerm same indices types then reuse_sequence_equal Ctor constructor ctors constructors else False
+      else False
+    else False;
+
+private def reuse_item_equal (fuel : Nat) (left : FileItem) (right : FileItem) : Bool :=
+    let same : CoreTerm -> CoreTerm -> Bool := reuse_term_equal fuel in
+    if eqNat (file_item_name left) (file_item_name right) then match left with
+    | FDef _ typ body => if let FDef _ annotation term := right then
+        if same typ annotation then same body term else False else False
+    | FAxiom _ typ => if let FAxiom _ annotation := right then same typ annotation else False
+    | FInd decl => if let FInd other := right then reuse_inductive_equal same decl other else False
+    | FRepresentation _ key => if let FRepresentation _ other := right then eqList key other else False
+    | FExtern _ _ _ => False
+    | FIntrinsic _ typ key specialization => if let FIntrinsic _ annotation other specific := right then
+        if eqList key other then if same typ annotation then match specialization with
+          | Nothing => if let Nothing := specific then True else False
+          | Just term => if let Just candidate := specific then same term candidate else False
+          end else False else False
+        else False
+    end else False;
+
+private def check_edit_tail (remaining : Nat) (reused : Nat) (entries : List Entry) (rest : List FileItem)
+    : DeclarationResult := match rest with
+    | Nil => if let S _ := remaining then DeclarationsOk entries
+        else DeclarationsErr (next_declaration_name rest) CheckDeclarationPlan CheckResourceLimit
+    | Cons _ _ => indexed_declaration_result
+        (check_indexed_declarations_go check_indexed_declaration CheckSourceCore keep_checking
+          remaining reused [] (check_environment_from_entries entries) rest)
+    end;
+
+private def reuse_checked_prefix (fuel : Nat) (steps : List CheckedDeclarationStep) (required : List Nat)
+    (items : List FileItem) : Pair Nat DeclarationResult :=
+      let (MkPair remaining pending) :=
+        (fix seek (budget : Nat) (history : List CheckedDeclarationStep) (entries : List Entry)
+            (input : List FileItem) : Pair Nat (Pair (List Entry) (List FileItem)) :=
+          let stop : Pair Nat (Pair (List Entry) (List FileItem)) :=
+            MkPair Nat (Pair (List Entry) (List FileItem)) budget
+              (MkPair (List Entry) (List FileItem) entries input) in
+          if let S next := budget then if let Cons checkpoint more := history then
+            if let Cons item rest := input then let (MkPair original checked) := checkpoint in
+              if reuse_item_equal next original item then seek next more checked rest else stop
+            else stop else stop else stop) fuel steps [] items in
+      let (MkPair entries rest) := pending in
+      let reused : Nat := sub fuel remaining in
+      MkPair Nat DeclarationResult reused (check_module_coverage required items (check_edit_tail remaining reused entries rest));
+
+def recheck_declarations (saved : EditDeclarationCheck) (fuel : Nat) (required : List Nat) (items : List FileItem)
+    : Pair Nat DeclarationResult := match saved with
+    | EditFresh => fresh_edit_check fuel required items
+    | EditCheckedPrefix initial steps => if eqNat initial fuel then reuse_checked_prefix fuel steps required items
+    else fresh_edit_check fuel required items end;
+
+def check_module_for_edit (fuel : Nat) (required : List Nat) (items : List FileItem)
+    : Pair DeclarationResult EditDeclarationCheck :=
+    let (MkPair result steps) :=
+      (fix capture (budget : Nat) (environment : CheckEnvironment) (rest : List FileItem)
+          (history : List CheckedDeclarationStep) : Pair IndexedDeclarationResult (List CheckedDeclarationStep) :=
+        let done (outcome : IndexedDeclarationResult) : Pair IndexedDeclarationResult (List CheckedDeclarationStep) :=
+          MkPair IndexedDeclarationResult (List CheckedDeclarationStep) outcome history in
+        match budget with | Z => done (IndexedDeclarationsErr (next_declaration_name rest) CheckDeclarationPlan CheckResourceLimit)
+        | S next => match rest with | Nil => done (IndexedDeclarationsOk environment)
+          | Cons item tail => match check_indexed_declaration CheckSourceCore next environment item with
+            | IndexedDeclarationsErr name phase failure => done (IndexedDeclarationsErr name phase failure)
+            | IndexedDeclarationsOk checked => capture next checked tail
+                (Cons CheckedDeclarationStep (MkPair FileItem (List Entry) item (check_environment_entries checked)) history)
+            end
+          end
+        end) fuel check_environment_empty items [] in
+    let verdict : DeclarationResult := check_module_coverage required items (indexed_declaration_result result) in
+    MkPair DeclarationResult EditDeclarationCheck verdict
+      (if let DeclarationsOk _ := verdict then EditCheckedPrefix fuel (reverse_lin CheckedDeclarationStep steps)
+       else EditFresh);
 
 -- Compatibility views for existing Core fixtures. They contain no independent
 -- checking traversal; production consumers use the typed declaration result.

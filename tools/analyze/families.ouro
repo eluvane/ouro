@@ -47,7 +47,7 @@ def fmt_scan (sev : String) (crlf_w : String) (trail_w : String)
     | Nil => acc
     | Cons codes rest => let has_nl : Bool := match rest with | Nil => False | Cons _ _ => True end in
         let last : Nat := last_code codes in
-        let crlf : Bool := if has_nl then eq_nat last ch_cr else False in
+        let crlf : Bool := has_nl && eq_nat last ch_cr in
         let body : List Nat := if crlf then init Nat codes else codes in
         let last_body : Nat := last_code body in
         let acc1 : List ADiag := if andb(notb saw_crlf, crlf) then
@@ -82,28 +82,41 @@ def fmt_enable_scan (file : Nat) (lines : List (List Nat)) : List ADiag :=
   fmt_scan "warning" "byte is CR LF" "trailing whitespace before newline"
     "tab at this column" True file lines;
 
--- Keep every scrutinee and constructor refinement. Binder spellings do not
--- affect coverage; commas and parentheses retain the pattern's shape.
-def arm_key_scan : List Nat -> Bool -> List String -> Maybe String :=
-  fun (cs0 : List Nat) (head0 : Bool) (acc0 : List String) =>
-    (fix go (fuel : Nat) (cs : List Nat) (head : Bool) (acc : List String) : Maybe String := match fuel with
-      | Z => Nothing String
-      | S fuel' => match cs with
-          | Nil => Nothing String
-          | Cons c rest => if codes_start_pair ch_eq ch_gt c rest then
-                match acc with
-                | Nil => Nothing String
-                | Cons _ _ => Just(String, str_join(" ", reverse String acc))
-                end
-              else if is_ws c then go fuel' rest head acc
-                else if is_ident_start c then let (MkPair after name) := take_ident_cs cs in
-                    go fuel' after False (Cons String (if orb(head, is_upper c) then name else "_") acc)
-                  else go fuel' rest (orb(eq_nat c ch_comma, eq_nat c ch_lparen))
-                      (Cons String (str_of_codes ([c] : List Nat)) acc)
-          end
-      end) (S (length Nat cs0)) cs0 head0 acc0;
+-- Each alternative keeps the line of its opening bar.
+private inductive ArmCursor : Type :=
+  | ArmCursorAt : Nat -> List Nat -> List (List Nat) -> ArmCursor;
 
-def arm_key_cs (after_pipe : List Nat) : Maybe String := arm_key_scan after_pipe True (Nil String);
+private def arm_pipe (c : Nat) (rest : List Nat) : Bool :=
+    eq_nat c ch_pipe && notb (orb (codes_next_eq ch_pipe rest) (codes_next_eq ch_gt rest));
+
+private def arm_header (cursor : ArmCursor) : Maybe (Pair String (Maybe ArmCursor)) :=
+  let (ArmCursorAt line after_pipe following) := cursor in
+  let absent : Maybe (Pair String (Maybe ArmCursor)) := Nothing (Pair String (Maybe ArmCursor)) in
+  let finish (acc : List String) (more : Maybe ArmCursor) : Maybe (Pair String (Maybe ArmCursor)) :=
+    if nullb String acc then absent else Just (Pair String (Maybe ArmCursor))
+      (MkPair String (Maybe ArmCursor) (str_join " " (reverse String acc)) more) in
+  (fix rows (lines : List (List Nat)) (n : Nat) (head : Bool) (tokens : List String)
+      : Maybe (Pair String (Maybe ArmCursor)) := match lines with
+    | Nil => absent
+    | Cons codes later =>
+        (fix scan (cs : List Nat) (at_head : Bool) (in_name : Bool) (acc : List String)
+            : Maybe (Pair String (Maybe ArmCursor)) := match cs with
+            | Nil => rows later (S n) at_head acc
+            | Cons c rest => if andb in_name (is_ident_cont c) then scan rest False True acc
+                else if codes_start_pair ch_eq ch_gt c rest then finish acc (Nothing ArmCursor)
+                else if arm_pipe c rest then finish acc (Just ArmCursor (ArmCursorAt n rest later))
+                else if codes_start_pair ch_minus ch_minus c rest then rows later (S n) at_head acc
+                else if is_ws c then scan rest at_head False acc
+                else if is_ident_start c then
+                  let name : String := if orb at_head (is_upper c) then snd (List Nat) String (take_ident_cs cs) else "_" in
+                  scan rest False True (Cons String name acc)
+                else if orb (eq_nat c ch_comma) (orb (eq_nat c ch_lparen) (eq_nat c ch_rparen)) then
+                  scan rest (notb (eq_nat c ch_rparen)) False (Cons String (str_of_codes [c]) acc)
+                else if orb (eq_nat c ch_dot) (is_digit c) then
+                  scan rest False False (Cons String (str_of_codes [c]) acc)
+                else absent
+          end) codes head False tokens
+    end) (Cons (List Nat) after_pipe following) line True [];
 
 -- A wildcard consumes one field, including a parenthesized constructor tree.
 def arm_after_group : Nat -> List String -> Maybe (List String) := fun (depth : Nat) (tokens : List String) =>
@@ -129,24 +142,33 @@ def arm_covers : List String -> List String -> Bool :=
           match arm_after_field later with | Nothing => False | Just after => arm_covers rest after end
         else match later with
           | Nil => False
-          | Cons other after => if str_eq token other then arm_covers rest after else False
+          | Cons other after => str_eq token other && arm_covers rest after
           end
     end;
 
 def match_arms (lines : List (List Nat)) : List (Pair String Nat) :=
-  (fix go (ls : List (List Nat)) (n : Nat) (acc : List (Pair String Nat)) : List (Pair String Nat) :=
-    match ls with
-    | Nil => reverse(Pair String Nat, acc)
-    | Cons cs rest => let next : List (Pair String Nat) := match drop_while Nat is_ws cs with
-          | Cons p after_pipe => if eq_nat p ch_pipe then
-                if let Just key := arm_key_cs after_pipe then
-                  Cons (Pair String Nat) (MkPair String Nat key n) acc
-                else acc
-              else acc
-          | Nil => acc
-          end in
-        go rest (S n) next
-    end) lines (S Z) (Nil (Pair String Nat));
+  let budget : Nat := foldl (List Nat) Nat
+    (fun (total : Nat) (row : List Nat) => S (add (length Nat row) total)) (S Z) lines in
+  (fix go (fuel : Nat) (ls : List (List Nat)) (n : Nat) (pending : Maybe ArmCursor)
+      (acc : List (Pair String Nat)) : List (Pair String Nat) := match fuel with
+    | Z => reverse_lin (Pair String Nat) acc
+    | S remaining =>
+        let process (cursor : ArmCursor) : List (Pair String Nat) :=
+          let (ArmCursorAt line _ later) := cursor in
+          if let Just result := arm_header cursor then let (MkPair key more) := result in
+            go remaining later (S line) more (Cons (Pair String Nat) (MkPair String Nat key line) acc)
+          else go remaining later (S line) (Nothing ArmCursor) acc in
+        match pending with
+        | Just cursor => process cursor
+        | Nothing => match ls with
+            | Nil => reverse_lin (Pair String Nat) acc
+            | Cons cs rest => if let Cons p after_pipe := drop_while Nat is_ws cs then
+                if arm_pipe p after_pipe then process (ArmCursorAt n after_pipe rest)
+                else go remaining rest (S n) (Nothing ArmCursor) acc
+              else go remaining rest (S n) (Nothing ArmCursor) acc
+            end
+        end
+    end) budget lines (S Z) (Nothing ArmCursor) [];
 
 def idents_in_cs (codes : List Nat) : List String :=
   (fix go (fuel : Nat) (cs : List Nat) (acc : List String) : List String := match fuel with
@@ -237,7 +259,7 @@ def shadow_result (stk : List (List String)) (acc : List (Pair String Nat))
 def kw_match_cs : List Nat := [109, 97, 116, 99, 104];
 def kw_end_cs : List Nat := [101, 110, 100];
 
-def shadowed_line (codes : List Nat) (n : Nat) (stk : List (List String))
+def shadowed_line (codes : List Nat) (following : List (List Nat)) (n : Nat) (stk : List (List String))
     (acc : List (Pair String Nat)) : Pair (List (List String)) (List (Pair String Nat)) :=
   (fix go (fuel : Nat) (xs : List Nat) (stk0 : List (List String)) (acc0 : List (Pair String Nat))
       : Pair (List (List String)) (List (Pair String Nat)) := match fuel with
@@ -262,9 +284,10 @@ def shadowed_line (codes : List Nat) (n : Nat) (stk : List (List String))
                       go fuel' after (Cons(List String, Nil String, stk0)) acc0
                     else if codes_start_word kw_end_cs xs then go fuel' after (pop_frame stk0) acc0
                     else go fuel' after stk0 acc0
-                  else if eq_nat c ch_pipe then match arm_key_cs rest with
+                  else if codes_start_pair ch_pipe ch_pipe c rest then go fuel' (tail Nat rest) stk0 acc0
+                  else if arm_pipe c rest then match arm_header (ArmCursorAt n rest following) with
                     | Nothing => go fuel' rest stk0 acc0
-                    | Just key =>
+                    | Just result => let (MkPair key _) := result in
                         if any String (fun (seen : String) =>
                             arm_covers(str_words seen, str_words key)) (head_seen stk0) then
                           go fuel' rest stk0 (Cons (Pair String Nat) (MkPair String Nat key n) acc0)
@@ -279,7 +302,7 @@ def shadowed_in (lines : List (List Nat)) : List (Pair String Nat) :=
   (fix go (ls : List (List Nat)) (n : Nat) (stk : List (List String))
       (acc : List (Pair String Nat)) : List (Pair String Nat) := match ls with
     | Nil => acc
-    | Cons codes rest => let (MkPair stk2 acc2) := shadowed_line codes n stk acc in
+    | Cons codes rest => let (MkPair stk2 acc2) := shadowed_line codes rest n stk acc in
         go rest (S n) stk2 acc2
     end) lines (S Z) (Nil (List String)) (Nil (Pair String Nat));
 
