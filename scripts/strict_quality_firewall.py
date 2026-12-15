@@ -101,12 +101,12 @@ def _finding_from_json(item: dict[str, Any]) -> Finding:
 
 
 def scan_source(path: Path, text: str, registry: dict[str, dict[str, Any]], profile: str,
-                native_fix: Path | None = None) -> list[Finding]:
+                native_fix: Path | None = None, *, prepared: Path | None = None) -> list[Finding]:
     del registry, native_fix
     from ourosmith.limits import run_limited
 
     result = run_limited(
-        [str(_strict_binary()), "--scan-source", str(path), "--profile", profile],
+        [str(prepared or _strict_binary()), "--scan-source", str(path), "--profile", profile],
         cwd=ROOT, env=native_env(), timeout_s=1800, memory_mb=3072, stdin_text=text,
     )
     if not result.ok:

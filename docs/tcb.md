@@ -74,7 +74,12 @@ The [incremental path](../compiler/incremental_units.ouro) can reuse
 preparation and parsing within one process. Its input comparisons are part
 of source resolution. The source unit cache holds no checked declarations
 or proof results. The [edit checker](../compiler/edit_check.ouro) separately
-validates the reusable declaration prefix against the new plan.
+validates the reusable declaration prefix against the new plan. A live
+session accepts a new snapshot only after checking the remaining declarations,
+module coverage, erasure, repeated work and static evaluation. The hosted
+[fast check](tooling.md#fast-checks-while-editing) stores declaration
+fingerprints on disk for reporting only. They cannot authorize a skip
+or supply checked entries to the compiler.
 
 The parser records each private declaration and its generated members in the
 owning source unit. Module resolution keeps owner-local access and removes

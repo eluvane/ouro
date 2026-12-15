@@ -22,6 +22,7 @@ export OURO_ROOT="$ROOT"
 usage() {
 	printf '%s\n' "usage:" "  ouro1 <file.ouro> [fuel] [--module SUF] [--unit PATH]..." \
 		"  ouro1 check FILE [fuel] [--emit-checked-program FILE]" "  ouro1 collect FILE" \
+		"  ouro1 check --fast [--base REF | FILE ...] [--jobs N] [--plan | --watch] [--lint]" \
 		"  ouro1 eval FILE (--eval EXPR | --print NAME) [--type TYPE]" \
 		"  ouro1 rebuild" "  ouro1 analyze [--strict] [--dump-facts] [--enable-FAMILY|--enable-style|--enable-light|--enable-heavy|--enable-all] [--scope PATH]..." \
 		"  ouro1 lint [--deny] [--profile project|strict|release] [--family language|style|semantic] [PATH...]" \
@@ -143,6 +144,18 @@ fi
 C_BUILD_DIR=$(make_abs "$C_BUILD_DIR")
 export OURO_C_BUILD_DIR="$C_BUILD_DIR"
 
+if [ "$cmd" = check ] && [ "${2:-}" = --fast ] && [ -z "$program" ]; then
+	shift 2
+	# shellcheck source=scripts/python.sh
+	. "$ROOT/scripts/python.sh"
+	if [ -z "${PYTHON:-}" ]; then
+		echo "CHECK_FAIL: no working Python for check --fast" >&2
+		exit 127
+	fi
+	cd "$OLDPWD_OURO"
+	exec "$PYTHON" -B "$ROOT/scripts/fast_check.py" "$@"
+fi
+
 COMPILER="${OURO1_COMPILER:-$C_BUILD_DIR/ouro1}"
 prepared_lint=0
 prepared_check=0
@@ -234,6 +247,9 @@ ensure_native_build() {
 		NATIVE_BUILD="$C_BUILD_DIR/ouro-native-build.exe"
 	fi
 	if [ ! -x "$NATIVE_BUILD" ] || [ -n "$(find "$ROOT/tools/native_build.ouro" \
+		"$ROOT/tools/fast_check.ouro" \
+		"$ROOT/compiler/edit_check.ouro" \
+		"$ROOT/compiler/file_elab.ouro" \
 		"$ROOT/tools/native_build_core.ouro" \
 		"$ROOT/tools/native_build_args.ouro" \
 		"$ROOT/tools/native_build_programs.ouro" \

@@ -69,6 +69,61 @@ The [serializer](../compiler/checked_program_output.ouro) writes
 `ouro.checked-program.v1`. For the retired JSON replay format, see the
 [archive](kernel_core_artifact.md#archived-json-format).
 
+### Fast checks while editing
+
+Use the prepared compiler and collector to check several files in one run.
+The hosted command never builds missing tools. Its results reflect the
+prepared compiler version, even after edits to compiler sources. In PowerShell, replace
+`sh scripts/coil.sh check --fast` with `python -B scripts/fast_check.py`.
+
+```sh
+sh scripts/coil.sh check --fast samples/examples/nat.ouro std/types.ouro
+sh scripts/coil.sh check --fast --watch samples/examples/nat.ouro
+sh scripts/coil.sh check --fast --base origin/main --plan
+sh scripts/coil.sh check --fast --base origin/main --jobs 2
+```
+
+With explicit paths, each file is a root. Without paths, the hosted command
+compares the working tree with `HEAD`, including staged and untracked files.
+`--base REF` compares with the merge base of `HEAD` and a local ref. Both Git
+modes check host script inventory coverage and follow reverse imports from
+changed and deleted Ouro files. Consumers include compiler, standard library,
+runtime and tool sources, registered compiler tests and sample cases.
+Changes to native CLI, toolchain and release test inventories also trigger
+the Windows runner's checks for test names and counts.
+Under `tests/`, only registered cases are automatic roots. Other fixtures
+can contain deliberate errors. Pass them explicitly to see their diagnostics.
+
+- Use `--plan` to see the selected roots and hints without running the compiler.
+  An edit to a common import can select many roots.
+- The declaration index in `_cache/fast-check` reports signature and body
+  changes since the previous scan. Use `--no-cache` to bypass it. The compiler
+  checks every selected root and its imports regardless of index hits.
+- Hints point to possible missing type annotations. The optional `--lint`
+  flag also requires a prepared `ouro-strict-quality-firewall` in the C build
+  directory and applies its release scan to changed production sources.
+- `--jobs N` limits concurrent checks. The default is two. CPU and memory
+  limits may reduce that count. Results appear as each process finishes.
+  Use `--jobs 1` for input order. `--fuel N` overrides `OURO1_CHECK_FUEL`.
+- `--watch` requires explicit paths. It polls the content of each root and
+  its imports every second and runs fresh checks for affected roots. Stop
+  with Ctrl+C. Restart after a collection failure or a toolchain change.
+
+The [native Windows launcher](#standalone-native-tools) accepts
+`coil.exe check --fast FILE.ouro [FILE.ouro ...]` for sequential checks.
+Use `coil.exe check --fast --watch FILE.ouro` for one persistent editor
+session. It checks immediately. Send `check` on stdin after saving a file
+and `quit` to exit. End each command with LF or CRLF. Each response is
+`CHECK_OK reused=N` or `CHECK_FAIL` on stdout. Errors go to stderr.
+`N` counts declarations reused from the last successful snapshot.
+Quit or an empty EOF returns the latest status. Start a new process after
+64 checks to release the compiler arena.
+
+Both batch commands continue after a rejected root and exit nonzero on
+failure. A root can stop at its first blocking error. Run the relevant
+[CI checks](ci.md#validation-matrix) for execution, generated artifacts,
+bootstrap and platform behavior.
+
 ## Native program compile
 
 `build FILE.ouro` checks the entry file and its imports and emits a Windows

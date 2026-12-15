@@ -17,6 +17,7 @@ OURO1="$ROOT/scripts/ouro1.sh"
 usage() {
 	printf '%s\n' "usage:" \
 		"  coil check FILE [fuel]" \
+		"  coil check --fast [--base REF | FILE ...] [--jobs N] [--plan | --watch] [--lint]" \
 		"  coil eval FILE (--eval EXPR | --print NAME) [--type TYPE]" \
 		"  coil fmt [--check | --write] FILE..." \
 		"  coil fix [--check | --write] FILE..." \

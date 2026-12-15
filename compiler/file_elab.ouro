@@ -426,21 +426,22 @@ private def check_edit_tail (remaining : Nat) (reused : Nat) (entries : List Ent
           remaining reused [] (check_environment_from_entries entries) rest)
     end;
 
+private inductive EditResume : Type :=
+  | EditResumeAt : Nat -> Nat -> List Entry -> List FileItem -> Bool -> EditResume;
+
+private def find_edit_prefix (fuel : Nat) (steps : List CheckedDeclarationStep) (items : List FileItem) : EditResume :=
+    (fix seek (budget reused : Nat) (history : List CheckedDeclarationStep) (entries : List Entry)
+        (input : List FileItem) : EditResume :=
+      let stop := EditResumeAt budget reused entries input (nullb CheckedDeclarationStep history) in
+      if let S next := budget then if let Cons checkpoint more := history then
+        if let Cons item rest := input then let (MkPair original checked) := checkpoint in
+          if reuse_item_equal next original item then seek next (S reused) more checked rest else stop
+        else stop else stop else stop) fuel Z steps [] items;
+
 private def reuse_checked_prefix (fuel : Nat) (steps : List CheckedDeclarationStep) (required : List Nat)
     (items : List FileItem) : Pair Nat DeclarationResult :=
-      let (MkPair remaining pending) :=
-        (fix seek (budget : Nat) (history : List CheckedDeclarationStep) (entries : List Entry)
-            (input : List FileItem) : Pair Nat (Pair (List Entry) (List FileItem)) :=
-          let stop : Pair Nat (Pair (List Entry) (List FileItem)) :=
-            MkPair Nat (Pair (List Entry) (List FileItem)) budget
-              (MkPair (List Entry) (List FileItem) entries input) in
-          if let S next := budget then if let Cons checkpoint more := history then
-            if let Cons item rest := input then let (MkPair original checked) := checkpoint in
-              if reuse_item_equal next original item then seek next more checked rest else stop
-            else stop else stop else stop) fuel steps [] items in
-      let (MkPair entries rest) := pending in
-      let reused : Nat := sub fuel remaining in
-      MkPair Nat DeclarationResult reused (check_module_coverage required items (check_edit_tail remaining reused entries rest));
+    let (EditResumeAt remaining reused entries rest _) := find_edit_prefix fuel steps items in
+    MkPair Nat DeclarationResult reused (check_module_coverage required items (check_edit_tail remaining reused entries rest));
 
 def recheck_declarations (saved : EditDeclarationCheck) (fuel : Nat) (required : List Nat) (items : List FileItem)
     : Pair Nat DeclarationResult := match saved with
@@ -448,9 +449,8 @@ def recheck_declarations (saved : EditDeclarationCheck) (fuel : Nat) (required :
     | EditCheckedPrefix initial steps => if eqNat initial fuel then reuse_checked_prefix fuel steps required items
     else fresh_edit_check fuel required items end;
 
-def check_module_for_edit (fuel : Nat) (required : List Nat) (items : List FileItem)
-    : Pair DeclarationResult EditDeclarationCheck :=
-    let (MkPair result steps) :=
+private def capture_edit_suffix (fuel : Nat) (initial : CheckEnvironment) (items : List FileItem)
+    : Pair IndexedDeclarationResult (List CheckedDeclarationStep) :=
       (fix capture (budget : Nat) (environment : CheckEnvironment) (rest : List FileItem)
           (history : List CheckedDeclarationStep) : Pair IndexedDeclarationResult (List CheckedDeclarationStep) :=
         let done (outcome : IndexedDeclarationResult) : Pair IndexedDeclarationResult (List CheckedDeclarationStep) :=
@@ -463,11 +463,37 @@ def check_module_for_edit (fuel : Nat) (required : List Nat) (items : List FileI
                 (Cons CheckedDeclarationStep (MkPair FileItem (List Entry) item (check_environment_entries checked)) history)
             end
           end
-        end) fuel check_environment_empty items [] in
-    let verdict : DeclarationResult := check_module_coverage required items (indexed_declaration_result result) in
-    MkPair DeclarationResult EditDeclarationCheck verdict
-      (if let DeclarationsOk _ := verdict then EditCheckedPrefix fuel (reverse_lin CheckedDeclarationStep steps)
-       else EditFresh);
+        end) fuel initial items [];
+
+def recheck_module_for_edit (previous : Maybe EditDeclarationCheck) (fuel : Nat) (required : List Nat)
+    (items : List FileItem) : Pair Nat (Pair DeclarationResult EditDeclarationCheck) :=
+    let steps : List CheckedDeclarationStep := match previous with
+      | Nothing => [] | Just saved => match saved with
+        | EditFresh => [] | EditCheckedPrefix limit history => if eqNat limit fuel then history else [] end
+      end in
+    let (EditResumeAt remaining reused entries rest prior_exhausted) := find_edit_prefix fuel steps items in
+    let finish (result : DeclarationResult) (suffix : List CheckedDeclarationStep)
+        : Pair Nat (Pair DeclarationResult EditDeclarationCheck) :=
+      let verdict := check_module_coverage required items result in
+      let history : EditDeclarationCheck := match verdict with
+        | DeclarationsErr _ _ _ => EditFresh
+        | DeclarationsOk _ =>
+            let prefix : List CheckedDeclarationStep := if prior_exhausted then steps else take CheckedDeclarationStep reused steps in
+            EditCheckedPrefix fuel (match suffix with | Nil => prefix
+              | Cons _ _ => append CheckedDeclarationStep prefix (reverse_lin CheckedDeclarationStep suffix) end)
+        end in
+      MkPair Nat (Pair DeclarationResult EditDeclarationCheck) reused
+        (MkPair DeclarationResult EditDeclarationCheck verdict history) in
+    match rest with
+    | Nil => finish (check_edit_tail remaining reused entries rest) []
+    | Cons _ _ => let (MkPair result suffix) := capture_edit_suffix remaining (check_environment_from_entries entries) rest in
+        finish (indexed_declaration_result result) suffix
+    end;
+
+def check_module_for_edit (fuel : Nat) (required : List Nat) (items : List FileItem)
+    : Pair DeclarationResult EditDeclarationCheck :=
+    snd Nat (Pair DeclarationResult EditDeclarationCheck)
+      (recheck_module_for_edit (Nothing EditDeclarationCheck) fuel required items);
 
 -- Compatibility views for existing Core fixtures. They contain no independent
 -- checking traversal; production consumers use the typed declaration result.

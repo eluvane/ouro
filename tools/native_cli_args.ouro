@@ -18,6 +18,7 @@ inductive NativeCliError : Type :=
 inductive NativeCliCommand : Type :=
   | NativeCliDoctor : NativeCliCommand
   | NativeCliCheck : String -> Nat -> Maybe String -> NativeCliCommand
+  | NativeCliFastCheck : Bool -> List String -> NativeCliCommand
   | NativeCliBuild : NativeBuildRequest -> NativeCliCommand
   | NativeCliRun : NativeBuildRequest -> List String -> NativeCliCommand
   | NativeCliProgramCheck : String -> Nat -> Maybe String -> NativeCliCommand
@@ -26,7 +27,7 @@ inductive NativeCliCommand : Type :=
 
 def native_cli_usage : String :=
     str_concat
-      "usage:\n  coil doctor\n  coil check FILE [fuel] [--emit-checked-program FILE]\n  coil build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]\n  coil run FILE.ouro [PROGRAM_ARG ...]\n"
+      "usage:\n  coil doctor\n  coil check FILE [fuel] [--emit-checked-program FILE]\n  coil check --fast FILE.ouro [FILE.ouro ...]\n  coil check --fast --watch FILE.ouro\n  coil build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]\n  coil run FILE.ouro [PROGRAM_ARG ...]\n"
       "  coil check --program NAME [fuel] [--emit-checked-program FILE]\n  coil build --program NAME [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]\n  coil run --program NAME [PROGRAM_ARG ...]\n";
 
 def native_cli_toolchain_sibling : String := "ouro-toolchain.exe";
@@ -248,9 +249,32 @@ def native_cli_run_words (words : List String) : Either NativeCliError NativeCli
     | Cons source arguments => native_cli_run_source source arguments
     end;
 
+private def native_cli_fast_paths (watch : Bool) (paths : List String) : Either NativeCliError NativeCliCommand :=
+    match paths with
+    | Nil => Left NativeCliError NativeCliCommand NativeCliMissingSource
+    | Cons _ _ =>
+      (fix validate (pending : List String) (first : Bool) : Either NativeCliError NativeCliCommand := match pending with
+        | Nil => Right NativeCliError NativeCliCommand (NativeCliFastCheck watch paths)
+        | Cons word rest =>
+          if str_eq word "--fast" || (watch && str_eq word "--watch") then
+            Left NativeCliError NativeCliCommand (NativeCliDuplicateOption word)
+          else if is_dashed word then Left NativeCliError NativeCliCommand (NativeCliUnknownOption word)
+          else if str_null word then Left NativeCliError NativeCliCommand NativeCliMissingSource
+          else if notb (str_ends word ".ouro") then Left NativeCliError NativeCliCommand (NativeCliInvalidSource word)
+          else if watch && notb first then Left NativeCliError NativeCliCommand (NativeCliUnexpectedArgument word)
+          else validate rest False
+        end) paths True
+    end;
+
 private def native_cli_check_args (program : Maybe String) (words : List String)
     : Either NativeCliError NativeCliCommand :=
-    match native_cli_options(words, ["--emit-checked-program"] : List String, Nil String) with
+    if str_eq (head String "" words) "--fast" then match program with
+      | Just _ => Left NativeCliError NativeCliCommand (NativeCliUnknownOption "--fast")
+      | Nothing => let rest := tail String words in
+        if str_eq (head String "" rest) "--watch" then native_cli_fast_paths True (tail String rest)
+        else native_cli_fast_paths False rest
+      end
+    else match native_cli_options(words, ["--emit-checked-program"] : List String, Nil String) with
     | Left error => Left NativeCliError NativeCliCommand error
     | Right _ => let args : Args := args_parse_bools(Nil String, words) in
       match program with

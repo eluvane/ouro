@@ -88,6 +88,14 @@ the full declaration plan for each candidate. The [edit checker](../compiler/edi
 uses the same preparation and parsing steps before its existing declaration
 prefix check. Each worker discards the batch when it exits.
 
+In a [native edit session](tooling.md#fast-checks-while-editing),
+`check_units_in_session` retains the last successful source cache and
+declaration history. With the same fuel, it compares the new resolved
+items in order, including their bodies. At the first mismatch it rebuilds
+the environment index from the matching prefix and checks the remaining
+items. Success replaces the history, including any shortened tail.
+Failure leaves the previous snapshot available for the next request.
+
 The C-hosted multi-file frontend carries two spelling indexes across the units
 in one compilation. Identifiers, string literals, source paths, and resolved
 import paths extend the indexes and their ordered intern tables together.

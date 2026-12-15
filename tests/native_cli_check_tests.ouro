@@ -3,6 +3,9 @@ import "analyze/precision/assertions.ouro",
   "../compiler/source_excerpt.ouro",
   "../tools/native_build_core.ouro",
   "../tools/native_build_programs.ouro";
+import "../tools/fast_check.ouro" as Fast exposing
+  (fast_check_files, fast_check_command, FastCheckCommand, FastCheckAgain, FastCheckQuit, FastCheckInvalid);
+import "../compiler/edit_check.ouro" as Edit exposing (EditUnitCheck);
 
 private def native_cli_check_bad_program_path (path : String) : Bool :=
     let seal : String := str_cat3 "seal 1\nprograms {\n  demo = \"" path "\"\n}\n" in
@@ -240,6 +243,49 @@ private def native_cli_check_work_source (body : String) : String :=
 private def native_cli_check_work_duplicate : String :=
     native_cli_check_work_source "plus (work n) (work n);";
 
+private def native_cli_fast_import : Bool :=
+    let run (previous : Maybe EditUnitCheck) (dependency : String) : Either NativeBuildFailure (Pair EditUnitCheck Nat) :=
+      let files : List (Pair (List Nat) (List Nat)) := [native_cli_check_unit "dep.ouro" dependency,
+        native_cli_check_unit "main.ouro" "import \"dep.ouro\"; def value : Nat := Z;"] in
+      Fast.fast_check_files previous 5000 "main.ouro" files in
+    match run (Nothing EditUnitCheck) native_cli_check_nat with
+    | Left _ => False
+    | Right initial =>
+        let (MkPair saved cold) := initial in
+        let prior : Maybe EditUnitCheck := Just EditUnitCheck saved in
+        match run prior (str_concat native_cli_check_nat "def hidden : Nat := Type;") with
+        | Right _ => False
+        | Left failure =>
+            let message : String := native_build_error_message failure in
+            eq_nat cold 0 && str_starts message "source:41:" && str_contains message "unit=dep.ouro" &&
+              str_contains message "def hidden : Nat := Type;" &&
+              match run prior native_cli_check_nat with
+              | Left _ => False
+              | Right repaired => ltb_nat 0 (snd EditUnitCheck Nat repaired)
+              end
+        end
+    end;
+
+private def native_cli_fast_repeated_work : Bool :=
+    let files : List (Pair (List Nat) (List Nat)) := [native_cli_check_unit "main.ouro" native_cli_check_work_duplicate] in
+    match Fast.fast_check_files (Nothing EditUnitCheck) 5000 "main.ouro" files with
+    | Right _ => False
+    | Left failure =>
+        let message : String := native_build_error_message failure in
+        str_starts message "source:66:" && str_contains message "OURO-WORK-001" &&
+          str_contains message "unit=main.ouro"
+    end;
+
+private def native_cli_fast_command_frames : Bool :=
+    let again (line : String) : Bool :=
+      if let FastCheckAgain := (Fast.fast_check_command line True : FastCheckCommand) then True else False in
+    let quit (line : String) (lf : Bool) : Bool :=
+      if let FastCheckQuit := (Fast.fast_check_command line lf : FastCheckCommand) then True else False in
+    let invalid (line : String) (lf : Bool) : Bool :=
+      if let FastCheckInvalid := (Fast.fast_check_command line lf : FastCheckCommand) then True else False in
+    again "check" && again "check\r" && quit "quit" True && quit "quit\r" True && quit "" False &&
+      invalid "" True && invalid "check" False && invalid "quit\r" False && invalid "check now" True;
+
 private def native_cli_check_replace (last : String) : CompResult CheckedProgram :=
     native_cli_check_single (str_cat4
       "intrinsic String : Type := \"ouro.string\"; intrinsic join : String -> String -> String := \"ouro.string.concat\"; "
@@ -350,6 +396,9 @@ def native_cli_check_laws : List (Pair String Bool) :=
         (native_cli_check_ok (native_cli_check_dependency (str_concat native_cli_check_nat "def hidden : Nat := Z;")))
     , MkPair String Bool "native-cli-check/imported-unused-bad-body"
         (native_cli_check_error(41, native_cli_check_dependency (str_concat native_cli_check_nat "def hidden : Nat := Type;")))
+    , MkPair String Bool "native-cli-check/fast-refuses-changed-import-and-reuses-after-repair" native_cli_fast_import
+    , MkPair String Bool "native-cli-check/fast-keeps-repeated-work-diagnostic" native_cli_fast_repeated_work
+    , MkPair String Bool "native-cli-check/fast-watch-frames-and-truncated-eof" native_cli_fast_command_frames
     , MkPair String Bool "native-cli-check/root-bad-body"
         (native_cli_check_error(41, native_cli_check_single (str_concat native_cli_check_nat "def value : Nat := Type;")))
     , MkPair String Bool "native-cli-check/rejects-repeated-work-in-arguments"

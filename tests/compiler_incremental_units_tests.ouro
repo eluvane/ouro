@@ -1,5 +1,5 @@
 -- @entry main
-import "../compiler/incremental_units.ouro", "../compiler/incremental_state.ouro",
+import "../compiler/incremental_units.ouro", "../compiler/incremental_state.ouro", "../compiler/edit_check.ouro",
   "compiler_program_lookup.ouro", "../std/test.ouro";
 
 private def incremental_test_fuel : Nat := 5000;
@@ -158,5 +158,61 @@ private def incremental_test_packets : List Test :=
    assert_true "packet checks can resume after mapping a source"
       (incremental_test_hits switched 0 0 && agrees plain files)];
 
+private def incremental_session_rejection (saved : EditUnitCheck) (fuel : Nat)
+    (files : List (Pair (List Nat) (List Nat))) : Bool :=
+    let path := b"main.ouro" in
+    match check_units_in_session (Just EditUnitCheck saved) fuel path files with
+    | COk _ => False
+    | CErr error => match compile_checked_units fuel path files with
+      | COk _ => False
+      | CErr expected => let (ErrCode code detail) := error in let (ErrCode wanted position) := expected in
+          eqNat code wanted && eqNat detail position
+      end
+    end;
+
+private def incremental_test_session : List Test :=
+    let fuel := incremental_test_fuel in
+    let dependency := "inductive Token : Type := | Hit : Token | Miss : Token;" in
+    let root := "import \"dep.ouro\"; def prior : Token := Hit; def item : Token := Hit;" in
+    let changed := "import \"dep.ouro\"; def prior : Token := Miss; def item : Token := Hit;" in
+    let latest := "import \"dep.ouro\"; def prior : Token := Miss; def item : Token := Miss;" in
+    let shorter := "import \"dep.ouro\"; def prior : Token := Miss;" in
+    let inputs (source dep : String) : List (Pair (List Nat) (List Nat)) :=
+      [compiler_test_unit "dep.ouro" dep, compiler_test_unit "main.ouro" source] in
+    let run (before : Maybe EditUnitCheck) (limit : Nat) (source : String) : CompResult (Pair EditUnitCheck Nat) :=
+      check_units_in_session before limit b"main.ouro" (inputs source dependency) in
+    match run (Nothing EditUnitCheck) fuel root with
+    | CErr _ => [assert_true "the first snapshot must pass" False]
+    | COk initial => let (MkPair baseline cold) := initial in
+      match run (Just EditUnitCheck baseline) fuel changed with
+      | CErr _ => [assert_true "a valid edit must pass" False]
+      | COk edited => let (MkPair saved earlier) := edited in
+        let next := run (Just EditUnitCheck saved) fuel latest in
+        let new_budget := run (Just EditUnitCheck saved) (S fuel) changed in
+        let broken := inputs changed (str_concat dependency " def hidden : Token := Type;") in
+        let ordinary := str_concat changed " axiom opaque : Token; def sample : Token := opaque;" in
+        let staged := str_concat changed " axiom opaque : Token; static def sample : Token := opaque;" in
+        [assert_true "a new edit session starts with zero reused declarations" (eqNat cold 0),
+         assert_true "an edit after an unchanged dependency reuses its declarations" (ltb_nat 0 earlier),
+         assert_true "the next edit reuses a declaration checked after the first snapshot"
+           (match next with | CErr _ => False | COk checked => ltb_nat earlier (snd EditUnitCheck Nat checked) end),
+         assert_true "restoring a deleted tail reuses only the shorter snapshot"
+           (match run (Just EditUnitCheck saved) fuel shorter with | CErr _ => False
+            | COk removed => let (MkPair checkpoint count) := removed in
+                match run (Just EditUnitCheck checkpoint) fuel changed with | CErr _ => False
+                | COk restored => ltb_nat earlier count && eqNat count (snd EditUnitCheck Nat restored) end
+            end),
+         assert_true "a new fuel budget checks the snapshot again"
+           (match new_budget with | CErr _ => False | COk checked => eqNat (snd EditUnitCheck Nat checked) 0 end),
+         assert_true "an invalid unused import returns the fresh checker failure" (incremental_session_rejection saved fuel broken),
+         assert_true "an unchanged declaration plan still checks newly static values"
+           (match run (Just EditUnitCheck saved) fuel ordinary with | CErr _ => False
+            | COk checked => incremental_session_rejection (fst EditUnitCheck Nat checked) fuel (inputs staged dependency) end),
+         assert_true "an exhausted edit session reports the fresh resource failure"
+           (incremental_session_rejection saved 1 (inputs root dependency))]
+      end
+    end;
+
 def main : IO Unit := test_run (flatten Test [incremental_test_reuse, incremental_test_failures,
-  incremental_test_packets, [assert_true "a changed record owner invalidates the importer's preprocessing" incremental_test_records]]);
+  incremental_test_packets, incremental_test_session,
+  [assert_true "a changed record owner invalidates the importer's preprocessing" incremental_test_records]]);

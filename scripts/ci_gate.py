@@ -3263,6 +3263,7 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ["scripts/release_admission.py", "--self-test"], ["scripts/local_scheduler_test.py"], ["scripts/ci_timing_report_test.py"],
         ["scripts/lint_shard_timing_test.py"], ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
         ["scripts/windows_targeted_producer_test.py"],
+        ["-m", "unittest", "discover", "-s", "scripts", "-p", "fast_check*_test.py"],
     ):
         try:
             result = subprocess.run([sys.executable, "-B", *args], cwd=ROOT, capture_output=True, text=True,

@@ -9,26 +9,27 @@ private inductive EditHistory : Type :=
 
 def EditUnitCheck : Type := EditHistory;
 
-private def record_edit_plan (selected : List Nat) (fuel : Nat) (state : InternState)
+private def record_edit_plan (previous : Maybe EditDeclarationCheck) (selected : List Nat) (fuel : Nat) (state : InternState)
     (sources : List SourceDecl) (rewritten : List Decl) (cores : List (Pair Nat CoreTerm))
-    (plan : CheckPlan) : SourceResult EditDeclarationCheck :=
-    let reject (error : CompError) : SourceResult EditDeclarationCheck :=
-      SourceErr EditDeclarationCheck (source_failure_unknown error) in
+    (plan : CheckPlan) : SourceResult (Pair EditDeclarationCheck Nat) :=
+    let reject (error : CompError) : SourceResult (Pair EditDeclarationCheck Nat) :=
+      SourceErr (Pair EditDeclarationCheck Nat) (source_failure_unknown error) in
     match plan with | CheckPlanErr detail => reject (ErrCode 46 detail)
     | CheckPlanOk items => match resolve_literal_plan fuel state items with | CErr error => reject error
-      | COk resolved => let (MkPair result again) := check_module_for_edit fuel selected resolved in
+      | COk resolved => let (MkPair reused checked) := recheck_module_for_edit previous fuel selected resolved in
+        let (MkPair result again) := checked in
         match checked_emitted_source_result sources rewritten
             (finish_emitted_declarations (static_decl_names rewritten) fuel state cores resolved result) with
-        | SourceErr failure => SourceErr EditDeclarationCheck failure
-        | SourceOk _ => SourceOk EditDeclarationCheck again
+        | SourceErr failure => SourceErr (Pair EditDeclarationCheck Nat) failure
+        | SourceOk _ => SourceOk (Pair EditDeclarationCheck Nat) (MkPair EditDeclarationCheck Nat again reused)
         end
       end
     end;
 
-private def prepare_edit_units (prepared : List (Pair (List Nat) (List Nat))) (selected : List Nat)
-    (fuel : Nat) (state : InternState) (sources : List SourceDecl) : CompResult EditDeclarationCheck :=
-    remap_comp_files_for EditDeclarationCheck False prepared (source_result_comp EditDeclarationCheck
-      (prepare_source_check_plan EditDeclarationCheck (record_edit_plan selected fuel state) populate_io_payloads
+private def prepare_edit_units (previous : Maybe EditDeclarationCheck) (prepared : List (Pair (List Nat) (List Nat)))
+    (selected : List Nat) (fuel : Nat) (state : InternState) (sources : List SourceDecl) : CompResult (Pair EditDeclarationCheck Nat) :=
+    remap_comp_files_for (Pair EditDeclarationCheck Nat) False prepared (source_result_comp (Pair EditDeclarationCheck Nat)
+      (prepare_source_check_plan (Pair EditDeclarationCheck Nat) (record_edit_plan previous selected fuel state) populate_io_payloads
         desugar_file rewrite_declarations
         (fun (env : LowerEnv) (expected : Maybe Surface) (expr : Expr) =>
           LoweredSurfaceOf (lower_expr_env2 env expected expr) (Nothing LowerRootCause))
@@ -52,12 +53,25 @@ private def stitch_edit (A : Type) (cache : SourceUnitCache) (fuel : Nat) (root 
     let (MkPair pair _) := observed in
     MkPair SourceUnitCache (CompResult A) next (fst (CompResult A) InternState pair);
 
+def check_units_in_session (previous : Maybe EditUnitCheck) (fuel : Nat) (root : List Nat)
+    (files : List (Pair (List Nat) (List Nat))) : CompResult (Pair EditUnitCheck Nat) :=
+    let run (cache : SourceUnitCache) (prior : Maybe EditDeclarationCheck) : CompResult (Pair EditUnitCheck Nat) :=
+      let (MkPair next result) := stitch_edit (Pair EditDeclarationCheck Nat) cache fuel root files (prepare_edit_units prior) in
+      match result with
+      | CErr error => CErr (Pair EditUnitCheck Nat) error
+      | COk checked => let (MkPair again reused) := checked in
+          COk (Pair EditUnitCheck Nat) (MkPair EditUnitCheck Nat (EditHistoryOf again next) reused)
+      end in
+    match previous with
+    | Nothing => run empty_source_unit_cache (Nothing EditDeclarationCheck)
+    | Just saved => let (EditHistoryOf prior cache) := saved in run cache (Just EditDeclarationCheck prior)
+    end;
+
 def check_units_before_edit (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat)))
     : CompResult EditUnitCheck :=
-    let (MkPair history result) := stitch_edit EditDeclarationCheck empty_source_unit_cache fuel root files prepare_edit_units in
-    match result with
+    match check_units_in_session (Nothing EditUnitCheck) fuel root files with
     | CErr error => CErr EditUnitCheck error
-    | COk again => COk EditUnitCheck (EditHistoryOf again history)
+    | COk checked => COk EditUnitCheck (fst EditUnitCheck Nat checked)
     end;
 
 def check_units_after_edit (saved : EditUnitCheck) (fuel : Nat) (root : List Nat)
