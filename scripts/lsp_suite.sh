@@ -178,7 +178,7 @@ want() {
 
 want framing '"jsonrpc":"2.0"'
 want capabilities '"documentFormattingProvider":true'
-want capabilities-completion '"completionProvider":true'
+want capabilities-completion '"completionProvider":{"triggerCharacters":\["#"\]}'
 want capabilities-document-symbol '"documentSymbolProvider":true'
 want capabilities-workspace-symbol '"workspaceSymbolProvider":true'
 want diagnostics-clean "\"uri\":\"$SAMPLE_URI\",\"diagnostics\":\[\]"
@@ -1078,7 +1078,21 @@ assert plain == departed == [] and missing and missing[0]["code"] == "CHECK_FAIL
 assert "missing-peer.ouro" in missing[0]["message"], missing
 assert not root_file.exists() and dependency.read_bytes() == disk_source.encode(), rows
 
-if not native:
+if native:
+    directive = directory / "unsaved directive.ouro"
+    prefix = 'def text := "😀"; '
+    column = len(prefix.encode("utf-16-le")) // 2
+    rows = publications(captured([
+        open_document(directive, 1, prefix + "#reflect Missing as info;"),
+        change_document(directive, 2, "-- changed\r\n  #assert ;"),
+    ]), directive)
+    assert [row["version"] for row in rows] == [1, 2], rows
+    for row, (code, line, col) in zip(rows, [("OURO-META-001", 0, column), ("OURO-META-005", 1, 2)]):
+        error, = row["diagnostics"]
+        assert error["code"] == code and error["severity"] == 1, error
+        assert error["range"] == {"start": {"line": line, "character": col},
+                                  "end": {"line": line, "character": col + 1}}, error
+else:
     checker = directory / "position-check.py"
     checker.write_text(
         'import pathlib, sys\n'

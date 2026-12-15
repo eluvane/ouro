@@ -1,0 +1,61 @@
+-- @entry main
+import "pe_buffer_program.ouro", "../std/test.ouro";
+
+private def pe_buffer_rejected (body : List SysOp) (position : Nat) (matches : SystemsIssue -> Bool) : Bool :=
+    match systems_check (pe_buffer_with_moved_owner body) with
+    | Right _ => False
+    | Left failure => let (SystemsDiagnosticAt index issue) := failure in eq_nat index position && matches issue
+    end;
+
+private def pe_buffer_encoded_record : Bool :=
+    match systems_check pe_buffer_success with
+    | Left _ => False
+    | Right program => let stores := filter_map SystemsInstruction SystemsBufferScalar
+        (fun (instruction : SystemsInstruction) => match instruction with
+          | SysExecuteAccess _ access => match access with
+            | SystemsBufferStoreAt _ value => Just SystemsBufferScalar value
+            | SystemsBufferLoadAt _ => Nothing SystemsBufferScalar end
+          | SysAllocate _ _ _ | SysRelease _ | SysFail _ => Nothing SystemsBufferScalar
+          end) (systems_checked_code program) in
+        pe_buffer_matches_section stores
+    end;
+
+private def pe_buffer_lifetime (program : List SysOp) (ending : SystemsInstruction -> Bool) : Bool :=
+    match systems_check program with
+    | Left _ => False
+    | Right accepted => let events := filter SystemsInstruction (fun (step : SystemsInstruction) =>
+        if let SysExecuteAccess _ _ := step then False else True) (systems_checked_code accepted) in
+      if let Cons first rest := events then
+        if let SysAllocate owner layout size := (first : SystemsInstruction) then
+          if let SystemsBufferU8 := (layout : SystemsBufferLayout) then
+            if let Cons last tail := (rest : List SystemsInstruction) then
+              eq_nat owner 0 && eq_nat size 40 && nullb SystemsInstruction tail && ending last
+            else False
+          else False
+        else False
+      else False
+    end;
+
+def main : IO Unit := test_run
+    [ assert_true "PE section stores match all 40 manual bytes and decode to the expected fields" pe_buffer_encoded_record
+    , assert_true "moved PE buffer releases its only reservation at normal scope exit"
+        (pe_buffer_lifetime pe_buffer_success (fun (step : SystemsInstruction) =>
+          if let SysRelease name := step then eq_nat name 0 else False))
+    , assert_true "PE buffer error reaches runtime cleanup with its reservation live"
+        (pe_buffer_lifetime pe_buffer_raised (fun (step : SystemsInstruction) =>
+          if let SysFail code := step then eq_nat code 71 else False))
+    , assert_true "moved PE buffer rejects access through the original owner"
+        (pe_buffer_rejected [SysAccessBuffer 0 (SysLoad 0)] 3 (fun (issue : SystemsIssue) =>
+          if let SysPermissionUnavailable name := issue then eq_nat name 0 else False))
+    , assert_true "PE buffer rejects a shared loan inside its exclusive loan"
+        (pe_buffer_rejected [SysWithLoan SysExclusive 1 2 [SysWithLoan SysShared 1 3 []]] 4
+          (fun (issue : SystemsIssue) => if let SysLoanConflict owner loan := issue then
+            eq_nat owner 1 && eq_nat loan 2 else False))
+    , assert_true "PE buffer rejects reading the next uninitialized byte after its write loan"
+        (pe_buffer_rejected [SysWithLoan SysExclusive 1 2 [SysAccessBuffer 2 (SysStore 0 (SystemsBufferByte (u8_literal 46)))],
+          SysAccessBuffer 1 (SysLoad 1)] 5 (fun (issue : SystemsIssue) =>
+            if let SysInvalidAccess owner problem := issue then
+              if let SystemsBufferUninitializedRead index := (problem : SystemsBufferIssue) then
+                eq_nat owner 1 && eq_nat index 1 else False
+            else False))
+    ];

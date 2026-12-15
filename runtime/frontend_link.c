@@ -654,9 +654,7 @@ static char *src_from_codes(ouro_v *xs, size_t *out_n)
 	return buf;
 }
 
-/* Import and record failure source mapping. Expansion runs in packed
-   stitch_* (pi then pr); these helpers print OURO-IMP-* / OURO-REC-* from
-   CErr codes 81-84 and 71-77. */
+/* Packed preprocessing reports byte offsets in the current source unit. */
 
 static void imp_print_err(const char *path, ouro_v *src_codes,
 			  unsigned long pos, unsigned long code)
@@ -731,6 +729,31 @@ static void rec_print_err(const char *path, ouro_v *src_codes,
 		msg = "projection target is not a known record type or field is not known";
 		hint = "Project only fields declared by the target record.";
 		break;
+	case 41:
+		cname = "OURO-META-001";
+		msg = "invalid #reflect directive or target";
+		hint = "Declare the target in this file before using #reflect Name as prefix;";
+		break;
+	case 42:
+		cname = "OURO-META-002";
+		msg = "invalid #derive directive or target";
+		hint = "Declare a supported enum or record before using #derive Name as prefix;";
+		break;
+	case 43:
+		cname = "OURO-META-003";
+		msg = "invalid macro definition or invocation";
+		hint = "Define #macro twice(x) := x + x; and call it as #twice(3).";
+		break;
+	case 44:
+		cname = "OURO-META-004";
+		msg = "directive expansion limit exceeded";
+		hint = "Use fewer directives, less macro nesting, or smaller expansions.";
+		break;
+	case 45:
+		cname = "OURO-META-005";
+		msg = "malformed #assert or #eval expression";
+		hint = "Write #assert expression; or enclose the #eval expression in parentheses.";
+		break;
 	default:
 		break;
 	}
@@ -752,6 +775,11 @@ static int cerr_det(ouro_v *r)
 	if (r == 0 || r->tag != 0 || r->n < 1 || OURO_F(r, 0) == 0 || OURO_F(r, 0)->n < 2)
 		return 0;
 	return (int)as_nat(OURO_F(OURO_F(r, 0), 1));
+}
+
+static int is_directive_error(unsigned long code)
+{
+	return code >= 111 && code <= 115;
 }
 
 static int decl_name_from_intern(int id, char *buf, int cap)
@@ -816,7 +844,7 @@ static int print_prep_diag(const char *path, ouro_v *src, int code, int det)
 			have_name > 0 ? " in " : "", have_name > 0 ? namebuf : "");
 		return 1;
 	}
-	if (code >= 71 && code <= 77) {
+	if ((code >= 71 && code <= 77) || is_directive_error(code)) {
 		rec_print_err(path, src, (unsigned long)(code - 70),
 			      (unsigned long)det);
 		return 1;
@@ -864,19 +892,18 @@ static int print_prep_diag(const char *path, ouro_v *src, int code, int det)
 }
 
 
-static void print_units_diag(ouro_v *files, ouro_v *r)
+static void print_units_diag(ouro_v *files, ouro_v *r, ouro_v *file)
 {
 	int code;
 	char pbuf[MAX_PATH];
 	ouro_v **items = 0;
-	ouro_v *file = 0;
 	int nitems = 0;
 	if (r != 0 && r->tag == 1)
 		return;
 	code = cerr_code(r);
 	pbuf[0] = 0;
 	/* Collected units are dependency-first and the requested root is last. */
-	if (collect_file_pairs(files, &items, &nitems) && nitems > 0)
+	if (file == 0 && collect_file_pairs(files, &items, &nitems) && nitems > 0)
 		file = items[nitems - 1];
 	free(items);
 	if (file != 0 && file->n >= 2)
@@ -1883,7 +1910,7 @@ static ouro_v *list_from_items(ouro_v **items, int n)
 }
 
 static int unit_prepass_incremental(ouro_v *files, ouro_v **out_files,
-				   ouro_v **out_alias_files, ouro_v **out_error)
+				   ouro_v **out_alias_files, ouro_v **out_error, ouro_v **out_error_file)
 {
 	ouro_v *preprocess_src = closed_preprocess_src();
 	ouro_v *reg = FIND(pl, "empty_rec_reg_pl");
@@ -1912,9 +1939,12 @@ static int unit_prepass_incremental(ouro_v *files, ouro_v **out_files,
 		ouro_v *aliases;
 		ouro_v *expanded;
 		if (r == 0 || r->tag != 1 || r->n < 3) {
-			if (r != 0 && r->tag == 0 && r->n >= 2)
-				*out_error = ouro_clone_perm_deep(cerr(
-					as_nat(pair_fst(r)), as_nat(pair_snd(r))));
+			if (r != 0 && r->tag == 0 && r->n >= 2) {
+				unsigned long code = as_nat(pair_fst(r));
+				*out_error = ouro_clone_perm_deep(cerr(code, as_nat(pair_snd(r))));
+				if (is_directive_error(code))
+					*out_error_file = in_items[i];
+			}
 			fe_phase_done("frontend-after-preprocess-unit-error");
 			free(in_items);
 			return 0;
@@ -2014,6 +2044,7 @@ static ouro_v *compile_units_source_impl(ouro_v *fuel, ouro_v *root, ouro_v *fil
 					enum fe_units_result mode)
 {
 	ouro_v *files1 = 0;
+	ouro_v *error_file = 0;
 	ouro_v *alias_files = 0;
 	ouro_v *units = 0;
 	ouro_v *scoped = 0;
@@ -2055,7 +2086,7 @@ static ouro_v *compile_units_source_impl(ouro_v *fuel, ouro_v *root, ouro_v *fil
 	g_last_intern = FIND(lx, "empty_intern");
 	g_last_checked_program = 0;
 
-	if (!unit_prepass_incremental(files, &files1, &alias_files, &r))
+	if (!unit_prepass_incremental(files, &files1, &alias_files, &r, &error_file))
 		goto failed;
 	fe_phase_done("frontend-after-preprocess");
 
@@ -2187,7 +2218,7 @@ failed:
 		return ouro_clone_perm_deep(ouro_apply(ouro_apply(
 			FIND(pl, "checked_source_packet_snapshot"), source_result), g_last_intern));
 	}
-	print_units_diag(files1 != 0 ? files1 : files, r);
+	print_units_diag(files1 != 0 ? files1 : files, r, error_file);
 	return r;
 }
 

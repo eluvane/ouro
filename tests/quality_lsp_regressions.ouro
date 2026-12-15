@@ -97,6 +97,68 @@ def quality_lsp_symbol_group_order : Bool :=
       ["root.ouro:first", "left.ouro:same", "left.ouro:other", "right.ouro:same",
        "dep.ouro:shared", "dep.ouro:shared"];
 
+private def quality_lsp_meta_text : String := str_join "\n"
+    ["import \"std/crypto.ouro\";", "#macro twice(x) := x + x;",
+     "inductive Level : Type := | Low : Level | High : Level;",
+     "#derive Level as level;", "#reflect Level as info;", "def twice : Nat := #twice(1);",
+     "def choices : List Level := level_values;", "def unfinished : Nat := #tw"];
+
+private def quality_lsp_meta_symbols : List Sym := syms_of_module "meta.ouro" quality_lsp_meta_text;
+
+private def quality_lsp_declaration_at (name : String) (line : Nat) (found : Maybe Sym) : Bool :=
+    match found with | Nothing => False
+    | Just symbol => let decl := sym_decl symbol in
+        str_eq name (decl_name decl) && line == decl_line decl
+    end;
+
+private def quality_lsp_meta_definition (line column : Nat) (expected : String) (row : Nat) : Bool :=
+    let text := quality_lsp_meta_text in
+    quality_lsp_declaration_at expected row
+      (lsp_symbol_at text line column (word_at text line column) quality_lsp_meta_symbols);
+
+private def quality_lsp_imported_meta : Bool :=
+    let entry := MkLspModuleIndex "meta.ouro" quality_lsp_meta_text quality_lsp_meta_symbols [] in
+    let exported := lsp_imported_module_symbols entry in
+    (if let Just _ := sym_find "#twice" exported then False else True) &&
+      quality_lsp_declaration_at "level_hash" 4 (sym_find "level_hash" exported);
+
+private def quality_lsp_protected_meta : Bool :=
+    let text := str_join "\n" ["inductive Visible : Type := | Public : Visible;",
+      "#reflect Visible as visible;", "def quoted : String := r#\"",
+      "#macro ghost() := 1;", "#derive Visible as phantom;", "\"#;",
+      "-- #derive Visible as ignored;", "private inductive Secret : Type := | Hidden : Secret;",
+      "#reflect Secret as leaked;"] in
+    let symbols := syms_of_module "protected.ouro" text in
+    quality_lsp_declaration_at "visible" 2 (sym_find "visible" symbols) &&
+      all String (fun (name : String) => if let Just _ := sym_find name symbols then False else True)
+        ["#ghost", "phantom_hash", "ignored_hash", "leaked", "leaked_kind", "Secret", "Hidden"];
+
+private def quality_lsp_record_meta : Bool :=
+    let text := str_join "\n" ["record Label : Type where value : Nat; end;",
+      "#derive Label as label;", "#reflect Label as fields;"] in
+    let symbols := syms_of_module "record.ouro" text in
+    quality_lsp_declaration_at "label_parse" 2 (sym_find "label_parse" symbols) &&
+      quality_lsp_declaration_at "fields_constructor" 3 (sym_find "fields_constructor" symbols) &&
+      (if let Just _ := sym_find "label_values" symbols then False else True);
+
+private def quality_lsp_meta_completions (text : String) (line column : Nat) : List String :=
+    map Json String (fun (item : Json) => json_field_str item "label" "")
+      (json_items (completion_result text line column quality_lsp_meta_symbols));
+
+private def quality_lsp_macro_insert : Bool :=
+    match json_items (completion_result quality_lsp_meta_text 7 99 quality_lsp_meta_symbols) with
+    | Nil => False
+    | Cons item rest => nullb Json rest && str_eq (json_field_str item "label" "") "#twice" &&
+        str_eq (json_field_str item "insertText" "") "twice"
+    end;
+
+private def quality_lsp_meta_quoted_use : Bool :=
+    let text := "def label : String := \"level_hash\";" in
+    if let Just _ := lsp_symbol_at text 0 25 "level_hash" quality_lsp_meta_symbols then False
+    else if let Just _ := lsp_directive_at "-- #reflect" 0 7 then False
+    else if let Just _ := lsp_directive_at "def label : String := \"#reflect\";" 0 25 then False
+    else if let Just hash := lsp_directive_at "  #reflect" 0 2 then str_eq hash "reflect" else False;
+
 private def quality_lsp_cache_seed (text : String) : LspModuleIndex :=
     MkLspModuleIndex "cache.ouro" text
       [MkSym "cache.ouro" (MkDecl "def" "cached" "def cached : Nat" [] 1)] [];
@@ -300,6 +362,26 @@ def quality_lsp_regression_laws : List Test :=
     , assert_true "LSP rejects explicit null params in a notification"
         (notb (lsp_message_valid (rpc_notify "initialized" JNull)))
     , assert_true "symbol groups retain file order and duplicate declarations" quality_lsp_symbol_group_order
+    , assert_true "macro use and declaration resolve to the file-local macro"
+        (quality_lsp_meta_definition 5 19 "#twice" 2 && quality_lsp_meta_definition 1 8 "#twice" 2)
+    , assert_true "a bare name beside its macro resolves to the ordinary definition"
+        (quality_lsp_meta_definition 5 6 "twice" 6)
+    , assert_true "generated definitions point to the source directive"
+        (quality_lsp_meta_definition 6 31 "level_values" 4 &&
+          quality_lsp_declaration_at "info_kind" 5 (sym_find "info_kind" quality_lsp_meta_symbols))
+    , assert_true "imports expose generated definitions and keep macros in their source file" quality_lsp_imported_meta
+    , assert_true "opaque and private directives add no symbols and an earlier valid directive survives"
+        quality_lsp_protected_meta
+    , assert_true "record metadata follows the emitted shape" quality_lsp_record_meta
+    , assert_true "macro completion on an unfinished call inserts the name after the hash" quality_lsp_macro_insert
+    , assert_true "generated names complete in code only"
+        (list_eq String str_eq (quality_lsp_meta_completions "def result : Nat := level_h" 0 99) ["level_hash"] &&
+          nullb String (quality_lsp_meta_completions "-- level_h" 0 99))
+    , assert_true "directive completion ignores comments and strings"
+        (list_eq String str_eq (quality_lsp_meta_completions "#re" 0 3) ["#reflect"] &&
+          nullb String (quality_lsp_meta_completions "-- #re" 0 6) &&
+          nullb String (quality_lsp_meta_completions "def text : String := \"#re" 0 99))
+    , assert_true "hover recognizes the directive hash and excludes protected uses" quality_lsp_meta_quoted_use
     , assert_eq "joining rewritten fragments preserves empty and binary pieces"
         (lsp_concat_runs ["", "import ", "\"a.ouro\"", str_of_codes [0, 255], "\r\n"])
         (str_cat3 "import \"a.ouro\"" (str_of_codes [0, 255]) "\r\n")

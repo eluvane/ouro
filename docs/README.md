@@ -18,6 +18,9 @@ the [pipeline](architecture.md#main-layers) to the
 ## Language
 
 - [Surface syntax](syntax.md) and [desugaring rules](language/ergonomic_syntax.md)
+- [Expression macros](macros.md), [declaration reflection](reflection.md),
+  [derived operations](derive.md) and [compile-time expressions](comptime.md)
+- [Checked buffer ranges](systems_buffers.md) and [Win64 structure layout](systems_layout.md)
 - [Dependent functions](syntax.md#definitions-and-dependent-functions),
   [pattern matching](syntax.md#inductive-data-and-pattern-matching) and
   [structural recursion](syntax.md#structural-recursion)

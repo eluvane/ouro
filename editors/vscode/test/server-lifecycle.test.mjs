@@ -1,83 +1,8 @@
 // biome-ignore lint/correctness/noNodejsModules: This test uses Node assertions.
 import assert from "node:assert/strict";
-// biome-ignore lint/correctness/noNodejsModules: This test reads the compiled extension.
-import { readFile } from "node:fs/promises";
-// biome-ignore lint/correctness/noNodejsModules: This test supplies the extension host dependencies.
-import { createRequire } from "node:module";
 // biome-ignore lint/correctness/noNodejsModules: This test uses the built-in Node test runner.
 import { test } from "node:test";
-// biome-ignore lint/correctness/noNodejsModules: This test evaluates the extension with host mocks.
-import { compileFunction } from "node:vm";
-
-const extensionPath = new URL("../out/extension.js", import.meta.url);
-const extensionRequire = createRequire(extensionPath);
-const loadExtension = compileFunction(await readFile(extensionPath, "utf8"), ["exports", "require"]);
-
-function deferred() {
-	let resolve;
-	const promise = new Promise((finish) => {
-		resolve = finish;
-	});
-	return { promise, resolve };
-}
-
-function fixture({ start, stop } = {}) {
-	const activeClients = new Set();
-	const errors = [];
-	let clientCount = 0;
-	let restart;
-	class LanguageClient {
-		constructor() {
-			clientCount += 1;
-			this.id = clientCount;
-		}
-
-		async start() {
-			await start?.(this.id);
-			activeClients.add(this.id);
-		}
-
-		async stop() {
-			await stop?.(this.id);
-			activeClients.delete(this.id);
-		}
-	}
-	const vscode = {
-		commands: {
-			registerCommand(name, callback) {
-				if (name !== "ouro.restartServer") {
-					throw new Error(`unexpected command: ${name}`);
-				}
-				restart = callback;
-			},
-		},
-		window: {
-			createOutputChannel: () => ({}),
-			showErrorMessage: (error) => errors.push(error),
-		},
-		workspace: {
-			isTrusted: true,
-			getConfiguration: () => ({
-				get: (key) => ({ root: "/checkout", "server.command": "ouro-lsp" })[key],
-			}),
-			createFileSystemWatcher: () => ({}),
-		},
-	};
-	const modules = new Map([
-		["vscode", vscode],
-		["vscode-languageclient/node", Object.fromEntries([["LanguageClient", LanguageClient]])],
-	]);
-	const extension = {};
-	loadExtension(extension, (name) => modules.get(name) ?? extensionRequire(name));
-	return {
-		activate: () => extension.activate({ subscriptions: [] }),
-		restart: () => restart(),
-		deactivate: extension.deactivate,
-		activeClients,
-		errors,
-		clientCount: () => clientCount,
-	};
-}
+import { deferred, fixture } from "./extension-host.mjs";
 
 test("overlapping restarts stop each client before starting its successor", async () => {
 	const stopping = deferred();

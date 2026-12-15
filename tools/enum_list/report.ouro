@@ -1,0 +1,94 @@
+import "model.ouro", "../../std/string.ouro";
+
+private def enum_list_range_text (span : Pair Nat Nat) : String :=
+    let (MkPair first past) := span in
+    str_join "" ["[", str_of_nat first, ",", str_of_nat past, ")"];
+
+private def enum_list_label (bytes : List Nat) : String :=
+    match bytes with
+    | Nil => "unknown"
+    | Cons _ _ => match drop Nat 256 bytes with
+      | Cons _ _ => "<name exceeds 256 bytes>"
+      | Nil => str_of_codes (map Nat Nat
+          (fun (byte : Nat) => if orb (ltb_nat byte 32) (eqNat byte 127) then 63 else byte) bytes)
+      end
+    end;
+
+private def enum_list_compiler_error (failure : SourceFailure) (state : InternState) : String :=
+    let (SourceFailureOf error metadata) := failure in
+    let (ErrCode code detail) := error in
+    let (MkPair owner _) := metadata in
+    let location : String := match owner with
+      | Nothing => "phase=unknown owner=unknown unit=unknown bytes=unknown"
+      | Just item =>
+          let (SourceFailureOwnerOf declaration origin) := item in
+          let (MkPair name phase) := declaration in
+          let (MkPair unit span) := origin in
+          let step : String := match phase with
+            | CompileFutureSlotPhase => "future-slot" | CompileDuplicatePhase => "duplicate"
+            | CompileFutureGlobalPhase => "future-global" | CompileSurfacePhase => "surface"
+            | CompileCorePhase => "core" end in
+          str_join "" ["phase=", step, " owner=", enum_list_label (name_of_id state name),
+            " unit=", maybe Nat String "unknown" (fun (path : Nat) => enum_list_label (str_of_id state path)) unit,
+            " bytes=", maybe (Pair Nat Nat) String "unknown" enum_list_range_text span]
+      end in
+    str_join "" ["compiler rejected code=", str_of_nat code, " detail=", str_of_nat detail, " ", location,
+      ". Check the root and its imports with the compiler."];
+
+def enum_list_error_text : EnumListError -> String :=
+    fix describe (failure : EnumListError) : String := match failure with
+    | EnumListRejected error state => enum_list_compiler_error error state
+    | EnumListOrigin error => let reason : String := match error with
+        | SourceOriginBounds => "byte range out of bounds"
+        | SourceOriginCoverage => "incomplete source coverage"
+        | SourceOriginCopyWidth => "copied byte ranges differ in size"
+        | SourceOriginOccurrence => "declaration occurrence mismatch"
+        | SourceOriginUnit => "source unit mismatch" end in
+        str_cat3 "source map rejected (" reason "). Check the source mapping for this snapshot."
+    | EnumListOwner => "selection failed. Select a unique public type and definition declared in the root."
+    | EnumListSpan => "source mapping failed. Select a declaration with an exact original byte range."
+    | EnumListSyntax => "source form unsupported. Use a directly written enumeration and a flat list literal."
+    | EnumListComment => "source edit refused. The literal contains a comment or directive. Edit the list manually."
+    | EnumListFamily => "schema mismatch. Select a nonempty enumeration with no parameters, indices or constructor fields."
+    | EnumListRole => "schema lookup failed. Import the list type registered as ouro.list."
+    | EnumListTarget => "target mismatch. Select a parameterless definition after its type with an explicit List annotation."
+    | EnumListBody => "property check rejected the body. Use a list literal of constructors of the selected type."
+    | EnumListLimit => "preview budget exceeded. Reduce the input to the supported size."
+    | EnumListMismatch position => str_cat3 "property mismatch at position " (str_of_nat position)
+        ". Compare this element with the constructor order in the type declaration."
+    | EnumListCandidate cause => str_concat "candidate " (describe cause)
+    end;
+
+private def enum_list_diff_body (marker : String) (bytes : List Nat) (span : Pair Nat Nat) : String :=
+    let (MkPair first past) := span in
+    let body : String := str_of_codes (take Nat (sub past first) (drop Nat first bytes)) in
+    str_concat marker (str_replace body "\n" (str_concat "\n" marker));
+
+def enum_list_report (declare : Bool) (inventory : String) (bytes : List Nat) (preview : EnumListPreview) : String :=
+    let (EnumListPreviewOf candidate original verified) := preview in
+    let (EnumListSpecOf subject names parent body mismatch) := original in
+    let (EnumListSubjectOf root family _ family_span) := subject in
+    let owner := str_join "" [str_of_codes root, " ", str_of_codes family, " ", enum_list_range_text family_span] in
+    let source (name : List Nat) : String := str_cat4 "origin=" (str_of_codes name) "\t" owner in
+    let summary : String := str_join "\n"
+      ["format=ouro.enum-list-preview.v2",
+       if declare then "rule=enum-values-and-count.v1" else "rule=enum-list.v1",
+       inventory,
+       str_concat "limit.constructors=" (str_of_nat enum_list_item_limit), "limit.edit.bytes=65536",
+       "original.compiler=accepted",
+       str_concat "constructors=" (str_join ", " (map (List Nat) String str_of_codes names)),
+       str_join "\n" (map (List Nat) String source names),
+       str_concat "original.family.bytes=" (enum_list_range_text family_span),
+       str_concat "original.declaration.bytes=" (enum_list_range_text parent),
+       str_concat "original.body.bytes=" (enum_list_range_text body)] in
+    match mismatch with
+    | Nothing => str_concat summary "\nstate=unchanged\noriginal.property=matches\ndiff=empty"
+    | Just position => let (EnumListSpecOf _ _ _ new_body _) := verified in
+      str_join "\n" [summary, "state=stale",
+        if declare then "original.property=missing declarations"
+        else str_concat "original.property=mismatch at position " (str_of_nat position),
+        "candidate.compiler=accepted", "candidate.property=matches",
+        str_concat "candidate.body.bytes=" (enum_list_range_text new_body),
+        if declare then enum_list_diff_body "+" candidate new_body
+        else str_cat3 (enum_list_diff_body "-" bytes body) "\n" (enum_list_diff_body "+" candidate new_body)]
+    end;

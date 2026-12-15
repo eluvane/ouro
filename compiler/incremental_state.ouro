@@ -1,0 +1,92 @@
+import "pipeline_abi.ouro", "source_origin.ouro", "source_text.ouro";
+
+private def incremental_list_equal (A : Type) (same : A -> A -> Bool) : List A -> List A -> Bool :=
+  fix walk (first : List A) (second : List A) : Bool := match first, second with
+    | Nil, Nil => True | Nil, Cons _ _ => False | Cons _ _, Nil => False
+    | Cons x xs, Cons y ys => if same x y then walk xs ys else False end;
+
+private def incremental_names_equal : List (List Nat) -> List (List Nat) -> Bool :=
+  incremental_list_equal (List Nat) source_bytes_equal;
+
+private def incremental_binding_equal (first second : Pair (List Nat) (List Nat)) : Bool :=
+  let (MkPair key value) := first in let (MkPair other replacement) := second in
+  source_bytes_equal key other && source_bytes_equal value replacement;
+
+private def incremental_selector_equal (first second : ImportSelector) : Bool :=
+  let (MkImportSelector name local) := first in let (MkImportSelector other renamed) := second in
+  source_bytes_equal name other && source_bytes_equal local renamed;
+
+private def incremental_rule_equal (first second : ImpRule) : Bool := match first with
+  | ImpPlain path => if let ImpPlain other := second then source_bytes_equal path other else False
+  | ImpSelected path names => if let ImpSelected other aliases := second then
+      source_bytes_equal path other && incremental_list_equal ImportSelector incremental_selector_equal names aliases
+      else False
+  | ImpRecordGrant marker owner name => if let ImpRecordGrant key path atom := second then
+      source_bytes_equal marker key && source_bytes_equal owner path && source_bytes_equal name atom else False
+  | ImpFieldTypeGrant marker owner name => if let ImpFieldTypeGrant key path atom := second then
+      source_bytes_equal marker key && source_bytes_equal owner path && source_bytes_equal name atom else False
+  end;
+
+private def incremental_imports_equal (first second : ImpReg) : Bool :=
+  let (MkImpReg bindings rules) := first in let (MkImpReg others more) := second in
+  let (MkPair names aliases) := bindings in let (MkPair keys values) := others in
+  incremental_names_equal names keys &&
+    incremental_list_equal (Pair (List Nat) (List Nat)) incremental_binding_equal aliases values &&
+    incremental_list_equal ImpRule incremental_rule_equal rules more;
+
+private def incremental_field_equal (first second : RecField) : Bool :=
+  let (MkRecField name typ) := first in let (MkRecField other annotation) := second in
+  source_bytes_equal name other && source_bytes_equal typ annotation;
+
+private def incremental_record_equal (first second : RecInfo) : Bool :=
+  let (MkRecInfo name owner ctor fields scope) := first in
+  let (MkRecInfo other path constructor members context) := second in
+  let (MkRecOwnerScope imports names) := scope in let (MkRecOwnerScope aliases keys) := context in
+  source_bytes_equal name other && source_bytes_equal owner path && source_bytes_equal ctor constructor &&
+    incremental_list_equal RecField incremental_field_equal fields members &&
+    incremental_imports_equal imports aliases && incremental_names_equal names keys;
+
+private def incremental_record_bind_equal (first second : RecBind) : Bool :=
+  let (MkRecBind name index owner) := first in let (MkRecBind other number path) := second in
+  eqNat index number && source_bytes_equal name other && source_bytes_equal owner path;
+
+def incremental_record_state_equal (first second : RecReg) : Bool :=
+  let (MkRecReg tag records names globals) := first in let (MkRecReg kind infos keys bindings) := second in
+  eqNat tag kind && incremental_list_equal RecInfo incremental_record_equal records infos &&
+    incremental_names_equal names keys && incremental_list_equal RecBind incremental_record_bind_equal globals bindings;
+
+private def incremental_intern_row_equal (first second : Pair (List Nat) Nat) : Bool :=
+  let (MkPair name number) := first in let (MkPair other index) := second in
+  eqNat number index && source_bytes_equal name other;
+
+def incremental_intern_state_equal (first second : InternState) : Bool :=
+  let (MkIntern ids next_id strings next_string) := first in
+  let (MkIntern names next_name literals next_literal) := second in
+  eqNat next_id next_name && eqNat next_string next_literal &&
+    incremental_list_equal (Pair (List Nat) Nat) incremental_intern_row_equal ids names &&
+    incremental_list_equal (Pair (List Nat) Nat) incremental_intern_row_equal strings literals;
+
+private def incremental_interval_equal (first second : Pair Nat Nat) : Bool :=
+  let (MkPair start stop) := first in let (MkPair other limit) := second in
+  eqNat start other && eqNat stop limit;
+
+private def incremental_region_source_equal (first second : OriginalRegionSource) : Bool := match first with
+  | OriginalCopy span => if let OriginalCopy other := second then incremental_interval_equal span other else False
+  | OriginalParent first_parent => if let OriginalParent second_parent := second then
+      let (OriginalEnvelopeOf span inherited) := first_parent in let (OriginalEnvelopeOf other generated) := second_parent in
+      (if inherited then generated else notb generated) && incremental_interval_equal span other
+      else False
+  | OriginalUnknown => if let OriginalUnknown := second then True else False end;
+
+private def incremental_region_equal (first second : OriginalRegion) : Bool :=
+  let (OriginalRegionOf span origin) := first in let (OriginalRegionOf other source) := second in
+  incremental_interval_equal span other && incremental_region_source_equal origin source;
+
+def incremental_mapping_equal (first second : Either SourceOriginError (Maybe OriginalSourceMap)) : Bool :=
+  if let Right saved := first then if let Right current := second then match saved with
+    | Nothing => if let Nothing := current then True else False
+    | Just saved_map => if let Just current_map := current then
+        let (OriginalSourceMapOf sizes spans) := saved_map in let (OriginalSourceMapOf lengths regions) := current_map in
+        incremental_interval_equal sizes lengths && incremental_list_equal OriginalRegion incremental_region_equal spans regions
+        else False end
+    else False else False;

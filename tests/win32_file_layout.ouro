@@ -1,0 +1,52 @@
+import "../std/io.ouro", "../runtime/platform/windows_file_layout.ouro";
+
+private def win32_layout_query (path : RawPtr U32) (output : RawPtr U8) (capacity : USize)
+    (written : RawPtr U32) : IO U32 :=
+    do raw_store_u32 path (u32_literal 102);
+       let! wide := raw_cast U32 U8 path;
+       match! windows_file_metadata_into wide (usize_literal 1) output capacity with
+       | Left error => match error with
+         | WindowsFileMetadataLayout _ => io_pure U32 (u32_literal 73)
+         | WindowsFileMetadataStatus status => io_pure U32 status end
+       | Right root =>
+         do let! ok := raw_windows_stdout output (win64_layout_size (win64_root_layout root)) written;
+            io_pure U32 (if ok then u32_literal 0 else u32_literal 70)
+       end;
+
+private def win32_layout_use (base : RawPtr U8) (layout : Win64Layout) : IO U32 :=
+    let root := win64_root layout in
+    let bytes := win64_layout_size layout in
+    let invalid := io_pure U32 (u32_literal 73) in
+    if let Right path := win64_field root 0 then
+      if let Right metadata := win64_field root 1 then
+        if let Right count := win64_field root 2 then
+        do let! name := win64_scalar_pointer Win64U32 base bytes path;
+           let! buffer := win64_address base bytes metadata;
+           let! written := win64_scalar_pointer Win64U32 base bytes count;
+           if let Right text := name then
+             if let Right output := buffer then
+               if let Right cell := written then
+                 win32_layout_query text output (win64_layout_size (win64_member_layout metadata)) cell
+               else invalid
+             else invalid
+           else invalid
+        else invalid
+      else invalid
+    else invalid;
+
+-- The first word holds the terminated UTF-16 name "f". The output record
+-- and the byte count each have their own field in the same allocation.
+def main : Runtime U32 :=
+    let word := win64_scalar_layout Win64U32 in
+    let invalid := io_pure U32 (u32_literal 73) in
+    match windows_file_metadata_layout with
+    | Left _ => invalid
+    | Right metadata => match win64_struct_layout [word, metadata, word] with
+        | Left _ => invalid
+        | Right layout => do let! base := raw_pages_allocate (win64_layout_size layout) (win64_layout_alignment layout);
+                             let! bits := raw_to_bits U8 base;
+                             if usize_equal bits (usize_literal 0) then io_pure U32 (u32_literal 71)
+                             else do let! status := win32_layout_use base layout;
+                                     let! freed := raw_pages_release base;
+                                     io_pure U32 (if freed then status else u32_literal 72)
+        end end;

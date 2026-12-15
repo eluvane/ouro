@@ -1,0 +1,182 @@
+-- @entry main
+import "../tools/lsp_synthesis.ouro", "../std/test.ouro";
+import "lsp_goal_request_tests.ouro" as Protocol exposing (lsp_goal_request_tests);
+import "../std/collections.ouro" as Lists exposing (list_eq);
+
+private def synthesis_test_units (source : String) : List (Pair String String) :=
+    [MkPair String String "main.ouro" source];
+
+private def synthesis_test_request (prefix marker suffix : String) (peers : List (Pair String String)) : LspSynthesisResult :=
+    let files := Cons (Pair String String) (MkPair String String "main.ouro" (str_cat3 prefix marker suffix)) peers in
+    let start := str_len prefix in
+    lsp_synthesize "main.ouro" "7" "7" start (add start (str_len marker)) files;
+
+private def synthesis_test_one (result : LspSynthesisResult) (expected : String) : Bool :=
+    if let SynthesisUnique actual := result then str_eq actual expected else False;
+
+private def synthesis_test_refused (result : LspSynthesisResult) (expected : Nat) : Bool :=
+    if let SynthesisRejected error := result then let (ErrCode code _) := error in eqNat code expected else False;
+
+private def synthesis_test_none (result : LspSynthesisResult) : Bool :=
+    if let SynthesisNoSolution := result then True else False;
+
+private def synthesis_test_budget (result : LspSynthesisResult) : Bool :=
+    if let SynthesisBudget := result then True else False;
+
+private def synthesis_test_scope : String := "axiom A : Type; def choose (x : A) : A := ";
+
+private def synthesis_test_import : String := "import \"dep.ouro\"; def choose (x : A) : A := ";
+
+private def synthesis_test_bad_import : List (Pair String String) :=
+    [MkPair String String "dep.ouro" "axiom A : Type; def bad : A := Type;"];
+
+private def synthesis_test_choice : String :=
+    "inductive Choice : Type := | Yes : Choice | More : Choice -> Choice; def choose : Choice := ";
+
+private def synthesis_test_bit : String :=
+    str_concat "inductive Bit : Type := | Off : Bit | On : Bit; "
+      "inductive Equal (A : Type) (x : A) : A -> Type := | Refl : Equal A x x; def picked : Bit := ";
+
+private def synthesis_test_on : String := "; def needs_on : Equal Bit picked On := Refl Bit On;";
+
+private def synthesis_test_off : String := "; def needs_off : Equal Bit picked Off := Refl Bit Off;";
+
+private def synthesis_test_first_rejection : Bool :=
+    let tail := str_concat synthesis_test_on " def needs_off : Equal Bit picked Off := Refl Bit Off;" in
+    let original := str_codes (str_cat3 synthesis_test_bit "Off" tail) in
+    let path := str_codes "main.ouro" in
+    let (MkPair checked _) := compile_checked_units_with_source_packet lsp_synthesis_fuel path
+      [MkPair (List Nat) (List Nat) path original] in
+    match checked with | SourceOk _ => False
+    | SourceErr failure => let (SourceFailureOf original_error _) := failure in
+        let (ErrCode first_code first_detail) := original_error in
+        if let SynthesisRejected rejected := synthesis_test_request synthesis_test_bit "_" tail [] then
+          let (ErrCode code detail) := rejected in eqNat first_code code && eqNat first_detail detail
+        else False
+    end;
+
+private def synthesis_test_ambiguous : Bool :=
+    let result := synthesis_test_request "def choose (A : Type) (x y : A) : A := " "_" ";" [] in
+    if let SynthesisAmbiguous names := (result : LspSynthesisResult) then
+      list_eq String str_eq names ["y", "x"] else False;
+
+private def synthesis_test_rejected_hole : Bool :=
+    let source := str_codes (str_concat synthesis_test_scope "_;") in
+    match compile_checked_units lsp_synthesis_fuel (str_codes "main.ouro")
+      [MkPair (List Nat) (List Nat) (str_codes "main.ouro") source] with
+    | CErr error => let (ErrCode code _) := error in eqNat code 2
+    | COk _ => False
+    end;
+
+private def synthesis_test_sort_inputs : String :=
+    "axiom A : Type; axiom B : Type; axiom C : Type; axiom D : Type; ";
+
+private def synthesis_test_transform : String :=
+    str_concat synthesis_test_sort_inputs "axiom change : A -> B; def convert (a : A) : B := change a; ";
+
+private def synthesis_test_equality : String :=
+    "inductive Equal (A : Type) (x : A) : A -> Type := | Refl : Equal A x x; ";
+
+private def synthesis_test_typed_application (prefix expected : String) : Bool :=
+    synthesis_test_one (synthesis_test_request prefix "_" ";" []) expected;
+
+private def synthesis_test_toggle : String :=
+    "def toggle (b : Bit) : Bit := match b with | Off => On | On => Off end; def pick (x : Bit) : Bit := ";
+
+private def synthesis_test_later_application : Bool :=
+    let prefix := str_join "" ["inductive Bit : Type := | Off : Bit | On : Bit; ", synthesis_test_equality, synthesis_test_toggle] in
+    let suffix := "; def law (x : Bit) : Equal Bit (pick x) (toggle x) := Refl Bit (toggle x);" in
+    synthesis_test_one (synthesis_test_request prefix "_" suffix []) "toggle x";
+
+private def synthesis_test_imported_law (declaration suffix : String) : LspSynthesisResult :=
+    let prefix := str_concat "import \"law.ouro\"; inductive Bit : Type := | Off : Bit | On : Bit; " declaration in
+    let start := str_len prefix in
+    lsp_synthesize "main.ouro" "7" "7" start (S start)
+      [MkPair String String "law.ouro" synthesis_test_equality,
+       MkPair String String "main.ouro" (str_cat3 prefix "_" suffix)];
+
+private def synthesis_test_applications : List Test :=
+    [ assert_true "a local function fills the goal with its checked argument"
+        (synthesis_test_typed_application "def apply (A B : Type) (f : A -> B) (x : A) : B := " "f x")
+    , assert_true "two checked calls at the same depth keep source-scope priority"
+        (if let SynthesisAmbiguous names := synthesis_test_request
+           "def choose (A B : Type) (f g : A -> B) (x : A) : B := " "_" ";" [] then
+           list_eq String str_eq names ["g x", "f x"] else False)
+    , assert_true "a bare witness precedes larger applications"
+        (synthesis_test_typed_application "def use (A : Type) (f : A -> A) (x : A) : A := " "x")
+    , assert_true "composition searches one nested application"
+        (synthesis_test_typed_application "def compose (A B C : Type) (f : B -> C) (g : A -> B) (x : A) : C := " "f (g x)")
+    , assert_true "both arguments can require separate applications"
+        (synthesis_test_typed_application (str_concat synthesis_test_sort_inputs
+          "axiom R : Type; def pair (f : A -> B) (g : C -> D) (p : B -> D -> R) (a : A) (c : C) : R := ") "p (f a) (g c)")
+    , assert_true "a local data constructor takes its explicit type and field"
+        (synthesis_test_typed_application
+          "inductive Box (A : Type) : Type := | Wrap : A -> Box A; def pack (A : Type) (x : A) : Box A := " "Wrap A x")
+    , assert_true "reflexivity constructs an indexed equality proof"
+        (synthesis_test_typed_application (str_concat synthesis_test_equality "def prove (A : Type) (x : A) : Equal A x x := ") "Refl A x")
+    , assert_true "distinct unconstrained endpoints do not admit reflexivity"
+        (synthesis_test_none (synthesis_test_request (str_concat synthesis_test_equality
+          "def prove (A : Type) (x y : A) : Equal A x y := ") "_" ";" []))
+    , assert_true "a definition declared before the goal can supply the call head"
+        (synthesis_test_typed_application (str_concat synthesis_test_transform "def answer (x : A) : B := ") "convert x")
+    , assert_true "a parameter hides a global function with the same spelling"
+        (synthesis_test_none (synthesis_test_request (str_concat synthesis_test_transform "def answer (convert : A) (x : A) : B := ") "_" ";" []))
+    , assert_true "a later dependent proof can select a call after rejecting every bare name" synthesis_test_later_application
+    , assert_true "an imported equality selects a call after the shallower candidates fail"
+        (synthesis_test_one (synthesis_test_imported_law synthesis_test_toggle
+          "; def law (x : Bit) : Equal Bit (pick x) (toggle x) := Refl Bit (toggle x);") "toggle x")
+    , assert_true "a cached import cannot justify a false equality in the rest of the root"
+        (synthesis_test_refused (synthesis_test_imported_law "def pick : Bit := "
+          "; def law : Equal Bit Off On := Refl Bit Off;") 41)
+    , assert_true "a third nested call falls outside the expression grammar"
+        (synthesis_test_none (synthesis_test_request (str_concat synthesis_test_sort_inputs
+          "def deep (f : C -> D) (g : B -> C) (h : A -> B) (x : A) : D := ") "_" ";" []))
+    , assert_true "nine well-typed applications cannot yield a partial answer"
+        (synthesis_test_budget (synthesis_test_request
+          "def many (A B : Type) (f g h : A -> B) (x y z : A) : B := " "_" ";" []))
+    ];
+
+def main : IO Unit := test_run (append Test Protocol.lsp_goal_request_tests (append Test synthesis_test_applications
+    [ assert_true "a dependent local hypothesis fills the whole named goal"
+        (synthesis_test_one (synthesis_test_request "-- π😀\r\ndef keep (A : Type) (x : A) : A := " "?result" ";" []) "x")
+    , assert_true "two locally bound inhabitants are returned in scope order" synthesis_test_ambiguous
+    , assert_true "an earlier macro expansion preserves the original named goal"
+        (synthesis_test_one (synthesis_test_request
+          "-- π😀\r\n#macro keep(x) := x; axiom A : Type; def prev (v : A) : A := #keep(v); def choose (x : A) : A := "
+          "?result" ";" []) "x")
+    , assert_true "a macro argument does not become an editable definition body"
+        (if let SynthesisUnsupported := synthesis_test_request
+           "#macro keep(x) := x; axiom A : Type; def choose (x : A) : A := #keep(" "_" ");" [] then True else False)
+    , assert_true "a record before the goal keeps the original parameter and result annotation"
+        (synthesis_test_one (synthesis_test_request
+          "axiom A : Type; record Box : Type where value : A; end; def choose (x : A) : A := " "_" ";" []) "x")
+    , assert_true "only the nullary constructor has the requested type"
+        (synthesis_test_one (synthesis_test_request synthesis_test_choice "_" ";" []) "Yes")
+    , assert_true "a constructor from the wrong root type does not fill the goal"
+        (synthesis_test_none (synthesis_test_request
+          "inductive Other : Type := | OtherValue : Other; axiom A : Type; def choose : A := " "_" ";" []))
+    , assert_true "a local name shadows the constructor even if the local has the wrong type"
+        (synthesis_test_none (synthesis_test_request
+          "inductive Choice : Type := | Pick : Choice; axiom Other : Type; def choose (Pick : Other) : Choice := "
+          "_" ";" []))
+    , assert_true "the complete import overlay is checked"
+        (synthesis_test_refused (synthesis_test_request synthesis_test_import "_" ";" synthesis_test_bad_import) 41)
+    , assert_true "each solution is checked against declarations after the goal"
+        (synthesis_test_refused (synthesis_test_request synthesis_test_scope "_" "; def bad : A := Type;" []) 41)
+    , assert_true "a later proof selects the second local candidate"
+        (synthesis_test_one (synthesis_test_request synthesis_test_bit "_" synthesis_test_on []) "On")
+    , assert_true "a rejected successor preserves the earlier accepted candidate"
+        (synthesis_test_one (synthesis_test_request synthesis_test_bit "_" synthesis_test_off []) "Off")
+    , assert_true "rejecting every candidate retains the first compiler diagnostic" synthesis_test_first_rejection
+    , assert_true "the compiler still rejects the original program with its hole" synthesis_test_rejected_hole
+    , assert_true "a changed document version refuses the requested range"
+        (if let SynthesisStale := lsp_synthesize "main.ouro" "6" "7" 0 1 (synthesis_test_units "_") then True else False)
+    , assert_true "a hole inside an application cannot select the complete body"
+        (if let SynthesisUnsupported := synthesis_test_request (str_concat synthesis_test_scope "(fun (z : A) => z) ") "_" ";" []
+         then True else False)
+    , assert_true "a bare question mark cannot select a named goal"
+        (if let SynthesisUnsupported := synthesis_test_request synthesis_test_scope "?" ";" [] then True else False)
+    , assert_true "the search reports a width limit before returning partial solutions"
+        (synthesis_test_budget (synthesis_test_request
+          "axiom A : Type; def choose (a b c d e f g h i : A) : A := " "_" ";" []))
+    ]));

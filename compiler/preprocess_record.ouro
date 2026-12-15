@@ -1,4 +1,4 @@
-import "preprocess_record_expr.ouro";
+import "preprocess_record_expr.ouro", "meta_dispatch.ouro";
 
 def parse_param_env (reg : RecReg) (env : RecEnv)
     (current : List Nat) (aliases : ImpReg) (seg : List Nat) : RecEnv :=
@@ -22,6 +22,10 @@ private def record_header_until_char (fuel : Nat) (stop : Nat) (src : List Nat)
     : Pair (List Nat) (List Nat) :=
   record_take_until (fun (_ : Bool) (byte : Nat) (_ : List Nat) => eqNat byte stop) fuel src;
 
+private def record_header_until_assignment (fuel : Nat) (src : List Nat) : Pair (List Nat) (List Nat) :=
+  record_take_until (fun (_ : Bool) (_ : Nat) (input : List Nat) =>
+    source_starts ([ch_colon_p, ch_eq_p] : List Nat) input) fuel src;
+
 private def parse_def_header_bounded (fuel : Nat) (reg : RecReg) (current : List Nat)
     (aliases : ImpReg) (src : List Nat) : DefHead :=
   let (MkPair name rest) := source_take_ident (skip_ws_p (source_drop_prefix w_def src)) in
@@ -36,10 +40,8 @@ private def parse_def_header_bounded (fuel : Nat) (reg : RecReg) (current : List
                 let env2 : RecEnv := parse_param_env reg env current aliases inside in
                 match afterp with | Cons _ r => go remaining r env2 | Nil => NoHead end
               else if eqNat c ch_colon_p then
-                let (MkPair ret rest3) :=
-                  record_take_until (fun (_ : Bool) (_ : Nat) (input : List Nat) =>
-                      source_starts ([ch_colon_p, ch_eq_p] : List Nat) input)
-                    remaining rest2 in
+                let return_type := if source_starts [ch_eq_p] rest2 then xs1 else rest2 in
+                let (MkPair ret rest3) := record_header_until_assignment remaining return_type in
                 match rest3 with
                 | Cons _ rest4 => match rest4 with
                   | Cons _ body0 =>
@@ -89,7 +91,9 @@ def rewrite_defs_with_origin (retain : Bool) (reg0 : RecReg) (owner : List Nat)
                     | MkHead name env mrec body tail =>
                         match rewrite_expr reg env owner aliases bare_atoms mrec body with
                         | RwErr e => record_origin_result reg (PrepErr e Z) capture
-                        | RwOk body2 _ => let a1 : List Nat := record_emit_prefix acc xs body in
+                        | RwOk body2 _ =>
+                            let (MkPair header _) := record_header_until_assignment remaining xs in
+                            let a1 := Cons Nat ch_eq_p (Cons Nat ch_colon_p (emit acc header)) in
                             let a2 : List Nat := emit a1 body2 in
                             let a3 : List Nat := match tail with
                               | Cons sc _ => if eqNat sc ch_semi_p then Cons Nat ch_semi_p a2 else a2
@@ -115,7 +119,7 @@ def rewrite_defs (reg0 : RecReg) (owner : List Nat)
   fst (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap))
     (rewrite_defs_with_origin False reg0 owner aliases bare_atoms src);
 
-def preprocess_records_reg_with_origin (retain : Bool) (owner : List Nat) (aliases : ImpReg)
+private def record_expand_source (retain : Bool) (owner : List Nat) (aliases : ImpReg)
     (reg0 : RecReg) (src : List Nat)
     : Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)) :=
   let needed : Bool := if rec_reg_has_recs reg0 then True else src_has_record_keyword_or_projection src in
@@ -152,6 +156,21 @@ def preprocess_records_reg_with_origin (retain : Bool) (owner : List Nat) (alias
           end
       end
   end;
+
+def preprocess_records_reg_with_origin (retain : Bool) (owner : List Nat) (aliases : ImpReg)
+    (reg0 : RecReg) (src : List Nat)
+    : Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)) :=
+  if notb (meta_requested src) then record_expand_source retain owner aliases reg0 src
+  else let (MkPair prepared before) := meta_expand reg0 src in
+    let (MkPair reg result) := prepared in
+    let reply := MkPair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)) in
+    match result with
+    | PrepErr code position => reply
+        (MkPair RecReg (Pair ImpReg PrepResult) reg (MkPair ImpReg PrepResult aliases (PrepErr code position))) before
+    | PrepOk expanded =>
+        let (MkPair output after) := record_expand_source retain owner aliases reg expanded in
+        reply output (if retain then record_origin_compose before after else after)
+    end;
 
 -- @export preprocess_records_reg; @doc docs/syntax.md
 def preprocess_records_reg (owner : List Nat) (aliases : ImpReg)

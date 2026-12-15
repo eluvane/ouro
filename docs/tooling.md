@@ -748,6 +748,94 @@ conflicting edits, cycles, and reopened formatting fail. The
 [Shed boundary](clippy_grade_firewall.md#fix-publication-and-convergence)
 records remaining convergence limits.
 
+## Enumeration list preview
+
+The experimental [enumeration tool](../tools/enum_list.ouro) checks a named
+list against the constructors of a type in the same file. It runs only on
+request. Run it from the root of a stable, trusted checkout. On Windows
+x86-64, use a current C host compiler and an existing
+[native builder](#standalone-native-tools). Keep the build receipt beside
+the tool and put the native reader in the same directory.
+
+```powershell
+python -B scripts/native_tool_build.py tools/enum_list.ouro _build/enum-list/ouro-enum-list.exe --compiler _build/c/ouro1 --fuel 200000
+& _build/native/ouro-native-build.exe tools/enum_list/read_main.ouro _build/enum-list/ouro-enum-read.exe
+& _build/enum-list/ouro-enum-list.exe --check tests/enum_list/families.ouro LintFamily lint_all_families
+```
+
+The [example](../tests/enum_list/families.ouro) reports `state=unchanged`.
+To preview a repair, omit `--check` and select a copy with `LintFamStyle`
+missing. Only the literal changes.
+
+```diff
+-[ LintFamLanguage, LintFamSemantic ]
++[ LintFamLanguage, LintFamStyle, LintFamSemantic ]
+```
+
+Select a public, nonempty inductive type with no parameters, indices or
+constructor fields. The target must be an ordinary public definition after
+the type, with an explicit `List` annotation and a flat constructor list.
+Comments inside the literal prevent replacement. Correct lists keep their
+original spelling and spacing.
+
+The tool captures the root and its imports once. It checks the original
+module, reads the accepted Core body before erasure and checks the list
+representation, constructor family and order. A matching list needs no
+second compilation. Every proposed edit goes through both checks again
+with the same imports. The report uses half-open byte ranges.
+The [consumer](../tests/enum_list/consumer.ouro) prints `language`, `style`
+and `semantic` on separate lines. The [witnesses](../tests/enum_list/witness.ouro)
+state that this particular list equals the handwritten order and contains
+each value once. The [tests](../tests/enum_witness_tests.ouro) check the
+proof dependencies before erasure. Comparing the handwritten order with
+the declaration still requires the separate constructor check.
+
+Preview never writes source files. A successful preview exits 0. With
+`--check`, a stale list exits 1. Input or verification errors exit 2.
+The reader checks the remaining byte budget on each open file before
+allocating its contents. A request permits 512 files, 8 MiB of source,
+256 constructors, 256 list entries and a 64 KiB edit. The compiler worker
+has 480 seconds, 5,120 MiB, one CPU, 512 KiB of stdout and 16 KiB of
+stderr. Each reader has 15 seconds and 1,024 MiB within this job. Process
+failure, invalid replies and exceeded limits suppress the preview.
+The job limits do not protect against a concurrent directory replacement
+or a same-length rewrite.
+
+The v2 report includes normalized input paths, the tool and compiler
+identities recorded in the build receipt, the rule, limits, and one
+reference per constructor to the source type's byte range. Each input
+row uses the analyzer's FNV-1a variant with offset `0x14650fb0739d0383`.
+`snapshot.sha256` covers the ordered rows joined by LF without a final
+newline. `candidate.sha256` covers the entire proposed root. Input
+fingerprints detect drift but provide no authentication. Preserve the
+exact source files, including uncommitted imports, along with the tool,
+reader and receipt. To replay, run the same command in the saved tree,
+compare the reports and review the diff before applying it by hand.
+
+### Generate a list and count
+
+Use `--declare ROOT TYPE LIST COUNT` to preview a new list and a count
+that calls `std/prelude.ouro`'s `length` on that list. Both names must
+be fresh or name the exact generated pair following the type. The tool
+checks the references and the computed count. It rejects conflicts,
+forward references, cycles and incomplete pairs.
+
+The [analyzer table](../tools/analyze/host.ouro) uses this rule. Its
+checked-in definitions are ordinary Ouro, so building the analyzer
+requires no generator. After adding a rule, update the list in declaration
+order by hand or review the first command's diff. Check the complete pair
+with the second command. The last command runs the native `LintFamily`
+consumer before and after applying the reported edit to a temporary copy.
+It also checks that comments block the edit, regenerates the analyzer
+table in two clean trees, detects import drift and runs the analyzer
+consumer with both 19 rules and a shortened list of 18.
+
+```powershell
+& _build/enum-list/ouro-enum-list.exe tools/analyze/host.ouro AnalyzeRule analyzer_rule_values
+& _build/enum-list/ouro-enum-list.exe --check --declare tools/analyze/host.ouro AnalyzeRule analyzer_rule_values analyzer_rule_count
+python -B scripts/enum_list_check.py --tool _build/enum-list/ouro-enum-list.exe --builder _build/native/ouro-native-build.exe
+```
+
 ## Analyzer and linter
 
 ```sh
@@ -977,6 +1065,67 @@ retain their file identity. Malformed JSON-RPC request envelopes receive
 Direct requests to `textDocument/prepareRename` and `textDocument/rename`
 receive `Method not found` (`-32601`).
 
+### Select a checked expression
+
+The experimental Windows request `ouro/synthesize` uses an optional sibling
+process. Build the [worker](../tools/lsp_synthesis_worker.ouro) with a C
+host compiler and place it beside the language server.
+
+```powershell
+python -B scripts/native_tool_build.py tools/lsp_synthesis_worker.ouro _build/tools/ouro-synthesize.exe --compiler _build/c/ouro1 --fuel 200000
+```
+
+In an open document, select the entire `_` or `?name` that occupies the
+body of a definition with an explicit result type. For example, the
+selection in `def keep (A : Type) (x : A) : A := _;` starts at UTF-16
+column 35 and ends at 36. The only candidate is `x`. Send the current
+document URI, version and half-open range in the request parameters.
+
+```json
+{
+  "textDocument": {"uri": "file:///C:/project/example.ouro", "version": 1},
+  "range": {"start": {"line": 0, "character": 35}, "end": {"line": 0, "character": 36}}
+}
+```
+
+The response echoes the document and range and supplies `status` and
+`candidates`. Only `unique` and `ambiguous` offer edits. The client must
+ask the user to select one and recheck the document version before editing.
+`noSolution` means the supported search finished without a match.
+Other outcomes are `stale`, `unsupported`, `budget` and
+`rejected`. A compiler rejection includes its numeric code and detail.
+
+The worker inspects a checked identity function in the original parameter
+context, then verifies each proposed substitution in the full module and
+its imports. Within a multi-file request it can [reuse preparation and
+parsing](architecture.md) for unchanged modules. It tries parameters and
+nullary constructors first, then applications to one or two arguments,
+then nested applications such as
+`f (g x)`. It returns the first depth with accepted candidates. The search
+can use earlier definitions and constructors in the root module. It
+does not enumerate names from imports.
+
+In files with directives or records, the worker uses the compiler's
+source map to locate the selected hole and its result annotation.
+Both must correspond to original source text. A hole inside a macro
+invocation is outside the supported selection.
+
+The search considers up to 32 names, 128 intermediate applications and
+4,096 type comparisons per layer. It checks at most eight complete
+substitutions. A candidate can contain seven names and occupy 256 bytes.
+The worker accepts up to 32 modules, 64 KiB per module and 512 KiB total. The server bounds
+the process to 30 seconds and 3,072 MiB. Normal compiler checks still
+reject an unresolved goal. The request never writes to the workspace.
+
+### Navigation and completion
+
+Type `#` to request completions for [source directives](syntax.md#source-directives)
+and local macros. Hover shows the directive syntax or macro signature.
+Macros stay in the defining file. The server indexes declarations generated
+by `#reflect` and `#derive` and points definition requests back to the
+directive. For example, `level_parse` leads to `#derive Level as level;`.
+These suggestions use source expansion and can appear before checking finishes.
+
 Hover and definition lookup follow a renamed declaration in a direct
 `exposing` import. If a local binding may shadow the imported name, lookup
 can return `null`.
@@ -998,6 +1147,12 @@ publication includes the checked document version when the client provides
 one. The server ignores a change older than or equal to the retained version.
 A full edit over the source byte limit makes that open document unavailable.
 Checks that reach it fail until the client sends a valid newer edit or closes it.
+
+The native checker reports `OURO-META-001` through `OURO-META-005` at
+the original directive location when it can identify the source uniquely.
+If an import fails, the importing document receives a check failure naming
+the dependency. The server converts source byte positions to UTF-16 columns
+in the affected document. Each check starts a separate process.
 
 The server waits for each checker or formatter response before reading its
 next request. Native checks and formatting use the

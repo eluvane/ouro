@@ -62,6 +62,20 @@ even when it has no implicit parameters. Keys outside the index range use
 a linear scan. If the host cannot compare the keys or read the list, it
 calls the original Ouro function from the head of the list.
 
+The [source directives](syntax.md#source-directives) run inside the source
+pipeline. Their expansion affects which program the compiler checks.
+Reflection projects source signatures before elaboration. The parser and
+checker still validate the complete expanded module. Static expressions
+use the existing dependency check and normalization limits. The checker
+does not validate the choice of a serialization format or whether a macro
+represents the author's intent.
+
+The [incremental path](../compiler/incremental_units.ouro) can reuse
+preparation and parsing within one process. Its input comparisons are part
+of source resolution. The source unit cache holds no checked declarations
+or proof results. The [edit checker](../compiler/edit_check.ouro) separately
+validates the reusable declaration prefix against the new plan.
+
 The parser records each private declaration and its generated members in the
 owning source unit. Module resolution keeps owner-local access and removes
 those members from external plain, selected, qualified, local-open, transitive,
@@ -469,6 +483,12 @@ message schedule and round values. The builder resolves the original
 source-owned getter and verifies the installed wrapper. Only the in-place
 hook resolves the private getter. Export aliases require public declarations.
 The SHA-256 algorithm and its inputs stay in Ouro.
+
+The C-host synthesis worker uses the same private getter checks for
+`synthesis_cached_packet`. Each multi-file probe or substitution borrows
+its inputs for one call. The existing three-argument allocation scope
+returns the next source cache and the complete result before releasing
+temporary values. Ouro still checks every candidate.
 
 ### Browser runtime lifetimes
 

@@ -1,0 +1,21 @@
+import "../runtime/platform/windows_x64.ouro", "../std/io.ouro", "../std/string.ouro";
+
+private intrinsic pe_buffer_address_value : USize -> Nat := "ouro.usize.to_nat.bits";
+
+private def pe_buffer_event (name : String) (address : USize) : Runtime Unit :=
+    println (str_cat3 name " " (str_of_nat (pe_buffer_address_value address)));
+
+def pe_buffer_observe_allocation (capacity width : USize) : Runtime (RawPtr U8) :=
+    runtime_bind (RawPtr U8) (RawPtr U8) (raw_pages_allocate capacity width) (fun (base : RawPtr U8) =>
+      runtime_bind USize (RawPtr U8) (raw_to_bits U8 base) (fun (address : USize) =>
+        if usize_equal address (usize_sub address address) then runtime_pure (RawPtr U8) base
+        else runtime_bind Unit (RawPtr U8) (pe_buffer_event "allocated" address)
+          (fun (_ : Unit) => runtime_pure (RawPtr U8) base)));
+
+def pe_buffer_observe_release (base : RawPtr U8) : Runtime Bool :=
+    -- The pointer is live only until the release. Retain its numeric address for the trace.
+    runtime_bind USize Bool (raw_to_bits U8 base) (fun (address : USize) =>
+      runtime_bind Bool Bool (raw_pages_release base) (fun (released : Bool) =>
+        if released then runtime_bind Unit Bool (pe_buffer_event "released" address)
+          (fun (_ : Unit) => runtime_pure Bool True)
+        else runtime_pure Bool False));

@@ -95,6 +95,24 @@ private def driver_edit_check (root dependency : String) : CompResult CheckedPro
     | COk saved => check_units_after_edit saved driver_test_fuel path (files root dependency)
     end;
 
+private def driver_edit_programs_equal (actual expected : CheckedProgram) : Bool :=
+    match checked_program_dump driver_test_fuel actual with
+    | CErr _ => False
+    | COk bytes => match checked_program_dump driver_test_fuel expected with
+      | CErr _ => False | COk fresh => source_bytes_equal bytes fresh end
+    end;
+
+private def driver_edit_matches_cold (saved : EditUnitCheck) (accepted : Bool) (fuel : Nat)
+    (path : List Nat) (files : List (Pair (List Nat) (List Nat))) : Bool :=
+    let fresh := compile_checked_units fuel path files in
+    match check_units_after_edit saved fuel path files with
+    | COk program => match fresh with
+      | CErr _ => False | COk expected => accepted && driver_edit_programs_equal program expected end
+    | CErr error => match fresh with | COk _ => False | CErr expected =>
+        let (ErrCode code detail) := error in let (ErrCode wanted position) := expected in
+        notb accepted && eqNat code wanted && eqNat detail position end
+    end;
+
 private def driver_edit_record_change : Bool :=
     let path := prim_string_to_char_codes "main.ouro" in
     let files (record_source : String) : List (Pair (List Nat) (List Nat)) :=
@@ -104,14 +122,29 @@ private def driver_edit_record_change : Bool :=
     let changed := files "record Point : Type where y : Nat; end;" in
     match check_units_before_edit driver_test_fuel path original with
     | CErr _ => False
-    | COk saved =>
-        if let CErr failure := check_units_after_edit saved driver_test_fuel path changed then
-          if let CErr expected := driver_test_checked_units changed then
-            let (ErrCode code detail) := failure in
-            let (ErrCode wanted position) := expected in
-            andb (eqNat code wanted) (eqNat detail position)
-          else False
-        else False
+    | COk saved => driver_edit_matches_cold saved False driver_test_fuel path changed
+    end;
+
+private def driver_edit_cache_laws : List DriverLaw :=
+    let path := prim_string_to_char_codes "main.ouro" in
+    let dep := compiler_test_unit "dep.ouro" driver_test_nat in
+    let root := compiler_test_unit "main.ouro" driver_test_import_root in
+    let original := [dep, root] in
+    let saved := check_units_before_edit driver_test_fuel path original in
+    match saved with
+    | CErr _ => [MkDriverLaw "prepare an edit checkpoint" False (driver_test_status EditUnitCheck saved)]
+    | COk history =>
+        let renamed := compiler_test_unit "main.ouro" "import \"dep.ouro\"; def other : Nat := S Z;" in
+        let malformed := compiler_test_unit "main.ouro" "import \"dep.ouro\"; def value : Nat := ;" in
+        [ MkDriverLaw "reused module syntax preserves the checked program"
+            (driver_edit_matches_cold history True driver_test_fuel path original) "complete checked dump"
+        , MkDriverLaw "moving a dependency and editing the root preserves fresh intern names"
+            (driver_edit_matches_cold history True driver_test_fuel path [renamed, dep]) "complete checked dump"
+        , MkDriverLaw "a malformed edit keeps the fresh parser code and position"
+            (driver_edit_matches_cold history False driver_test_fuel path [dep, malformed]) "exact error"
+        , MkDriverLaw "a lower edit fuel keeps the fresh resource failure"
+            (driver_edit_matches_cold history False 1 path original) "exact error"
+        ]
     end;
 
 def driver_test_private_name_validation : Bool :=
@@ -1055,7 +1088,7 @@ private def driver_test_reject_owner (name : String) (code : Nat)
       (driver_test_record_owner_modules root owner target shadow);
 
 def driver_test_import_laws : List DriverLaw :=
-    [ driver_test_error CheckedProgram "source-only checking rejects an unresolved import" 92
+    append DriverLaw driver_edit_cache_laws [ driver_test_error CheckedProgram "source-only checking rejects an unresolved import" 92
         (compile_checked_source driver_test_fuel
           (driver_test_source "import \"definitely-missing.ouro\"; def value : Nat := Z;"))
     , driver_test_bad "core emission rejects a trailing unresolved import" 92

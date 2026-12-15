@@ -147,7 +147,7 @@ def strategies():
 
     contract = mutate.contract()
     diagnostics, lint = {}, {}
-    numeric = {"HOLE": 60, "DO": 61, "PIPE": 62, "LIST": 63, "REC": 70, "IMP": 80}
+    numeric = {"HOLE": 60, "DO": 61, "PIPE": 62, "LIST": 63, "REC": 70, "IMP": 80, "META": 110}
     for name, entry in contract.items():
         for code in entry["diagnostics"]:
             if code.endswith(":"):

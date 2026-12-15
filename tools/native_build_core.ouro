@@ -5,6 +5,7 @@ import "../compiler/native/diagnostics.ouro", "../compiler/native/mir_model.ouro
   "../compiler/core.ouro", "../compiler/file_check_model.ouro", "../compiler/checked_program.ouro",
   "../compiler/checked_program_output.ouro", "../compiler/source_failure_excerpt.ouro", "../std/io.ouro",
   "native_build_args.ouro", "native_build_output.ouro", "collect_core.ouro", "../std/collections.ouro";
+import "quality/text.ouro" as DiagnosticText exposing (qt_line_col);
 
 def native_build_codes_eq : List Nat -> List Nat -> Bool := list_eq Nat eq_nat;
 
@@ -135,9 +136,51 @@ def native_build_error_message (error : NativeBuildFailure) : String := match er
         prim_string_concat (native_build_check_message failure state) excerpt
     end;
 
+private def native_build_meta_diagnostic (code : Nat) : Maybe (Pair String String) :=
+    if ltb_nat code 111 || ltb_nat 115 code then Nothing (Pair String String)
+    else nth_maybe (Pair String String) (sub code 111)
+      [MkPair String String "OURO-META-001" "invalid #reflect directive or target",
+       MkPair String String "OURO-META-002" "invalid #derive directive or target",
+       MkPair String String "OURO-META-003" "invalid macro definition or invocation",
+       MkPair String String "OURO-META-004" "directive expansion limit exceeded",
+       MkPair String String "OURO-META-005" "malformed #assert or #eval expression"];
+
+-- Preprocessing drops the failing file. Replay its file order and record registry.
+private def native_build_meta_location (files : NativeBuildFiles) (code offset : Nat)
+    (owner : Maybe SourceFailureOwner) (state : InternState) (diagnostic : Pair String String) : String :=
+    let unique_path (path : List Nat) : Bool :=
+      let canonical := canon_path [] path in
+      let same (file : Pair (List Nat) (List Nat)) := source_bytes_equal canonical
+        (canon_path [] (fst (List Nat) (List Nat) file)) in
+      eq_nat 1 (count_if (Pair (List Nat) (List Nat)) same files) &&
+      (match owner with | Nothing => True | Just selected => let (SourceFailureOwnerOf _ location) := selected in
+         if let Just id := fst (Maybe Nat) (Maybe (Pair Nat Nat)) location then
+           source_bytes_equal canonical (str_of_id state id) else False end) in
+    (fix scan (pending : NativeBuildFiles) (registry : RecReg) : String := match pending with
+      | Nil => ""
+      | Cons file rest => let (MkPair path source) := file in
+        match preprocess_src preprocess_imports_reg preprocess_records_reg path registry source with
+        | SrcPrepOk next _ _ => scan rest next
+        | SrcPrepErr actual position =>
+            if eq_nat actual code && eq_nat position offset && leb_nat position (length Nat source) &&
+                notb (nullb Nat path) && all Nat (fun (b : Nat) => leb_nat 32 b && notb (eq_nat b 127)) path &&
+                unique_path path then
+              let (MkPair id message) := diagnostic in
+              let (MkPair line column) := DiagnosticText.qt_line_col (str_of_codes source) position in
+              managed_driver_join "" ["\n", id, " error ", str_of_codes path, ":", str_of_nat line, ":",
+                str_of_nat column, " ", message]
+            else ""
+        end
+      end) (reverse_lin (Pair (List Nat) (List Nat)) files) empty_rec_reg_pl;
+
 def native_build_check_excerpt (fuel : Nat) (files : NativeBuildFiles)
     (failure : SourceFailure) (state : InternState) : String :=
-    prim_string_of_char_codes (source_failure_excerpt parse_file_visibility_with_occurrences fuel state failure
+    let (SourceFailureOf error metadata) := failure in
+    let (ErrCode code offset) := error in
+    if let Just diagnostic := native_build_meta_diagnostic code then
+      native_build_meta_location files code offset (fst (Maybe SourceFailureOwner) (Maybe LowerRootCause) metadata)
+        state diagnostic
+    else prim_string_of_char_codes (source_failure_excerpt parse_file_visibility_with_occurrences fuel state failure
       (Right (List Nat) NativeBuildFiles files));
 
 -- NativeBuildRequest is a public constructor. Validate the backend and target

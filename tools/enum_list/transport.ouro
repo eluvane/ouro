@@ -1,0 +1,82 @@
+import "../../std/processx.ouro", "../../std/process.ouro", "../../std/stringx.ouro",
+  "../../std/crypto.ouro", "../native_path.ouro";
+
+def enum_list_fuel : Nat := mul 200 1000;
+def enum_list_memory_mib : Nat := mul 5 1024;
+def enum_list_deadline_ms : Nat := mul 480 1000;
+def enum_list_output_cap : Nat := mul 512 1024;
+def enum_list_error_cap : Nat := mul 16 1024;
+
+def enum_list_limits : ProcessCaptureLimits :=
+    ProcessCaptureLimitsOf enum_list_deadline_ms enum_list_memory_mib 1 enum_list_output_cap enum_list_error_cap;
+
+def enum_list_capture (limits : ProcessCaptureLimits) (binary : String) (args : List String)
+    : IO (Either String ProcResult) :=
+    match! process_run_spec_captured_bounded limits (command_spec binary args) with
+    | Left reason => io_pure (Either String ProcResult)
+        (Left String ProcResult (process_capture_error_message reason))
+    | Right result => io_pure (Either String ProcResult)
+        (Right String ProcResult (process_capture_proc_result result))
+    end
+
+def enum_list_read_bounded (binary : String) (cap : Nat) (path : String) : IO (Either String String) :=
+    let reader := native_path_join (native_path_dirname binary) "ouro-enum-read.exe" in
+    let limits := ProcessCaptureLimitsOf (mul 15 1000) 1024 1 cap enum_list_error_cap in
+    let failed (reason : String) : IO (Either String String) := io_pure (Either String String)
+      (Left String String (str_cat4 "reader failed for " path " " reason)) in
+    match! enum_list_capture limits reader [str_of_nat cap, path] with
+    | Left cause => failed cause
+    | Right process => if proc_ok process && str_null (proc_stderr process) then
+        io_pure (Either String String) (Right String String (proc_stdout process))
+      else failed (str_cat4 "exit=" (str_of_nat (proc_code process)) " " (proc_stderr process))
+    end
+
+def enum_list_frame (report : String) : String :=
+    str_join "" ["ouro.enum-worker.v1 ", str_of_nat (str_len report), " ", sha256 report, "\n", report];
+
+private def enum_list_stale_reply (declare : Bool) (outcome : String) : Bool :=
+    let accepted := "\ncandidate.compiler=accepted\ncandidate.property=matches\ncandidate.body.bytes=[" in
+    match str_split_first outcome accepted with
+    | Nothing => False
+    | Just pair => let (MkPair reason change) := pair in
+      match str_split_first change ")\n" with
+      | Nothing => False
+      | Just parts => let (MkPair span edits) := parts in
+        notb (str_contains span "\n") && str_contains span "," &&
+          (if declare then str_eq reason "stale\noriginal.property=missing declarations" &&
+            str_starts edits "+" && str_contains edits "\n+def "
+          else str_starts reason "stale\noriginal.property=mismatch at position " &&
+            all Nat is_digit (str_codes (str_after reason "position ")) &&
+            notb (str_ends reason "position ") && str_starts edits "-[" && str_contains edits "\n+[ " &&
+            str_ends edits " ]")
+      end
+    end;
+
+private def enum_list_complete (request report : String) : Bool :=
+    let declare := str_starts request "enum-list --declare " in
+    let rule := if declare then "enum-values-and-count.v1" else "enum-list.v1" in
+    let prefix := str_cat4 request "\nformat=ouro.enum-list-preview.v2\nrule=" rule "\n" in
+    match str_split_first report "\nstate=" with
+    | Nothing => False
+    | Just parts => let (MkPair header outcome) := parts in
+      str_starts header prefix && str_contains header "\nsnapshot.sha256=" &&
+        str_contains header "\ncandidate.sha256=" && str_contains header "\noriginal.compiler=accepted\nconstructors=" &&
+        str_contains header "\noriginal.body.bytes=[" && str_ends header ")" &&
+        notb (str_contains outcome "\nstate=") &&
+        (str_eq outcome "unchanged\noriginal.property=matches\ndiff=empty" || enum_list_stale_reply declare outcome)
+    end;
+
+def enum_list_reply (request : String) (process : ProcResult) : Either String String :=
+    let output := proc_stdout process in
+    let error := proc_stderr process in
+    let failure := Left String String "worker response is incomplete or invalid" in
+    if eq_nat (proc_code process) 2 && str_null output && notb (str_null error) then
+      Left String String error
+    else if notb (proc_ok process) || notb (str_null error) then
+      Left String String (str_concat "worker failed with exit=" (str_of_nat (proc_code process)))
+    else match str_split_first output "\n" with
+      | Nothing => failure
+      | Just frame => let (MkPair _ report) := frame in
+        if enum_list_complete request report && str_eq output (enum_list_frame report) then Right String String report
+        else failure
+      end;

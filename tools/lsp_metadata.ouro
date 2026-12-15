@@ -1,0 +1,159 @@
+import "doc/model.ouro", "fix/lex.ouro", "../std/listx.ouro";
+import "../compiler/meta_dispatch.ouro" as Meta;
+import "../compiler/preprocess_record_text_base.ouro" as Records;
+import "../compiler/pipeline_abi.ouro";
+import "../compiler/source_origin.ouro";
+
+private inductive LspMetaDirective : Type :=
+  | LspMetaDirectiveAt : FxTok -> String -> Nat -> LspMetaDirective;
+
+private def lsp_meta_start (directive : LspMetaDirective) : Nat :=
+    let (LspMetaDirectiveAt hash _ _) := directive in fx_tok_start hash;
+
+private def lsp_meta_past (directive : LspMetaDirective) : Nat :=
+    let (LspMetaDirectiveAt _ _ past) := directive in past;
+
+private def lsp_meta_marked (text : String) : Bool :=
+    str_contains text "#" &&
+      (str_contains text "#macro" || str_contains text "#derive" || str_contains text "#reflect");
+
+private def lsp_meta_directives (tokens : List FxTok) : List LspMetaDirective :=
+    (fix scan (rest : List FxTok) (previous : FxTok) (pending : Maybe (Pair FxTok String))
+        (found : List LspMetaDirective) : List LspMetaDirective := match rest with
+      | Nil => found
+      | Cons token tail =>
+          if fx_is_word previous "#" && fx_tok_end previous == fx_tok_start token &&
+              str_set_mem (fx_tok_text token) ["macro", "derive", "reflect"] then
+            scan tail token (Just (Pair FxTok String) (MkPair FxTok String previous (fx_tok_text token))) found
+          else if fx_has_code token fx_c_semi then match pending with
+            | Nothing => scan tail token pending found
+            | Just opening => let (MkPair hash kind) := opening in
+                scan tail token (Nothing (Pair FxTok String))
+                  (Cons LspMetaDirective (LspMetaDirectiveAt hash kind (fx_tok_end token)) found)
+            end
+          else scan tail token pending found
+      end) tokens fx_no_tok (Nothing (Pair FxTok String)) [];
+
+private def lsp_macro_declaration (source : String) (line : Nat) : List DocDecl :=
+    match drop FxTok 2 (fx_lex source) with
+    | Nil => []
+    | Cons name rest => let parameters := filter FxTok fx_is_ident
+          (take_while FxTok (fun (t : FxTok) => notb (fx_is_word t ":=")) rest) in
+        let label := fx_tok_text name in
+        let signature := str_cat4 "#macro " label "("
+          (str_concat (str_join ", " (map FxTok String fx_tok_text parameters)) ")") in
+        [MkDecl "macro" (str_concat "#" label) signature [] line]
+    end;
+
+private def lsp_meta_input_span (region : OriginalRegion) : Maybe (Pair Nat Nat) :=
+    let (OriginalRegionOf _ source) := region in
+    match source with
+    | OriginalParent envelope => Just (Pair Nat Nat) (original_envelope_span envelope)
+    | OriginalCopy _ => Nothing (Pair Nat Nat)
+    | OriginalUnknown => Nothing (Pair Nat Nat)
+    end;
+
+private def lsp_meta_rows (text expanded : String) (item : LspMetaDirective)
+    (region : OriginalRegion) : List DocDecl :=
+    let (LspMetaDirectiveAt hash kind stop) := item in
+    let start : Nat := fx_tok_start hash in
+    let row : Nat := fx_tok_line hash in
+    if str_eq kind "macro" then lsp_macro_declaration (str_slice text start (sub stop start)) row
+    else let (OriginalRegionOf output _) := region in
+      let (MkPair first past) := output in
+      let body : String := str_slice expanded first (sub past first) in
+      let generated : List DocDecl := mod_decls (doc_module "" body) in
+      map DocDecl DocDecl (fun (d : DocDecl) => MkDecl kind (decl_name d) (decl_sig d) (Nil String) row) generated;
+
+-- Only a compiler replacement that covers the entire original directive owns symbols.
+private def lsp_meta_project (text expanded : String) (directives : List LspMetaDirective)
+    (mapping : OriginalSourceMap) : List DocDecl :=
+    let (OriginalSourceMapOf _ regions) := mapping in
+    (fix walk (rest : List OriginalRegion) (pending : List LspMetaDirective) : List DocDecl :=
+      match rest with | Nil => Nil DocDecl
+      | Cons region tail => match lsp_meta_input_span region with
+        | Nothing => walk tail pending
+        | Just span => let (MkPair start past) := span in
+            let candidates : List LspMetaDirective := drop_while LspMetaDirective
+              (fun (item : LspMetaDirective) => ltb_nat (lsp_meta_start item) start) pending in
+            match candidates with | Nil => Nil DocDecl
+            | Cons item following =>
+                if andb (eq_nat (lsp_meta_start item) start) (eq_nat (lsp_meta_past item) past)
+                then append DocDecl (lsp_meta_rows text expanded item region) (walk tail following)
+                else walk tail candidates
+            end
+        end
+      end) regions (reverse_lin LspMetaDirective directives);
+
+private def lsp_meta_expand_prefix (text : String) (past : Nat) (directives : List LspMetaDirective)
+    : Either Nat (List DocDecl) :=
+    let bytes : List Nat := str_codes (str_take text past) in
+    let (MkPair prepared origin) := Meta.meta_expand_declarations Records.empty_rec_reg bytes in
+    let (MkPair _ result) := prepared in
+    let keep := Right Nat (List DocDecl) in
+    match result with
+    | PrepErr _ position => Left Nat (List DocDecl) position
+    | PrepOk expanded => match origin with | Left _ => keep (Nil DocDecl)
+      | Right mapped => match mapped with | Nothing => keep (Nil DocDecl)
+        | Just mapping => keep (lsp_meta_project text (str_of_codes expanded) directives mapping) end
+      end
+    end;
+
+private def lsp_meta_prefix (text : String) : Nat -> List LspMetaDirective -> List DocDecl :=
+    fix attempt (fuel : Nat) (directives : List LspMetaDirective) : List DocDecl := match fuel with
+    | Z => Nil DocDecl
+    | S next => match directives with | Nil => Nil DocDecl
+      | Cons latest _ => let past := lsp_meta_past latest in
+          match lsp_meta_expand_prefix text past directives with
+          | Right declarations => declarations
+          | Left position => if ltb_nat position past then attempt next (drop_while LspMetaDirective
+              (fun (item : LspMetaDirective) => ltb_nat position (lsp_meta_past item)) directives)
+            else Nil DocDecl
+          end
+      end
+    end;
+
+-- A later unfinished declaration can fail in each of the two preprocessing passes.
+-- An earlier complete prefix can still supply editor symbols.
+def lsp_meta_declarations (text : String) : List DocDecl :=
+    if lsp_meta_marked text then lsp_meta_prefix text 3 (lsp_meta_directives (fx_lex text)) else [];
+
+inductive LspMetaName : Type :=
+  | LspHashName : String -> LspMetaName
+  | LspMacroDefinition : String -> LspMetaName
+  | LspSourceName : LspMetaName
+  | LspNoName : LspMetaName;
+
+private def lsp_meta_hash_name (hash : FxTok) (tail : List FxTok) : LspMetaName := match tail with
+    | Nil => LspNoName
+    | Cons word _ => if fx_is_ident word && fx_tok_end hash == fx_tok_start word then
+        LspHashName (fx_tok_text word) else LspNoName
+    end;
+
+def lsp_meta_name_at (text : String) (line column : Nat) : LspMetaName :=
+    (fix scan (tokens : List FxTok) (previous before : FxTok) : LspMetaName := match tokens with
+      | Nil => LspNoName
+      | Cons token rest => let row := fx_tok_line token in
+          if line < row then LspNoName else
+          let first := fx_tok_col token in
+          if row == line && first == column && fx_is_word token "#" then lsp_meta_hash_name token rest
+          else if row == line && first <= column && fx_is_ident token &&
+              column <= add first (fx_tok_end token - fx_tok_start token) then
+            if fx_is_word previous "#" && fx_tok_end previous == fx_tok_start token then
+              LspHashName (fx_tok_text token)
+            else if fx_is_word before "#" && fx_is_word previous "macro" &&
+                fx_tok_end before == fx_tok_start previous then LspMacroDefinition (fx_tok_text token)
+            else LspSourceName
+          else scan rest token previous
+      end) (fx_lex text) fx_no_tok fx_no_tok;
+
+def lsp_meta_hash_at (text : String) (line column : Nat) : Bool :=
+    any FxTok (fun (token : FxTok) =>
+      fx_tok_line token == line && fx_tok_col token == column && fx_is_word token "#") (fx_lex text);
+
+def lsp_meta_code_at (text : String) (lines : List String) (line column : Nat) : Bool :=
+    let row_start := foldl String Nat (fun (offset : Nat) (row : String) => add offset (S (str_len row)))
+      0 (take String line lines) in
+    let probe := str_concat (str_take text (add row_start column)) "lsp_completion" in
+    let token := last FxTok fx_no_tok (fx_lex probe) in
+    fx_is_ident token && fx_tok_end token == str_len probe;

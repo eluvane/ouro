@@ -1,6 +1,7 @@
 # Ouro for VS Code
 
-The extension highlights `.ouro` files. For diagnostics, hover, navigation,
+The extension highlights `.ouro` files, including [source directives](../../docs/syntax.md#source-directives)
+and macro calls. For diagnostics, hover, navigation,
 completion, symbols and formatting, also [configure the language server](#toolchain).
 It runs over standard input and output and requires a trusted workspace.
 See the [experimental server's supported requests and limits](../../docs/tooling.md#language-server).
@@ -25,8 +26,8 @@ directory. For development, open `editors/vscode` in VS Code and use the
 Extension Development Host to try the compiled extension.
 
 Run `npm test` from `editors/vscode` to lint, compile and check the launch
-policy, manifest paths and server lifecycle. The lifecycle tests use a
-mock client. The [LSP suite](../../docs/ci.md#validation-matrix) exercises
+policy, manifest paths, server lifecycle and hole selection. The editor tests
+use a mock client. The [LSP suite](../../docs/ci.md#validation-matrix) exercises
 the server protocol without VS Code.
 
 ## Toolchain
@@ -68,6 +69,26 @@ workspace folder. For a checkout at `/home/me/ouro`, use these settings.
 With the checkout open, select **Go to Definition** on `add` in the
 definition of `four` in [nat.ouro](../../samples/examples/nat.ouro).
 The editor should move to the declaration of `add` in the same file.
+
+## Fill a selected hole
+
+On Windows x86-64, build the server and its [optional synthesis worker](../../docs/tooling.md#select-a-checked-expression)
+from the same checkout. Keep `ouro-synthesize.exe` next to `ouro-lsp.exe`.
+Select `?result` in the following definition and run **Ouro: Fill Selected Hole**
+from the Command Palette.
+
+```ouro
+def compose (A B C : Type) (f : B -> C) (g : A -> B) (x : A) : C := ?result;
+```
+
+Choose `f (g x)` to replace the selection. You can also select an anonymous
+hole (`_`). Either form must be the entire body of an explicitly typed
+definition. The server checks names, function applications and constructor
+applications against the goal and the workspace imports. For an equality
+type with constructor `Refl`, a goal `Equal A x x` can yield `Refl A x`.
+The picker offers up to eight expressions. Each call takes up to two
+arguments, with one level of nested calls. Press Escape to cancel. If you
+edit the document or move the selection, run the command again.
 
 ## Settings
 

@@ -1,8 +1,10 @@
 -- Pure LSP model; hover uses the same doc scanner as ouro doc so editor and generated reference agree.
 -- Formatting is delegated to the CLI to avoid namespace collisions and keep editor output identical.
 
-import "doc/model.ouro", "lsp_text_encoding.ouro", "../std/json_types.ouro", "../std/jsonrpc.ouro",
+import "doc/model.ouro", "lsp_text_encoding.ouro", "lsp_metadata.ouro", "lsp_directives.ouro",
+  "../std/json_types.ouro", "../std/jsonrpc.ouro",
   "../std/pathx.ouro", "fix/lex.ouro", "../compiler/source_text.ouro";
+import "quality/order.ouro" as Order exposing (quality_merge_sorted);
 
 inductive Sym : Type :=
   | MkSym : String -> DocDecl -> Sym;
@@ -149,6 +151,16 @@ private def lsp_position_lines (text : String) (line : Nat) : List String := mat
 def word_at (text : String) (line : Nat) (col : Nat) : String :=
     lsp_word_at_line (lsp_line_at (lsp_position_lines text line) line) col;
 
+def lsp_directive_at (text : String) (line col : Nat) : Maybe String :=
+    let source_line := lsp_line_at (lsp_position_lines text line) line in
+    if str_contains source_line "#" then match lsp_byte_column source_line col with
+      | Nothing => Nothing String
+      | Just column => match lsp_meta_name_at text (S line) column with
+        | LspHashName name => Just String name
+        | LspMacroDefinition _ | LspSourceName | LspNoName => Nothing String end
+      end
+    else Nothing String;
+
 def lsp_bare_word_at (text : String) (line : Nat) (col : Nat) : String :=
     let source_line : String := lsp_line_at (lsp_position_lines text line) line in
     match lsp_byte_column source_line col with
@@ -156,7 +168,10 @@ def lsp_bare_word_at (text : String) (line : Nat) (col : Nat) : String :=
     | Just column => let (MkPair first last) := lsp_word_bounds source_line column in
         let before : String := str_take source_line first in
         let after : String := str_drop source_line last in
-        if orb (str_ends before ".") (str_starts after ".") then ""
+        if str_ends before "." || str_starts after "." || str_ends before "#" then ""
+        else if str_contains text "#macro" then match lsp_meta_name_at text (S line) column with
+          | LspSourceName => str_slice source_line first (sub last first)
+          | LspMacroDefinition _ | LspHashName _ | LspNoName => "" end
         else str_slice source_line first (sub last first)
     end;
 
@@ -241,10 +256,37 @@ def sym_path (s : Sym) : String := let (MkSym p _) := s in p;
 def sym_decl (s : Sym) : DocDecl := let (MkSym _ d) := s in d;
 
 def syms_of_module (path : String) (text : String) : List Sym :=
-    map DocDecl Sym (fun (d : DocDecl) => MkSym path d) (mod_decls (doc_module path text));
+    let earlier (left right : DocDecl) := decl_line left <= decl_line right in
+    let declarations := Order.quality_merge_sorted DocDecl earlier
+      (mod_decls (doc_module path text)) (lsp_meta_declarations text) in
+    map DocDecl Sym (fun (d : DocDecl) => MkSym path d) declarations;
 
 def sym_find (name : String) (syms : List Sym) : Maybe Sym :=
     find Sym (fun (s : Sym) => str_eq(decl_name (sym_decl s), name)) syms;
+
+private def lsp_macro_symbol (symbol : Sym) : Bool := str_eq (decl_kind (sym_decl symbol)) "macro";
+
+private def lsp_generated_symbol (symbol : Sym) : Bool :=
+    let kind := decl_kind (sym_decl symbol) in str_eq kind "derive" || str_eq kind "reflect";
+
+def lsp_symbol_at (text : String) (line col : Nat) (name : String) (symbols : List Sym) : Maybe Sym :=
+    let ordinary := sym_find name symbols in
+    let generated := if let Just symbol := ordinary then lsp_generated_symbol symbol else False in
+    if generated || str_contains text "#" then
+      let source_line := lsp_line_at (lsp_position_lines text line) line in
+      if generated || str_contains source_line "#" || str_contains text "#macro" then
+      match lsp_byte_column source_line col with | Nothing => Nothing Sym
+      | Just column => match lsp_meta_name_at text (S line) column with
+        | LspHashName local => sym_find (str_concat "#" local) symbols
+        | LspMacroDefinition local => sym_find (str_concat "#" local) symbols
+        | LspSourceName => if generated && str_contains text "private" then
+            if lsp_private_name name (fx_lex text) then Nothing Sym else ordinary
+          else ordinary
+        | LspNoName => Nothing Sym
+        end
+      end
+      else ordinary
+    else ordinary;
 
 -- Prepend each group to the finished suffix so append copies only that group.
 def lsp_symbols_from_groups (newest_first : List (List Sym)) : List Sym := match newest_first with
@@ -287,7 +329,7 @@ def completion_item (s : Sym) : Json :=
       [ MkPair String Json "label" (JStr (decl_name d))
       , MkPair String Json "kind" (json_num (completion_kind_num (decl_kind d)))
       , MkPair String Json "detail" (JStr (decl_sig d))
-      , MkPair String Json "insertText" (JStr (decl_name d))
+      , MkPair String Json "insertText" (JStr (if lsp_macro_symbol s then str_drop (decl_name d) 1 else decl_name d))
       , MkPair String Json "documentation" (JStr (str_join(" ", decl_docs d))) ] in
     JObj fields;
 
@@ -455,14 +497,35 @@ private def completion_definition_line (source_line : String) : Bool :=
         str_eq (str_slice source_line first 3) "def"
     else False;
 
+private def lsp_hash_completions (text prefix : String) (row hash : Nat) (syms : List Sym) : Json :=
+    if lsp_meta_hash_at text row hash then
+      let marked := str_concat "#" prefix in
+      let available (s : Sym) : Bool := lsp_macro_symbol s &&
+        leb_nat (decl_line (sym_decl s)) row && completion_matches marked s in
+      let locals := map Sym Json completion_item (filter Sym available syms) in
+      JArr (append Json (lsp_directive_completions prefix) locals)
+    else JArr (Nil Json);
+
+private def lsp_name_completions (text prefix : String) (lines : List String) (line column : Nat)
+    (syms : List Sym) : List Json :=
+    let matches : List Sym := filter Sym
+      (fun (s : Sym) => completion_matches prefix s && notb (lsp_macro_symbol s)) syms in
+    let visible : List Sym := if any Sym lsp_generated_symbol matches then
+        if lsp_meta_code_at text lines line column then matches
+        else filter Sym (fun (s : Sym) => notb (lsp_generated_symbol s)) matches
+      else matches in
+    map Sym Json completion_item visible;
+
 def completion_result (text : String) (line : Nat) (col : Nat) (syms : List Sym) : Json :=
     let lines : List String := lsp_position_lines text line in
     let source_line : String := lsp_line_at lines line in
     match lsp_byte_column source_line col with
     | Nothing => JArr (Nil Json)
     | Just column => let prefix : String := prefix_in_line source_line column in
-        let ordinary : List Json := map Sym Json completion_item
-          (filter Sym (fun (s : Sym) => completion_matches prefix s) syms) in
+        let start : Nat := sub column (str_len prefix) in
+        if ltb_nat 0 start && eq_nat (prim_string_byte_at source_line (pred start)) 35 then
+          lsp_hash_completions text prefix (S line) (pred start) syms
+        else let ordinary := lsp_name_completions text prefix lines line column syms in
         -- Constructor suggestions come from declarations above the cursor line.
         let constructor_context : Bool :=
           match line with | Z => False | S _ => completion_definition_line source_line end in
@@ -552,7 +615,8 @@ def lsp_capabilities : Json :=
       , MkPair String Json "positionEncoding" (JStr "utf-16")
       , MkPair String Json "hoverProvider" (JBool True)
       , MkPair String Json "definitionProvider" (JBool True)
-      , MkPair String Json "completionProvider" (JBool True)
+      , MkPair String Json "completionProvider" (JObj
+          [MkPair String Json "triggerCharacters" (JArr [JStr "#"])])
       , MkPair String Json "documentFormattingProvider" (JBool True)
       , MkPair String Json "documentSymbolProvider" (JBool True)
       , MkPair String Json "workspaceSymbolProvider" (JBool True) ] in
@@ -670,8 +734,22 @@ def diag_keep (path : String) (m : Maybe (Pair Loc Json)) : List Json := match m
         if diag_here path l then ([j] : List Json) else Nil Json
     end;
 
+-- Directive locations use the complete path, which may contain spaces or a drive colon.
+private def lsp_diagnostic_line (path line : String) : List Json :=
+    if str_starts line "OURO-META-" then
+      let code := nth String "" 0 (str_words line) in
+      let prefix := str_cat4 code " error " (path_from_host path) ":" in
+      match str_strip_prefix (path_from_host (str_trim line)) prefix with
+      | Nothing => []
+      | Just tail => if eq_nat (length String (str_split tail ch_colon)) 2 then
+          match diag_of_ouro_line (str_cat3 code " error <input>:" tail) with
+          | Just entry => [snd Loc Json entry] | Nothing => [] end
+        else []
+      end
+    else diag_keep path (diag_of_line line);
+
 def diags_of_output (path : String) (out : String) : List Json :=
-    concat_map String Json (fun (line : String) => diag_keep(path, diag_of_line line)) (str_lines out);
+    concat_map String Json (lsp_diagnostic_line path) (str_lines out);
 
 private def lsp_invalid_diagnostic_position (diagnostic : Json) : Json :=
     diag_of "CHECK_PROTOCOL" (JNum "1") Z Z
@@ -771,6 +849,11 @@ def imports_of (text : String) : List String :=
 
 def lsp_module_symbols (entry : LspModuleIndex) : List Sym :=
     let (MkLspModuleIndex _ _ symbols _) := entry in symbols;
+
+def lsp_imported_module_symbols (entry : LspModuleIndex) : List Sym :=
+    let (MkLspModuleIndex _ text symbols _) := entry in
+    if str_contains text "#macro" then filter Sym (fun (s : Sym) => notb (lsp_macro_symbol s)) symbols
+    else symbols;
 
 private def lsp_module_at_path (path : String) (entry : LspModuleIndex) : Bool :=
     let (MkLspModuleIndex known _ _ _) := entry in str_eq path known;

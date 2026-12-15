@@ -1,0 +1,27 @@
+import "../pe_buffer_program.ouro", "../../runtime/systems_buffer.ouro";
+
+private def pe_buffer_run_error (program : Sys) : Runtime U32 :=
+    runtime_bind SystemsResult U32 (systems_run_windows program) (fun (result : SystemsResult) =>
+      runtime_pure U32 (match result with
+        | Left reason => if let SystemsRaised code := (reason : SystemsRunError) then
+            if eq_nat code 71 then u32_literal 42 else u32_literal 35
+          else u32_literal 34
+        | Right _ => u32_literal 33
+        end));
+
+def pe_buffer_run : Runtime U32 :=
+    match systems_check pe_buffer_success with
+    | Left _ => runtime_pure U32 (u32_literal 29)
+    | Right good => match systems_check pe_buffer_raised with
+      | Left _ => runtime_pure U32 (u32_literal 30)
+      | Right raised =>
+        runtime_bind SystemsResult U32 (systems_run_windows good) (fun (result : SystemsResult) =>
+          match result with
+          | Left _ => runtime_pure U32 (u32_literal 31)
+          | Right observed => if pe_buffer_matches_section observed then pe_buffer_run_error raised
+            else runtime_pure U32 (u32_literal 32)
+          end)
+      end
+    end;
+
+def main : Runtime U32 := pe_buffer_run;

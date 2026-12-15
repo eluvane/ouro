@@ -1,0 +1,209 @@
+import "../compiler/driver.ouro", "../compiler/source_spans.ouro", "../std/string.ouro";
+
+inductive LspSynthesisResult : Type :=
+  | SynthesisUnique : String -> LspSynthesisResult
+  | SynthesisAmbiguous : List String -> LspSynthesisResult
+  | SynthesisNoSolution : LspSynthesisResult
+  | SynthesisBudget : LspSynthesisResult
+  | SynthesisStale : LspSynthesisResult
+  | SynthesisUnsupported : LspSynthesisResult
+  | SynthesisRejected : CompError -> LspSynthesisResult;
+
+def lsp_synthesis_width : Nat := 8;
+
+def lsp_synthesis_fuel : Nat := mul 256 256;
+
+def lsp_synthesis_atom_limit : Nat := 32;
+
+inductive LspSynthesisReference : Type :=
+  | SynthesisLocal : String -> Nat -> LspSynthesisReference
+  | SynthesisGlobal : String -> Nat -> LspSynthesisReference
+  | SynthesisType : String -> LspSynthesisReference
+  | SynthesisConstructor : String -> String -> Nat -> LspSynthesisReference;
+
+inductive LspSynthesisGoal : Type :=
+  | LspSynthesisGoalOf : String -> List String -> Maybe (Pair String (List String)) ->
+      Maybe (List LspSynthesisReference) -> String -> LspSynthesisGoal;
+
+private inductive SynthesisHeader : Type :=
+  | SynthesisHeaderOf : List Nat -> Expr -> Pair Nat Nat -> SynthesisHeader;
+
+private def synthesis_header : List DefParam -> Expr -> Expr -> List Nat -> Maybe SynthesisHeader :=
+  fix walk (binders : List DefParam) (typ value : Expr) (names : List Nat) : Maybe SynthesisHeader :=
+    match binders with
+    | Nil => if let ESpan first past inner := (value : Expr) then
+        if let EHole _ := lower_unspan inner then
+          if eqNat past (S first) then Just SynthesisHeader (SynthesisHeaderOf names typ (MkPair Nat Nat first past))
+          else Nothing SynthesisHeader
+        else Nothing SynthesisHeader
+      else Nothing SynthesisHeader
+    | Cons binder rest => match binder with
+        | DefStaticEvaluation _ => Nothing SynthesisHeader
+        | DefParamOf _ name fallback => match fallback with
+            | Just _ => Nothing SynthesisHeader
+            | Nothing => if let EPi input _ codomain := (typ : Expr) then
+                if let ELam local _ body := (value : Expr) then
+                  if eqNat name input && eqNat name local then walk rest codomain body (Cons Nat name names)
+                  else Nothing SynthesisHeader
+                else Nothing SynthesisHeader
+              else Nothing SynthesisHeader
+            end
+        end
+    end;
+
+private def synthesis_source_family (state : InternState) (annotation : Expr)
+    (previous : List Decl) : Maybe (Pair String (List String)) :=
+    if let EVar expected := lower_unspan annotation then
+      (fix find (rows : List Decl) : Maybe (Pair String (List String)) := match rows with
+        | Nil => Nothing (Pair String (List String))
+        | Cons decl rest => if let DInductive name params _ members _ := (decl : Decl) then
+            if eqNat name expected && nullb (Pair Nat Expr) params then
+              Just (Pair String (List String)) (MkPair String (List String) (str_of_codes (name_of_id state name))
+                (map (Pair Nat Expr) String (fun (item : Pair Nat Expr) =>
+                  str_of_codes (name_of_id state (fst Nat Expr item)))
+                  (take (Pair Nat Expr) (S lsp_synthesis_width) members)))
+            else find rest
+          else find rest
+        end) previous
+    else Nothing (Pair String (List String));
+
+private def synthesis_source_names (state : InternState) (decl : Decl) : List LspSynthesisReference :=
+    let text (name : Nat) : String := str_of_codes (name_of_id state name) in
+    match decl with
+    | DDef name _ _ marked metadata => if eqNat marked 0 then match static_def_marker metadata with
+        | Nothing => [SynthesisGlobal (text name) 0] | Just _ => [] end else []
+    | DAxiom name annotation => if let ESort _ := lower_unspan annotation then [SynthesisGlobal (text name) 1] else []
+    | DInductive name _ _ members _ => let family := text name in
+        Cons LspSynthesisReference (SynthesisType family)
+          ((fix constructors (remaining index : Nat) (rows : List (Pair Nat Expr)) : List LspSynthesisReference :=
+              match remaining with | Z => [] | S next => match rows with
+                | Nil => [] | Cons row rest =>
+                  Cons LspSynthesisReference (SynthesisConstructor (text (fst Nat Expr row)) family index)
+                    (constructors next (S index) rest)
+                end end) lsp_synthesis_atom_limit 0 members)
+    | DImport _ | DEffect _ _ _ | DRepresentation _ _ | DIntrinsic _ _ _ _ | DExtern _ _ _ => []
+    end;
+
+private def synthesis_source_scope (state : InternState) : List Decl -> Nat -> List LspSynthesisReference ->
+    Maybe (List LspSynthesisReference) :=
+  fix walk (rows : List Decl) (room : Nat) (references : List LspSynthesisReference) : Maybe (List LspSynthesisReference) :=
+    match rows with | Nil => Just (List LspSynthesisReference) references
+    | Cons decl rest => let names := synthesis_source_names state decl in
+      let size := length LspSynthesisReference names in
+      if ltb_nat room size then Nothing (List LspSynthesisReference)
+      else walk rest (sub room size) (append LspSynthesisReference names references)
+    end;
+
+-- The record pass records whole definitions even when it emits identical bytes.
+-- Only an exact copy preserves token offsets within that definition.
+private def synthesis_copy_regions (source : String) (expanded : List Nat)
+    (mapping : Maybe OriginalSourceMap) : Maybe OriginalSourceMap := match mapping with
+    | Nothing => Nothing OriginalSourceMap
+    | Just original =>
+        let (OriginalSourceMapOf sizes regions) := original in
+        let prepared := str_of_codes expanded in
+        let slice (text : String) (span : Pair Nat Nat) : String :=
+          let (MkPair first past) := span in str_slice text first (sub past first) in
+        let project (region : OriginalRegion) : OriginalRegion :=
+          let (OriginalRegionOf output origin) := region in
+          match origin with
+          | OriginalParent parent => let (OriginalEnvelopeOf input generated) := parent in
+              if generated then region
+              else if str_eq (slice source input) (slice prepared output) then OriginalRegionOf output (OriginalCopy input)
+              else OriginalRegionOf output OriginalUnknown
+          | OriginalCopy _ | OriginalUnknown => region
+          end in
+        Just OriginalSourceMap (OriginalSourceMapOf sizes (map OriginalRegion OriginalRegion project regions))
+    end;
+
+private def synthesis_input_span (mapping : Maybe OriginalSourceMap) (spans : TokenSpans)
+    (first past : Nat) : Maybe (Pair Nat Nat) :=
+    let bytes := token_span_bytes spans first past in
+    let missing := Nothing (Pair Nat Nat) in
+    match mapping with
+    | Nothing => bytes
+    | Just origins => match bytes with
+      | Nothing => missing
+      | Just output => match original_map_cover origins output with
+        | Left _ => missing
+        | Right part => match part with
+          | Nothing => missing
+          | Just envelope => let (OriginalEnvelopeOf input generated) := envelope in
+              if generated then missing else Just (Pair Nat Nat) input
+          end
+        end
+      end
+    end;
+
+private def synthesis_goal_at (state : InternState) (span : Nat -> Nat -> Maybe (Pair Nat Nat)) (source : String)
+    (interval : Pair Nat Nat) : List Decl -> List Decl -> Either LspSynthesisResult LspSynthesisGoal :=
+  fix select (decls previous : List Decl) : Either LspSynthesisResult LspSynthesisGoal := match decls with
+    | Nil => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+    | Cons decl rest =>
+        let next := fun (_ : Unit) => select rest (Cons Decl decl previous) in
+        if let DDef name typ value marked params := (decl : Decl) then
+          match synthesis_header params typ value [] with
+          | Nothing => next MkUnit
+          | Just header => let (SynthesisHeaderOf locals annotation token_range) := header in
+            let (MkPair first past) := token_range in
+            match span first past with
+            | Nothing => next MkUnit
+            | Just body => if notb (source_slot_equal interval body) then next MkUnit
+              else if ltb_nat lsp_synthesis_width (length Nat locals) then
+                Left LspSynthesisResult LspSynthesisGoal SynthesisBudget
+              else if notb (eqNat marked 0) || any Decl (fun (d : Decl) =>
+                  if let DImport _ := d then True else False) rest then
+                Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+              else if let ESpan start end_token _ := (annotation : Expr) then
+                match span start end_token with
+                | Nothing => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+                | Just region => let (MkPair begin finish) := region in
+                  let width := sub finish begin in
+                  if ltb_nat (mul 16 256) width then Left LspSynthesisResult LspSynthesisGoal SynthesisBudget
+                  else let result_type := str_slice source begin width in
+                    -- The checked identity exposes the goal type under the original parameters.
+                    let probe := str_join "" [str_slice source 0 begin, "(", result_type, ") -> (", result_type,
+                      ") := fun (ouro_synthesis_value : ", result_type, ") => ouro_synthesis_value;"] in
+                    Right LspSynthesisResult LspSynthesisGoal (LspSynthesisGoalOf (str_of_codes (name_of_id state name))
+                      (map Nat String (fun (id : Nat) => str_of_codes (name_of_id state id)) locals)
+                      (synthesis_source_family state annotation previous)
+                      (synthesis_source_scope state previous lsp_synthesis_atom_limit []) probe)
+                end
+              else Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+            end
+          end
+        else next MkUnit
+    end;
+
+private def synthesis_parse_goal (source : String) (interval : Pair Nat Nat)
+    (bytes : List Nat) (mapping : Maybe OriginalSourceMap) : Either LspSynthesisResult LspSynthesisGoal :=
+    let (MkLexSpanned result spans) := lex_spanned_import lsp_synthesis_fuel bytes empty_intern in
+    match result with
+    | LexExhausted _ => Left LspSynthesisResult LspSynthesisGoal SynthesisBudget
+    | LexMalformed _ => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+    | LexOk tokens state => match parse_file_visibility parse_spanned lsp_synthesis_fuel tokens 0 with
+        | PErr _ => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+        | POk parsed _ _ => let (MkParsedFile decls _) := parsed in
+            synthesis_goal_at state (synthesis_input_span mapping spans) source interval decls []
+        end
+    end;
+
+def lsp_synthesis_locate (root source : String) (start past : Nat) : Either LspSynthesisResult LspSynthesisGoal :=
+    let interval := MkPair Nat Nat start past in
+    if notb (original_interval_valid (str_len source) interval) then
+      Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+    else if notb (if eqNat past (S start) then eqNat (prim_string_byte_at source start) 95
+      else eqNat (prim_string_byte_at source start) 63) then
+      Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+    else let bytes := str_codes source in
+      if str_contains source "#" || str_contains source "record" then
+        let (MkPair prepared origin) := preprocess_src_observed True preprocess_imports_reg
+          preprocess_records_reg_with_origin (str_codes root) empty_rec_reg_pl bytes in
+        match prepared with
+        | SrcPrepErr code detail => Left LspSynthesisResult LspSynthesisGoal (SynthesisRejected (ErrCode code detail))
+        | SrcPrepOk _ _ expanded => match origin with
+          | Left _ => Left LspSynthesisResult LspSynthesisGoal SynthesisUnsupported
+          | Right mapping => synthesis_parse_goal source interval expanded (synthesis_copy_regions source expanded mapping)
+          end
+        end
+      else synthesis_parse_goal source interval bytes (Nothing OriginalSourceMap);

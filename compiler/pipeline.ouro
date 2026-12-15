@@ -460,6 +460,32 @@ def pipeline_origin_stitch (A : Type) (original : A) (state : InternState)
          (MkPair (List SourceModuleSlot) (List OwnedSourceOccurrence) slots rows)
      end);
 
+def stitch_parsed_units (retain_slots : Bool) (A : Type)
+  (intern_string : InternState -> List Nat -> Pair Nat InternState)
+  (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
+  (compile : List (Pair (List Nat) (List Nat)) -> List Nat -> Nat -> InternState -> List SourceDecl -> List SourceModuleSlot -> A)
+  (reject : CompError -> A) (fuel : Nat) (root : List Nat)
+  (files1 : List (Pair (List Nat) (List Nat))) (alias_files : List (Pair (List Nat) ImpReg))
+  (observation : Pair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence))) : Pair (Pair A InternState)
+      (Either SourceOriginError (Pair (List SourceModuleSlot) (List OwnedSourceOccurrence))) :=
+  let (MkPair parsed origins) := observation in
+  match parsed with
+  | UsErr code detail state => pipeline_origin_stitch A (reject (ErrCode code detail)) state [] origins
+  | UsOk units state => let (MkPair root_id intern) := intern_string state (canon_path (Nil Nat) root) in
+      match module_resolve_units_with_metadata retain_slots fuel units alias_files root_id intern with
+      | RErr code detail => pipeline_origin_stitch A (reject (ErrCode (add 90 code) detail)) intern [] origins
+      | ROk plan => let (ModuleResolvedUnitsOf resolved slots) := plan in
+          let (MkPair scoped resolved_state) := resolved in
+          match resolve_imports scoped root_id with
+          | RErr code detail => pipeline_origin_stitch A
+              (reject (ErrCode (add 90 code) detail)) resolved_state slots origins
+          | ROk sources => pipeline_origin_stitch A
+              (compile files1 (unit_decl_names scoped root_id) fuel resolved_state sources slots)
+              resolved_state slots origins
+          end
+      end
+  end;
+
 def stitch_prepared_units (retain_origin : Bool) (retain_slots : Bool) (A : Type)
   (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
@@ -473,25 +499,9 @@ def stitch_prepared_units (retain_origin : Bool) (retain_slots : Bool) (A : Type
   match prepared with
   | FilesPrepErr code detail => pipeline_origin_stitch A (reject (ErrCode code detail)) empty_intern []
       (Right SourceOriginError (List OwnedSourceOccurrence) [])
-  | FilesPrepOk files1 alias_files =>
-      let (MkPair parsed origins) := parse_units_observed retain_origin lex_go intern_string parse_file
-        fuel empty_intern files1 origin_files in
-      match parsed with
-      | UsErr code detail state => pipeline_origin_stitch A (reject (ErrCode code detail)) state [] origins
-      | UsOk units state => let (MkPair root_id intern) := intern_string state (canon_path (Nil Nat) root) in
-          match module_resolve_units_with_metadata retain_slots fuel units alias_files root_id intern with
-          | RErr code detail => pipeline_origin_stitch A (reject (ErrCode (add 90 code) detail)) intern [] origins
-          | ROk plan => let (ModuleResolvedUnitsOf resolved slots) := plan in
-              let (MkPair scoped resolved_state) := resolved in
-              match resolve_imports scoped root_id with
-              | RErr code detail => pipeline_origin_stitch A
-                  (reject (ErrCode (add 90 code) detail)) resolved_state slots origins
-              | ROk sources => pipeline_origin_stitch A
-                  (compile files1 (unit_decl_names scoped root_id) fuel resolved_state sources slots)
-                  resolved_state slots origins
-              end
-          end
-      end
+  | FilesPrepOk files1 alias_files => stitch_parsed_units retain_slots A intern_string resolve_imports
+      compile reject fuel root files1 alias_files
+      (parse_units_observed retain_origin lex_go intern_string parse_file fuel empty_intern files1 origin_files)
   end;
 
 def stitch_units_observed (retain_origin : Bool) (retain_slots : Bool) (A : Type)

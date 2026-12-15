@@ -1,0 +1,33 @@
+import "win64_layout.ouro", "raw_buffer.ouro";
+
+-- A location retains its root. An early field may fit in a short buffer
+-- even when the record that a foreign function will access does not.
+def win64_address (base : RawPtr U8) (capacity : USize) (location : Win64Location)
+    : Runtime (Either Win64LayoutError (RawPtr U8)) :=
+    let result := Either Win64LayoutError (RawPtr U8) in
+    let failure (error : Win64LayoutError) := runtime_pure result (Left Win64LayoutError (RawPtr U8) error) in
+    let root := win64_root_layout location in
+    let size := win64_layout_size root in
+    let zero := usize_literal 0 in
+    if usize_less capacity size then failure Win64BufferTooSmall
+    else runtime_bind USize result (raw_to_bits U8 base) (fun (address : USize) =>
+      if usize_equal address zero then failure Win64NullAddress
+      else if usize_equal (usize_and address (usize_sub (win64_layout_alignment root) (usize_literal 1))) zero then
+        runtime_bind Bool result (raw_buffer_range base capacity zero size) (fun (valid : Bool) =>
+          if valid then runtime_bind (RawPtr U8) result (raw_add U8 base (win64_offset location)) (fun (field : RawPtr U8) =>
+            runtime_pure result (Right Win64LayoutError (RawPtr U8) field))
+          else failure Win64AddressOverflow)
+      else failure Win64MisalignedAddress);
+
+def win64_scalar_pointer (kind : Win64Scalar) (base : RawPtr U8) (capacity : USize) (location : Win64Location)
+    : Runtime (Either Win64LayoutError (RawPtr (win64_scalar_type kind))) :=
+    let cell := RawPtr (win64_scalar_type kind) in
+    let result := Either Win64LayoutError cell in
+    if win64_layout_is_scalar kind (win64_member_layout location) then
+      runtime_bind (Either Win64LayoutError (RawPtr U8)) result (win64_address base capacity location)
+        (fun (checked : Either Win64LayoutError (RawPtr U8)) => match checked with
+          | Left error => runtime_pure result (Left Win64LayoutError cell error)
+          | Right address => runtime_bind cell result (raw_cast U8 (win64_scalar_type kind) address)
+              (fun (pointer : cell) => runtime_pure result (Right Win64LayoutError cell pointer))
+          end)
+    else runtime_pure result (Left Win64LayoutError cell Win64WrongScalar);

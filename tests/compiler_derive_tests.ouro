@@ -1,0 +1,97 @@
+-- @entry main
+import "../std/crypto.ouro", "../std/test.ouro", "../std/collections.ouro",
+  "../compiler/driver.ouro", "../compiler/meta_derive.ouro";
+
+#macro twice(x) := x + x;
+
+inductive DeriveSignal : Type :=
+  | DeriveWarm : DeriveSignal
+  | DeriveHot : DeriveSignal;
+
+#reflect DeriveSignal as signal_info;
+#derive DeriveSignal as signal;
+
+def signal_slots : Nat := #eval(#twice(length DeriveSignal signal_values));
+#assert eq_nat signal_slots 4;
+
+record DerivePacket : Type where
+  constructor MakeDerivePacket;
+  count : Nat;
+  active : Bool;
+  body : String;
+  closed : Unit;
+end;
+
+#derive DerivePacket as packet;
+
+record DeriveEmpty : Type where end;
+
+#derive DeriveEmpty as empty_record;
+
+inductive DeriveHygiene : Type := | derive0_wire : DeriveHygiene | OtherWire : DeriveHygiene;
+
+#derive DeriveHygiene as hygiene;
+
+private def derive_test_packet : DerivePacket := MakeDerivePacket 42 True (str_of_codes [0, 58, 207, 128]) MkUnit;
+
+private def derive_test_rejects (wire : String) : Bool :=
+    match packet_parse wire with | Nothing => True | Just _ => False end;
+
+private def derive_test_accepts (wanted : DerivePacket) (wire : String) : Bool :=
+    match packet_parse wire with | Nothing => False | Just value => packet_eq wanted value end;
+
+private def derive_test_shape_refused (shape : MetaShape) : Bool :=
+    match meta_derive b"TestShape" b"test_shape" shape with | Nothing => True | Just _ => False end;
+
+private def derive_test_error (source : List Nat) : Bool :=
+    match compile_checked_source 3000 source with
+    | COk _ => False
+    | CErr error => let (ErrCode code _) := error in eqNat code 112
+    end;
+
+def compiler_derive_tests : List Test :=
+    [ assert_true "enumeration values follow declaration order"
+        (list_eq DeriveSignal signal_eq signal_values [DeriveWarm, DeriveHot])
+    , assert_true "a macro can compute a static value from the derived and reflected enumeration"
+        (eq_nat signal_slots (mul 2 (length (Pair (List Nat) (List (List Nat))) signal_info)))
+    , assert_true "enumeration equality distinguishes constructors" (notb (signal_eq DeriveWarm DeriveHot))
+    , assert_eq "enumeration encodes its constructor spelling" (signal_serialize DeriveHot) "DeriveHot"
+    , assert_true "enumeration decodes a known constructor"
+        (match signal_parse "DeriveWarm" with | Just value => signal_eq value DeriveWarm | Nothing => False end)
+    , assert_true "enumeration rejects unrecognized case"
+        (match signal_parse "derivewarm" with | Nothing => True | Just _ => False end)
+    , assert_eq "enumeration hash matches the SHA-256 vector" (signal_hash DeriveHot)
+        "2c802548a7a248107481412aa7834499d0bb72bc9b54207ac0093d30e8847053"
+    , assert_eq "record wire preserves a separator, NUL and Unicode" (packet_serialize derive_test_packet)
+        "DerivePacket:42:true:s003acf80:unit"
+    , assert_true "record parse rebuilds each field" (derive_test_accepts derive_test_packet "DerivePacket:42:true:s003acf80:unit")
+    , assert_true "record parser accepts zero, false and an empty string"
+        (derive_test_accepts (MakeDerivePacket 0 False "" MkUnit) "DerivePacket:0:false:s:unit")
+    , assert_true "a record with no fields has one wire representation"
+        (prim_string_eq (empty_record_serialize MkDeriveEmpty) "DeriveEmpty" &&
+          (match empty_record_parse "DeriveEmpty" with | Just value => empty_record_eq value MkDeriveEmpty | Nothing => False end) &&
+          (match empty_record_parse "DeriveEmpty:" with | Nothing => True | Just _ => False end))
+    , assert_true "record equality reads all fields" (all DerivePacket (fun (item : DerivePacket) => notb (packet_eq item derive_test_packet))
+        [MakeDerivePacket 41 True (str_of_codes [0, 58, 207, 128]) MkUnit,
+         MakeDerivePacket 42 False (str_of_codes [0, 58, 207, 128]) MkUnit, MakeDerivePacket 42 True "" MkUnit])
+    , assert_eq "record hash matches the SHA-256 of its canonical bytes" (packet_hash derive_test_packet)
+        "4a03b6adb91c6c84834a25eec4666f92324dbcc3faf754221c4ed6d15bf6a1f7"
+    , assert_true "record decoder rejects missing, extra, malformed and noncanonical fields"
+        (all String derive_test_rejects ["", "DerivePacket", "Other:42:true:s:unit", "DerivePacket:42:true:s",
+          "DerivePacket:42:true:s:unit:", "DerivePacket:42:true:no:unit", "DerivePacket:42:1:s:unit",
+          "DerivePacket:042:true:s:unit", "DerivePacket:42:true:sff0:unit", "DerivePacket:42:true:sCF80:unit"])
+    , assert_true "duplicate constructor spellings reject derivation"
+        (derive_test_shape_refused (MetaEnum [b"Only", b"Only"]))
+    , assert_true "a generated function cannot reuse a constructor name"
+        (derive_test_shape_refused (MetaEnum [b"test_shape_eq"]))
+    , assert_true "generated locals preserve a constructor with the same spelling"
+        (match hygiene_parse "derive0_wire" with | Just value => hygiene_eq value derive0_wire | Nothing => False end)
+    , assert_true "a field with an unsupported type rejects the whole directive"
+        (derive_test_error b"record Box : Type where data : List Nat; end; #derive Box as box;")
+    , assert_true "a constructor with a payload rejects derivation"
+        (derive_test_error b"inductive Box : Type := | Put : Nat -> Box; #derive Box as box;")
+    , assert_true "a private enumeration cannot be derived"
+        (derive_test_error b"private inductive Hidden : Type := | Secret : Hidden; #derive Hidden as hidden;")
+    ];
+
+def main : IO Unit := test_run compiler_derive_tests;

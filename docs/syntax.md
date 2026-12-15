@@ -9,6 +9,7 @@ type annotation, see [shorthand and type inference](language/ergonomic_syntax.md
 | Bring names into scope | [Imports and visibility](#modules-and-imports) |
 | Define a function or supply its arguments | [Dependent functions](#definitions-and-dependent-functions) · [Application and pipes](#application-and-the-pipe-operator) |
 | Represent and inspect data | [Inductives and matching](#inductive-data-and-pattern-matching) · [Lists](#lists) · [Records](#records) |
+| Generate definitions or compute a value at build time | [Source directives](#source-directives) · [Packed static arrays](#packed-static-arrays) |
 | Check a recursive or type-level definition | [Structural recursion](#structural-recursion) · [Universes, axioms, and holes](#universes-axioms-and-holes) |
 | Work with literals and host operations | [Numbers and strings](#numbers-and-strings) · [IO](#io-and-do) · [Native declarations](#experimental-native-declarations) |
 
@@ -170,6 +171,37 @@ or runtime actions, including dependencies in unused bindings. Evaluation
 uses the [checker resource limits](kernel_design.md#resource-limits).
 Exhaustion is a compile error. Backends receive the computed value in the
 ordinary representation for its type.
+
+### Source directives
+
+The experimental directives expand in the module that contains them.
+Keep imports first. A semicolon separates each top-level directive from
+the next declaration.
+
+```ouro
+import "std/crypto.ouro";
+
+#macro twice(x) := x + x;
+inductive Signal : Type := | Wait : Signal | Ready : Signal;
+#reflect Signal as signal_info;
+#derive Signal as signal;
+
+def slots : Nat := #eval(#twice(3));
+#assert eq_nat slots 6;
+```
+
+[Macros](macros.md) group their arguments before substitution.
+[Reflection](reflection.md) exposes the declared names and types as
+ordinary data. [Derivation](derive.md) defines operations such as
+`signal_parse` and `signal_eq`. Both directives require an earlier public
+declaration in the same file. Each file allows 64 reflection and derivation
+requests in total and 256 KiB of generated declarations. Each request can
+inspect up to 64 KiB and 1,024 declarations preceding it in the source
+after macro expansion.
+
+[Compile-time expressions](comptime.md) must be closed with respect to the
+enclosing function. An assertion must compute to true. Every generated
+declaration goes through the normal module and declaration checks.
 
 ### Packed static arrays
 

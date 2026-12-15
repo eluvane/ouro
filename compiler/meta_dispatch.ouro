@@ -1,0 +1,108 @@
+import "meta_schema.ouro", "meta_reflect.ouro", "meta_derive.ouro", "meta_macro.ouro", "meta_static.ouro";
+
+private def MetaExpansion : Type :=
+    Pair (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap));
+
+def meta_requested (src : List Nat) : Bool :=
+    if memNat 35 src then
+      (fix seek (fuel : Nat) (input : List Nat) (prior : Bool) : Bool := match fuel with
+       | Z => False
+       | S next => match input with
+       | Nil => False
+       | Cons byte rest =>
+           if source_is_comment_after_head byte rest then seek next (source_skip_line rest) False
+           else if source_is_literal_start_after_head prior byte rest then seek next (source_skip_literal input) False
+           else if eqNat byte 35 then True
+           else seek next rest (source_is_ident_char byte)
+       end end) (length Nat src) src False
+    else False;
+
+private def meta_request (before after : List Nat) (derive : Bool) : Maybe (Pair (List Nat) (List Nat)) :=
+    let (MkPair name tail) := source_take_ident (source_skip_ws after) in
+    let separator := source_skip_ws tail in
+    let invalid := Nothing (Pair (List Nat) (List Nat)) in
+    if notb (source_word_at b"as" separator) then invalid
+    else let (MkPair prefix following) := source_take_ident (source_skip_ws (source_drop_prefix b"as" separator)) in
+      if notb (andb (meta_identifier name) (meta_identifier prefix)) then invalid
+      else match source_skip_ws following with
+        | Nil => invalid
+        | Cons end_byte rest => if notb (eqNat end_byte ch_semi_p) then invalid
+          else match meta_lookup before name with
+            | Nothing => invalid
+            | Just shape => match (if derive then meta_derive name prefix shape else meta_reflect name prefix shape) with
+              | Nothing => invalid
+              | Just declarations => Just (Pair (List Nat) (List Nat)) (MkPair (List Nat) (List Nat) declarations rest)
+              end
+            end
+        end;
+
+private def meta_declarations (retain : Bool) (reg : RecReg) (src : List Nat) : MetaExpansion :=
+    let size := length Nat src in
+    record_origin_finish src
+      ((fix scan (fuel : Nat) (input acc : List Nat) (prior boundary : Bool) (count budget : Nat) (capture : OriginalCapture)
+          : Pair (Pair RecReg PrepResult) OriginalCapture := match fuel with
+        | Z => record_origin_result reg (PrepErr 44 (sub size (length Nat input))) capture
+        | S remaining => match input with
+        | Nil => record_origin_result reg (PrepOk (reverse_lin Nat acc)) capture
+        | Cons byte rest => match source_copy_comment_or_literal_at prior acc input with
+          | Just copied => let (MkPair output tail) := copied in
+              scan remaining tail output False (andb boundary (source_is_comment input)) count budget capture
+          | Nothing =>
+            let derive := if eqNat byte 35 then source_word_at b"derive" rest else False in
+            let reflect := if eqNat byte 35 then source_word_at b"reflect" rest else False in
+            if orb derive reflect then
+              let pos := sub size (length Nat input) in
+              let fail (code : Nat) := record_origin_result reg (PrepErr code pos) capture in
+              let code := if derive then 42 else 41 in
+              if notb boundary then fail code
+              else if eqNat count 0 then fail 44
+              else let tail := source_drop_prefix (if derive then b"derive" else b"reflect") rest in
+                match meta_request (take Nat pos src) tail derive with
+                | Nothing => fail code
+                | Just result => let (MkPair declarations next) := result in
+                    let length_out := length Nat declarations in
+                    if ltb_nat budget length_out then fail 44
+                    else let output := source_emit_reversed acc declarations in
+                      scan remaining next output False True (sub count 1) (sub budget length_out)
+                        (original_capture_change capture input next acc output True)
+                end
+            else scan remaining rest (Cons Nat byte acc) (source_is_ident_char byte)
+              (if source_is_ws byte then boundary else eqNat byte ch_semi_p) count budget capture
+          end
+        end end) (S size) src (Nil Nat) False True 64 (mul 256 1024) (original_capture_start retain));
+
+private def meta_error_at (before : Either SourceOriginError (Maybe OriginalSourceMap)) (pos : Nat) : Nat :=
+    match before with
+    | Left _ => Z
+    | Right mapping => match mapping with
+      | Nothing => pos
+      | Just source => match original_map_cover source (MkPair Nat Nat pos (S pos)) with
+        | Left _ => Z
+        | Right found => match found with
+          | Nothing => Z
+          | Just envelope => fst Nat Nat (original_envelope_span envelope)
+          end
+        end
+      end
+    end;
+
+private def meta_then (prior : MetaExpansion) (expand : RecReg -> List Nat -> MetaExpansion) : MetaExpansion :=
+    let (MkPair prepared before) := prior in
+    let (MkPair reg result) := prepared in
+    match result with
+    | PrepErr _ _ => prior
+    | PrepOk bytes => let (MkPair output after) := expand reg bytes in
+        let (MkPair updated next) := output in
+        let reply := MkPair (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap)) in
+        match next with
+        | PrepErr code position => reply
+            (MkPair RecReg PrepResult updated (PrepErr code (meta_error_at before position))) after
+        | PrepOk _ => reply output (record_origin_compose before after)
+        end
+    end;
+
+def meta_expand_declarations (reg : RecReg) (src : List Nat) : MetaExpansion :=
+    meta_then (meta_macros True reg src) (meta_declarations True);
+
+def meta_expand (reg : RecReg) (src : List Nat) : MetaExpansion :=
+    meta_then (meta_expand_declarations reg src) (meta_static True);

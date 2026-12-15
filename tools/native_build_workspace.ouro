@@ -143,26 +143,27 @@ private def workspace_edge (root : String) (owner : String) (spelling : String) 
   if orb (str_null spelling) (orb (path_is_abs spelling) (str_contains spelling ":")) then False
   else andb (workspace_path_bytes spelling) (workspace_path root (collect_path_resolve owner spelling));
 
+private def workspace_read_failure (path : String) (message : String) : CollectReadError :=
+  CollectReadFailure (FsOperationFailed message path);
+
 private def workspace_read_error (path : String) (message : String) : IO (Either CollectReadError String) :=
   io_pure (Either CollectReadError String)
-    (Left CollectReadError String (CollectReadFailure (FsOperationFailed message path)));
+    (Left CollectReadError String (workspace_read_failure path message));
 
-private def workspace_check_edges (root : String) (path : String) (source : String)
-    : IO (Either CollectReadError String) :=
-  -- The collector passes normalized paths to its reader. Check raw spellings here.
-  match import_paths source with
-  | ColErr detail => workspace_read_error path detail
+private def workspace_check_edges (root : String) (path : String) (parsed : Col)
+    : Maybe CollectReadError := match parsed with
+  | ColErr detail => Just CollectReadError (workspace_read_failure path detail)
   | ColOk imports =>
       match find String (fun (spelling : String) => notb (workspace_edge root path spelling)) imports with
-      | Nothing => io_pure (Either CollectReadError String) (Right CollectReadError String source)
-      | Just spelling => workspace_read_error path
-          (str_concat "unauthorized workspace import " (WorkspaceJson.gate_json_print (JStr spelling)))
+      | Nothing => Nothing CollectReadError
+      | Just spelling => Just CollectReadError (workspace_read_failure path
+          (str_concat "unauthorized workspace import " (WorkspaceJson.gate_json_print (JStr spelling))))
       end
   end;
 
-private def workspace_read_document (root : String) (path : String) (document : WorkspaceDocument)
+private def workspace_read_document (path : String) (document : WorkspaceDocument)
     : IO (Either CollectReadError String) := match document with
-  | WorkspaceText text => workspace_check_edges root path text
+  | WorkspaceText text => io_pure (Either CollectReadError String) (Right CollectReadError String text)
   | WorkspaceUnavailable => workspace_read_error path "open workspace document is unavailable"
   end;
 
@@ -173,11 +174,11 @@ private def workspace_read_closed (root : String) (files : Map WorkspaceDocument
        do let! actual := prim_fs_realpath path;
           let real : String := collect_path_normalize actual in
           if workspace_path root real then match map_get WorkspaceDocument real files with
-            | Just document => workspace_read_document root path document
+            | Just document => workspace_read_document path document
             | Nothing => match! fs_read_checked real with
               | Left error => io_pure (Either CollectReadError String)
                   (Left CollectReadError String (CollectReadFailure error))
-              | Right text => workspace_check_edges root path text
+              | Right text => io_pure (Either CollectReadError String) (Right CollectReadError String text)
               end
             end
           else workspace_read_error path "source resolves outside OURO_ROOT"
@@ -188,7 +189,7 @@ private def workspace_read_closed (root : String) (files : Map WorkspaceDocument
 private def workspace_reader (root : String) (files : Map WorkspaceDocument) (path : String)
     : IO (Either CollectReadError String) :=
   if workspace_path root path then match map_get WorkspaceDocument path files with
-    | Just document => workspace_read_document root path document
+    | Just document => workspace_read_document path document
     | Nothing => workspace_read_closed root files path
     end
   else workspace_read_error path "source is outside OURO_ROOT";
@@ -206,7 +207,8 @@ def native_build_workspace_capture (root : String) (entry : String) (body : Stri
           (Left String CollectSnapshot (str_concat "workspace entry is unavailable: " entry))
       | WorkspaceText _ => match! workspace_authorize (map_keys WorkspaceDocument files) with
           | Left error => io_pure (Either String CollectSnapshot) (Left String CollectSnapshot error)
-          | Right _ => collect_snapshot_with_reader (workspace_reader root files) collect_fuel entry
+          | Right _ => collect_snapshot_with_import_check (workspace_reader root files)
+              (workspace_check_edges root) collect_fuel entry
           end
       end
     end

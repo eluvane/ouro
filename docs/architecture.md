@@ -52,14 +52,41 @@ the module uses none of the imported names.
 
 ### Parsing and module scope
 
-The frontend preprocesses import aliases, selectors and records before
-lexing. The [import preprocessor](../compiler/preprocess_import.ouro) leaves
+The frontend preprocesses import aliases and selectors, expands
+[source directives](syntax.md#source-directives), then expands records
+before lexing. The [import preprocessor](../compiler/preprocess_import.ouro) leaves
 expression-level opens in place so the parser can delimit their scope.
 The [record preprocessor](../compiler/preprocess_record.ouro) records the
 owner and member of generated qualified references. The resolver checks
 these references against the file's imports. Raw code cannot supply the
 internal qualification marker. See [canonical source](canonical_source.md)
 for token positions, directive metadata and hash inputs.
+
+The [directive dispatcher](../compiler/meta_dispatch.ouro) runs expression
+macros before reflection and derivation. It then lifts closed expressions
+into static definitions. It composes byte ranges between passes so errors
+can refer to the original directive. Expansion reads the current source
+unit and emits ordinary source. It cannot provide an accepted Core term.
+
+The [incremental driver](../compiler/incremental_units.ouro) retains the
+previous batch of prepared and parsed modules in memory. Start a session
+with `empty_source_unit_cache` and pass the first result of
+`compile_source_units_cached` to the next call. The other result has the
+same type as `compile_checked_units_with_source_origins`.
+Import preprocessing depends on the path and source bytes. Preparing a
+module also depends on the incoming record registry. Parsing checks the
+expanded bytes, source map, parser fuel and incoming intern tables.
+`source_unit_cache_hits` reports how many units skipped preparation and
+how many skipped parsing. Switching source map collection on or off
+starts a fresh batch.
+
+The [enumeration preview](tooling.md#enumeration-list-preview) requests
+source maps for its original and candidate checks. For multi-file synthesis,
+`compile_source_packet_cached` skips map collection and shares the batch
+between the probe and substitutions. Both callers resolve imports and check
+the full declaration plan for each candidate. The [edit checker](../compiler/edit_check.ouro)
+uses the same preparation and parsing steps before its existing declaration
+prefix check. Each worker discards the batch when it exits.
 
 The C-hosted multi-file frontend carries two spelling indexes across the units
 in one compilation. Identifiers, string literals, source paths, and resolved
@@ -467,6 +494,24 @@ the same data-type identities through the declarations in `std/types.ouro`.
 The raw vocabulary imports that module without executable standard-library
 helpers.
 
+The [Win64 layout API](systems_layout.md) computes field offsets and
+array strides and checks field addresses against caller-owned storage.
+The [Windows metadata adapter](../runtime/platform/windows_fs.ouro) calls
+`GetFileAttributesExW` with `GetFileExInfoStandard` (0). The caller owns a
+terminated UTF-16 path and a separate writable 36-byte output area aligned
+to four bytes. Both stay live through the synchronous call. The adapter
+retains neither address. Read the result only when the adapter returns
+status zero. The attributes occupy offset 0, the three `FILETIME` pairs
+start at offsets 4, 12 and 20, and the high and low size words start at
+28 and 32. The [Win64 probe](../scripts/win32_file_layout.py) checks the
+[SDK layout](../tests/win32_file_layout.c), compares all nine output words
+and requires rejection of the by-value signature. Run it with a Win64 C11
+compiler and a built native builder.
+
+```powershell
+python -B scripts/win32_file_layout.py --builder _build/native/ouro-native-build.exe
+```
+
 Managed entry accepts `U32`, `Runtime U32`, or `Runtime Unit`; completing a Unit
 action returns status zero after cleanup. `runtime_loop` evaluates its test and
 step actions at each iteration and keeps the current managed state rooted.
@@ -566,6 +611,11 @@ allocation. An OS release failure is terminal. Owners and loans are local to
 the plan. [Checked plan](../compiler/systems/buffer_core.ouro) ·
 [Win64 executor](../runtime/systems_buffer.ouro)
 
+Use [checked buffer ranges](systems_buffers.md) for a bounded sequence of
+reads, fills and copies. Ranges use element indices. The range compiler
+checks the operation budget before expanding the sequence into scalar
+accesses under a loan.
+
 ### Structured buffer programs
 
 `systems_check` converts a list of `SysOp` operations to a checked `Sys`
@@ -583,6 +633,20 @@ including deferred accesses, and 65,536 bytes of simultaneously live buffer
 payload. The result can contain scalar reads or a typed error.
 [Checked `Sys`](../compiler/systems/checked.ouro) ·
 [Win64 executor](../runtime/systems_buffer.ouro)
+
+The [PE section example](../tests/pe_buffer_program.ouro) transfers the
+owner of a 40-byte U8 buffer, initializes it in order under an exclusive
+loan, then reads it after the loan closes. It compares all bytes with a
+manual fixture and checks the four fields with the PE section decoder.
+The [host tests](../tests/pe_buffer_tests.ouro) also reject a moved owner,
+a conflicting loan and a read beyond the initialized prefix. The
+[allocation audit](../tests/pe_buffer_audit.py) instruments a temporary
+copy of the Win64 executor. It checks matching allocation and release
+addresses on normal return and on a handled error.
+
+```powershell
+python -B tests/pe_buffer_audit.py _build/native/ouro-native-build.exe
+```
 
 ### Windows parallel U32 reduction
 

@@ -1,0 +1,59 @@
+-- @entry main
+import "native_build_workspace.ouro";
+import "lsp_synthesis.ouro" as Search exposing (lsp_synthesize);
+import "lsp_synthesis_source.ouro" as Goals exposing
+  (LspSynthesisResult, SynthesisUnique, SynthesisAmbiguous, SynthesisNoSolution,
+   SynthesisBudget, SynthesisStale, SynthesisUnsupported, SynthesisRejected);
+import "lsp_synthesis_request.ouro" as Reply exposing
+  (lsp_goal_number, lsp_goal_fields, lsp_goal_checked_choices, lsp_goal_failure_fields, lsp_goal_packet);
+import "../compiler/pipeline_abi.ouro" as GoalCompiler exposing (ErrCode);
+import "quality/json_surface.ouro" as Output exposing (gate_json_print);
+
+private def lsp_worker_verdict (result : Goals.LspSynthesisResult) : Maybe (List (Pair String Json)) :=
+    let output := Just (List (Pair String Json)) in
+    match result with
+    | Goals.SynthesisUnique term => Reply.lsp_goal_checked_choices False [term]
+    | Goals.SynthesisAmbiguous terms => Reply.lsp_goal_checked_choices True terms
+    | Goals.SynthesisNoSolution => output (Reply.lsp_goal_fields "noSolution" [])
+    | Goals.SynthesisBudget => output (Reply.lsp_goal_fields "budget" [])
+    | Goals.SynthesisStale => output (Reply.lsp_goal_fields "stale" [])
+    | Goals.SynthesisUnsupported => output (Reply.lsp_goal_fields "unsupported" [])
+    | Goals.SynthesisRejected failure => let (ErrCode code detail) := failure in
+        output (Reply.lsp_goal_failure_fields code detail)
+    end;
+
+private def lsp_worker_fail (message : String) : IO Unit := do eprintln message; exit 2
+
+private def lsp_worker_version (text : String) : Bool :=
+    let negative := str_starts text "-" in
+    let digits := if negative then str_tail text else text in
+    let bound := pow_nat 2 31 in
+    match Reply.lsp_goal_number (JNum digits) with
+    | Nothing => False
+    | Just number => if negative then ltb_nat Z number && leb_nat number bound else ltb_nat number bound
+    end;
+
+private def lsp_worker_synthesize (path size version : String) (start past : Nat) : IO Unit :=
+    match! native_build_workspace_read path size with
+    | Left reason => lsp_worker_fail (str_concat "workspace snapshot failed: " reason)
+    | Right snapshot =>
+        let result := Search.lsp_synthesize (collect_snapshot_root snapshot) version version start past
+          (collect_snapshot_files snapshot) in
+        match lsp_worker_verdict result with
+        | Just fields => println (Output.gate_json_print (Reply.lsp_goal_packet fields))
+        | Nothing => lsp_worker_fail "synthesis returned an invalid candidate expression or count"
+        end
+    end
+
+def main : IO Unit :=
+    do let! args := prim_argv;
+       let arg := nth String "" in
+       let version := arg 3 args in
+       let bad := lsp_worker_fail "usage: ouro-synthesize.exe ROOT SNAPSHOT_BYTES VERSION START_BYTE PAST_BYTE" in
+       if eq_nat (length String args) 6 && leb_nat (str_len (arg 2 args)) 8 && lsp_worker_version version then
+         if let Just start := Reply.lsp_goal_number (JNum (arg 4 args)) then
+           if let Just past := Reply.lsp_goal_number (JNum (arg 5 args)) then
+             if ltb_nat start past then lsp_worker_synthesize (arg 1 args) (arg 2 args) version start past else bad
+           else bad
+         else bad
+       else bad

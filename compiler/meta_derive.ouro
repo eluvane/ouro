@@ -1,0 +1,49 @@
+import "meta_derive_record.ouro";
+
+private def derive_enum (name prefix stem : List Nat) (members : List (List Nat)) : List Nat :=
+    let subject := append Nat stem b"value" in
+    let wire := append Nat stem b"wire" in
+    let left := append Nat stem b"left" in
+    let right := append Nat stem b"right" in
+    let arm (member : List Nat) : List Nat := flatten Nat [b"| ", member, b" => ", derive_quote member, b"\n"] in
+    let serialize := derive_definition prefix b"_serialize" (derive_argument subject name) b"String"
+      (flatten Nat [b"match ", subject, b" with\n", flatten Nat (map (List Nat) (List Nat) arm members), b"end"]) in
+    let branch (member : List Nat) : List Nat := flatten Nat [b"if prim_string_eq ", wire, b" ", derive_quote member,
+      b" then Just ", name, b" ", member, b" else\n"] in
+    let parse_def := derive_definition prefix b"_parse" (derive_argument wire b"String") (derive_result_type name)
+      (flatten Nat [flatten Nat (map (List Nat) (List Nat) branch members), derive_missing name]) in
+    let equal := derive_definition prefix b"_eq" (flatten Nat [derive_argument left name, derive_argument right name])
+      b"Bool" (flatten Nat [b"prim_string_eq (", prefix, b"_serialize ", left, b") (", prefix, b"_serialize ", right, b")"]) in
+    let values := derive_definition prefix b"_values" [] (append Nat b"List " name)
+      (flatten Nat [b"[", derive_join b", " members, b"]"]) in
+    flatten Nat [serialize, parse_def, equal, derive_hash_definition name prefix subject, values];
+
+private def derive_with_names (name prefix : List Nat) (declarations suffixes : List (List Nat))
+    (emit : List Nat -> Maybe (List Nat)) : Maybe (List Nat) :=
+    let outputs := map (List Nat) (List Nat) (append Nat prefix) suffixes in
+    let names := Cons (List Nat) name (append (List Nat) declarations outputs) in
+    if derive_distinct names then
+      match derive_local_stem (Cons (List Nat) prefix names) with
+      | Nothing => Nothing (List Nat)
+      | Just stem => emit stem
+      end
+    else Nothing (List Nat);
+
+def meta_derive (name prefix : List Nat) (shape : MetaShape) : Maybe (List Nat) :=
+    let suffixes : List (List Nat) := [b"_eq", b"_serialize", b"_parse", b"_hash"] in
+    if meta_identifier name && meta_identifier prefix then match shape with
+      | MetaEnum members =>
+          if notb (nullb (List Nat) members) && all (List Nat) meta_identifier members then
+            derive_with_names name prefix members (Cons (List Nat) b"_values" suffixes)
+              (fun (stem : List Nat) => Just (List Nat) (derive_enum name prefix stem members))
+          else Nothing (List Nat)
+      | MetaRecord ctor fields =>
+          if meta_identifier ctor then
+            let accessors := map RecField (List Nat) (fun (field : RecField) => let (MkRecField label _) := field in
+              flatten Nat [name, b"_", label]) fields in
+            derive_with_names name prefix (Cons (List Nat) ctor accessors) suffixes
+              (fun (stem : List Nat) => derive_record name prefix stem ctor fields)
+          else Nothing (List Nat)
+      | MetaInductive _ | MetaFunction _ _ | MetaParameterized _ _ => Nothing (List Nat)
+      end
+    else Nothing (List Nat);

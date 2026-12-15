@@ -1,0 +1,129 @@
+import "meta_schema_tokens.ouro";
+
+private def MetaBinders : Type := Pair (List (List Nat)) (List (List Nat));
+
+private def meta_header (state : InternState) (tokens : List Token) : Maybe (Pair MetaBinders (List Token)) :=
+    let absent := Nothing (Pair MetaBinders (List Token)) in
+    (fix scan (fuel : Nat) (xs : List Token) (names types : List (List Nat))
+        : Maybe (Pair MetaBinders (List Token)) :=
+      match xs with | Nil => absent | Cons t rest =>
+        if meta_token_colon t then Just (Pair MetaBinders (List Token)) (MkPair MetaBinders (List Token)
+            (MkPair (List (List Nat)) (List (List Nat)) (reverse_lin (List Nat) names) (reverse_lin (List Nat) types)) rest)
+        else if let TLparen := (t : Token) then match fuel with | Z => absent
+          | S next => match meta_token_cut meta_token_close rest with | Nothing => absent
+            | Just group => let (MkPair inner after) := group in
+              match meta_token_binder state names inner with | Nothing => absent
+              | Just binders => let (MkPair labels typ) := binders in
+                let newer := append (List Nat) (reverse_lin (List Nat) labels) names in
+                if any (List Nat) (fun (word : List Nat) => name_in word names) labels ||
+                    notb (nullb (List Nat) (drop (List Nat) 256 newer)) then absent
+                else scan next after newer (append (List Nat) (replicate (List Nat) typ (length (List Nat) labels)) types)
+              end end end
+        else absent end) 256 tokens [] [];
+
+private def meta_domain (state : InternState) (bound : List (List Nat)) (tokens : List Token)
+    : Maybe (Pair (List (List Nat)) (List Nat)) :=
+    let plain := fun (_ : Unit) => mapMaybe (List Nat) (Pair (List (List Nat)) (List Nat))
+      (MkPair (List (List Nat)) (List Nat) []) (meta_token_type state bound tokens) in
+    match tokens with | Nil => Nothing (Pair (List (List Nat)) (List Nat))
+    | Cons t rest => if let TLparen := (t : Token) then match meta_token_cut meta_token_close rest with
+        | Nothing => Nothing (Pair (List (List Nat)) (List Nat))
+        | Just group => let (MkPair inner after) := group in
+          if nullb Token after then match meta_token_binder state bound inner with | Nothing => plain MkUnit
+            | Just result => Just (Pair (List (List Nat)) (List Nat)) result end
+          else plain MkUnit end else plain MkUnit end;
+
+private def meta_signature_tokens (state : InternState) (bound : List (List Nat)) (tokens : List Token)
+    : Maybe (Pair (List (List Nat)) (List Nat)) :=
+    let absent := Nothing (Pair (List (List Nat)) (List Nat)) in
+    (fix scan (fuel : Nat) (xs : List Token) (scope args : List (List Nat))
+        : Maybe (Pair (List (List Nat)) (List Nat)) :=
+      let (MkPair domain rest) := meta_token_span meta_token_arrow xs in match (rest : List Token) with
+      | Nil => mapMaybe (List Nat) (Pair (List (List Nat)) (List Nat))
+          (MkPair (List (List Nat)) (List Nat) (reverse_lin (List Nat) args)) (meta_token_type state scope domain)
+      | Cons _ next_tokens => match fuel with | Z => absent
+        | S next => match meta_domain state scope domain with | Nothing => absent
+          | Just entry => let (MkPair names typ) := entry in
+            let count := if nullb (List Nat) names then 1 else length (List Nat) names in
+            let more := append (List Nat) (replicate (List Nat) typ count) args in
+            if nullb (List Nat) (drop (List Nat) 256 more) then scan next next_tokens (append (List Nat) names scope) more
+            else absent end end end) 256 tokens bound [];
+
+private def meta_ctor_table (state : InternState) (family : List Nat) (params : List (List Nat)) (tokens : List Token)
+    : Maybe MetaShape :=
+    let result := meta_join_type (Cons (List Nat) family params) in
+    let (MkPair members ending) := meta_token_span meta_token_semi tokens in
+    if notb (nullb Token (drop Token 1 ending)) || (nullb Token members && nullb Token ending) then Nothing MetaShape
+    else (fix scan (fuel : Nat) (xs : List Token)
+        (rows : List (Pair (List Nat) (List (List Nat)))) (names : List (List Nat)) (flat : Bool) : Maybe MetaShape :=
+      match xs with | Nil => if nullb (List Nat) params && flat then
+          Just MetaShape (MetaEnum (reverse_lin (List Nat) names))
+        else let ordered := reverse_lin (Pair (List Nat) (List (List Nat))) rows in
+          Just MetaShape (if nullb (List Nat) params then MetaInductive ordered else MetaParameterized params ordered)
+      | Cons bar rest => match fuel with | Z => Nothing MetaShape | S next =>
+        if meta_token_bar bar then match (rest : List Token) with | Nil => Nothing MetaShape
+          | Cons tag after_name => if let TIdent id := (tag : Token) then
+            let name := lexer_intern_name_bytes state id in
+            if notb (meta_identifier name) || name_in name names then Nothing MetaShape
+            else match (after_name : List Token) with | Nil => Nothing MetaShape
+              | Cons colon after => if meta_token_colon colon then
+                let (MkPair typ tail) := meta_token_span meta_token_bar after in
+                match meta_signature_tokens state [] typ with | Nothing => Nothing MetaShape
+                | Just signature => let (MkPair args out) := signature in
+                  if source_bytes_equal out result then scan next tail
+                    (Cons (Pair (List Nat) (List (List Nat))) (MkPair (List Nat) (List (List Nat)) name args) rows)
+                    (Cons (List Nat) name names) (flat && nullb (List Nat) args)
+                  else Nothing MetaShape end else Nothing MetaShape end
+            else Nothing MetaShape end else Nothing MetaShape end end) 256 members [] [] True;
+
+def meta_shape_source (keyword name body : List Nat) : Maybe MetaShape :=
+    let (MkPair head assignment) := take_until_coloneq body in
+    if nullb Nat assignment then Nothing MetaShape else
+    let value := source_skip_ws (drop Nat 2 assignment) in
+    match meta_schema_lex head with | Nothing => Nothing MetaShape
+    | Just chunk => let (MkPair state header) := chunk in
+      match meta_header state header with | Nothing => Nothing MetaShape
+      | Just parsed => let (MkPair binders typ) := parsed in let (MkPair names types) := binders in
+        if source_bytes_equal keyword w_def then
+          if nullb Nat value || source_starts [ch_semi_p] value then Nothing MetaShape
+          else match meta_signature_tokens state names typ with | Nothing => Nothing MetaShape
+            | Just signature => let (MkPair args out) := signature in let domains := append (List Nat) types args in
+              if nullb (List Nat) (drop (List Nat) 256 domains) then Just MetaShape (MetaFunction domains out)
+              else Nothing MetaShape end
+        else if notb (source_bytes_equal keyword w_inductive && nullb (List Nat) (drop (List Nat) 31 names) &&
+            all (List Nat) (source_bytes_equal b"Type") types) then Nothing MetaShape
+        else match meta_token_type state [] typ with | Nothing => Nothing MetaShape
+          | Just kind => if source_bytes_equal kind b"Type" then match meta_schema_lex value with | Nothing => Nothing MetaShape
+            | Just table => let (MkPair ctor_state ctors) := table in meta_ctor_table ctor_state name names ctors end
+            else Nothing MetaShape end
+      end end;
+
+def meta_private_group_names (keyword name body : List Nat) : Maybe (List (List Nat)) :=
+    let is_family := source_bytes_equal keyword w_inductive in
+    let (MkPair _ marker) := if is_family then take_until_coloneq body else take_until_word w_where body in
+    if nullb Nat marker then if is_family then Nothing (List (List Nat)) else Just (List (List Nat)) [name]
+    else let members := if is_family then drop Nat 2 marker else source_drop_prefix w_where marker in
+      match meta_schema_lex members with | Nothing => Nothing (List (List Nat))
+      | Just chunk => let (MkPair state tokens) := chunk in mapMaybe (List (List Nat)) (List (List Nat))
+          (Cons (List Nat) name) (meta_private_labels state tokens) end;
+
+private def meta_field_type (bytes : List Nat) : Maybe (List Nat) :=
+    if notb (nullb Nat (drop Nat 8192 bytes)) then Nothing (List Nat)
+    else match meta_schema_lex bytes with | Nothing => Nothing (List Nat)
+      | Just chunk => let (MkPair state tokens) := chunk in meta_token_type state [] tokens end;
+
+def meta_shape_record (info : RecInfo) (sort : List Nat) : Maybe MetaShape :=
+    let (MkRecInfo _ name ctor fields _) := info in
+    if notb (meta_identifier name && meta_identifier ctor) then Nothing MetaShape
+    else match meta_field_type sort with | Nothing => Nothing MetaShape
+      | Just kind => if notb (source_bytes_equal kind b"Type") then Nothing MetaShape
+        else (fix collect (fuel : Nat) (remaining : List RecField) (acc : List RecField) : Maybe MetaShape :=
+          match remaining with | Nil => Just MetaShape (MetaRecord ctor (reverse_lin RecField acc))
+          | Cons row rest => match fuel with | Z => Nothing MetaShape
+            | S next => let (MkRecField field typ) := row in
+              if meta_identifier field then match meta_field_type typ with | Nothing => Nothing MetaShape
+                | Just text => collect next rest (Cons RecField (MkRecField field text) acc) end
+              else Nothing MetaShape
+            end
+          end) 256 fields []
+      end;

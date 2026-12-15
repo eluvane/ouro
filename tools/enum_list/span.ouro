@@ -1,0 +1,117 @@
+import "model.ouro", "../../compiler/source_spans.ouro";
+import "../../std/collections.ouro" as Lists exposing (list_eq);
+
+private inductive EnumListSourceDecl : Type :=
+  | EnumListSourceDeclOf : Decl -> TokenSpans -> List Nat -> EnumListSourceDecl;
+
+private def enum_list_reparse (reader : Nat -> List Token -> Nat -> ParseResult Decl)
+    (fuel : Nat) (state : InternState) (bytes : List Nat) (range : Pair Nat Nat)
+    : Either EnumListError EnumListSourceDecl :=
+    let (MkPair first past) := range in
+    let invalid := Left EnumListError EnumListSourceDecl EnumListSpan in
+    if original_interval_valid (length Nat bytes) range then
+      let width := sub past first in
+      let fragment := take Nat width (drop Nat first bytes) in
+      let (MkLexSpanned result spans) := lex_spanned_import fuel fragment state in
+      match result with
+      | LexMalformed _ => Left EnumListError EnumListSourceDecl EnumListSyntax
+      | LexExhausted _ => Left EnumListError EnumListSourceDecl EnumListLimit
+      | LexOk tokens _ => match reader fuel tokens 0 with
+        | PErr _ => Left EnumListError EnumListSourceDecl EnumListSyntax
+        | POk decl tail consumed => match token_span_bytes spans 0 consumed with
+          | Nothing => invalid
+          | Just actual => if is_eof (peek tail) && source_slot_equal actual (MkPair Nat Nat 0 width) then
+              Right EnumListError EnumListSourceDecl (EnumListSourceDeclOf decl spans fragment)
+            else invalid
+          end
+        end
+      end
+    else invalid;
+
+private def enum_list_var_is (name : Nat) (expression : Expr) : Bool :=
+    if let EVar actual := lower_unspan expression then eqNat name actual else False;
+
+private def enum_list_same_ref (source actual : Expr) : Bool :=
+    if let EVar name := lower_unspan source then enum_list_var_is name actual else False;
+
+private def enum_list_same_ctor (source actual : Pair Nat Expr) : Bool :=
+    let (MkPair name annotation) := source in
+    let (MkPair other typ) := actual in
+    eqNat name other && enum_list_same_ref annotation typ;
+
+private def enum_list_same_family (source actual : Decl) : Bool :=
+    if let DInductive name params sort constructors marked := source then
+      if let DInductive other binders typ rows count := actual then
+        if let ESort level := lower_unspan sort then
+          if let ESort checked := lower_unspan typ then
+            eqNat name other && eqNat level checked && eqNat marked 0 && eqNat count 0 &&
+              nullb (Pair Nat Expr) params && nullb (Pair Nat Expr) binders &&
+              notb (nullb (Pair Nat Expr) rows) && list_eq (Pair Nat Expr) enum_list_same_ctor constructors rows
+          else False
+        else False
+      else False
+    else False;
+
+def enum_list_family_source (fuel : Nat) (state : InternState) (bytes : List Nat)
+    (range : Pair Nat Nat) (source : Decl) : Either EnumListError Unit :=
+    match enum_list_reparse (parse_inductive_decl parse) fuel state bytes range with
+    | Left error => Left EnumListError Unit error
+    | Right parsed => let (EnumListSourceDeclOf actual _ _) := parsed in
+      if enum_list_same_family source actual then Right EnumListError Unit MkUnit
+      else Left EnumListError Unit EnumListFamily
+    end;
+
+private def enum_list_same_annotation (family : Nat) (source actual : Expr) : Bool :=
+    if let EApp head element := lower_unspan source then
+      if let EApp constructor argument := lower_unspan actual then
+        enum_list_same_ref head constructor && enum_list_var_is family element && enum_list_var_is family argument
+      else False
+    else False;
+
+-- The parser drops comments and grouping parentheses. Check the original
+-- bytes before replacing the list so an edit cannot discard either.
+private def enum_list_literal_error : List Nat -> Maybe EnumListError :=
+    fix scan (bytes : List Nat) : Maybe EnumListError := match bytes with
+    | Nil => Nothing EnumListError
+    | Cons byte rest => if source_is_comment_after_head byte rest then Just EnumListError EnumListComment
+        else if source_is_ident_char byte || source_is_ws byte || eqNat byte 91 || eqNat byte 93 || eqNat byte 44 then
+          scan rest
+        else Just EnumListError EnumListSyntax
+    end;
+
+private def enum_list_literal_range (base : Nat) (fragment : List Nat) (spans : TokenSpans)
+    (source actual : Expr) : Either EnumListError (Pair Nat Nat) :=
+    let invalid := Left EnumListError (Pair Nat Nat) EnumListSyntax in
+    if let EList wanted := lower_unspan source then
+      if let ESpan first past inner := actual then
+        if let EList items := lower_unspan inner then
+          if list_eq Expr enum_list_same_ref wanted items then match token_span_bytes spans first past with
+            | Nothing => Left EnumListError (Pair Nat Nat) EnumListSpan
+            | Just local => let (MkPair start finish) := local in
+              let literal := take Nat (sub finish start) (drop Nat start fragment) in
+              match enum_list_literal_error literal with
+              | Just error => Left EnumListError (Pair Nat Nat) error
+              | Nothing => if eqNat (head Nat 0 literal) 91 && eqNat (last Nat 0 literal) 93 then
+                  Right EnumListError (Pair Nat Nat) (MkPair Nat Nat (add base start) (add base finish))
+                else invalid
+              end
+            end else invalid
+        else invalid
+      else invalid
+    else invalid;
+
+def enum_list_body_range (fuel : Nat) (state : InternState) (bytes : List Nat)
+    (range : Pair Nat Nat) (family : Nat) (source : Decl) : Either EnumListError (Pair Nat Nat) :=
+    let invalid := Left EnumListError (Pair Nat Nat) EnumListSyntax in
+    if let DDef name annotation body marked params := source then
+      match enum_list_reparse (parse_def_decl parse_spanned) fuel state bytes range with
+      | Left error => Left EnumListError (Pair Nat Nat) error
+      | Right parsed => let (EnumListSourceDeclOf actual spans fragment) := parsed in
+        if let DDef other typ value count binders := (actual : Decl) then
+          if eqNat name other && eqNat marked 0 && eqNat count 0 &&
+              nullb DefParam params && nullb DefParam binders && enum_list_same_annotation family annotation typ then
+            enum_list_literal_range (fst Nat Nat range) fragment spans body value
+          else invalid
+        else invalid
+      end
+    else invalid;

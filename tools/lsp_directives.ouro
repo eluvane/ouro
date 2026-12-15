@@ -1,0 +1,38 @@
+import "../std/json_types.ouro", "../std/listx.ouro", "../std/string.ouro";
+
+private inductive LspDirective : Type :=
+  | LspDirectiveOf : String -> String -> String -> LspDirective;
+
+private def lsp_directives : List LspDirective :=
+  [ LspDirectiveOf "assert" "#assert condition;"
+      "Check that a closed Boolean expression is true during compilation."
+  , LspDirectiveOf "derive" "#derive Name as prefix;"
+      "Generate equality, serialization, parsing and hashing for a public enum or record in this file. Import std/crypto.ouro."
+  , LspDirectiveOf "eval" "#eval(expression)"
+      "Compute a closed expression inside a definition. Local bindings are unavailable."
+  , LspDirectiveOf "macro" "#macro twice(x) := x + x;"
+      "Define a file-local expression macro after imports and before declarations."
+  , LspDirectiveOf "reflect" "#reflect Name as prefix;"
+      "Describe an earlier public declaration in this file as ordinary Ouro values."
+  ];
+
+def lsp_directive_completions (prefix : String) : List Json :=
+    let matches (entry : LspDirective) := let (LspDirectiveOf name _ _) := entry in str_starts name prefix in
+    map LspDirective Json (fun (entry : LspDirective) =>
+      let (LspDirectiveOf name signature docs) := entry in
+      JObj [ MkPair String Json "label" (JStr (str_concat "#" name))
+           , MkPair String Json "kind" (JNum "14")
+           , MkPair String Json "detail" (JStr signature)
+           , MkPair String Json "insertText" (JStr name)
+           , MkPair String Json "documentation" (JStr docs) ])
+      (filter LspDirective matches lsp_directives);
+
+def lsp_directive_hover (word : String) : Maybe Json :=
+    let matches (entry : LspDirective) := let (LspDirectiveOf name _ _) := entry in str_eq name word in
+    match find LspDirective matches lsp_directives with
+    | Nothing => Nothing Json
+    | Just entry => let (LspDirectiveOf _ signature docs) := entry in
+        let markup := str_cat4 "```ouro\n" signature "\n```\n\n" docs in
+        Just Json (JObj [MkPair String Json "contents" (JObj
+          [MkPair String Json "kind" (JStr "markdown"), MkPair String Json "value" (JStr markup)])])
+    end;

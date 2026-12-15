@@ -3,11 +3,12 @@
 
 -- @entry main
 
-import "lsp_process_model.ouro", "native_sibling.ouro", "../std/io.ouro", "../std/natx.ouro",
+import "lsp_process_model.ouro", "lsp_synthesis_request.ouro", "native_sibling.ouro", "../std/io.ouro", "../std/natx.ouro",
   "quality/json_surface.ouro", "quality/path_queue.ouro", "../std/fs.ouro", "../std/pathx.ouro";
 import "collect_core.ouro" as LspCollect;
 import "../compiler/preprocess_import.ouro" as LspImportSyntax;
 import "../compiler/pipeline_abi.ouro" as LspImportAbi;
+import "lsp_directives.ouro" as Directives exposing (lsp_directive_hover);
 
 -- Read headers one byte at a time. A larger read can block past the
 -- header terminator while it waits for body bytes.
@@ -460,7 +461,7 @@ private def lsp_index_walk (mode : LspIndexMode) (fuel : Nat) (root : String) (a
             | Nothing => go next groups seen_after rest entries
             | Just text => let (MkPair entry next_cache) := lsp_module_index_for mode path text entries in
                 do let! more := lsp_index_imports root entry seen_after;
-                   go next (lsp_add_symbol_group (lsp_module_symbols entry) groups)
+                   go next (lsp_add_symbol_group (lsp_imported_module_symbols entry) groups)
                      seen_after (path_queue_extend rest more) next_cache
             end
         end
@@ -615,7 +616,7 @@ private def lsp_lookup_selection (st : Lsp) (uri : String) (text : String) (name
                 | Just source =>
                     let (MkPair entry next) := lsp_module_index_for LspIndexRemember path source cache in
                     io_pure (Pair (Maybe Sym) (List LspModuleIndex))
-                      (MkPair (Maybe Sym) (List LspModuleIndex) (sym_find original (lsp_module_symbols entry)) next)
+                      (MkPair (Maybe Sym) (List LspModuleIndex) (sym_find original (lsp_imported_module_symbols entry)) next)
                 end
             end
         end
@@ -639,13 +640,29 @@ private def lsp_lookup_symbol (st : Lsp) (params : Json) : IO (Pair (Maybe Sym) 
       do let! index := lsp_index_with LspIndexRemember st uri;
          let (MkPair symbols cache) := index in
          io_pure (Pair (Maybe Sym) (List LspModuleIndex))
-           (MkPair (Maybe Sym) (List LspModuleIndex) (sym_find name symbols) cache);
+           (MkPair (Maybe Sym) (List LspModuleIndex) (lsp_symbol_at text line col name symbols) cache);
 
 def on_sym (st : Lsp) (msg : Json) (ok : Sym -> Json) : IO (Pair Lsp Bool) :=
     do let! lookup := lsp_lookup_symbol st (rpc_params msg);
        let (MkPair symbol cache) := lookup in
        let result : Json := match symbol with | Nothing => JNull | Just found => ok found end in
        lsp_reply_keep (lsp_with_navigation_cache st cache) msg result
+
+private def lsp_hover (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+    let params := rpc_params msg in
+    let uri := lsp_doc_uri params in
+    let text := lsp_text st uri in
+    let directive := if str_contains text "#" then
+        lsp_directive_at text (lsp_pos_line params) (lsp_pos_char params)
+      else Nothing String in
+    if let Just word := directive then
+      if let Just result := Directives.lsp_directive_hover word then
+        match! lsp_document_path (lsp_root st) uri with
+        | Nothing => lsp_reply_keep st msg JNull
+        | Just _ => lsp_reply_keep st msg result
+        end
+      else on_sym st msg hover_result
+    else on_sym st msg hover_result;
 
 def on_completion (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let params : Json := rpc_params msg in
@@ -658,6 +675,99 @@ def on_completion (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
            let result : Json := completion_result text (lsp_pos_line params) (lsp_pos_char params) syms in
            lsp_reply_keep (lsp_with_navigation_cache st cache) msg result
     end
+
+private def lsp_goal_error (st : Lsp) (msg code : Json) (message : String) : IO (Pair Lsp Bool) :=
+    do lsp_send (rpc_error (rpc_id msg) code message); lsp_keep st
+
+private def lsp_goal_run (arguments : List String) (packet : String) : IO (Either NativeSiblingError ProcResult) :=
+    let name := "ouro-synthesize.exe" in
+    let limits := ProcessCaptureLimitsOf (mul 30 1000) (mul 3 1024) 1 (mul 16 1024) (mul 4 1024) in
+    match! native_hosted_compiler_wrapper with
+    | Nothing => native_sibling_capture limits name arguments packet
+    | Just _ =>
+        do let! args := prim_argv;
+           let! image := prim_fs_realpath (nth String "" Z args);
+           match native_sibling_command image name arguments with
+           | Left error => io_pure (Either NativeSiblingError ProcResult) (Left NativeSiblingError ProcResult error)
+           | Right command => match! process_run_spec_captured_bounded_with_input limits command packet with
+             | Left error => io_pure (Either NativeSiblingError ProcResult)
+                 (Left NativeSiblingError ProcResult (NativeSiblingProcessError (command_program command) error))
+             | Right result => io_pure (Either NativeSiblingError ProcResult)
+                 (Right NativeSiblingError ProcResult (process_capture_proc_result result))
+             end
+           end
+    end
+
+private def lsp_goal_process (capture : Either NativeSiblingError ProcResult) : Either String (List (Pair String Json)) :=
+    let failed := Left String (List (Pair String Json)) in
+    let reply := Right String (List (Pair String Json)) in
+    let budget := reply (lsp_goal_fields "budget" []) in
+    match capture with
+    | Left error => let refused := failed (native_sibling_error_message error) in
+      if let NativeSiblingProcessError _ reason := (error : NativeSiblingError) then
+        if let ProcessCaptureTimedOut _ _ _ := (reason : ProcessCaptureError) then budget
+        else if let ProcessCaptureResourceLimit _ _ _ _ := (reason : ProcessCaptureError) then budget
+        else refused
+      else refused
+    | Right process => if proc_ok process && str_null (proc_stderr process) then
+        match lsp_goal_decode (proc_stdout process) with
+        | Just fields => reply fields
+        | Nothing => failed "invalid ouro-synthesize.exe response"
+        end
+      else failed (str_cat4 "ouro-synthesize.exe exit=" (str_of_nat (proc_code process)) " " (proc_stderr process))
+    end;
+
+private def lsp_goal_check (st : Lsp) (uri version : String) (start past : Nat)
+    : IO (Either String (List (Pair String Json))) :=
+    let failed (message : String) : IO (Either String (List (Pair String Json))) :=
+      io_pure (Either String (List (Pair String Json))) (Left String (List (Pair String Json)) message) in
+    match! lsp_document_path (lsp_root st) uri with
+    | Nothing => failed "synthesis document is outside the authorized workspace or unavailable"
+    | Just path => match! lsp_open_snapshot st with
+      | Left error => failed error
+      | Right documents => let packet := lsp_snapshot_packet documents in
+        let size := str_len packet in
+        if leb_nat size lsp_snapshot_byte_limit then
+          do let! reply := lsp_goal_run
+               [path_from_host path, str_of_nat size, version, str_of_nat start, str_of_nat past] packet;
+             io_pure (Either String (List (Pair String Json))) (lsp_goal_process reply)
+        else io_pure (Either String (List (Pair String Json)))
+          (Right String (List (Pair String Json)) (lsp_goal_fields "budget" []))
+      end
+    end
+
+private def lsp_goal_open (st : Lsp) (msg : Json) (uri : String) (requested : LspVersion)
+    (range : LspGoalRange) : IO (Pair Lsp Bool) :=
+    let (LspGoalRangeOf first column last past) := range in
+    let version := lsp_version_json requested in
+    let document := JObj [MkPair String Json "uri" (JStr uri), MkPair String Json "version" version] in
+    let fields := [MkPair String Json "textDocument" document, MkPair String Json "range" (lsp_range first column last past)] in
+    let reply (outcome : List (Pair String Json)) : IO (Pair Lsp Bool) :=
+      lsp_reply_keep st msg (JObj (append (Pair String Json) fields outcome)) in
+    let unavailable := lsp_goal_error st msg rpc_err_invalid_params "synthesis requires a versioned open document" in
+    if let Just source := lsp_document_source st uri then
+      if let Just current := lsp_document_version st uri then
+        if lsp_version_lt requested current || lsp_version_lt current requested then reply (lsp_goal_fields "stale" [])
+        else match lsp_goal_bytes source range with
+          | Nothing => lsp_goal_error st msg rpc_err_invalid_params "range must lie on UTF-16 boundaries in the open document"
+          | Just bytes => let (MkPair start finish) := bytes in
+            match! lsp_goal_check st uri (gate_json_print version) start finish with
+            | Left error => lsp_goal_error st msg rpc_err_internal error
+            | Right result => reply result
+            end
+          end
+      else unavailable
+    else unavailable
+
+private def on_synthesize (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+    if lsp_message_is_notification msg then lsp_keep st
+    else let params := rpc_params msg in
+      let invalid := lsp_goal_error st msg rpc_err_invalid_params "expected textDocument.uri, integer version and nonempty range" in
+      if let Just version := lsp_version_from_json (json_field (json_field params "textDocument") "version") then
+        if let Just range := lsp_goal_range (json_field params "range") then
+          lsp_goal_open st msg (lsp_doc_uri params) version range
+        else invalid
+      else invalid
 
 -- Formatting delegates to the sibling formatter (see tools/lsp_model.ouro for
 -- why it is not linked in). The buffer is written to a scratch file first, so
@@ -733,7 +843,7 @@ def lsp_dispatch_more (st : Lsp) (msg : Json) (m : String) : IO (Pair Lsp Bool) 
     if str_eq m "textDocument/documentSymbol" then on_document_symbol st msg
     else if str_eq m "workspace/symbol" then on_workspace_symbol st msg
       else if str_eq m "workspace/didChangeWatchedFiles" then on_watched_files st msg
-        else on_unknown st msg;
+        else if str_eq m "ouro/synthesize" then on_synthesize st msg else on_unknown st msg;
 
 def lsp_dispatch (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let m : String := rpc_method msg in
@@ -747,7 +857,7 @@ def lsp_dispatch (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
             else if str_eq m "textDocument/didChange" then on_did_change st msg
               else if str_eq m "textDocument/didSave" then on_did_save st msg
                 else if str_eq m "textDocument/didClose" then on_did_close st msg
-                  else if str_eq m "textDocument/hover" then on_sym st msg hover_result
+                  else if str_eq m "textDocument/hover" then lsp_hover st msg
                     else if str_eq m "textDocument/definition" then on_sym st msg location_result
                       else if str_eq m "textDocument/completion" then on_completion st msg
                         else if str_eq m "textDocument/formatting" then on_formatting st msg

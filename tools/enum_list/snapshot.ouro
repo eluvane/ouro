@@ -1,0 +1,74 @@
+import "../collect_core.ouro", "snapshot_limits.ouro";
+import "../native_release_model.ouro" as ReleasePath exposing (native_release_path_valid);
+
+private inductive EnumSnapshotState : Type :=
+  | EnumSnapshotStateOf : Nat -> Nat -> List (Pair String String) -> EnumSnapshotState;
+
+private def enum_snapshot_contains (state : EnumSnapshotState) (path : String) : Bool :=
+    let (EnumSnapshotStateOf _ _ files) := state in
+    any (Pair String String)
+      (fun (item : Pair String String) => let (MkPair name _) := item in str_eq path name) files;
+
+private def enum_snapshot_charge (state : EnumSnapshotState) (source : String) : EnumSnapshotState :=
+    let (EnumSnapshotStateOf slots bytes files) := state in
+    EnumSnapshotStateOf (sub slots 1) (sub bytes (str_len source)) files;
+
+private def enum_snapshot_record (state : EnumSnapshotState) (path source : String) : EnumSnapshotState :=
+    let (EnumSnapshotStateOf slots bytes files) := state in
+    EnumSnapshotStateOf slots bytes (Cons (Pair String String) (MkPair String String path source) files);
+
+private def enum_snapshot_read (read : Nat -> String -> IO (Either String String))
+    (state : EnumSnapshotState) (path : String) : IO (Either String String) :=
+    let (EnumSnapshotStateOf slots bytes _) := state in
+    if eq_nat slots 0 then io_pure (Either String String)
+      (Left String String (str_concat "snapshot file budget exceeded at " path))
+    else match! read bytes path with
+      | Left error => io_pure (Either String String) (Left String String error)
+      | Right source => io_pure (Either String String)
+          (if leb_nat (str_len source) bytes then Right String String source
+           else Left String String (str_concat "snapshot byte budget exceeded at " path))
+      end;
+
+def enum_list_capture_with (read : Nat -> String -> IO (Either String String))
+    (slots bytes : Nat) (root : String) : IO (Either String (List (Pair String String))) :=
+    match! collect_visit_with EnumSnapshotState (enum_snapshot_read read) enum_snapshot_contains
+      enum_snapshot_charge enum_snapshot_record (S slots) (EnumSnapshotStateOf slots bytes []) [] root with
+    | Left error => io_pure (Either String (List (Pair String String))) (Left String (List (Pair String String)) error)
+    | Right state => let (EnumSnapshotStateOf _ _ files) := state in io_pure (Either String (List (Pair String String)))
+        (Right String (List (Pair String String)) (reverse_lin (Pair String String) files))
+    end;
+
+private def enum_list_local_file (path : String) : IO Bool :=
+    if ReleasePath.native_release_path_valid path && str_ends path ".ouro" then
+      (fix walk (parts : List String) (parent : String) : IO Bool := match parts with
+        | Nil => io_pure Bool False
+        | Cons part rest => let current := if str_null parent then part else fs_child parent part in
+            match! fs_kind_checked current with
+            | Left _ => io_pure Bool False
+            | Right kind => match kind with
+              | FsRegularFile => io_pure Bool (nullb String rest)
+              | FsDirectory => walk rest current
+              | FsPathUnavailable | FsUnsafeEntry => io_pure Bool False
+              end
+            end
+        end) (path_split path) ""
+    else io_pure Bool False;
+
+private def enum_list_read (read : Nat -> String -> IO (Either String String))
+    (project : String) (cap : Nat) (path : String) : IO (Either String String) :=
+    let refused := io_pure (Either String String)
+      (Left String String (str_concat "expected a local regular Ouro file at " path)) in
+    match! enum_list_local_file path with
+    | False => refused
+    | True => let expected := collect_path_normalize (fs_child project path) in
+        do let! actual := prim_fs_realpath path;
+           if str_eq expected (collect_path_normalize actual) then read cap path else refused
+    end;
+
+def enum_list_snapshot_with (read : Nat -> String -> IO (Either String String))
+    (root : String) : IO (Either String (List (Pair String String))) :=
+    do let! project := prim_fs_realpath ".";
+       if path_is_abs project then enum_list_capture_with (enum_list_read read project)
+         enum_list_file_limit enum_list_byte_limit root
+       else io_pure (Either String (List (Pair String String)))
+         (Left String (List (Pair String String)) "snapshot could not resolve the project directory")

@@ -1,0 +1,122 @@
+import "checked_words.ouro", "numeric_types.ouro", "../std/collections.ouro";
+
+inductive Win64Scalar : Type :=
+  | Win64U8 : Win64Scalar | Win64I8 : Win64Scalar
+  | Win64U16 : Win64Scalar | Win64I16 : Win64Scalar
+  | Win64U32 : Win64Scalar | Win64I32 : Win64Scalar | Win64F32 : Win64Scalar
+  | Win64U64 : Win64Scalar | Win64I64 : Win64Scalar | Win64F64 : Win64Scalar
+  | Win64USize : Win64Scalar | Win64Pointer : Win64Scalar;
+
+inductive Win64LayoutError : Type :=
+  | Win64EmptyRecord : Win64LayoutError | Win64EmptyArray : Win64LayoutError
+  | Win64SizeOverflow : Win64LayoutError | Win64ExpectedRecord : Win64LayoutError
+  | Win64ExpectedArray : Win64LayoutError | Win64MissingField : Win64LayoutError
+  | Win64IndexOutOfBounds : Win64LayoutError | Win64WrongScalar : Win64LayoutError
+  | Win64NullAddress : Win64LayoutError | Win64BufferTooSmall : Win64LayoutError
+  | Win64AddressOverflow : Win64LayoutError | Win64MisalignedAddress : Win64LayoutError;
+
+def win64_scalar_type (kind : Win64Scalar) : Type := match kind with
+    | Win64U8 => U8 | Win64I8 => I8 | Win64U16 => U16 | Win64I16 => I16
+    | Win64U32 => U32 | Win64I32 => I32 | Win64F32 => F32
+    | Win64U64 => U64 | Win64I64 => I64 | Win64F64 => F64
+    | Win64USize => USize | Win64Pointer => RawPtr U8 end;
+
+private def win64_scalar_tag (kind : Win64Scalar) : Nat := match kind with
+    | Win64U8 => 0 | Win64I8 => 1 | Win64U16 => 2 | Win64I16 => 3
+    | Win64U32 => 4 | Win64I32 => 5 | Win64F32 => 6 | Win64U64 => 7
+    | Win64I64 => 8 | Win64F64 => 9 | Win64USize => 10 | Win64Pointer => 11 end;
+
+private def win64_scalar_width (kind : Win64Scalar) : USize := match kind with
+    | Win64U8 | Win64I8 => usize_literal 1
+    | Win64U16 | Win64I16 => usize_literal 2
+    | Win64U32 | Win64I32 | Win64F32 => usize_literal 4
+    | Win64U64 | Win64I64 | Win64F64 | Win64USize | Win64Pointer => usize_literal 8 end;
+
+private inductive Win64LayoutNode : Type :=
+  | Win64WordNode : Win64Scalar -> Win64LayoutNode
+  | Win64RecordNode : USize -> USize -> List (Pair USize Win64LayoutNode) -> Win64LayoutNode
+  | Win64ArrayNode : USize -> USize -> USize -> Win64LayoutNode -> Win64LayoutNode;
+
+def Win64Layout : Type := Win64LayoutNode;
+
+def win64_scalar_layout (kind : Win64Scalar) : Win64Layout := Win64WordNode kind;
+
+def win64_layout_size (layout : Win64Layout) : USize := match layout with
+    | Win64WordNode kind => win64_scalar_width kind
+    | Win64RecordNode size _ _ => size | Win64ArrayNode size _ _ _ => size end;
+
+def win64_layout_alignment (layout : Win64Layout) : USize := match layout with
+    | Win64WordNode kind => win64_scalar_width kind
+    | Win64RecordNode _ alignment _ => alignment | Win64ArrayNode _ alignment _ _ => alignment end;
+
+def win64_layout_is_scalar (kind : Win64Scalar) (layout : Win64Layout) : Bool := match layout with
+    | Win64WordNode actual => eq_nat (win64_scalar_tag kind) (win64_scalar_tag actual)
+    | Win64RecordNode _ _ _ | Win64ArrayNode _ _ _ _ => False end;
+
+def win64_array_layout (element : Win64Layout) (count : USize) : Either Win64LayoutError Win64Layout :=
+    if usize_equal count (usize_literal 0) then Left Win64LayoutError Win64Layout Win64EmptyArray
+    else match usize_mul_checked (win64_layout_size element) count with
+      | Nothing => Left Win64LayoutError Win64Layout Win64SizeOverflow
+      | Just size => Right Win64LayoutError Win64Layout (Win64ArrayNode size (win64_layout_alignment element) count element)
+      end;
+
+-- For a power-of-two alignment the low bits of -offset give the padding.
+-- Adding only those bytes also accepts an already aligned maximum offset.
+private def win64_pad (offset alignment : USize) : Maybe USize :=
+    let mask := usize_sub alignment (usize_literal 1) in
+    let padding := usize_and (usize_sub (usize_literal 0) offset) mask in
+    usize_add_checked offset padding;
+
+def win64_struct_layout (fields : List Win64Layout) : Either Win64LayoutError Win64Layout :=
+    let invalid := Left Win64LayoutError Win64Layout Win64SizeOverflow in
+    if nullb Win64Layout fields then Left Win64LayoutError Win64Layout Win64EmptyRecord
+    else (fix place (rest : List Win64Layout) (past alignment : USize)
+        (placed : List (Pair USize Win64Layout)) : Either Win64LayoutError Win64Layout := match rest with
+      | Nil => match win64_pad past alignment with | Nothing => invalid | Just size =>
+          Right Win64LayoutError Win64Layout
+            (Win64RecordNode size alignment (reverse_lin (Pair USize Win64Layout) placed)) end
+      | Cons field tail =>
+          let required := win64_layout_alignment field in
+          match win64_pad past required with | Nothing => invalid | Just start =>
+            match usize_add_checked start (win64_layout_size field) with | Nothing => invalid | Just next =>
+              place tail next (if usize_less alignment required then required else alignment)
+                (Cons (Pair USize Win64Layout) (MkPair USize Win64Layout start field) placed)
+            end end
+      end) fields (usize_literal 0) (usize_literal 1) [];
+
+private inductive Win64LocationData : Type :=
+  | Win64Located : Win64Layout -> USize -> Win64Layout -> Win64LocationData;
+
+def Win64Location : Type := Win64LocationData;
+
+def win64_root (layout : Win64Layout) : Win64Location := Win64Located layout (usize_literal 0) layout;
+
+def win64_root_layout (location : Win64Location) : Win64Layout :=
+    let (Win64Located root _ _) := location in root;
+
+def win64_member_layout (location : Win64Location) : Win64Layout :=
+    let (Win64Located _ _ layout) := location in layout;
+
+def win64_offset (location : Win64Location) : USize := let (Win64Located _ offset _) := location in offset;
+
+private def win64_member (parent : Win64Location) (delta : USize) (layout : Win64Layout)
+    : Either Win64LayoutError Win64Location :=
+    match usize_add_checked (win64_offset parent) delta with
+    | Just offset => Right Win64LayoutError Win64Location (Win64Located (win64_root_layout parent) offset layout)
+    | Nothing => Left Win64LayoutError Win64Location Win64SizeOverflow end;
+
+def win64_field (parent : Win64Location) (index : Nat) : Either Win64LayoutError Win64Location :=
+    match win64_member_layout parent with
+    | Win64RecordNode _ _ fields => match nth_maybe (Pair USize Win64Layout) index fields with
+        | Nothing => Left Win64LayoutError Win64Location Win64MissingField
+        | Just slot => let (MkPair delta field) := slot in win64_member parent delta field end
+    | Win64WordNode _ | Win64ArrayNode _ _ _ _ => Left Win64LayoutError Win64Location Win64ExpectedRecord end;
+
+def win64_element (parent : Win64Location) (index : USize) : Either Win64LayoutError Win64Location :=
+    match win64_member_layout parent with
+    | Win64ArrayNode _ _ count element => if usize_less index count then
+        match usize_mul_checked index (win64_layout_size element) with
+        | Nothing => Left Win64LayoutError Win64Location Win64SizeOverflow
+        | Just delta => win64_member parent delta element end
+      else Left Win64LayoutError Win64Location Win64IndexOutOfBounds
+    | Win64WordNode _ | Win64RecordNode _ _ _ => Left Win64LayoutError Win64Location Win64ExpectedArray end;

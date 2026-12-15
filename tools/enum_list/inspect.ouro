@@ -1,0 +1,121 @@
+import "model.ouro", "core.ouro", "span.ouro", "../../compiler/incremental_units.ouro";
+
+inductive EnumListBinding : Type :=
+  | EnumListBindingOf : Decl -> Entry -> Pair Nat Nat -> EnumListBinding;
+
+private def enum_list_unique (A : Type) (matches : List A) : Either EnumListError A :=
+    match matches with
+    | Nil => Left EnumListError A EnumListOwner
+    | Cons value rest => match rest with
+      | Nil => Right EnumListError A value
+      | Cons _ _ => Left EnumListError A EnumListOwner
+      end
+    end;
+
+def enum_list_source (path : List Nat) (files : EnumListFiles) : Either EnumListError (List Nat) :=
+    let rows := filter (Pair (List Nat) (List Nat))
+      (fun (item : Pair (List Nat) (List Nat)) => let (MkPair name _) := item in source_bytes_equal path name)
+      files in
+    match enum_list_unique (Pair (List Nat) (List Nat)) rows with
+    | Left error => Left EnumListError (List Nat) error
+    | Right row => let (MkPair _ bytes) := row in Right EnumListError (List Nat) bytes
+    end;
+
+def enum_list_bind (packet : CheckedSourcePacket) (rows : List OwnedSourceOccurrence)
+    (owner kind name : Nat) : Either EnumListError EnumListBinding :=
+    let slot := MkPair Nat Nat kind name in
+    let occurrences := filter OwnedSourceOccurrence
+      (fun (row : OwnedSourceOccurrence) => let (OwnedSourceOccurrenceOf unit captured) := row in
+        let (MkPair occurrence _) := captured in
+        let (ParsedSourceOccurrenceOf decl _) := occurrence in
+        andb (eqNat unit owner) (source_slot_equal slot (source_decl_slot decl))) rows in
+    let owners := filter SourceCheckedOwner
+      (fun (row : SourceCheckedOwner) => let (SourceCheckedOwnerOf _ origin) := row in
+        match origin with | Nothing => False
+        | Just location => let (MkPair unit original) := location in
+          andb (eqNat unit owner) (source_slot_equal slot original) end)
+      (checked_source_packet_owners packet) in
+    let? (Left, Right) : Either EnumListError EnumListBinding do
+      let found : OwnedSourceOccurrence := (enum_list_unique OwnedSourceOccurrence occurrences)?;
+      let checked : SourceCheckedOwner := (enum_list_unique SourceCheckedOwner owners)?;
+      let bound : EnumListBinding := (let (OwnedSourceOccurrenceOf _ captured) := found in
+        let (MkPair occurrence origin) := captured in
+        let (ParsedSourceOccurrenceOf decl _) := occurrence in
+        let (SourceCheckedOwnerOf entry _) := checked in
+        match origin with
+        | Nothing => Left EnumListError EnumListBinding EnumListSpan
+        | Just envelope => let (OriginalEnvelopeOf interval inherited) := envelope in
+          if inherited then Left EnumListError EnumListBinding EnumListSpan
+          else Right EnumListError EnumListBinding (EnumListBindingOf decl entry interval)
+        end)?;
+      bound
+    end;
+
+private def enum_list_project (fuel unit : Nat) (bytes : List Nat) (state : InternState)
+    (packet : CheckedSourcePacket) (family target : EnumListBinding) : Either EnumListError EnumListSpec :=
+    let (EnumListBindingOf source accepted family_range) := family in
+    let (EnumListBindingOf decl entry parent) := target in
+    let (MkPair _ family_name) := source_decl_slot source in
+    let (MkPair _ target_name) := source_decl_slot decl in
+    let subject := EnumListSubjectOf (str_of_id state unit) (name_of_id state family_name)
+      (name_of_id state target_name) family_range in
+    let (MkPair _ past) := family_range in
+    let (MkPair first _) := parent in
+    if notb (leb_nat past first) then Left EnumListError EnumListSpec EnumListTarget
+    else let? (Left, Right) : Either EnumListError EnumListSpec do
+      (enum_list_family_source fuel state bytes family_range source)?;
+      let interval : Pair Nat Nat := (enum_list_body_range fuel state bytes parent family_name decl)?;
+      let core : EnumListCore := (enum_list_core
+        (checked_program_entries (checked_source_packet_program packet)) accepted entry source)?;
+      let spec : EnumListSpec := (let (EnumListCoreOf ids mismatch) := core in
+        let names := map Nat (List Nat) (name_of_id state) ids in
+        if any (List Nat) (nullb Nat) names then Left EnumListError EnumListSpec EnumListFamily
+        else Right EnumListError EnumListSpec (EnumListSpecOf subject names parent interval mismatch))?;
+      spec
+    end;
+
+private def enum_list_select (fuel : Nat) (bytes : List Nat) (state : InternState)
+    (packet : CheckedSourcePacket) (metadata : SourceOriginMetadata) (unit family target : Nat)
+    : Either EnumListError EnumListSpec :=
+    let (SourceOriginMetadataOf locations _) := metadata in
+    let (MkPair _ rows) := locations in
+    let? (Left, Right) : Either EnumListError EnumListSpec do
+      let source : EnumListBinding := (enum_list_bind packet rows unit 2 family)?;
+      let destination : EnumListBinding := (enum_list_bind packet rows unit 0 target)?;
+      let result : EnumListSpec := (enum_list_project fuel unit bytes state packet source destination)?;
+      result
+    end;
+
+private def enum_list_checked (compiled : SourceOriginCompilation) (fuel : Nat)
+    (path family target bytes : List Nat)
+    : Either EnumListError EnumListSpec :=
+      let (MkPair result state) := source_origin_compilation_original compiled in
+      match result with
+      | SourceErr failure => Left EnumListError EnumListSpec (EnumListRejected failure state)
+      | SourceOk packet => match source_origin_compilation_metadata compiled with
+        | Left error => Left EnumListError EnumListSpec (EnumListOrigin error)
+        | Right metadata => let (MkIntern names _ _ _) := state in
+          if let Just owner := pipeline_literal_id state path then
+            if let Just type_id := source_lookup_id names family then
+              if let Just def_id := source_lookup_id names target then
+                enum_list_select fuel bytes state packet metadata owner type_id def_id
+              else Left EnumListError EnumListSpec EnumListTarget
+            else Left EnumListError EnumListSpec EnumListFamily
+          else Left EnumListError EnumListSpec EnumListOwner
+        end
+      end;
+
+def enum_list_analyze_cached (cache : SourceUnitCache) (fuel : Nat) (path family target : List Nat)
+    (files : EnumListFiles) : Pair SourceUnitCache (Either EnumListError EnumListSpec) :=
+    let reply := MkPair SourceUnitCache (Either EnumListError EnumListSpec) in
+    match enum_list_source path files with
+    | Left error => reply cache (Left EnumListError EnumListSpec error)
+    | Right bytes =>
+        let (MkPair next compiled) := compile_source_units_cached cache fuel path files in
+        reply next (enum_list_checked compiled fuel path family target bytes)
+    end;
+
+def enum_list_analyze (fuel : Nat) (path family target : List Nat) (files : EnumListFiles)
+    : Either EnumListError EnumListSpec :=
+    snd SourceUnitCache (Either EnumListError EnumListSpec)
+      (enum_list_analyze_cached empty_source_unit_cache fuel path family target files);

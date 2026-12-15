@@ -1,0 +1,70 @@
+import "meta_model.ouro";
+
+-- Both metadata grammars exclude quotes and backslashes before printing.
+private def reflect_spelling (name : List Nat) : List Nat :=
+    flatten Nat [b"b\"", name, b"\""];
+
+private def reflect_list (values : List (List Nat)) : List Nat :=
+    flatten Nat [b"[", flatten Nat (intersperse (List Nat) b", " values), b"]"];
+
+private def reflect_names (names : List (List Nat)) : List Nat :=
+    reflect_list (map (List Nat) (List Nat) reflect_spelling names);
+
+private def reflect_pair (left_type right_type left right : List Nat) : List Nat :=
+    flatten Nat [b"MkPair ", left_type, b" ", right_type, b" ", left, b" ", right];
+
+private def reflect_def (prefix suffix annotation value : List Nat) : List Nat :=
+    flatten Nat [b"def ", prefix, suffix, b" : ", annotation, b" := ", value, b";\n"];
+
+private def reflect_constructor_table (prefix : List Nat)
+    (rows : List (Pair (List Nat) (List (List Nat)))) : List Nat :=
+    let constructor (row : Pair (List Nat) (List (List Nat))) : List Nat :=
+      let (MkPair name arguments) := row in
+      reflect_pair b"(List Nat)" b"(List (List Nat))" (reflect_spelling name) (reflect_names arguments) in
+    reflect_def prefix [] b"List (Pair (List Nat) (List (List Nat)))"
+      (reflect_list (map (Pair (List Nat) (List (List Nat))) (List Nat) constructor rows));
+
+private def reflect_public_ctor (row : Pair (List Nat) (List (List Nat))) : Bool :=
+    let (MkPair ctor args) := row in meta_identifier ctor && all (List Nat) meta_public_type args;
+
+private def reflect_record_table (prefix ctor : List Nat) (fields : List RecField) : List Nat :=
+    let field (item : RecField) : List Nat := let (MkRecField name typ) := item in
+      reflect_pair b"(List Nat)" b"(List Nat)" (reflect_spelling name) (reflect_spelling typ) in
+    append Nat (reflect_def prefix b"_constructor" b"List Nat" (reflect_spelling ctor))
+      (reflect_def prefix [] b"List (Pair (List Nat) (List Nat))"
+        (reflect_list (map RecField (List Nat) field fields)));
+
+def meta_reflect (name prefix : List Nat) (shape : MetaShape) : Maybe (List Nat) :=
+    let publish (kind body : List Nat) : Maybe (List Nat) := Just (List Nat) (flatten Nat
+      [reflect_def prefix b"_name" b"List Nat" (reflect_spelling name),
+       reflect_def prefix b"_kind" b"List Nat" (reflect_spelling kind), body]) in
+    if meta_identifier name && meta_identifier prefix then match shape with
+      | MetaEnum members => if all (List Nat) meta_identifier members then
+          let rows := map (List Nat) (Pair (List Nat) (List (List Nat)))
+            (fun (member : List Nat) => MkPair (List Nat) (List (List Nat)) member []) members in
+          publish b"enum" (reflect_constructor_table prefix rows)
+        else Nothing (List Nat)
+      | MetaInductive rows =>
+          if all (Pair (List Nat) (List (List Nat))) reflect_public_ctor rows then
+            publish b"inductive" (reflect_constructor_table prefix rows)
+          else Nothing (List Nat)
+      | MetaParameterized parameters rows =>
+          if all (List Nat) meta_identifier parameters &&
+              all (Pair (List Nat) (List (List Nat))) reflect_public_ctor rows then
+            let digits := map Nat Nat (add 48) (to_digits (length (List Nat) parameters)) in
+            publish b"parameterized" (flatten Nat
+              [reflect_def prefix b"_parameters" b"List (List Nat)" (reflect_names parameters),
+               reflect_def prefix b"_parameter_count" b"Nat" digits, reflect_constructor_table prefix rows])
+          else Nothing (List Nat)
+      | MetaRecord ctor fields =>
+          if meta_identifier ctor && all RecField (fun (item : RecField) =>
+              let (MkRecField label typ) := item in meta_identifier label && meta_public_type typ) fields then
+            publish b"record" (reflect_record_table prefix ctor fields)
+          else Nothing (List Nat)
+      | MetaFunction arguments result =>
+          if meta_public_type result && all (List Nat) meta_public_type arguments then
+            publish b"function" (reflect_def prefix [] b"Pair (List (List Nat)) (List Nat)"
+              (reflect_pair b"(List (List Nat))" b"(List Nat)" (reflect_names arguments) (reflect_spelling result)))
+          else Nothing (List Nat)
+      end
+    else Nothing (List Nat);

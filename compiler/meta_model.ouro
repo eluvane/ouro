@@ -1,0 +1,31 @@
+import "preprocess_record_decls.ouro", "lexer.ouro";
+
+inductive MetaShape : Type :=
+  | MetaEnum : List (List Nat) -> MetaShape
+  | MetaRecord : List Nat -> List RecField -> MetaShape
+  | MetaFunction : List (List Nat) -> List Nat -> MetaShape
+  | MetaInductive : List (Pair (List Nat) (List (List Nat))) -> MetaShape
+  | MetaParameterized : List (List Nat) -> List (Pair (List Nat) (List (List Nat))) -> MetaShape;
+
+def meta_identifier (name : List Nat) : Bool :=
+    match name with | Nil => False
+    | Cons first rest =>
+      if notb (source_is_ident_start first) || notb (nullb Nat (drop Nat 256 name)) then False
+      else if notb (all Nat source_is_ident_char rest) || source_starts b"_ouro_" name then False
+      else if name_in name [b"open", b"as", b"exposing", b"static", b"for"] then False
+      else match classify_ident name with | Just _ => False
+        | Nothing => match starts_with_Type name with
+          | Nothing => True | Just suffix => notb (all_digits suffix) end end
+    end;
+
+def meta_type_word (word : List Nat) : Bool :=
+    source_bytes_equal word b"Type" || meta_identifier word;
+
+def meta_public_type (text : List Nat) : Bool :=
+    (fix scan (fuel : Nat) (xs : List Nat) : Bool := match fuel with
+      | Z => False
+      | S next => let (MkPair word rest) := source_take_ident xs in
+          if notb (meta_type_word word) then False
+          else match rest with | Nil => True
+            | Cons separator tail => eqNat separator 32 && scan next tail end
+      end) 32 text;

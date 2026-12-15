@@ -433,6 +433,28 @@ class ScopedHostExports(unittest.TestCase):
         ):
             native.hook_emission_scopes(original, units)
 
+    def test_synthesis_scope_only_wraps_the_private_worker(self):
+        owner, entry = "tools/lsp_synthesis.ouro", "tools/entry.ouro"
+        units = [owner, entry]
+        name = "synthesis_cached_packet"
+        function = f"def {name} (a b c : Nat) : Nat := add a (add b c);\n"
+        definitions = {owner: "private " + function, entry: function}
+        original = source(((f"_ouro_m_0_{name}", 7), (name, 8)), arities={7: 3, 8: 3})
+        closure = fixture_scope_closure(units, definitions)
+        with patch.object(native.frontend, "collect_units_many", side_effect=closure):
+            installed = native.hook_emission_scopes(original, units)
+            self.assertIn("ouro_c7=ouro_wrap_settled3(ouro_clos(ouro_f7_,env));", installed)
+            self.assertIn("ouro_c8=ouro_clos(ouro_f8_,env);", installed)
+            self.assertEqual(native.hook_emission_scopes(installed, units, installed=True), installed)
+            with self.assertRaisesRegex(RuntimeError, f"installed {name} getter"):
+                native.hook_emission_scopes(original, units, installed=True)
+        definitions[owner] = function
+        with (
+            patch.object(native.frontend, "collect_units_many", side_effect=fixture_scope_closure(units, definitions)),
+            self.assertRaisesRegex(RuntimeError, f"non-private source declaration {name}"),
+        ):
+            native.hook_emission_scopes(original, units)
+
     def test_exact_append_and_identity(self):
         for module, default in (("", False), ("_pl", True)):
             with self.subTest(module=module):

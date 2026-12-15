@@ -620,6 +620,14 @@ def hook_emission_scopes(text: str, units: list[str], *, installed: bool = False
         for name, getter in bindings.items():
             original = hook_named_getter(original, name, "ouro_wrap_quality_pure",
                                          installed=installed, scoped_getter=getter)
+    synthesis = "tools/lsp_synthesis.ouro"
+    if synthesis in units:
+        name = "synthesis_cached_packet"
+        getter = packer.scoped_host_export_getters(
+            original, units, canonical_units, entry, sources, ((name, name, (synthesis,)),),
+            export_index=export_index, private_getters=True)[name]
+        original = hook_named_getter(original, name, "ouro_wrap_settled3",
+                                     installed=installed, scoped_getter=getter)
     capable = ((packer.MODULE_LOOKUP_OWNER in units or packer.LOWER_LOCAL_LOOKUP_OWNER in units)
                and frontend.module_lookup_capability((ROOT / "runtime/frontend_link.c").read_text(encoding="utf-8")))
     if packer.MODULE_LOOKUP_OWNER in units and capable:
