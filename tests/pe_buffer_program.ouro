@@ -1,0 +1,63 @@
+import "../compiler/systems/checked.ouro", "../tools/test/native_pe_section.ouro",
+  "../std/collections.ouro", "../std/num.ouro", "../std/string.ouro";
+
+private intrinsic pe_buffer_shift_right : U32 -> U32 -> U32 := "ouro.u32.shr";
+private intrinsic pe_buffer_word_value : U32 -> Nat := "ouro.u32.to_nat.bits";
+private intrinsic pe_buffer_byte_value : U8 -> Nat := "ouro.u8.to_nat.bits";
+
+private def pe_buffer_low_byte (word : U32) : U8 := u8_literal (pe_buffer_word_value word);
+
+private def pe_buffer_word_le (word : U32) : List U8 :=
+    [pe_buffer_low_byte word, pe_buffer_low_byte (pe_buffer_shift_right word 8),
+     pe_buffer_low_byte (pe_buffer_shift_right word 16), pe_buffer_low_byte (pe_buffer_shift_right word 24)];
+
+private def pe_buffer_section_bytes : List U8 :=
+    let name : List U8 := map Nat U8 (fun (code : Nat) => u8_literal code) (str_codes ".idata") in
+    let raw_size : U32 := u32_literal (mul 2 256) in
+    let fields : List U32 := [raw_size, u32_literal (mul 16 256), raw_size, raw_size] in
+    flatten U8 [name, replicate U8 (u8_literal 0) 2, concat_map U32 U8 pe_buffer_word_le fields,
+      replicate U8 (u8_literal 0) 16];
+
+def pe_buffer_expected_bytes : List Nat :=
+    [46, 105, 100, 97, 116, 97, 0, 0,
+     0, 2, 0, 0, 0, 16, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+def pe_buffer_with_moved_owner (body : List SysOp) : List SysOp :=
+    [SysWithBuffer 0 SystemsBufferU8 40 (Cons SysOp (SysMove 0 1) body)];
+
+private def pe_buffer_writes : List SysOp :=
+    map_indexed U8 SysOp (fun (index : Nat) (byte : U8) =>
+      SysAccessBuffer 2 (SysStore index (SystemsBufferByte byte))) pe_buffer_section_bytes;
+
+def pe_buffer_success : List SysOp :=
+    pe_buffer_with_moved_owner [SysWithLoan SysExclusive 1 2 pe_buffer_writes,
+      SysWithLoan SysShared 1 3
+        (map Nat SysOp (fun (index : Nat) => SysAccessBuffer 3 (SysLoad index)) (nat_range_count 0 40))];
+
+def pe_buffer_raised : List SysOp :=
+    pe_buffer_with_moved_owner [SysWithLoan SysExclusive 1 2
+      (append SysOp (take SysOp 20 pe_buffer_writes) [SysRaise 71])];
+
+private def pe_buffer_read_byte (value : SystemsBufferScalar) : Maybe Nat :=
+    match value with
+    | SystemsBufferByte byte => Just Nat (pe_buffer_byte_value byte)
+    | SystemsBufferWord _ => Nothing Nat
+    end;
+
+def pe_buffer_matches_section (observed : List SystemsBufferScalar) : Bool :=
+    match list_traverse_maybe SystemsBufferScalar Nat pe_buffer_read_byte observed with
+    | Nothing => False
+    | Just bytes =>
+      let raw_size := u32_literal (mul 2 256) in
+      list_eq Nat eq_nat bytes pe_buffer_expected_bytes &&
+        (match immutable_u8_view (str_of_codes bytes) 0 40 with
+         | Left _ => False
+         | Right view => match native_pe_decode_section view 0 with
+           | Left _ => False
+           | Right header => let (NativePeSectionHeaderOf size rva raw start) := header in
+             u32_equal size raw_size && u32_equal rva (u32_literal (mul 16 256)) &&
+               u32_equal raw raw_size && u32_equal start raw_size
+           end
+         end)
+    end;

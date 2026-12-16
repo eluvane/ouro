@@ -11,13 +11,16 @@ the [pipeline](architecture.md#main-layers) to the
 
 - [Addition and structural recursion](../README.md#quick-start)
 - [Tutorial](../samples/tutorial/README.md), [example gallery](../samples/examples/README.md) and [IO demos](../samples/demo/README.md)
-- [Practical programs](practical_programs.md) and [application walkthrough](practical_application_surface.md)
+- [Practical programs](practical_programs.md) and [application walkthrough](practical_programs.md#build-and-use-the-sample-data-cli)
 - [Standard library guide](practical_stdlib.md) and [generated signatures by module](api/README.md)
 - [Scientific tools](../samples/scientific/README.md) and [bioinformatics](../samples/bioinformatics/README.md)
 
 ## Language
 
 - [Surface syntax](syntax.md) and [desugaring rules](language/ergonomic_syntax.md)
+- [Expression macros](syntax.md#expression-macros), [declaration reflection](syntax.md#declaration-reflection),
+  [derived operations](syntax.md#deriving-operations) and [compile-time expressions](syntax.md#compile-time-expressions-and-assertions)
+- [Checked buffer ranges](architecture.md#checked-buffer-ranges) and [Win64 structure layout](architecture.md#win64-structure-layout)
 - [Dependent functions](syntax.md#definitions-and-dependent-functions),
   [pattern matching](syntax.md#inductive-data-and-pattern-matching) and
   [structural recursion](syntax.md#structural-recursion)
@@ -38,7 +41,7 @@ the [pipeline](architecture.md#main-layers) to the
 
 - [Quality tools and policy](quality.md), [diagnostic registry](quality.md#diagnostic-registry) and [structural checks](quality.md#repository-structural-gate)
 - [Shed semantic lint](clippy_grade_firewall.md)
-- [Collection and string composition diagnostics](clippy_collections_performance.md)
+- [Collection and string composition diagnostics](clippy_grade_firewall.md#collection-and-string-composition-diagnostics)
 - [Analyzer implementation](../tools/analyze/README.md)
 
 ## Compiler and trust
@@ -52,6 +55,7 @@ the [pipeline](architecture.md#main-layers) to the
 
 ## Performance and research
 
+- [Checked language experiments, implementation map and tests](research/optimization_contracts.md#checked-language-experiments)
 - [Optimization guidelines](code_optimization.md), [benchmarks](build.md#benchmarks) and [CI timing reports](ci.md#performance-evidence)
 - [Optimization contracts and dependencies](research/optimization_contracts.md)
 - [Conversion during source checks](research/cold_conversion.md)

@@ -125,7 +125,7 @@ def native_argv() -> list[str] | None:
 def run_native(argv: list[str], source: str, language: str) -> dict:
     payload = json.dumps({"source": source, "language": language},
                          ensure_ascii=False, separators=(",", ":"))
-    process = subprocess.run(argv, input=payload, capture_output=True, text=True,
+    process = subprocess.run(argv, input=payload, capture_output=True, encoding="utf-8",
                              cwd=ROOT, timeout=600)
     if process.returncode not in {0, 2}:
         raise ValueError(

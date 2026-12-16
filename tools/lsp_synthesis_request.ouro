@@ -1,0 +1,164 @@
+import "lsp_text_encoding.ouro", "quality/json_surface.ouro", "../std/jsonrpc.ouro";
+import "../compiler/token.ouro" as GoalTokens exposing (token_keyword_table);
+import "../std/collections.ouro" as GoalLists exposing (list_traverse_maybe);
+
+inductive LspGoalRange : Type :=
+  | LspGoalRangeOf : Nat -> Nat -> Nat -> Nat -> LspGoalRange;
+
+def lsp_goal_number (value : Json) : Maybe Nat :=
+    if let JNum digits := value then
+      if leb_nat (str_len digits) 10 then
+        if let Just number := parse_nat digits then
+          if str_eq digits (str_of_nat number) then Just Nat number else Nothing Nat
+        else Nothing Nat
+      else Nothing Nat
+    else Nothing Nat;
+
+private def lsp_goal_point (value : Json) : Maybe (Pair Nat Nat) :=
+    if let Just line := lsp_goal_number (json_field value "line") then
+      mapMaybe Nat (Pair Nat Nat) (MkPair Nat Nat line) (lsp_goal_number (json_field value "character"))
+    else Nothing (Pair Nat Nat);
+
+def lsp_goal_range (range : Json) : Maybe LspGoalRange :=
+    if let Just start := lsp_goal_point (json_field range "start") then
+      if let Just finish := lsp_goal_point (json_field range "end") then
+        let (MkPair first column) := start in
+        let (MkPair last past) := finish in
+        if first < last || (first == last && column < past) then
+          Just LspGoalRange (LspGoalRangeOf first column last past)
+        else Nothing LspGoalRange
+      else Nothing LspGoalRange
+    else Nothing LspGoalRange;
+
+private def lsp_goal_offset (lines : List String) (line column : Nat) : Maybe Nat :=
+    (fix scan (pending : List String) (count offset : Nat) : Maybe Nat := match pending with
+      | Nil => Nothing Nat
+      | Cons raw rest => match count with
+        | S next => scan rest next (add offset (S (str_len raw)))
+        | Z => let text := lsp_line_at pending Z in
+          if let Just byte := lsp_byte_column text column then
+            if let Just actual := lsp_utf16_column text byte False then
+              if eq_nat actual column then Just Nat (add offset byte) else Nothing Nat
+            else Nothing Nat
+          else Nothing Nat
+        end
+      end) lines line Z;
+
+def lsp_goal_bytes (source : String) (range : LspGoalRange) : Maybe (Pair Nat Nat) :=
+    let (LspGoalRangeOf first column last past) := range in
+    let lines := str_lines source in
+    if let Just start := lsp_goal_offset lines first column then
+      mapMaybe Nat (Pair Nat Nat) (MkPair Nat Nat start) (lsp_goal_offset lines last past)
+    else Nothing (Pair Nat Nat);
+
+def lsp_goal_fields (status : String) (names : List String) : List (Pair String Json) :=
+    [MkPair String Json "status" (JStr status), MkPair String Json "candidates" (JArr (map String Json JStr names))];
+
+def lsp_goal_failure_fields (code detail : Nat) : List (Pair String Json) :=
+    append (Pair String Json) (lsp_goal_fields "rejected" [])
+      [MkPair String Json "code" (json_num code), MkPair String Json "detail" (json_num detail)];
+
+def lsp_goal_packet (fields : List (Pair String Json)) : Json :=
+    JObj (Cons (Pair String Json) (MkPair String Json "kind" (JStr "ouro.synthesis.v1")) fields);
+
+private def lsp_goal_identifier (input : List Nat) : Maybe (List Nat) :=
+    let invalid := Nothing (List Nat) in
+    match input with
+    | Nil => invalid
+    | Cons first _ => if source_is_ident_start first then
+        let (MkPair name tail) := source_take_ident input in
+        let text := str_of_codes name in
+        -- The import lexer handles holes, open and universes outside the keyword table.
+        if str_eq text "_" || str_eq text "open" then invalid
+        else if str_starts text "Type" && all Nat source_is_digit (drop Nat 4 name) then invalid
+        else if let Just _ := source_lookup_id GoalTokens.token_keyword_table name then invalid
+        else Just (List Nat) tail
+      else invalid
+    end;
+
+private def lsp_goal_punctuation (byte : Nat) (input : List Nat) : Maybe (List Nat) :=
+    match input with
+    | Nil => Nothing (List Nat)
+    | Cons first tail => if eq_nat byte first then Just (List Nat) tail else Nothing (List Nat)
+    end;
+
+private def lsp_goal_optional_argument (read : List Nat -> Maybe (List Nat))
+    (input : List Nat) : Maybe (List Nat) :=
+    match lsp_goal_punctuation source_ch_space input with
+    | Just tail => read tail
+    | Nothing => Just (List Nat) input
+    end;
+
+private def lsp_goal_grouped_call (read : List Nat -> Maybe (List Nat))
+    (input : List Nat) : Maybe (List Nat) :=
+    let? (Nothing, Just) : Maybe (List Nat) do
+      let head : List Nat := (lsp_goal_identifier input)?;
+      let arguments : List Nat := (lsp_goal_punctuation source_ch_space head)?;
+      let first : List Nat := (read arguments)?;
+      let last : List Nat := (lsp_goal_optional_argument read first)?;
+      let tail : List Nat := (lsp_goal_punctuation 41 last)?;
+      tail
+    end;
+
+private def lsp_goal_argument (input : List Nat) : Maybe (List Nat) :=
+    match lsp_goal_punctuation 40 input with
+    | Nothing => lsp_goal_identifier input
+    | Just inner => lsp_goal_grouped_call lsp_goal_identifier inner
+    end;
+
+private def lsp_goal_term (text : String) : Bool :=
+    if ltb_nat 256 (str_len text) then False
+    else let input := str_codes text in
+      let parsed := match lsp_goal_punctuation 40 input with
+        | Just inner => lsp_goal_grouped_call lsp_goal_argument inner
+        | Nothing => let? (Nothing, Just) : Maybe (List Nat) do
+            let head : List Nat := (lsp_goal_identifier input)?;
+            let first : List Nat := (lsp_goal_optional_argument lsp_goal_argument head)?;
+            let tail : List Nat := (lsp_goal_optional_argument lsp_goal_argument first)?;
+            tail
+          end
+        end in
+      if let Just tail := parsed then nullb Nat tail else False;
+
+def lsp_goal_checked_choices (ambiguous : Bool) (terms : List String) : Maybe (List (Pair String Json)) :=
+    let invalid := Nothing (List (Pair String Json)) in
+    if nullb String (drop String 8 terms) then
+      let count := length String terms in
+      let right_count := if ambiguous then 1 < count else eq_nat count 1 in
+      if right_count && eq_nat count (length String (nub String str_eq terms)) && all String lsp_goal_term terms then
+        Just (List (Pair String Json)) (lsp_goal_fields (if ambiguous then "ambiguous" else "unique") terms)
+      else invalid
+    else invalid;
+
+private def lsp_goal_outcome (packet : Json) (status : String) (names : List String)
+    : Maybe (List (Pair String Json)) :=
+    let invalid := Nothing (List (Pair String Json)) in
+    if str_eq status "unique" then lsp_goal_checked_choices False names
+    else if str_eq status "ambiguous" then lsp_goal_checked_choices True names
+    else if notb (nullb String names) then invalid
+    else if str_eq status "rejected" then
+        if let Just code := lsp_goal_number (json_field packet "code") then
+          if let Just detail := lsp_goal_number (json_field packet "detail") then
+            Just (List (Pair String Json)) (lsp_goal_failure_fields code detail)
+          else invalid
+        else invalid
+    else if elem String str_eq status ["noSolution", "budget", "stale", "unsupported"] then
+      Just (List (Pair String Json)) (lsp_goal_fields status [])
+    else invalid;
+
+def lsp_goal_decode (body : String) : Maybe (List (Pair String Json)) :=
+    let invalid := Nothing (List (Pair String Json)) in
+    if let Just packet := gate_parse_json body then
+      if str_eq (json_field_str packet "kind" "") "ouro.synthesis.v1" then
+        if let Just rows := gate_jsonx_get_array packet "candidates" then
+          if nullb Json (drop Json 8 rows) then
+            if let Just names := GoalLists.list_traverse_maybe Json String gate_jsonx_as_string rows then
+              let status := json_field_str packet "status" "" in
+              if eq_nat (length (Pair String Json) (json_pairs packet)) (if str_eq status "rejected" then 5 else 3) then
+                lsp_goal_outcome packet status names
+              else invalid
+            else invalid
+          else invalid
+        else invalid
+      else invalid
+    else invalid;

@@ -223,6 +223,18 @@ class StructuralContracts(unittest.TestCase):
                      ('def a(x):\n    return [x for x in x]\n', 'def b(y):\n    return [y for x in y]\n')]:
             self.assertNotIn(DUP, rules(scan({'a.py': a, 'b.py': b})))
 
+    def test_python_clone_respects_sync_and_async_calls(self):
+        body = 'def f(x):\n    if x < 1: return 0\n    return x + 1\n'
+        other = body.replace('f(x)', 'g(x)')
+        for prefix in ('', 'async '):
+            self.assertIn(DUP, rules(scan({'a.py': prefix + body, 'b.py': prefix + other})))
+        mixed = scan({'a.py': body, 'b.py': 'async ' + other})
+        self.assertNotIn(DUP, rules(mixed))
+        suggestions = [f for f in mixed['findings'] if f['rule_id'] == 'STRUCT_PARALLEL_SEMANTICS']
+        self.assertEqual([(f['members'], f['severity']) for f in suggestions], [(['a.py#f', 'b.py#g'], 'info')])
+        wrapper = 'async def _wrapped(x):\n    return work(x)\ndef work(x):\n    return x + 1\n_wrapped(1)\n'
+        self.assertNotIn('STRUCT_PASS_THROUGH_WRAPPER', rules(scan({'a.py': wrapper})))
+
     def test_python_extraction_reuses_function_and_module_walks(self):
         import structural_quality_legacy as legacy
 
@@ -486,6 +498,50 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
     def test_dead_ouro_type(self):
         self.assertIn('STRUCT_UNUSED_TYPE', rules(scan({'tools/a.ouro': 'inductive Unused : Type := | UnusedC : Unused;'})))
         self.assertNotIn('STRUCT_UNUSED_TYPE', rules(scan({'std/a.ouro': 'inductive Public : Type := | PublicC : Public;'})))
+
+    def test_private_ouro_definition_requires_a_reference_in_its_owner(self):
+        path = 'compiler/a.ouro'
+        source = 'private def slot (n : Nat) : Nat := n;\n'
+        for peer, text in (
+            ('compiler/b.ouro', 'def main (slot : Nat) : Nat := slot;'),
+            ('compiler/b.ouro', 'private def slot : Nat := 7; def main : Nat := slot;'),
+            ('compiler/b.ouro', 'def main : String := "slot";'),
+            ('compiler/b.ouro', 'def main : Nat := slot 7;'),
+            ('README.md', 'slot'),
+        ):
+            for modifier in ('private def', 'private static def'):
+                with self.subTest(peer=peer, text=text, modifier=modifier):
+                    report = scan({path: source.replace('private def', modifier), peer: text})
+                    unused = [f for f in report['findings'] if f['rule_id'] == 'STRUCT_UNUSED_DEF']
+                    self.assertEqual([(f['members'], f['evidence']['incoming_references']) for f in unused],
+                                     [([path + '#slot'], [])])
+        for program in (source + 'def main : Nat := slot 7;', '-- @entry slot\n' + source):
+            self.assertNotIn('STRUCT_UNUSED_DEF', rules(scan({path: program})))
+
+    def test_private_ouro_type_is_reachable_through_its_own_members(self):
+        types = [
+            ('private inductive Item : Type := | Pick : Item;', 'Pick'),
+            ('private record Item : Type where x : Nat; end;', 'MkItem'),
+            ('private record Item : Type where constructor Build; x : Nat; end;', 'Build'),
+            ('private record Item : Type where x : Nat; end;', 'Item_x'),
+        ]
+        for declaration, member in types:
+            with self.subTest(member=member):
+                use = 'def main := ' + member + ';'
+                self.assertNotIn('STRUCT_UNUSED_TYPE', rules(scan({'compiler/a.ouro': declaration + '\n' + use})))
+                self.assertIn('STRUCT_UNUSED_TYPE', rules(scan({'compiler/a.ouro': declaration, 'compiler/b.ouro': use})))
+
+    def test_managed_runtime_lookup_keeps_the_private_worker(self):
+        target = 'runtime/platform/windows_thread_worker.ouro'
+        owner = 'compiler/native/managed_parallel_u32.ouro'
+        lookup = 'import "managed_runtime_symbols.ouro";\ndef main := managed_runtime_symbol "worker";'
+        sources = {target: 'private def worker : Nat := 0;', owner: lookup}
+        self.assertNotIn('STRUCT_UNUSED_DEF', rules(scan(sources)))
+        for text in (lookup.replace('managed_runtime_symbol "worker"', '"worker"'),
+                     lookup.replace('managed_runtime_symbols.ouro', 'other.ouro'),
+                     lookup.replace('def main', 'private def managed_runtime_symbol (s : String) := s;\ndef main')):
+            sources[owner] = text
+            self.assertIn('STRUCT_UNUSED_DEF', rules(scan(sources)))
 
     def test_legacy_fallback_and_platform_boundary(self):
         source = 'def run(x):\n    try:\n        return native(x)\n    except OSError:\n        return legacy(x)\n'

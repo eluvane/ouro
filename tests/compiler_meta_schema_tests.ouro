@@ -1,0 +1,101 @@
+-- @entry main
+import "../compiler/meta_schema.ouro", "../std/collections.ouro", "../std/test.ouro";
+
+private def meta_test_words : List (List Nat) -> List (List Nat) -> Bool :=
+    list_eq (List Nat) source_bytes_equal;
+
+private def meta_test_row (expected actual : Pair (List Nat) (List (List Nat))) : Bool :=
+    let (MkPair name args) := expected in let (MkPair label types) := actual in
+    source_bytes_equal name label && meta_test_words args types;
+
+private def meta_test_field (expected actual : RecField) : Bool :=
+    let (MkRecField name typ) := expected in let (MkRecField label body) := actual in
+    source_bytes_equal name label && source_bytes_equal typ body;
+
+private def meta_test_absent (before name : List Nat) : Bool :=
+    if let Just _ := meta_lookup before name then False else True;
+
+private def meta_test_enum : Bool :=
+    let before := b"import \"x.ouro\"; -- inductive Choice : Type := | Fake : Choice;\ninductive Choice : Type := | Zed : Choice | Alpha : Choice; #reflect Choice as old; #derive Choice as other;" in
+    match meta_lookup before b"Choice" with | Nothing => False
+    | Just shape => if let MetaEnum names := (shape : MetaShape) then meta_test_words names [b"Zed", b"Alpha"] else False end;
+
+private def meta_test_record : Bool :=
+    let before := b"record Table : Type where\n constructor ReadTable; tag : Nat; cells : List   Nat; end;" in
+    match meta_lookup before b"Table" with | Nothing => False
+    | Just shape => if let MetaRecord ctor fields := (shape : MetaShape) then
+        source_bytes_equal ctor b"ReadTable" &&
+        list_eq RecField meta_test_field fields [MkRecField b"tag" b"Nat", MkRecField b"cells" b"List Nat"]
+      else False end;
+
+private def meta_test_empty : Bool :=
+    let before := b"private inductive Hidden : Type := ; inductive Empty : Type := ;" in
+    match meta_lookup before b"Empty" with | Nothing => False
+    | Just shape => if let MetaEnum members := (shape : MetaShape) then nullb (List Nat) members else False end;
+
+private def meta_test_function : Bool :=
+    let before := b"def hint : String := \"; private def keep : Nat := Z;\"; def keep (x y : Nat) (items : List Nat) : List Nat := items;" in
+    match meta_lookup before b"keep" with | Nothing => False
+    | Just shape => if let MetaFunction args result := (shape : MetaShape) then
+        meta_test_words args [b"Nat", b"Nat", b"List Nat"] && source_bytes_equal result b"List Nat"
+      else False end;
+
+private def meta_test_record_body : Bool :=
+    let before := b"record Row : Type where tag : Nat; end; def row (tag : Nat) : Row := { tag };" in
+    match meta_lookup before b"row" with | Nothing => False
+    | Just shape => if let MetaFunction args result := (shape : MetaShape) then
+        meta_test_words args [b"Nat"] && source_bytes_equal result b"Row" else False end;
+
+private def meta_test_variants : Bool :=
+    let before := b"inductive Gate : Type := | Idle : Gate | Mark : Nat -> List Nat -> Gate;" in
+    let wanted : List (Pair (List Nat) (List (List Nat))) :=
+      [MkPair (List Nat) (List (List Nat)) b"Idle" [], MkPair (List Nat) (List (List Nat)) b"Mark" [b"Nat", b"List Nat"]] in
+    match meta_lookup before b"Gate" with | Nothing => False
+    | Just shape => if let MetaInductive rows := (shape : MetaShape) then
+        list_eq (Pair (List Nat) (List (List Nat))) meta_test_row wanted rows
+      else False end;
+
+private def meta_test_parameters : Bool :=
+    let before := b"inductive Same (A : Type) (x : A) : A -> Type := | Refl : Same A x x; inductive Boxed (A B : Type) : Type := | Box : A -> List B -> Boxed A B;" in
+    match meta_lookup before b"Boxed" with | Nothing => False
+    | Just shape => if let MetaParameterized params rows := (shape : MetaShape) then
+        meta_test_words params [b"A", b"B"] && list_eq (Pair (List Nat) (List (List Nat))) meta_test_row
+          [MkPair (List Nat) (List (List Nat)) b"Box" [b"A", b"List B"]] rows
+      else False end;
+
+private def meta_test_hidden : Bool :=
+    let before := b"private inductive Hidden : Type := | H : Hidden; inductive Exposed : Type := | Wrap : List Hidden -> Exposed; def leak (x : Hidden) : Hidden := x;" in
+    meta_test_absent before b"Hidden" && meta_test_absent before b"Exposed" && meta_test_absent before b"leak";
+
+private def meta_test_limits : Bool :=
+    let word := replicate Nat 97 256 in
+    let typ := flatten Nat (intersperse (List Nat) [32] (replicate (List Nat) b"T" 32)) in
+    meta_identifier word && notb (meta_identifier (Cons Nat 97 word)) &&
+      meta_public_type typ && notb (meta_public_type (append Nat typ b" T"));
+
+def main : IO Unit := test_run
+    [ assert_true "metadata preserves nullary constructor order after earlier directives" meta_test_enum
+    , assert_true "public and private empty families retain their declaration terminator" meta_test_empty
+    , assert_true "records expose their original constructor and normalized field types" meta_test_record
+    , assert_true "grouped arguments retain arity and string contents cannot declare names" meta_test_function
+    , assert_true "record literal bodies preserve the source function signature" meta_test_record_body
+    , assert_true "data constructors retain their field types" meta_test_variants
+    , assert_true "type parameters retain their order and the full result family" meta_test_parameters
+    , assert_true "private declarations and references in public signatures stay hidden" meta_test_hidden
+    , assert_true "a function argument cannot stand in for a closed type"
+        (meta_test_absent b"def id (A : Type) (x : A) : A := x;" b"id")
+    , assert_true "parentheses preserve the structure of nested type applications"
+        (meta_test_absent b"def nested : List (List Nat) := [];" b"nested")
+    , assert_true "an indexed family needs an index-aware reflection query"
+        (meta_test_absent b"inductive Same (A : Type) (x : A) : A -> Type := | Refl : Same A x x;" b"Same")
+    , assert_true "the complete constructor result must apply matching parameters"
+        (meta_test_absent b"inductive Swap (A B : Type) : Type := | Bad : Swap B A;" b"Swap")
+    , assert_true "imported and forward names have no local source declaration"
+        (meta_test_absent b"import \"other.ouro\"; #assert True;" b"FromImport")
+    , assert_true "two selected declarations are ambiguous"
+        (meta_test_absent b"def same : Nat := Z; def same : Nat := Z;" b"same")
+    , assert_true "metadata rejects punctuation and reserved identifiers"
+        (notb (meta_identifier b"_") && notb (meta_identifier b"add;") && notb (meta_identifier b"Type1") &&
+          notb (meta_public_type b"Nat -> Nat") && meta_public_type b"List Nat")
+    , assert_true "identifiers and type terms respect their exact size limits" meta_test_limits
+    ];

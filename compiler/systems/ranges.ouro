@@ -1,0 +1,98 @@
+import "checked.ouro";
+
+record SystemsBufferRange : Type where
+  start : Nat;
+  count : Nat;
+end;
+
+inductive SystemsRangeOp : Type :=
+  | BufferRangeFill : SystemsBufferRange -> SystemsBufferScalar -> SystemsRangeOp
+  | BufferRangeCopyIn : SystemsBufferRange -> List SystemsBufferScalar -> SystemsRangeOp
+  | BufferRangeRead : SystemsBufferRange -> SystemsRangeOp;
+
+inductive SystemsRangeIssue : Type :=
+  | BufferRangeOutside : Nat -> SystemsBufferRange -> SystemsRangeIssue
+  | BufferRangeSourceLength : Nat -> SystemsRangeIssue
+  | BufferRangeOperationLimit : SystemsRangeIssue;
+
+inductive SystemsRangeError : Type :=
+  | BufferRangeExtent : SystemsBufferIssue -> SystemsRangeError
+  | BufferRangeAt : Nat -> SystemsRangeIssue -> SystemsRangeError
+  | BufferRangeRejected : SystemsDiagnostic -> SystemsRangeError;
+
+private def buffer_range_inside (extent : Nat) (range : SystemsBufferRange) : Bool :=
+    let (MkSystemsBufferRange start count) := range in
+    andb (leb_nat start extent) (leb_nat count (sub extent start));
+
+def systems_buffer_subrange (outer inner : SystemsBufferRange)
+    : Either SystemsRangeIssue SystemsBufferRange :=
+    let capacity := SystemsBufferRange_count outer in
+    if buffer_range_inside capacity inner then
+      Right SystemsRangeIssue SystemsBufferRange
+        (MkSystemsBufferRange (SystemsBufferRange_start outer + SystemsBufferRange_start inner)
+          (SystemsBufferRange_count inner))
+    else Left SystemsRangeIssue SystemsBufferRange (BufferRangeOutside capacity inner);
+
+private def buffer_operation_range (operation : SystemsRangeOp) : SystemsBufferRange :=
+    match operation with
+    | BufferRangeFill range _ => range
+    | BufferRangeCopyIn range _ => range
+    | BufferRangeRead range => range
+    end;
+
+private def buffer_range_accesses (loan start count : Nat) (access : Nat -> SysAccess) : List SysOp :=
+    (fix collect (remaining index : Nat) : List SysOp := match remaining with
+      | Z => []
+      | S rest => Cons SysOp (SysAccessBuffer loan (access index)) (collect rest (S index))
+      end) count start;
+
+private def buffer_range_copy (loan start count : Nat) (values : List SystemsBufferScalar)
+    : Either SystemsRangeIssue (List SysOp) :=
+    (fix copy (remaining index : Nat) (source : List SystemsBufferScalar) (reversed : List SysOp)
+        : Either SystemsRangeIssue (List SysOp) := match remaining, source with
+      | Z, Nil => Right SystemsRangeIssue (List SysOp) (reverse_lin SysOp reversed)
+      | Z, Cons _ _ => Left SystemsRangeIssue (List SysOp) (BufferRangeSourceLength count)
+      | S _, Nil => Left SystemsRangeIssue (List SysOp) (BufferRangeSourceLength count)
+      | S rest, Cons value tail => copy rest (S index) tail
+          (Cons SysOp (SysAccessBuffer loan (SysStore index value)) reversed)
+      end) count start values [];
+
+private def buffer_range_plan (extent owner loan budget : Nat) (operation : SystemsRangeOp)
+    : Either SystemsRangeIssue SysOp :=
+    let range : SystemsBufferRange := buffer_operation_range operation in
+    let (MkSystemsBufferRange start count) := range in
+    if notb (buffer_range_inside extent range) then Left SystemsRangeIssue SysOp (BufferRangeOutside extent range)
+    -- Even an empty range consumes one loan in the checked program.
+    else if leb_nat budget count then Left SystemsRangeIssue SysOp BufferRangeOperationLimit
+    else match operation with
+      | BufferRangeFill _ scalar => Right SystemsRangeIssue SysOp (SysWithLoan SysExclusive owner loan
+          (buffer_range_accesses loan start count (fun (index : Nat) => SysStore index scalar)))
+      | BufferRangeRead _ => Right SystemsRangeIssue SysOp (SysWithLoan SysShared owner loan
+          (buffer_range_accesses loan start count (fun (index : Nat) => SysLoad index)))
+      | BufferRangeCopyIn _ values => match buffer_range_copy loan start count values with
+        | Left issue => Left SystemsRangeIssue SysOp issue
+        | Right body => Right SystemsRangeIssue SysOp (SysWithLoan SysExclusive owner loan body)
+        end
+      end;
+
+def systems_buffer_range_loan (extent owner loan : Nat) (operation : SystemsRangeOp)
+    : Either SystemsRangeIssue SysOp :=
+    buffer_range_plan extent owner loan (sub systems_buffer_max_operations 1) operation;
+
+def systems_buffer_check_ranges (layout : SystemsBufferLayout) (extent : Nat) (operations : List SystemsRangeOp)
+    : Either SystemsRangeError Sys :=
+    match systems_buffer_check_extent layout extent with
+    | Left issue => Left SystemsRangeError Sys (BufferRangeExtent issue)
+    | Right _ => (fix collect (pending : List SystemsRangeOp) (loan budget : Nat) (reversed : List SysOp)
+        : Either SystemsRangeError Sys := match pending with
+      | Nil => match systems_check [SysWithBuffer 0 layout extent (reverse_lin SysOp reversed)] with
+        | Left diagnostic => Left SystemsRangeError Sys (BufferRangeRejected diagnostic)
+        | Right program => Right SystemsRangeError Sys program
+        end
+      | Cons operation rest => match buffer_range_plan extent 0 loan budget operation with
+        | Left issue => Left SystemsRangeError Sys (BufferRangeAt loan issue)
+        | Right body => let width := SystemsBufferRange_count (buffer_operation_range operation) in
+            collect rest (S loan) (sub budget (S width)) (Cons SysOp body reversed)
+        end
+      end) operations 1 (sub systems_buffer_max_operations 1) []
+    end;

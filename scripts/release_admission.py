@@ -19,12 +19,14 @@ from pathlib import Path
 
 import bootstrap_compiler
 import ouro_build
+import refresh_lower_bridge
 import release_package as package
 from repo_support import configure_native_stack, hash_json, read_json_object, require, sha256_bytes, sha256_file, write_json_atomic
 
 PLATFORM_REPORT = "platform-admission.json"
 PLATFORM_KIND = "ouro.release-platform.v1"
-SMOKE_EXIT_CODES = {"compiler_accept": 0, "compiler_reject": 1, "cli_emit": 0, "runtime_link": 0, "runtime_run": 0}
+SMOKE_EXIT_CODES = {"compiler_accept": 0, "compiler_reject": 1, "cli_accept": 0, "cli_reject": 1,
+                    "cli_emit": 0, "runtime_link": 0, "runtime_run": 0}
 
 
 @dataclass(frozen=True)
@@ -131,13 +133,17 @@ def check_archives(directory: Path, version: str, host: str, members: dict[str, 
 
 def package_smoke(root: Path, host: str) -> dict[str, int]:
     configure_native_stack()
+    _, _, bridge, manifest = refresh_lower_bridge.candidate(root)
+    require(bridge == (root / refresh_lower_bridge.ARCHIVE).read_bytes()
+            and manifest == (root / refresh_lower_bridge.MANIFEST).read_bytes(),
+            f"{host}: packaged historical source does not reproduce the lower bridge")
     binary = root / package.compiler_arcname(host)
     source = "samples/examples/nat.ouro"
     env = {key: value for key, value in os.environ.items() if not key.startswith("OURO_")}
     env["OURO_EMIT_IO_SHIMS"] = "1"
 
-    def run(command):
-        return subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=120, check=False)
+    def run(command, *, timeout=120):
+        return subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=timeout, check=False)
 
     positive = run([binary, "check", source, "16000"])
     require((positive.returncode, positive.stdout, positive.stderr) == (0, "CHECK_OK\n", ""),
@@ -150,6 +156,20 @@ def package_smoke(root: Path, host: str) -> dict[str, int]:
             f"{host}: packaged compiler lost the expected type error: {negative.stderr}")
 
     wrapper = ["cmd.exe", "/d", "/c", "bin\\ouro.cmd"] if host == "windows" else [root / "bin/ouro"]
+    cli_positive = run([*wrapper, "check", source, "16000"], timeout=900)
+    require((cli_positive.returncode, cli_positive.stdout, cli_positive.stderr) == (0, "CHECK_OK\n", ""),
+            f"{host}: packaged CLI failed the cold check: {cli_positive.stderr}")
+    importer = root / "release-import.ouro"
+    importer.write_bytes(b'import "release-invalid.ouro";\ndef imported_result : Nat := four;\n')
+    cli_negative = run([*wrapper, "check", importer.name, "16000"])
+    require(cli_negative.returncode == 1 and not cli_negative.stdout and "CErr code=41 " in cli_negative.stderr
+            and "type mismatch in wrong_result" in cli_negative.stderr,
+            f"{host}: packaged CLI lost the expected type error: {cli_negative.stderr}")
+    local_compilers = [root / "_build/c" / name for name in ("ouro1", "ouro1.exe", "ouro1.bootstrap.json")]
+    require(not any(path.exists() for path in local_compilers), f"{host}: packaged CLI rebuilt the installed compiler")
+    collect_log = root / "_build/c/ouro-collect.build.log"
+    require(not collect_log.exists() or b"BOOTSTRAP_BUILD_REQUIRED" not in collect_log.read_bytes(),
+            f"{host}: collector requested a compiler bootstrap")
     emitted = run([*wrapper, source, "16000"])
     require(emitted.returncode == 0 and bool(emitted.stdout), f"{host}: packaged CLI failed to emit C: {emitted.stderr}")
     (root / "release-smoke.c").write_text(emitted.stdout, encoding="utf-8")
@@ -161,7 +181,8 @@ def package_smoke(root: Path, host: str) -> dict[str, int]:
     result = run([program])
     require((result.returncode, result.stdout, result.stderr) == (0, "S (S (S (S Z))) : Nat\n", ""),
             f"{host}: packaged runtime returned {result.returncode}: {result.stdout!r} {result.stderr!r}")
-    return {"compiler_accept": positive.returncode, "compiler_reject": negative.returncode, "cli_emit": emitted.returncode,
+    return {"compiler_accept": positive.returncode, "compiler_reject": negative.returncode,
+            "cli_accept": cli_positive.returncode, "cli_reject": cli_negative.returncode, "cli_emit": emitted.returncode,
             "runtime_link": linked.returncode, "runtime_run": result.returncode}
 
 

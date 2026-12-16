@@ -77,6 +77,20 @@ def nat_literal_fuel_has_no_numeric_cause : Bool :=
       else False in
     andb (unclassified (ENat 256)) (unclassified (ENumeric False 256 0));
 
+def nat_literal_recursive_boundary : Bool :=
+    let entries : List Entry := [MkIndEntry 10 checker_test_nat_decl] in
+    let successor : CoreTerm := CConstruct 10 1 0 in
+    let copy : CoreTerm := CFix 90 0 1 (CPi checker_test_nat checker_test_nat)
+      (CLam checker_test_nat (CCase (MkCaseInfo 10 0 [0,1]) checker_test_nat_motive (CRel 0)
+        [checker_test_zero, CLam checker_test_nat (CApp successor (CApp (CRel 2) (CRel 0)))])) in
+    let literal (value : Nat) : CoreTerm := elaborate nat_literal_test_fuel (nat_literal_surface value) [] in
+    let compare (value expected : Nat) (equal : Bool) : Bool :=
+      match conv_checked nat_literal_test_fuel entries
+        (CApp copy (literal value)) (literal expected) with
+      | Normalized result => if equal then result else notb result
+      | NormalizeMalformed _ => False | NormalizeExhausted => False end in
+    andb (compare 255 255 True) (andb (compare 256 256 True) (compare 256 257 False));
+
 def nat_literal_reduction_exhausts : Bool :=
     if let NormalizeExhausted := (normalize_checked 2 [MkIndEntry 10 checker_test_nat_decl]
         (nat_literal_core (S 255)) : NormalizeResult CoreTerm) then
@@ -170,6 +184,20 @@ def nat_literal_full_fuel_rejects : Bool :=
 def nat_literal_source_family : String :=
     "inductive Count : Type := | Zero : Count | Next : Count -> Count; ";
 
+private def nat_literal_other_family : String :=
+    "inductive Depth : Type := | Top : Depth | Down : Depth -> Depth; ";
+
+private def nat_literal_registered_cases (source : String) : Bool :=
+    let input := str_concat source "representation Count := \"ouro.nat\"; " in
+    nat_literal_source_accepts (str_concat input
+      "def small : Count := 255; def large : Count := 256; def letter : Count := 'A'; ") &&
+      nat_literal_source_type_error (str_concat input "def small : Depth := 0; ") &&
+      nat_literal_source_type_error (str_concat input "def large : Depth := 256; ");
+
+private def nat_literal_ambiguous (source : String) : Bool :=
+    nat_literal_source_type_error (str_concat source "def wrong : Count := 1; ") &&
+      nat_literal_source_type_error (str_concat source "def wrong : Depth := 256; ");
+
 private def nat_literal_normalize_constructor_spine : Bool :=
     let constructor : JsIR := JCtor 10 1 ([] : List JsIR) in
     let term : JsIR := JApp (JApp constructor (JErr 3)) (JGlob 42) in
@@ -221,8 +249,8 @@ def main : IO Unit := test_run
     , assert_true "indexed family keeps exact legacy Core"
         (nat_literal_fallback_same
           (nat_literal_test_env 0 (Just Surface (SPi 9 (SInd 20) (SSort 0)))))
-    , assert_true "first shape match is not replaced by a later parameterless family"
-        (nat_literal_fallback_same nat_literal_parameter_first)
+    , assert_true "ambiguous arity hints without constructor types cannot select a family"
+        (match literal_nat_owner nat_literal_parameter_first with | Just _ => False | Nothing => True end)
     , assert_true "compact lowering fuel cannot return a partial value"
         nat_literal_fuel_rejects
     , assert_true "compact lowering fuel at a named type keeps the generic failure"
@@ -231,6 +259,8 @@ def main : IO Unit := test_run
         nat_literal_full_fuel_rejects
     , assert_true "normalization exhaustion remains a typed failure"
         nat_literal_reduction_exhausts
+    , assert_true "recursive Nat conversion preserves equality and inequality across 255 and 256"
+        nat_literal_recursive_boundary
     , assert_true "JsIR constructor normalization drops its type prefix at one step of fuel"
         nat_literal_normalize_constructor_spine
     , assert_true "a compact literal cannot inhabit a different family"
@@ -243,6 +273,30 @@ def main : IO Unit := test_run
     , assert_true "renamed family accepts boundary and maximum without a Nat role"
         (nat_literal_source_accepts (prim_string_concat nat_literal_source_family
           "def boundary : Count := 256; def emoji : Count := 0x1F600; def maximum : Count := 0x10FFFF; "))
+    , assert_true "registered natural literals keep their family after reordering declarations"
+        (nat_literal_registered_cases (str_concat nat_literal_other_family nat_literal_source_family) &&
+          nat_literal_registered_cases (str_concat nat_literal_source_family nat_literal_other_family))
+    , assert_true "equally shaped natural families require a representation in either order"
+        (nat_literal_ambiguous (str_concat nat_literal_other_family nat_literal_source_family) &&
+          nat_literal_ambiguous (str_concat nat_literal_source_family nat_literal_other_family))
+    , assert_true "a unary constructor with a foreign domain cannot displace a recursive successor"
+        (nat_literal_source_accepts (str_concat nat_literal_source_family
+          "inductive Wrapper : Type := | Empty : Wrapper | Wrap : Count -> Wrapper; def n : Count := 256; "))
+    , assert_true "a lone family with a foreign successor domain cannot acquire the zero literal"
+        (nat_literal_source_type_error
+          "inductive Flag : Type := | Off : Flag | On : Flag; inductive Count : Type := | Zero : Count | Next : Flag -> Count; def bad : Count := 0; ")
+    , assert_true "a type alias does not hide a foreign successor domain"
+        (nat_literal_source_type_error
+          "inductive Flag : Type := | Off : Flag | On : Flag; def Alias : Type := Flag; inductive Count : Type := | Zero : Count | Next : Alias -> Count; def bad : Count := 0; ")
+    , assert_true "a parameterized natural family retains its zero constructor"
+        (nat_literal_source_accepts
+          "inductive Count (A : Type) : Type := | Zero : Count A | Next : Count A -> Count A; def good : (A : Type) -> Count A := 0; ")
+    , assert_true "a parameter of the wrong family cannot serve as a successor domain"
+        (nat_literal_source_type_error
+          "inductive Count (A : Type) : Type := | Zero : Count A | Next : A -> Count A; def bad : (A : Type) -> Count A := 0; ")
+    , assert_true "a machine literal uses its registered natural carrier despite an earlier lookalike"
+        (nat_literal_source_accepts (str_cat3 nat_literal_other_family nat_literal_source_family
+          "representation Count := \"ouro.nat\"; intrinsic U8 : Type := \"ouro.u8\"; intrinsic byte : Count -> U8 := \"ouro.u8.literal\"; def packed : U8 := 255; "))
     , assert_true "an indexed zero/successor family keeps checked source acceptance"
         (nat_literal_source_accepts
           "inductive Flag : Type := | Off : Flag | On : Flag; inductive Count : Flag -> Type := | Zero : Count On | Next : Count On -> Count On; def kept : Count On := 256; ")

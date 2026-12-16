@@ -35,6 +35,52 @@ private def edit_exhaustion (saved : EditDeclarationCheck) (items : List FileIte
 private def edit_recursive (name : Nat) : List FileItem :=
     [FInd checker_test_nat_decl, FDef 40 (CPi checker_test_nat checker_test_nat) (checker_test_copy name)];
 
+private def edit_box (field : CoreTerm) : IndDecl :=
+    MkIndDecl 30 [MkParam 31 (CSort 0)] [] 0
+      [MkCtor 32 (CPi (CSort 0) (CPi field (CApp (CInd 30) (CRel 1))))];
+
+private def edit_nested : IndDecl :=
+    MkIndDecl 40 [] [] 0 [MkCtor 41 (CPi (CApp (CInd 30) (CInd 40)) (CInd 40))];
+
+private def edit_raw_replacement (positive negative : IndDecl) : Bool :=
+    let raw := check_environment_from_entries
+      [MkIndEntry 30 negative, MkIndEntry 30 positive, MkIndEntry 10 checker_test_nat_decl] in
+    match check_ind_extension_indexed edit_test_fuel raw edit_nested with
+    | CheckOk _ => False
+    | CheckErr why => if let CheckTypeFailure fault := (why : CheckFailure)
+        then if let CheckNonPositive := (fault : CheckTypeFault) then True else False else False end;
+
+private def edit_certificates : List Test :=
+    let head : FileItem := FInd checker_test_nat_decl in
+    let covariant := edit_box (CRel 0) in
+    let contrary := edit_box (CPi (CRel 0) checker_test_nat) in
+    let original : List FileItem := [head, FInd covariant, FInd edit_nested] in
+    let changed : List FileItem := [head, FInd contrary, FInd edit_nested] in
+    let (MkPair accepted saved) := check_module_for_edit edit_test_fuel [] original in
+    let before : List FileItem := [head, FInd covariant] in
+    let (MkPair prefix again) := check_module_for_edit edit_test_fuel [] before in
+    let budget_agrees := fix compare (fuel : Nat) : Bool :=
+      let replay := check_indexed_module_with check_indexed_declaration fuel [] original in
+      let cached := check_module fuel [] original in
+      let same := match replay, cached with
+        | DeclarationsOk _, DeclarationsOk _ => True
+        | DeclarationsErr name phase why, DeclarationsErr other stage failure =>
+            andb (eqNat name other) (eqNat (declaration_failure_code CheckSourceCore phase why)
+              (declaration_failure_code CheckSourceCore stage failure))
+        | DeclarationsOk _, DeclarationsErr _ _ _ => False
+        | DeclarationsErr _ _ _, DeclarationsOk _ => False end in
+      match fuel with | Z => same | S remaining => if same then compare remaining else False end in
+    [ assert_true "positive nesting uses the accepted family" (edit_accepts accepted),
+      assert_true "extending the last edit recreates its accepted certificate"
+        (andb (edit_accepts prefix) (edit_same_result 2 (recheck_declarations again edit_test_fuel [] original))),
+      assert_true "changing a field to contravariant invalidates its old certificate"
+        (edit_failed_at 1 40 (recheck_declarations saved edit_test_fuel [] changed)),
+      assert_true "reordered certificates cannot authorize a forward reference"
+        (edit_failed_at 1 40 (recheck_declarations saved edit_test_fuel [] [head, FInd edit_nested, FInd covariant])),
+      assert_true "raw entries with a replacement replay variance and reject the stale proof"
+        (edit_raw_replacement covariant contrary),
+      assert_true "ordered checks match fresh replay across the low fuel boundary" (budget_agrees 25) ];
+
 private def edit_inductive_cases : List Test :=
     let fuel : Nat := edit_test_fuel in
     let (MkPair result again) := check_module_for_edit fuel [] (edit_recursive 50) in
@@ -65,4 +111,4 @@ def main : IO Unit :=
         (edit_same_result 0 (recheck_declarations again (S fuel) [12] original)),
       assert_true "exhaustion reports the same failure as a fresh check" (edit_exhaustion again original),
       assert_true "a rejected original cannot seed a replay" edit_rejected_original
-    ] edit_inductive_cases);
+    ] (append Test edit_inductive_cases edit_certificates));

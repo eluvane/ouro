@@ -1,0 +1,129 @@
+import "../compiler/meta_static.ouro", "compiler_program_lookup.ouro", "../std/test.ouro";
+
+private def comptime_bool : List Nat :=
+    b"inductive Bool : Type := | True : Bool | False : Bool; representation Bool := \"ouro.bool\"; ";
+
+private def comptime_compile (source : List Nat) : CompResult CheckedProgram :=
+    compile_checked_source (mul 100 50) source;
+
+private def comptime_code (source : List Nat) (expected : Nat) : Bool :=
+    match comptime_compile source with | COk _ => False | CErr error =>
+      let (ErrCode code _) := error in eqNat code expected end;
+
+private def comptime_normal : Bool :=
+    let source := flatten Nat [comptime_bool,
+      b"def OuroMetaStaticValue : Bool := False; ",
+      b"def flip (b : Bool) : Bool := if b then False else True; ",
+      b"def choose (input : Bool) : Bool := if True then #eval(flip False) else #eval(True); ",
+      b"static def result := choose False; #assert result; #assert flip OuroMetaStaticValue;"] in
+    match comptime_compile source with | CErr _ => False | COk program =>
+      match compiler_test_name program "Bool", compiler_test_name program "result" with
+      | Just boolean, Just name => if let Just body := lookup_const name (checked_program_entries program) then
+          let truth := CConstruct boolean Z Z in andb (eqTerm 50 body truth)
+            (any (Pair Nat CoreTerm) (fun (item : Pair Nat CoreTerm) =>
+              let (MkPair id emitted) := item in andb (eqNat name id) (eqTerm 50 emitted truth)) (checked_program_cores program))
+        else False
+      | Nothing, Nothing => False | Just _, Nothing => False | Nothing, Just _ => False end end;
+
+private def comptime_pre_error (source : List Nat) (code offset : Nat) : Bool :=
+    let (MkPair prepared _) := meta_static True empty_rec_reg source in
+    let (MkPair _ result) := prepared in match result with | PrepOk _ => False
+    | PrepErr actual position => andb (eqNat actual code) (eqNat position offset) end;
+
+private def comptime_bad_at (prefix suffix : List Nat) : Bool :=
+    comptime_pre_error (append Nat prefix suffix) 45 (length Nat prefix);
+
+private def comptime_inert : Bool :=
+    let source : List Nat := b"-- #assert False;\ndef plain := \"#eval(1)\"; def raw := r#\"#assert missing;\"#; def data := b\"#eval(2)\"; def ch := '#';" in
+    let (MkPair prepared _) := meta_static True empty_rec_reg source in
+    let (MkPair _ result) := prepared in match result with
+      | PrepOk actual => source_bytes_equal source actual | PrepErr _ _ => False end;
+
+private def comptime_find (word : List Nat) (input : List Nat) : Maybe Nat :=
+    (fix scan (bytes : List Nat) (offset : Nat) : Maybe Nat := match bytes with | Nil => Nothing Nat
+      | Cons _ rest => if source_starts word bytes then Just Nat offset else scan rest (S offset) end) input Z;
+
+private def comptime_copy (mapping : OriginalSourceMap) (source output word : List Nat) : Bool :=
+    match comptime_find word source, comptime_find word output with
+    | Just original, Just changed =>
+        let size := length Nat word in
+        match original_map_cover mapping (MkPair Nat Nat changed (add changed size)) with
+        | Left _ => False | Right range => match range with | Nothing => False | Just envelope =>
+          let (OriginalEnvelopeOf interval generated) := envelope in let (MkPair first past) := interval in
+          andb (notb generated) (andb (eqNat first original) (eqNat past (add original size))) end end
+    | Nothing, Nothing => False | Just _, Nothing => False | Nothing, Just _ => False end;
+
+private def comptime_origins : Bool :=
+    let source : List Nat := b"private def named (param : Nat) : Nat := #eval(1); def following : Nat := named 2;" in
+    let (MkPair prepared origin) := meta_static True empty_rec_reg source in let (MkPair _ result) := prepared in
+    match result with | PrepErr _ _ => False | PrepOk output => match origin with | Left _ => False
+      | Right mapping => match mapping with | Nothing => False | Just exact =>
+          andb (comptime_copy exact source output b"named") (andb (comptime_copy exact source output b"param")
+            (comptime_copy exact source output b"following")) end end end;
+
+private def comptime_copy_modes : Bool :=
+    let source : List Nat := b"  def first := #eval(1);#assert True;\r\n-- gap\ndef next := #eval(2); -- end" in
+    let (MkPair plain no_map) := meta_static False empty_rec_reg source in
+    let (MkPair tracked with_map) := meta_static True empty_rec_reg source in
+    let (MkPair _ plain_result) := plain in let (MkPair _ tracked_result) := tracked in
+    let disabled := match no_map with | Left _ => False | Right result =>
+      if let Nothing := result then True else False end in
+    match plain_result, tracked_result with
+    | PrepOk bytes, PrepOk output =>
+      match with_map with | Left _ => False | Right present =>
+        if let Just mapping := present then
+          andb disabled (andb (source_bytes_equal bytes output)
+            (andb (comptime_copy mapping source output b"-- gap") (comptime_copy mapping source output b"-- end")))
+        else False end
+    | PrepErr _ _, PrepOk _ => False
+    | PrepOk _, PrepErr _ _ => False
+    | PrepErr _ _, PrepErr _ _ => False end;
+
+private def comptime_budget : Bool :=
+    let directive : List Nat := b"#assert True;" in
+    let source := (fix repeat (count : Nat) : List Nat := match count with | Z => []
+      | S rest => append Nat directive (repeat rest) end) 65 in
+    comptime_pre_error source 44 (mul 64 (length Nat directive));
+
+private def comptime_token_boundary : Bool :=
+    let source := append Nat comptime_bool b"def gOuroMetaStaticValue : Bool := True; def bad : Bool := g#eval(False);" in
+    match comptime_compile source with | COk _ => False | CErr _ => True end;
+
+def main : IO Unit := test_run [
+    assert_true "inline evaluation reaches checked and emitted data and proves true" comptime_normal,
+    assert_true "adjacent static edits keep the same bytes with and without source maps" comptime_copy_modes,
+    assert_true "a trailing static identifier stays with its definition before an inline evaluation"
+      (match comptime_compile (append Nat comptime_bool
+        b"def static : Bool := True; def old : Bool := static def f : Bool := #eval(True); #assert old;")
+       with | COk _ => True | CErr _ => False end),
+    assert_true "a false compile-time assertion fails ordinary type checking"
+      (comptime_code (append Nat comptime_bool b"#assert False;") 41),
+    assert_true "a parameter cannot capture an older global inside an inline computation"
+      (comptime_bad_at b"def x : Nat := 3; def f (x : Nat) : Nat := " b"#eval(x);"),
+    assert_true "a match pattern cannot capture a global inside an inline computation"
+      (comptime_bad_at b"def f (x : Nat) : Nat := match x with | S child => " b"#eval(child) | Z => Z end;"),
+    assert_true "an older do binder cannot capture a global inside an inline computation"
+      (comptime_bad_at b"def x : Nat := Z; def run := do x <- input; consume (" b"#eval(x));"),
+    assert_true "a string interpolation cannot hide a local capture"
+      (comptime_bad_at b"def label := \"global\"; def render (label : String) : String := " b"#eval(f\"{label}\");"),
+    assert_true "generated identifiers stay separate from neighboring source tokens" comptime_token_boundary,
+    assert_true "inline evaluation preserves trivia and bytes in literals" comptime_inert,
+    assert_true "inline evaluation copies original declaration and parameter names" comptime_origins,
+    assert_true "a definition is required around an inline computation" (comptime_bad_at [] b"#eval(1);"),
+    assert_true "an assertion must start at a declaration boundary"
+      (comptime_bad_at b"def x := (" b"#assert True;);"),
+    assert_true "a directive reports mismatched delimiters at its original byte"
+      (comptime_bad_at b"def x := " b"#eval([True));"),
+    assert_true "a quoted expression cannot add source declarations"
+      (comptime_bad_at b"def x := " b"#eval(True; axiom injected : Bool;);"),
+    assert_true "exhausting the per-file directive limit fails at the next directive" comptime_budget,
+    assert_true "an unused axiom cannot enter an inline computation"
+      (comptime_code (append Nat comptime_bool
+        b"axiom opaque : Bool; def bad : Bool := #eval(let ignored : Bool := opaque in True);") 47),
+    assert_true "an unused runtime action cannot enter an inline computation"
+      (comptime_code (append Nat comptime_bool
+        b"intrinsic String : Type := \"ouro.string\"; intrinsic Runtime : Type -> Type := \"ouro.runtime\"; intrinsic now : Runtime String := \"ouro.time.now\"; def bad : Bool := #eval(let ignored : Runtime String := now in True);") 47),
+    assert_true "an unused foreign declaration cannot enter an inline computation"
+      (comptime_code (append Nat comptime_bool
+        b"intrinsic U32 : Type := \"ouro.u32\"; intrinsic Runtime : Type -> Type := \"ouro.runtime\"; extern pid : Runtime U32 := \"windows-x86_64\" \"win64\" \"kernel32.dll\" \"GetCurrentProcessId\" \"maygc\"; def bad : Bool := #eval(let ignored : Runtime U32 := pid in True);") 47)
+  ];

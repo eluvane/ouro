@@ -1,0 +1,173 @@
+import "module_registry_base.ouro", "source_spans.ouro", "lexer_intern.ouro";
+import "lower_support.ouro" as Lower exposing (lower_unspan);
+
+private inductive ExpressionIssue : Type :=
+  | ExpressionMismatch : Nat -> Nat -> ExpressionIssue
+  | ExpressionHole : Nat -> ExpressionIssue
+  | ExpressionUnbound : Nat -> ExpressionIssue;
+
+private inductive ExpressionTrace : Type :=
+  | TraceFamily : Nat -> ExpressionTrace
+  | TraceIssue : Pair Nat Nat -> ExpressionIssue -> ExpressionTrace
+  | TraceUnavailable : ExpressionTrace;
+
+private def location_symbol (decls : List Decl) (name : Nat) : Maybe Decl :=
+    match filter Decl (fun (decl : Decl) => elem Nat eqNat name (module_decl_names [decl])) decls with
+    | Nil => Nothing Decl
+    | Cons first rest => if nullb Decl rest then Just Decl first else Nothing Decl end;
+
+private def location_value_type (decl : Decl) (name : Nat) : Maybe Expr := match decl with
+    | DDef _ typ _ _ _ => Just Expr typ | DAxiom _ typ => Just Expr typ
+    | DIntrinsic _ typ _ _ => Just Expr typ | DExtern _ typ _ => Just Expr typ
+    | DInductive _ params _ constructors _ => if nullb (Pair Nat Expr) params
+        then lookup Nat Expr eqNat name constructors else Nothing Expr
+    | DEffect _ _ _ => Nothing Expr | DImport _ => Nothing Expr | DRepresentation _ _ => Nothing Expr end;
+
+private def location_family (symbols : List Decl) (shadowed : List Nat) (annotation : Expr) : Maybe Nat :=
+    if let EVar name := Lower.lower_unspan annotation then
+      if elem Nat eqNat name shadowed then Nothing Nat else
+      match location_symbol symbols name with | Nothing => Nothing Nat | Just found =>
+        if let DInductive family params kind _ _ := (found : Decl) then
+          if andb (eqNat name family) (nullb (Pair Nat Expr) params) then
+            if let ESort _ := Lower.lower_unspan kind then Just Nat name else Nothing Nat
+          else Nothing Nat
+        else Nothing Nat end
+    else Nothing Nat;
+
+private def location_issue (at : Maybe (Pair Nat Nat)) (cause : ExpressionIssue) : ExpressionTrace :=
+    match at with | Nothing => TraceUnavailable | Just range => TraceIssue range cause end;
+
+private def location_check_family (want : Maybe Nat) (actual : Nat) (at : Maybe (Pair Nat Nat)) : ExpressionTrace :=
+    match want with | Nothing => TraceFamily actual | Just wanted =>
+      if eqNat actual wanted then TraceFamily actual else location_issue at (ExpressionMismatch wanted actual) end;
+
+private def location_branch_trace (symbols : List Decl) (subject result : Nat)
+    (check : Expr -> ExpressionTrace) (branches : Expr) : ExpressionTrace :=
+    let finish (rest : Expr) (seen : List Nat) (outcome : ExpressionTrace) : ExpressionTrace :=
+      if let ENoBranch := rest then
+        match location_symbol symbols subject with | Nothing => TraceUnavailable | Just decl =>
+          if let DInductive _ _ _ constructors _ := (decl : Decl) then
+            if all (Pair Nat Expr) (fun (ctor : Pair Nat Expr) => elem Nat eqNat (fst Nat Expr ctor) seen) constructors
+              then outcome else TraceUnavailable
+          else TraceUnavailable end
+      else TraceUnavailable in
+    (fix scan (rest : Expr) (seen : List Nat) (outcome : ExpressionTrace) : ExpressionTrace :=
+      if let EBranch pattern body more := rest then match pattern with
+        | Nil => TraceUnavailable
+        | Cons name binders =>
+            if andb (nullb Nat binders) (notb (elem Nat eqNat name seen)) then
+              match location_symbol symbols name with | Nothing => TraceUnavailable | Just decl =>
+                let nullary : Bool := if let DInductive parent _ _ _ _ := (decl : Decl) then
+                  match location_value_type decl name with | Nothing => False | Just typ =>
+                    if let EVar result_name := Lower.lower_unspan typ then andb (eqNat parent subject) (eqNat result_name subject)
+                    else False end else False in
+                if nullary then match outcome with
+                  | TraceFamily _ => scan more (Cons Nat name seen) (check body)
+                  | TraceIssue _ _ => scan more (Cons Nat name seen) outcome | TraceUnavailable => TraceUnavailable end
+                else TraceUnavailable end
+            else TraceUnavailable
+        end
+      else finish rest seen outcome) branches [] (TraceFamily result);
+
+private def location_expression (symbols : List Decl) (closed : Bool) : Nat ->
+    List (Pair Nat Nat) -> Maybe Nat -> Expr -> ExpressionTrace :=
+    fix visit (fuel : Nat) (locals : List (Pair Nat Nat)) (want : Maybe Nat) (expression : Expr) : ExpressionTrace :=
+      match fuel with | Z => TraceUnavailable | S next =>
+        let (MkPair at term) := span_peel fuel (Nothing (Pair Nat Nat)) expression in
+        let names : List Nat := map (Pair Nat Nat) Nat (fst Nat Nat) locals in
+        let local_type (annotation : Expr) : Maybe Nat := location_family symbols names annotation in
+        let atom (name : Nat) : ExpressionTrace := match lookup Nat Nat eqNat name locals with
+          | Just family => location_check_family want family at
+          | Nothing => match location_symbol symbols name with
+            | Nothing => if closed then if notb (elem Nat eqNat name (module_decl_names symbols))
+                then location_issue at (ExpressionUnbound name) else TraceUnavailable
+              else TraceUnavailable
+            | Just row => match location_value_type row name with | Nothing => TraceUnavailable | Just typ =>
+                match location_family symbols [] typ with
+                | Nothing => TraceUnavailable | Just family => location_check_family want family at end end
+            end end in
+        match term with | EVar name => atom name
+        | EHole hole => match hole with
+          | Just name => if eqNat name 0 then TraceUnavailable else location_issue at (ExpressionHole name)
+          | Nothing => TraceUnavailable end
+        | ELet name annotation value body =>
+          match annotation with | Nothing => TraceUnavailable | Just typ =>
+            match local_type typ with | Nothing => TraceUnavailable | Just family =>
+              match visit next locals (Just Nat family) value with
+              | TraceFamily _ => visit next (Cons (Pair Nat Nat) (MkPair Nat Nat name family) locals) want body
+              | TraceIssue span cause => TraceIssue span cause | TraceUnavailable => TraceUnavailable end end end
+        | EApp callee argument => if let EVar name := Lower.lower_unspan callee then
+            if elem Nat eqNat name names then TraceUnavailable else
+            match location_symbol symbols name with | Nothing => TraceUnavailable | Just row =>
+              match location_value_type row name with | Nothing => TraceUnavailable | Just typ =>
+              if let EPi binder domain range := Lower.lower_unspan typ then
+                match location_family symbols [] domain with | Nothing => TraceUnavailable | Just family =>
+                  match visit next locals (Just Nat family) argument with
+                  | TraceFamily _ => match location_family symbols [binder] range with
+                    | Just result => location_check_family want result at | Nothing => TraceUnavailable end
+                  | TraceIssue span cause => TraceIssue span cause | TraceUnavailable => TraceUnavailable end end
+              else TraceUnavailable end end else TraceUnavailable
+        | EMatch subject branches => match want with
+          | Nothing => TraceUnavailable | Just result => match visit next locals (Nothing Nat) subject with
+            | TraceFamily family => location_branch_trace symbols family result
+                (fun (body : Expr) => visit next locals want body) branches
+            | TraceIssue span cause => TraceIssue span cause | TraceUnavailable => TraceUnavailable end end
+        | ESort _ => TraceUnavailable | ENat _ => TraceUnavailable | ELam _ _ _ => TraceUnavailable
+        | EPi _ _ _ => TraceUnavailable | EAscribe _ _ => TraceUnavailable
+        | EFix _ _ _ _ => TraceUnavailable
+        | EEffectRow _ _ => TraceUnavailable | EPerform _ _ => TraceUnavailable
+        | EDo _ => TraceUnavailable | EHandle _ _ => TraceUnavailable | EBranch _ _ _ => TraceUnavailable
+        | ENoBranch => TraceUnavailable
+        | EBinder _ _ _ => TraceUnavailable | ENoBinder => TraceUnavailable
+        | EMultiMatch _ _ => TraceUnavailable | EStr _ => TraceUnavailable
+        | EDoBind _ _ => TraceUnavailable | EList _ => TraceUnavailable
+        | ESpan _ _ _ => TraceUnavailable | EFallible _ _ _ _ => TraceUnavailable
+        | EOpen _ _ => TraceUnavailable | EListSpread _ _ => TraceUnavailable
+        | ENamedCall _ _ => TraceUnavailable
+        | ERange _ _ _ => TraceUnavailable | EIf _ _ _ => TraceUnavailable
+        | EIfLet _ _ _ _ => TraceUnavailable | ECoalesce _ _ => TraceUnavailable
+        | ENumeric _ _ _ => TraceUnavailable
+        | EInterpolate _ _ _ => TraceUnavailable | EOperator _ _ => TraceUnavailable end
+      end;
+
+private def location_definition_trace (fuel : Nat) (symbols : List Decl) (closed : Bool)
+    (signature body : Expr) : ExpressionTrace :=
+    (fix bind (left : Nat) (locals : List (Pair Nat Nat)) (expected term : Expr) : ExpressionTrace :=
+      match left with | Z => TraceUnavailable | S next =>
+        let names : List Nat := map (Pair Nat Nat) Nat (fst Nat Nat) locals in
+        let (MkPair _ outer) := span_peel left (Nothing (Pair Nat Nat)) term in
+        let (MkPair _ typ) := span_peel left (Nothing (Pair Nat Nat)) expected in
+        if let EPi parameter domain rest := (typ : Expr) then
+          if let ELam binder annotation inner := (outer : Expr) then
+            if eqNat parameter binder then match location_family symbols names domain with
+              | Just family =>
+                  let same : Bool := match annotation with | Nothing => True
+                    | Just annotated => match location_family symbols names annotated with
+                        | Nothing => False | Just actual => eqNat family actual end end in
+                  if same then bind next (Cons (Pair Nat Nat) (MkPair Nat Nat binder family) locals) rest inner
+                  else TraceUnavailable
+              | Nothing => TraceUnavailable end
+            else TraceUnavailable
+          else TraceUnavailable
+        else match location_family symbols names typ with | Nothing => TraceUnavailable
+          | Just family => location_expression symbols closed left locals (Just Nat family) term end
+      end) fuel [] signature body;
+
+def source_expression_location (fuel : Nat) (state : InternState) (decls : List Decl)
+    (signature body : Expr) (code : Nat) : Maybe (Pair (Pair Nat Nat) (List Nat)) :=
+    let absent := Nothing (Pair (Pair Nat Nat) (List Nat)) in
+    if orb (eqNat code 2) (eqNat code 41) then
+      let closed : Bool := notb (any Decl (fun (decl : Decl) => if let DImport _ := decl then True else False) decls) in
+      match location_definition_trace fuel decls closed signature body with
+      | TraceIssue span cause =>
+          let name := lexer_intern_name_bytes state in
+          let label : List Nat := match cause with
+            | ExpressionMismatch expected actual => if eqNat code 41 then
+                flatten Nat [b"expected ", name expected, b", found ", name actual] else []
+            | ExpressionHole id => if eqNat code 2 then append Nat b"OURO-HOLE-001: unresolved named hole ?" (name id) else []
+            | ExpressionUnbound id => if eqNat code 2 then append Nat b"unknown name " (name id) else []
+            end in
+          if nullb Nat label then absent else Just (Pair (Pair Nat Nat) (List Nat))
+            (MkPair (Pair Nat Nat) (List Nat) span label)
+      | TraceFamily _ => absent | TraceUnavailable => absent end
+    else absent;

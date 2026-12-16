@@ -203,24 +203,33 @@ static int typed_failure_check(void)
 
 static int prepass_failure_order_check(void)
 {
-	ouro_v *root = source_unit("probe.ouro",
-		"import \"a.ouro\" as Alias;\nimport \"b.ouro\" as Alias;", ouro_ctor(0, 0, 0));
-	ouro_v *inputs[] = {
-		source_unit("bad.ouro", "import \"d.ouro\" as;", root),
-		ouro_ctor(1, 2, (ouro_v *[]){ouro_ctor(0, 0, 0), root})
+	const char *duplicate = "import \"a.ouro\" as Alias;\nimport \"b.ouro\" as Alias;";
+	const char *malformed = "import \"d.ouro\" as;";
+	const struct {
+		const char *first_path, *first_source, *last_path, *last_source;
+		unsigned long expected;
+	} cases[] = {
+		{"bad.ouro", malformed, "probe.ouro", duplicate, 81},
+		{"probe.ouro", duplicate, "bad.ouro", malformed, 81},
+		{"a.ouro", "", "probe.ouro", duplicate, 82},
+		{0, 0, "probe.ouro", duplicate, 10}
 	};
-	const unsigned long expected[] = {82, 10};
-	ouro_v *check = ouro_apply(ouro_apply(export_value("compile_checked_units"),
-		ouro_nat(5000)), ouro_string_codes("probe.ouro"));
 	size_t i;
-	for (i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
-		ouro_v *result = ouro_apply(check, inputs[i]);
+	for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		ouro_v *last = source_unit(cases[i].last_path, cases[i].last_source, ouro_ctor(0, 0, 0));
+		ouro_v *files = cases[i].first_path
+			? source_unit(cases[i].first_path, cases[i].first_source, last)
+			: source_unit("bad.ouro", malformed,
+				ouro_ctor(1, 2, (ouro_v *[]){ouro_ctor(0, 0, 0), last}));
+		ouro_v *check = ouro_apply(ouro_apply(export_value("compile_checked_units"),
+			ouro_nat(5000)), ouro_string_codes("probe.ouro"));
+		ouro_v *result = ouro_apply(check, files);
 		ouro_v *error;
 		if (result == 0 || result->tag != 0 || result->n != 1)
 			return fail("prepass accepted invalid input");
 		error = OURO_F(result, 0);
 		if (error == 0 || error->tag != 0 || error->n != 2 ||
-		    as_nat(OURO_F(error, 0)) != expected[i] || as_nat(OURO_F(error, 1)) != 0)
+		    as_nat(OURO_F(error, 0)) != cases[i].expected || as_nat(OURO_F(error, 1)) != 0)
 			return fail("prepass selected a different error");
 	}
 	return 0;

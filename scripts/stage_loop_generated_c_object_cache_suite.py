@@ -185,39 +185,126 @@ def test_generated_c_object_cache(tmp: Path) -> None:
         assert counts(cc_log) == (18, 5), seventh
         assert seventh["compile_misses"] == 5 and seventh["link_cache"] == "miss", seventh
 
+    with patch.dict(os.environ, {**env, "FAKE_CC_VERSION": "fake-stage-cc 2.0", "OURO_CACHE": "0"}):
+        cold = mod.build_stage_binary(fe, be, out, 1, make_cfg(mod, repo))
+        assert counts(cc_log) == (23, 6), cold
+        assert cold["link"]["reason"] == "cache_disabled"
+        assert all(row["reason"] == "cache_disabled" for row in cold["sources"])
 
-def test_promote_normalizes_generated_c_to_lf(tmp: Path) -> None:
-    repo = tmp / "repo-promote"
-    copy_repo(repo)
-    env = {
-        "OURO_BUILD_DIR": str(repo / "_build"),
-        "OURO_C_BUILD_DIR": str(repo / "_build/c"),
-        "OURO_CACHE_DIR": str(repo / "_cache_test"),
-    }
-    with patch.dict(os.environ, env):
-        mod = import_stage_loop(repo)
-        cfg = make_cfg(mod, repo)
-        stage_dir = cfg.work / "stage2"
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        (stage_dir / "driver_u.c").write_bytes(b"driver\r\nline\r\n")
-        (stage_dir / "backend_u.c").write_bytes(b"backend\r\nline\r\n")
 
-        original_run = mod.subprocess.run
-        mod.subprocess.run = lambda *_args, **_kwargs: None
-        try:
-            mod.promote(cfg, 2)
-        finally:
-            mod.subprocess.run = original_run
+def test_stage_promotion(tmp: Path) -> None:
+    import bootstrap_compiler as bootstrap
+    import bootstrap_inputs as inputs
+    import stage_loop as mod
 
-        driver = repo / "compiler/stage0/driver_u.c"
-        backend = repo / "compiler/stage0/backend_u.c"
-        assert driver.read_bytes() == b"driver\nline\n"
-        assert backend.read_bytes() == b"backend\nline\n"
-        manifest = (repo / "docs/generated_artifact_hashes.sha256").read_text(encoding="ascii")
-        assert manifest == (
-            f"{mod.sha256_file(backend)}  compiler/stage0/backend_u.c\n"
-            f"{mod.sha256_file(driver)}  compiler/stage0/driver_u.c\n"
-        )
+    repo = tmp / "promotion"
+    build = repo / "_build"
+    stage = build / "stage_loop/stage2"
+    stage.mkdir(parents=True)
+    (build / "c").mkdir()
+    cfg = SimpleNamespace(work=stage.parent, build_dir=build, c_build_dir=build / "c",
+                          build_cfg=mod.OB.ResolvedConfig(dict(mod.OB.DEFAULTS), {}))
+    manifest = inputs.load_manifest(ROOT)
+    raw = {"compiler/stage0/driver_u.c": b"driver\r\nline\r\n", "compiler/stage0/backend_u.c": b"backend\r\nline\r\n"}
+    normalized = {name: data.replace(b"\r\n", b"\n") for name, data in raw.items()}
+    digests = {name: inputs.digest(data) for name, data in normalized.items()}
+    hash_list = "docs/generated_artifact_hashes.sha256"
+    expected_list = "".join(f"{digest}  {name}\n" for name, digest in sorted(digests.items())).encode()
+    binary, receipt = "_build/c/ouro1", "_build/c/ouro1.bootstrap.json"
+    initial = {name: b"old " + name.encode() for name in (*raw, hash_list, binary, receipt)}
+    for name in (*initial, inputs.ARCHIVE, inputs.MANIFEST):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    for name, data in raw.items():
+        (stage / Path(name).name).write_bytes(data)
+    (stage.parent / "ouro1_stage2").write_bytes(b"stage binary")
+    artifacts = mod.artifact_summary(stage, stage.parent / "ouro1_stage2")
+    (repo / inputs.ARCHIVE).write_bytes(b"fixture archive")
+    (repo / "source.ouro").write_bytes(b"fixture source")
+    compiler = Path(sys.executable)
+    sources = {"source.ouro": mod.sha256_file(repo / "source.ouro")}
+    original_write = mod.GCS.write_bytes_if_changed
+
+    def snapshot(root, _cfg, _build):
+        return {"sources": sources, "archive_sha256": mod.sha256_file(root / inputs.ARCHIVE),
+                "manifest_sha256": mod.sha256_file(root / inputs.MANIFEST),
+                "stage0": {name: mod.sha256_file(root / name) for name in raw},
+                "cc_executable": str(compiler), "cc_sha256": mod.sha256_file(compiler),
+                "environment": bootstrap.c_toolchain_environment()}
+
+    def fresh_build(private, _toolchain, candidate):
+        assert candidate != repo and candidate.parent == cfg.work
+        assert private.path("build_dir") == candidate / "_build"
+        assert not private.get_bool("cache_enabled") and private.values["ccache"] == "disabled"
+        assert {name: (candidate / name).read_bytes() for name in raw} == normalized
+        assert (candidate / hash_list).read_bytes() == expected_list
+        assert (candidate / "source.ouro").read_bytes() == b"fixture source"
+        assert {name: (repo / name).read_bytes() for name in before} == before
+        with mod.OB.cache_access(repo / binary, wait=False, lock_suffix=".publication.lock", resolve_target=False) as acquired:
+            assert not acquired
+        if case == "build":
+            raise RuntimeError("fixture bootstrap refusal")
+        output = private.path("c_build_dir") / "ouro1"
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"candidate compiler")
+        proof = private.path("build_dir") / "bootstrap/fresh"
+        (proof / "out/p2").mkdir(parents=True)
+        for name, data in normalized.items():
+            body = b"different successor" if case == "successor-" + Path(name).name else data
+            (proof / "out/p2" / Path(name).name).write_bytes(body)
+        return {"work": str(proof)}
+
+    def install(root, selected, *, source, source_build, output, output_build):
+        assert selected["stage0"] == digests
+        assert {name: (root / name).read_bytes() for name in raw} == normalized
+        assert (root / hash_list).read_bytes() == expected_list
+        assert source.parent.parent == source_build and source_build != output_build
+        if case == "evidence":
+            return None
+        output.write_bytes(source.read_bytes())
+        if case == binary:
+            raise OSError("fixture install failure")
+        output.with_name("ouro1.bootstrap.json").write_bytes(b"candidate receipt")
+        if case == receipt:
+            raise OSError("fixture receipt failure")
+        return {"work": str(output_build)}
+
+    def publish(path, data):
+        result = original_write(path, data)
+        if path == repo / case:
+            raise OSError("fixture source publication failure")
+        return result
+
+    for case in ("seed", "raw", "pins", "build", "successor-driver_u.c", "successor-backend_u.c",
+                 *raw, hash_list, "evidence", binary, receipt, "success", "identical"):
+        before = {**initial, **normalized, hash_list: expected_list} if case == "identical" else initial
+        for name, data in before.items():
+            (repo / name).write_bytes(data)
+        pins = {name: {"bytes": len(data), "sha256": digests[name]} for name, data in normalized.items()}
+        if case == "pins":
+            pins[next(iter(pins))]["sha256"] = "0" * 64
+        (repo / inputs.MANIFEST).write_text(json.dumps({**manifest, "stage0": pins}), encoding="utf-8")
+        evidence = {**artifacts, "frontend_sha256": "0" * 64} if case == "raw" else artifacts
+        seed_sha = "0" * 64 if case == "seed" else mod.sha256_file(repo / binary)
+        with (patch.object(mod, "ROOT", repo), patch.object(bootstrap, "current_inputs", side_effect=snapshot),
+              patch.object(bootstrap, "ensure_current_compiler", side_effect=fresh_build) as builder,
+              patch.object(bootstrap, "copy_verified_compiler", side_effect=install) as installer,
+              patch.object(mod.GCS, "write_bytes_if_changed", side_effect=publish)):
+            if case in {"success", "identical"}:
+                mod.promote(cfg, 2, evidence, seed_sha)
+                assert {name: (repo / name).read_bytes() for name in raw} == normalized
+                assert (repo / hash_list).read_bytes() == expected_list
+                assert (repo / binary).read_bytes() == b"candidate compiler"
+                assert (repo / receipt).read_bytes() == b"candidate receipt"
+            else:
+                try:
+                    mod.promote(cfg, 2, evidence, seed_sha)
+                except (ValueError, RuntimeError, OSError):
+                    pass
+                else:
+                    raise AssertionError(f"promotion unexpectedly accepted {case}")
+                assert {name: (repo / name).read_bytes() for name in before} == before, case
+            assert builder.call_count == int(case not in {"seed", "raw", "pins"}), case
+            assert installer.call_count == int(case in {"success", "identical", "evidence", binary, receipt}), case
 
 
 def test_adjacent_stage_object_reuse(tmp: Path) -> None:
@@ -350,6 +437,28 @@ def test_stage_c_identity_resolves_each_command_once(tmp: Path) -> None:
         assert [call.args for call in discover.call_args_list] == [(str(shim),), (sys.executable,)]
 
 
+def test_stage_toolchain_signature(tmp: Path) -> None:
+    import stage_loop as mod
+
+    tmp.mkdir()
+    cc, seed = tmp / "fixture-cc", tmp / "seed"
+    cc.write_bytes(b"fixture cc 1")
+    seed.write_bytes(b"stage zero")
+    cfg = SimpleNamespace(max_stages=3, fuel="16000", pack_strict="1", cc=str(cc),
+                          build_cfg=mod.OB.ResolvedConfig({**mod.OB.DEFAULTS, "cc": str(cc)}, {}))
+    with (patch.object(mod, "ROOT", tmp), patch.object(mod.freg, "capture_unit_inputs", return_value=({}, {})),
+          patch.object(mod.OB, "output_or_empty", return_value="fixture cc\n")):
+        baseline = mod.stage_signature(cfg, seed)[0]
+        assert mod.stage_signature(cfg, seed)[0] == baseline
+        for name in ("CPATH", "SDKROOT"):
+            with patch.dict(os.environ, {name: str(tmp / name)}):
+                assert mod.stage_signature(cfg, seed)[0] != baseline, name
+        saved = cc.stat()
+        cc.write_bytes(b"fixture cc 2")
+        os.utime(cc, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        assert mod.stage_signature(cfg, seed)[0] != baseline
+
+
 def test_stage_artifact_comparison(tmp: Path) -> None:
     import stage_loop as mod
 
@@ -427,7 +536,7 @@ def test_stage_stamp_artifacts(tmp: Path) -> None:
     seed.write_bytes(b"seed")
     signature = ("fixture-inputs", {"digests": {"seed_binary": mod.file_digest(seed)}})
     work = tmp / "work"
-    cfg = SimpleNamespace(work=work, cache_root=tmp / "cache", cache_enabled=False,
+    cfg = SimpleNamespace(work=work, cache_root=work, cache_enabled=True,
                           result=work / "result.json", status_pub=work / "status.json",
                           max_stages=2, fuel="16000", promote=False)
     hashes = Counter({work / "ouro1_stage0": 1, work / "ouro1_stage1": 2, work / "ouro1_stage2": 2})
@@ -482,11 +591,12 @@ def main() -> int:
         tmp = Path(d)
         test_stage_configuration_selects_c_compiler_once(tmp)
         test_stage_c_identity_resolves_each_command_once(tmp)
+        test_stage_toolchain_signature(tmp / "identity")
         test_stage_artifact_comparison(tmp / "comparison")
         test_stage_status_publication(tmp / "status")
         test_stage_stamp_artifacts(tmp / "stamp")
         test_generated_c_object_cache(tmp)
-        test_promote_normalizes_generated_c_to_lf(tmp)
+        test_stage_promotion(tmp)
         test_adjacent_stage_object_reuse(tmp)
     print("STAGE_LOOP_GENERATED_C_OBJECT_CACHE_SUITE: PASS")
     return 0

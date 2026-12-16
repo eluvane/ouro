@@ -14,15 +14,13 @@ import "../selftest_fs.ouro",
   "cli.ouro",
   "discovery.ouro",
   "manifest.ouro";
+import "entry.ouro" as TestEntry exposing (test_source_runnable);
 
 def test_usage : String :=
     "usage: ouro-test [--out DIR] [PATH...]\n       ouro-test --manifest PATH --prefix PREFIX[,PREFIX...] [--root DIR] [--out DIR] [--suite-label LABEL]\n       ouro-test --native-suite=compiler-checking [--out DIR] [--shard=all|1/16|2/16|3/16|4/16|5/16|6/16|7/16|8/16|9/16|10/16|11/16|12/16|13/16|14/16|15/16|16/16] [--list]";
 
 def bin_of (out : String) (p : String) : String :=
     test_binary_path(out, path_stem p);
-
-def runnable (text : String) : Bool :=
-    andb(str_contains text "-- @entry", str_contains text "def main");
 
 def fail_msg (kind : String) (path : String) : IO Bool :=
     do eprintln (str_cat3 "FAIL " kind (str_concat " " path));
@@ -56,49 +54,47 @@ def run_prog (bin : String) : IO (Pair Bool String) :=
                     io_pure(Pair Bool String, MkPair Bool String False (proc_stdout result))
     end
 
-def compare_golden (path : String) (out : String) : IO Bool :=
-    let g : String := golden_of path in
-    do let! present := fs_exists g;
-       (if present then
-         match! fs_read_checked g with
-         | Left e =>
-             do eprintln (str_cat3 g ": " (fs_error_message e));
-                fail_msg "read" g
-         | Right text =>
-             io_pure(Bool, str_eq(strip_cr out, strip_cr text))
-         end
-       else io_pure Bool True)
-
 def native_suite_mkdir (path : String) : IO Unit :=
     selftest_fs_require "NATIVE_SUITE_ERROR " (fs_mkdir_p_checked path);
 
 
-def test_run_io (path : String) (out_dir : String) : IO Bool :=
+def test_run_io (path : String) (out_dir : String) (expected : Maybe String) : IO Bool :=
     let bin : String := bin_of out_dir path in
     do native_suite_mkdir out_dir;
        let! ok_build := run_build path bin;
        (if ok_build then
          do let! ran := run_prog bin;
             let (MkPair ok_run out) := ran in
-            if ok_run then
-              do let! gold := compare_golden path out;
-                 if gold then pass_msg "run" path else fail_msg "golden" path
+            if ok_run then match expected with
+              | Nothing => pass_msg "run" path
+              | Just golden => if str_eq(strip_cr out, strip_cr golden) then pass_msg "run" path else fail_msg "golden" path
+              end
             else fail_msg "run" path
        else fail_msg "build" path)
+
+private def test_read_failure (path : String) (error : FsError) : IO Bool :=
+    do eprintln (str_cat3 path ": " (fs_error_message error)); fail_msg "read" path;
+
+private def test_checked_file (path out_dir : String) : IO Bool :=
+    let golden := golden_of path in
+    match! fs_read_checked golden with
+    | Right expected => test_run_io path out_dir (Just String expected)
+    | Left error => if let FsMissing _ := (error : FsError) then
+        match! fs_read_checked path with
+        | Left issue => test_read_failure path issue
+        | Right source => match TestEntry.test_source_runnable source with
+          | Left issue => do eprintln (str_cat3 path ": " issue); fail_msg "entry" path
+          | Right run => if run then test_run_io path out_dir (Nothing String) else pass_msg "check" path
+          end
+        end
+      else test_read_failure golden error
+    end;
 
 def test_one (path : String) (out_dir : String) : IO Bool :=
     do let! present := fs_exists path;
        (if present then
          do let! ok_check := run_check path;
-            if ok_check then
-              match! fs_read_checked path with
-              | Left e =>
-                  do eprintln (str_cat3 path ": " (fs_error_message e));
-                     fail_msg "read" path
-              | Right src =>
-                  if runnable src then test_run_io path out_dir else pass_msg "check" path
-              end
-            else fail_msg "check" path
+            if ok_check then test_checked_file path out_dir else fail_msg "check" path
        else fail_msg "missing" path)
 
 def test_and (out_dir : String) (ok : Bool) (path : String) : IO Bool :=
@@ -178,29 +174,24 @@ def native_suite_build (out : String) (artifact : String) (path : String) (bin :
        do native_suite_write(fs_child(out, str_concat artifact ".build"), output);
           io_pure(Pair Bool String, MkPair Bool String (test_process_exit_is outcome 0) output)
 
-def native_suite_golden_present (policy : SuiteGolden) (present : Bool) : Bool :=
-    if let SuiteGoldenRequired := policy then present else True;
-
 private def native_suite_golden_diff (matched : Bool) : String :=
     if matched then "" else "stdout mismatch\n";
 
 def native_suite_compare_golden (out : String) (fixture : SuiteFixture)
     (stdout : String) : IO Bool :=
-    let path : String := suite_fixture_path fixture in
-    let golden : String := golden_of path in
-    do let! present := fs_exists golden;
-       (if native_suite_golden_present(suite_fixture_golden fixture, present) then
-         if present then
-           do native_suite_write
-                (fs_child(out, str_concat(suite_fixture_name fixture, ".out.lf")))
-                (strip_cr stdout);
-              let! matched := compare_golden path stdout;
-              do native_suite_write
-                   (fs_child(out, str_concat(suite_fixture_name fixture, ".diff")))
-                   (native_suite_golden_diff matched);
-                 io_pure Bool matched
-         else io_pure Bool True
-       else io_pure Bool False)
+    let golden : String := golden_of (suite_fixture_path fixture) in
+    match! fs_read_checked golden with
+    | Left error => if let FsMissing _ := (error : FsError) then
+        if let SuiteGoldenRequired := (suite_fixture_golden fixture) then io_pure Bool False else io_pure Bool True
+      else test_read_failure golden error
+    | Right expected =>
+        let actual : String := strip_cr stdout in
+        let matched : Bool := str_eq actual (strip_cr expected) in
+        do native_suite_write (fs_child(out, str_concat(suite_fixture_name fixture, ".out.lf"))) actual;
+           native_suite_write (fs_child(out, str_concat(suite_fixture_name fixture, ".diff")))
+             (native_suite_golden_diff matched);
+           io_pure Bool matched
+    end
 
 
 def native_suite_expected_exit (probe_failure : Bool) (fixture : SuiteFixture) : Nat :=

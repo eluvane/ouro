@@ -4,6 +4,7 @@
 import "../std/jsonx.ouro",
   "../std/collections.ouro",
   "../std/test.ouro";
+import "../std/runtime.ouro" as RuntimeDecoder exposing (prim_json_string_parse);
 
 def json_test_string (source : String) (start : Nat) (bytes : List Nat) (after : Nat) : Bool :=
     let (MkPair decoded next) := json_string_parse source start in
@@ -18,6 +19,20 @@ def json_test_failure (source : String) (start : Nat) (offset : Nat) : Bool :=
     let (MkPair decoded next) := json_string_parse source start in
     match decoded with
     | Nothing => eq_nat next offset
+    | Just _ => False
+    end;
+
+private def json_runtime_decoder : Bool :=
+    let (MkPair decoded next) := RuntimeDecoder.prim_json_string_parse "x\"A\\n\"tail" 1 in
+    match decoded with
+    | Just text => andb (str_eq text "A\n") (eq_nat next 6)
+    | Nothing => False
+    end;
+
+private def json_runtime_unsupported_escape : Bool :=
+    let (MkPair decoded offset) := RuntimeDecoder.prim_json_string_parse "x\"\\u0041\"" 1 in
+    match decoded with
+    | Nothing => eq_nat offset 3
     | Just _ => False
     end;
 
@@ -122,6 +137,8 @@ private def json_test_run_fuel : Bool :=
 def main : IO Unit :=
     test_run
       ([ assert_true("empty string and next byte", json_test_string "\"\"tail" 0 [] 2)
+      , assert_true("runtime string decoder reads a single-byte escape", json_runtime_decoder)
+      , assert_true("runtime string decoder reports the unsupported escape marker", json_runtime_unsupported_escape)
       , assert_true("nonzero opening offset", json_test_string "xx\"ab\"tail" 2 [97, 98] 6)
       , assert_true("all simple escapes", json_test_string "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"" 0 [34, 92, 47, 8, 12, 10, 13, 9] 18)
       , assert_true("all controls have exact JSON escape bytes",

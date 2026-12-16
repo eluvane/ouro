@@ -42,11 +42,23 @@ private def alternative_shape (frontend : Nat -> Mode -> List Token -> Nat -> Va
         end
     end;
 
+private def alternative_rejection (source : String) : Maybe Nat :=
+    match lex_all parser_test_fuel (prim_string_to_char_codes source) with
+    | LexMalformed _ => Nothing Nat | LexExhausted _ => Nothing Nat
+    | LexOk tokens _ => match parse parser_test_fuel MExpr tokens 0 (VExpr (ESort 0)) with
+        | PErr position => Just Nat position | POk _ _ _ => Nothing Nat end
+    end;
+
 private def alternative_rejected (source : String) : Bool :=
+    if let Just _ := alternative_rejection source then True else False;
+
+private def alternative_duplicate_rows : Bool :=
+    let source := "match x, y with | A a, B => 0 | A b, B => 1 end" in
     match lex_all parser_test_fuel (prim_string_to_char_codes source) with
     | LexMalformed _ => False | LexExhausted _ => False
-    | LexOk tokens _ => match parse parser_test_fuel MExpr tokens 0 (VExpr (ESort 0)) with
-        | PErr _ => True | POk _ _ _ => False end
+    | LexOk tokens _ => match alternative_parse parse parser_test_fuel tokens with | Nothing => False
+      | Just term => if let EMultiMatch _ rows := (term : Expr) then
+          eqNat (length (Pair (List (Pair Nat (List Nat))) Expr) rows) 2 else False end
     end;
 
 private def alternative_nested : List Token :=
@@ -79,4 +91,14 @@ def match_alternative_laws : List (Pair String Bool) :=
         (alternative_rejected "match x with | A, B | C => 0 end")
     , MkPair String Bool "match-alternatives/several-columns-after-group"
         (alternative_rejected "match x with | A | B => 0 | C, D => 1 end")
+    , MkPair String Bool "match-matrix/short-first-row"
+        (alternative_rejected "match x, y with | A => 0 | B, C => 1 end")
+    , MkPair String Bool "match-matrix/short-row-location"
+        (if let Just position := alternative_rejection "match a, b with | A, B => 0 | A => 1 end"
+         then eqNat position 12 else False)
+    , MkPair String Bool "match-matrix/wide-last-row"
+        (alternative_rejected "match x, y with | A, B => 0 | C, D, E => 1 end")
+    , MkPair String Bool "match-matrix/diagnostic-parser-retains-duplicate-rows" alternative_duplicate_rows
+    , MkPair String Bool "match-matrix/inconsistent-interior-arity"
+        (alternative_rejected "match a, b, c with | A, B x, C => 0 | A, B, D => 1 end")
     ];

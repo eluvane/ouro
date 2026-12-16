@@ -170,6 +170,57 @@ static int scalar_result_matches(ouro_v *result, enum scalar_expectation shape, 
 	return ouro_nat_to_u64(result, &actual) && actual == expected;
 }
 
+static int integer_conversions_check(void)
+{
+	static const struct {
+		const char *key;
+		unsigned width;
+		int is_signed, checked;
+	} words[] = {
+		{"u8", 8, 0, 1}, {"i8", 8, 1, 0}, {"u16", 16, 0, 0}, {"i16", 16, 1, 0},
+		{"u32", 32, 0, 1}, {"i32", 32, 1, 1}, {"u64", 64, 0, 1}, {"i64", 64, 1, 0},
+		{"usize", 64, 0, 1}
+	};
+	size_t i, j, b;
+	char key[64];
+	for (i = 0; i < sizeof words / sizeof words[0]; i++) {
+		uint64_t input_mask = UINT64_MAX >> (64 - words[i].width);
+		uint64_t top = (input_mask >> 1) + 1;
+		for (j = 0; j < sizeof words / sizeof words[0]; j++) {
+			uint64_t output_mask = UINT64_MAX >> (64 - words[j].width);
+			uint64_t maximum = words[j].is_signed ? output_mask >> 1 : output_mask;
+			uint64_t inputs[] = {0, 4, top - 1, top, input_mask, maximum & input_mask,
+			                    (maximum + 1) & input_mask};
+			const char *mode = words[i].width > words[j].width ? "narrow.wrap" :
+			                   words[i].width == words[j].width ? "reinterpret" :
+			                   words[i].is_signed ? "sext" : "zext";
+			ouro_v *cast, *checked;
+			snprintf(key, sizeof key, "ouro.convert.%s.%s.%s", words[i].key, words[j].key, mode);
+			cast = ouro_io_prim(key);
+			if (cast == NULL)
+				return fail(key);
+			for (b = 0; b < sizeof inputs / sizeof inputs[0]; b++) {
+				uint64_t bits = inputs[b];
+				if (words[i].is_signed && (bits & top))
+					bits |= ~input_mask;
+				if (!scalar_result_matches(ouro_apply(cast, ouro_nat_u64(inputs[b])), SCALAR_BITS, bits & output_mask))
+					return fail(key);
+			}
+			snprintf(key, sizeof key, "ouro.convert.%s.%s.checked", words[i].key, words[j].key);
+			checked = ouro_io_prim(key);
+			if ((checked != NULL) != (i != j && words[i].checked && words[j].checked))
+				return fail(key);
+			for (b = 0; checked && b < sizeof inputs / sizeof inputs[0]; b++) {
+				uint64_t bits = inputs[b];
+				int fits = !(words[i].is_signed && (bits & top)) && bits <= maximum;
+				if (!scalar_result_matches(ouro_apply(checked, ouro_nat_u64(bits)), fits ? SCALAR_JUST : SCALAR_NOTHING, bits))
+					return fail(key);
+			}
+		}
+	}
+	return 0;
+}
+
 static int scalar_operations_check(void)
 {
 	static const struct {
@@ -287,9 +338,12 @@ static int scalar_operations_check(void)
 	}
 	if (ouro_io_prim("ouro.f32.add.wrap") || ouro_io_prim("ouro.f64.to_nat.bits") ||
 	    ouro_io_prim("ouro.f32.literal") || ouro_io_prim("ouro.f64.literal") ||
-	    ouro_io_prim("ouro.i64.div") || ouro_io_prim("ouro.convert.f32.i32.float"))
+	    ouro_io_prim("ouro.i64.div") || ouro_io_prim("ouro.convert.f32.i32.float") ||
+	    ouro_io_prim("ouro.convert.i8.u16.zext") || ouro_io_prim("ouro.convert.u32.u64.sext") ||
+	    ouro_io_prim("ouro.convert.i8.i32.narrow.wrap") || ouro_io_prim("ouro.convert.u64.i32.reinterpret") ||
+	    ouro_io_prim("ouro.convert.i32.f32.reinterpret") || ouro_io_prim("ouro.convert.f32.f64.zext"))
 		return fail("invalid numeric operation accepted");
-	return 0;
+	return integer_conversions_check();
 }
 
 static int runtime_operations_check(void)

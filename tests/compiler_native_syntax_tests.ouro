@@ -5,6 +5,7 @@ import "../compiler/lexer.ouro",
   "../compiler/parser.ouro",
   "../std/listx.ouro",
   "../compiler/desugar_match.ouro",
+  "language_ergonomics/multimatch_bindings.ouro",
   "../compiler/import_resolve.ouro",
   "../compiler/preprocess_import.ouro",
   "../compiler/lower_rewrite.ouro",
@@ -302,7 +303,8 @@ private def native_syntax_multimatch_wildcards : Bool :=
     let term : Expr := desugar_match 20 [EVar 1, EVar 2] [row Z 11, row 7 12] in
     if let EMatch _ branches := (term : Expr) then
       if let EBranch fields _ _ := (branches : Expr) then
-        andb (memNat 7 fields) (notb (memNat global_name fields))
+        let fresh : Nat := compiler_nth_nat 1 fields in
+        source_bytes_equal fields [10, fresh, Z] && compiler_lt_nat global_name fresh
       else False
     else False;
 
@@ -320,6 +322,18 @@ private def native_syntax_multimatch_spans : Bool :=
       (concat_map (Pair (List (Pair Nat (List Nat))) Expr) Nat fields
         (entriesToRows 3 [7] [entry 7 1, entry 8 4]))
       [1, 2, 7, 4, 5, 7];
+
+private def native_syntax_multimatch_shape : Bool :=
+    let head : Pair Nat (List Nat) := MkPair Nat (List Nat) 5 [] in
+    let row (columns : List (Pair Nat (List Nat))) : Pair (List (Pair Nat (List Nat))) Expr :=
+      MkPair (List (Pair Nat (List Nat))) Expr columns (ESort Z) in
+    let refused (expr : Expr) : Bool := if let EHole _ := (expr : Expr) then True else False in
+    let wide := match build_branches [row [head, head]] with | Nothing => True | Just _ => False end in
+    let short := match build_branches [row [head], row []] with | Nothing => True | Just _ => False end in
+    let matrix := desugar_match 10 [EVar 1, EVar 2] in
+    let full := row [head, head] in
+    let inconsistent := row [MkPair Nat (List Nat) 5 [7], MkPair Nat (List Nat) 6 []] in
+    wide && short && refused (matrix [full, row []]) && refused (matrix [full, full]) && refused (matrix [full, inconsistent]);
 
 def native_syntax_import_order : Bool :=
     match resolve_imports
@@ -507,13 +521,34 @@ private def handler_test_clause (op : Nat) (binders : List Nat) (body : Expr) : 
     MkPair Nat (Pair (List Nat) Expr) op (MkPair (List Nat) Expr binders body);
 
 private def handler_test_outer_name : Bool :=
-    let env : LowerEnv := MkLowerEnv [] [] [] [0, 0, 0, 0, 30] [] [] [] in
+    let env : LowerEnv := MkLowerEnv [] [2] [] [0, 0, 0, 0, 30] [] [] [] in
     let operation := handler_test_clause 20 [7, 11] (EApp (EVar 11) (EApp (EVar 4) (EVar 7))) in
     let source : Expr := EHandle (ELet 4 (Nothing Expr) (ENat 9) (EPerform 20 [EVar 4]))
       [operation, handler_test_clause 30 [31] (EVar 31)] in
-    if let EHandle computation _ := rewrite_handlers 60 env [] source then
-      if let ELet fresh _ _ body := (computation : Expr) then
-        andb (notb (eqNat fresh 4)) (handler_test_pair 4 fresh body)
+    let types : List (Pair Nat Expr) := [MkPair Nat Expr 20 (EPi Z (EVar 2) (EVar 2))] in
+    if let ELet slot _ impl handled := rewrite_handlers 80 env types source then
+        if let ELam arg _ rhs := (impl : Expr) then
+          if let EHandle computation _ := (handled : Expr) then
+            if let ELet inner _ _ call := (computation : Expr) then
+              handler_test_pair 4 arg rhs && eqNat inner 4 && handler_test_pair slot inner call
+            else False
+          else False
+        else False
+    else False;
+
+private def handler_test_keeps_bind (action signature : Expr) : Bool :=
+    let env : LowerEnv := MkLowerEnv [] [2] [] [0, 0, 0, 0, 30] [] [] [] in
+    let clause := handler_test_clause 20 [11] (EApp (EVar 11) (ENat 1)) in
+    let source : Expr := EHandle (EDo [EDoBind 7 action, EVar 9])
+        [clause, handler_test_clause 30 [31] (EVar 31)] in
+    let types : List (Pair Nat Expr) := [MkPair Nat Expr 20 signature] in
+    if let ELet _ _ _ handled := rewrite_handlers 80 env types source then
+      if let EHandle computation _ := (handled : Expr) then
+        if let EDo statements := (computation : Expr) then
+          if let Cons first _ := (statements : List Expr) then
+            if let Just binder := do_bind_of first then eqNat (fst Nat Expr binder) 7 else False
+          else False
+        else False
       else False
     else False;
 
@@ -572,28 +607,19 @@ def native_syntax_laws : List (Pair String Bool) :=
     , MkPair String Bool "handler/free-clause-name-survives-a-shadowing-perform-site" handler_test_outer_name
     , MkPair String Bool "handler/do-binder-scope-starts-after-its-action" handler_test_do_scope
     , MkPair String Bool "handler/arguments-are-substituted-simultaneously"
-        (handler_test_pair 5 4 (rewrite_perform_parts empty_env 40 [EVar 5, EVar 4]
-          (EApp (EVar 9) (EApp (EVar 4) (EVar 5))) (MkPair (List Nat) Nat [4, 5] 9)))
+        (handler_test_pair 5 4 (subst_handler_args 40 [4, 5] [EVar 5, EVar 4] (EApp (EVar 4) (EVar 5))))
     , MkPair String Bool "handler/continuation-name-in-caller-argument-is-free"
-        (eqNat 9 (handler_test_var (rewrite_perform_parts empty_env 40 [EVar 9]
-          (EApp (EVar 9) (EVar 7)) (MkPair (List Nat) Nat [7] 9))))
+        (eqNat 9 (handler_test_var (subst_handler_args 40 [7] [EVar 9] (EVar 7))))
     , MkPair String Bool "handler/constructor-head-does-not-shadow-a-second-resume"
         (match resume_value_expr 40 9 (EApp (EVar 9) (EMatch (ENat 0) (EBranch [9] (EVar 9) ENoBranch))) with
          | Nothing => True | Just _ => False end)
     , MkPair String Bool "handler/operator-and-loop-binds-keep-their-actions"
-        (let clause := handler_test_clause 20 [11] (EApp (EVar 11) (ENat 1)) in
-         let kept (action : Expr) : Bool :=
-           if let EDo statements := rewrite_handlers 80 empty_env [[clause]] (EDo [EDoBind 7 action, EVar 9]) then
-             if let Cons first rest := statements then
-               if let Just binder := do_bind_of first then
-                 let (MkPair name _) := binder in andb (eqNat name 7) (eqNat (length Expr rest) 1)
-               else False
-             else False
-           else False in
+        (let kept (action : Expr) : Bool := handler_test_keeps_bind action (EVar 2) in
          let step : Expr := ELam 5 (Nothing Expr) (ELam 6 (Nothing Expr) (EVar 6)) in
          let loop : Expr := EApp (EApp (EApp (EApp (EOperator opFor Z) (ENat 0)) (ENat 3)) (EVar 4)) step in
-         andb (kept loop) (andb (kept (EApp (ESpan 0 2 (EApp (EOperator opAdd 4) (EVar 5))) (ENat 1)))
-           (andb (kept (EApp (EVar 4) (ENat 1))) (andb (kept (EPerform 19 [])) (notb (kept (EPerform 20 [])))))))
+         kept loop && kept (EApp (ESpan 0 2 (EApp (EOperator opAdd 4) (EVar 5))) (ENat 1)) &&
+           kept (EApp (EVar 4) (ENat 1)) && kept (EPerform 19 []) && notb (kept (EPerform 20 [])) &&
+           handler_test_keeps_bind (EPerform 20 []) (EApp (EVar 3) (EVar 2)))
     , native_syntax_expect "native-parse/if-let-shape"
         "def chosen : Nat := if let Just value := input then value else fallback;"
         "def:chosen:Nat=if-let;"
@@ -645,8 +671,11 @@ def native_syntax_laws : List (Pair String Bool) :=
           "intrinsic:Pointer:match=opaque.key@match;")
     , MkPair String Bool "native-desugar/multimatch-wildcards-preserve-global-reference"
         native_syntax_multimatch_wildcards
+    , MkPair String Bool "native-desugar/multimatch-binding-truth-table" multimatch_binding_law
     , MkPair String Bool "native-desugar/multimatch-rename-keeps-body-spans"
         native_syntax_multimatch_spans
+    , MkPair String Bool "native-desugar/incomplete-rows-are-not-dropped"
+        native_syntax_multimatch_shape
     , MkPair String Bool "native-desugar/extern-metadata-preserved"
         (prim_string_eq (native_syntax_render
           "extern call : (match Tag with | MkTag => Type end) := \"a\" \"b\" \"c\" \"d\" \"e\";" desugar_file)

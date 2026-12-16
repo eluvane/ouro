@@ -12,10 +12,11 @@ unless a command specifies another directory.
 | `sh scripts/coil.sh` | The same hosted toolchain with project shortcuts such as `add`, `install` and `lock`. |
 | `coil.exe` | Native Windows x86-64 commands. [Prepare its sibling executables](#standalone-native-tools) separately. |
 
-- [Check or evaluate a module](#check-and-evaluate), [compile a Windows program](#native-program-compile) or [select a named program](#named-programs).
+- [Check or evaluate a module](#check-and-evaluate), [explore equations](#experimental-law-discovery), [compile a Windows program](#native-program-compile) or [select a named program](#named-programs).
 - [Build a Wasm library](#browser-library-build), [package an extension](#package-a-browser-extension) or [run a browser probe](#browser-extension-probe).
 - [Format](#formatter), [apply fixes](#autofixer), [analyze and lint](#analyzer-and-linter), [test](#user-tests) or [generate API pages](#documentation-generator).
 - [Manage packages](pkg.md#commands), [start the language server](#language-server) or [configure VS Code](../editors/vscode/README.md).
+- [Try checked transformations, cost contracts and differential tests](research/optimization_contracts.md#checked-language-experiments) with the hosted `lab` commands.
 
 ## Check and evaluate
 
@@ -33,9 +34,13 @@ sh scripts/ouro1.sh eval samples/examples/nat.ouro --eval 'add four two' --type 
 
 `check` typechecks the module and all its imports. Look for `CHECK_OK`.
 `collect` prints the source paths in dependency order, entry file last.
-Both resolve relative input paths from the caller's directory. To set the
-check budget, pass the fuel after the file name. The hosted default is
-`OURO1_CHECK_FUEL` or `16000` if unset.
+Both resolve relative input paths from the caller's directory. The checked
+program output path also starts there. The collector verifies that normalizing
+the entry path preserves the file and its directory for relative imports.
+Hosted `check` and `collect` reject line breaks in entry paths and literal
+backslashes in POSIX entry paths. Use forward slashes
+for portable module names. To set the check budget, pass the fuel after
+the file name. The hosted default is `OURO1_CHECK_FUEL` or `16000` if unset.
 
 `check` and `build` reject [repeated pure calls](architecture.md#checking-and-checked-data)
 with `OURO-WORK-001`. For example, if `work` computes a `Nat` from a local
@@ -54,12 +59,17 @@ scope, emits C, and runs the resulting program with the C runtime. The two
 examples print four and six as `Nat` constructors. The default result type
 is `Nat`. Use `--type TYPE` for another type and `--fuel N` to override the
 evaluation command's default compiler budget of `2000`.
+The printer uses the checked result type to select the `Nat` format.
+Other constructors use the runtime tag and field list, without a type label.
 
 For transformation tests, write a
 [checked snapshot](kernel_core_artifact.md#current-checked-snapshot)
 to a dedicated output file. This can overwrite the destination. Use the
 snapshot only after a successful check. An earlier file may survive a
 failed check and a write failure can leave partial output.
+The hosted `check FILE` command accepts one optional decimal fuel argument
+and one `--emit-checked-program PATH`. Invalid arguments exit with status 2
+before the collector or compiler starts.
 
 ```sh
 sh scripts/ouro1.sh check samples/examples/nat.ouro --emit-checked-program _build/nat.checked
@@ -68,6 +78,132 @@ sh scripts/ouro1.sh check samples/examples/nat.ouro --emit-checked-program _buil
 The [serializer](../compiler/checked_program_output.ouro) writes
 `ouro.checked-program.v1`. For the retired JSON replay format, see the
 [archive](kernel_core_artifact.md#archived-json-format).
+
+### Fast checks while editing
+
+Use the prepared compiler and collector to check several files in one run.
+The hosted command checks the installed collector's build receipt against its current
+sources and build settings. It also checks the scanner receipt when using `--lint`.
+The command reports missing or stale tools without starting a build. To check with
+a separate development toolchain, set `OURO1_COMPILER` and `OURO_PREPARED_COLLECTOR`
+to the executable paths. This explicit collector can have its own sources and build settings.
+Results reflect the selected compiler version, even after compiler source edits. In PowerShell, replace
+`sh scripts/coil.sh check --fast` with `python -B scripts/fast_check.py`.
+Both entry points select the compiler directory from `OURO_C_BUILD_DIR`,
+then from the toolchain's `Ouro.seal`, with `_build/c` as the default.
+
+```sh
+sh scripts/coil.sh check --fast samples/examples/nat.ouro std/types.ouro
+sh scripts/coil.sh check --fast --watch samples/examples/nat.ouro
+sh scripts/coil.sh check --fast --base origin/main --plan
+sh scripts/coil.sh check --fast --base origin/main --jobs 2
+```
+
+With explicit paths, each file is a root. Without paths, the hosted command
+compares the working tree with `HEAD`, including staged and untracked files.
+`--base REF` compares with the merge base of `HEAD` and a local ref. Both Git
+modes check host script inventory coverage and follow reverse imports from
+changed and deleted Ouro files. Consumers include compiler, standard library,
+runtime and tool sources, registered compiler tests and sample cases.
+Changes to native CLI, toolchain and release test inventories also trigger
+the Windows runner's checks for test names and counts.
+Under `tests/`, only registered cases are automatic roots. Other fixtures
+can contain deliberate errors. Pass them explicitly to see their diagnostics.
+
+- Use `--plan` to see the selected roots and hints without running the compiler.
+  An edit to a common import can select many roots.
+- The declaration index in `_cache/fast-check` reports signature and body
+  changes since the previous scan. Use `--no-cache` to bypass it. The compiler
+  checks every selected root and its imports regardless of index hits.
+- Hints point to possible missing type annotations. The optional `--lint`
+  flag also requires a prepared `ouro-strict-quality-firewall` in the C build
+  directory and applies its release scan to changed production sources.
+- `--jobs N` limits concurrent checks. The default is two. CPU and memory
+  limits may reduce that count. Results appear as each process finishes.
+  Use `--jobs 1` for input order. `--fuel N` overrides `OURO1_CHECK_FUEL`.
+- `--watch` requires explicit paths. It polls the content of each root and
+  its imports every second and runs fresh checks for affected roots. Stop
+  with Ctrl+C. Restart after a collection failure or a toolchain change.
+
+The [native Windows launcher](#standalone-native-tools) accepts
+`coil.exe check --fast FILE.ouro [FILE.ouro ...]` for sequential checks.
+Use `coil.exe check --fast --watch FILE.ouro` for one persistent editor
+session. It checks immediately. Send `check` on stdin after saving a file
+and `quit` to exit. End each command with LF or CRLF. Each response is
+`CHECK_OK reused=N` or `CHECK_FAIL` on stdout. Errors go to stderr.
+`N` counts declarations reused from the last successful snapshot.
+Quit or an empty EOF returns the latest status. Start a new process after
+64 checks to release the compiler arena.
+
+Both batch commands continue after a rejected root and exit nonzero on
+failure. A root can stop at its first blocking error. Run the relevant
+[CI checks](ci.md#validation-matrix) for execution, generated artifacts,
+bootstrap and platform behavior.
+
+### Experimental law discovery
+
+Use the hosted `laws` command to compare expressions over `List Nat`.
+It uses the [prepared compiler and collector](#fast-checks-while-editing).
+It creates a temporary directory beside the input, checks a module that
+imports it and removes the directory on exit. The source directory must be
+writable. No C compilation or program execution is required.
+
+```sh
+sh scripts/coil.sh laws std/prelude.ouro --functions append --max-length 1
+sh scripts/coil.sh laws std/listx.ouro --functions reverse_lin,length,map
+sh scripts/coil.sh laws std/assoc.ouro --functions set_from_list,nub,reverse_lin --depth 3
+```
+
+In PowerShell use `python -B scripts/ouro_laws.py` in place of
+`sh scripts/coil.sh laws`. The standalone Windows launcher has no `laws` command.
+The first example reports three different outcomes.
+
+```text
+PROVED      append Nat (Nil Nat) xs = xs
+DISCOVERED  append Nat xs (Nil Nat) = xs
+REFUTED     append Nat xs ys = append Nat ys xs  xs=[0]  ys=[1]  lhs=[0, 1]  rhs=[1, 0]
+```
+
+- `PROVED` requires the compiler to check an open proof for arbitrary input
+  lists. For every predicate `P`, the generated function returns its argument
+  of type `P lhs` at type `P rhs`. This works when conversion identifies both
+  sides. A [static definition](tcb.md#checked-values) checks the proof's
+  dependencies. With `--induct`, a failed conversion can also trigger a
+  [structural induction attempt](research/optimization_contracts.md#discover-and-prove-equations).
+- `DISCOVERED` means that the checked values matched on the selected finite
+  domain. A larger domain may separate them. For example, lists of length two
+  cannot expose every difference in duplicate handling on `[0, 1, 0]`.
+- `REFUTED` includes the first differing input and both values. Lists are
+  compared in order, including duplicates. A counterexample is a normal
+  search result. Compiler errors, timeouts, missing tools and malformed
+  observations stop the command with a nonzero exit status.
+
+The default signature includes supported public definitions in the file
+and visible `append`, `length` and `map`. Use `--functions NAME,...` to select
+exact names from the file or its plain imports. Aliases and selective imports
+are unsupported. The search accepts unary list transformations, functions
+from lists to `Nat` and binary operations returning lists. Explicit type
+parameters specialize to `Nat`. An equality parameter named `eq` uses
+`eq_nat` when available. A supported function argument such as the one in
+`map` uses `S`. These choices appear in the output.
+
+The search groups expressions with the same result type and observations.
+It also tests idempotence, empty-list identities and commutativity where
+applicable. It reads normalized constructor data from a fresh
+[checked snapshot](kernel_core_artifact.md#current-checked-snapshot).
+No conjecture changes compiler optimization or program acceptance.
+
+| Option | Default | Scope |
+| --- | ---: | --- |
+| `--depth N` | 2 | Compose unary functions up to depth 1–4. |
+| `--max-length N` | 3 | Enumerate all lists over 0 and 1 up to length 1–4, starting with the empty list. Binary operations use all ordered pairs. |
+| `--proofs N` | 2 | Attempt proofs for the first N matching equations, from 0 to 16. |
+| `--induct` | Off | After conversion fails, try induction on a single list variable. |
+
+The driver rejects searches over 2,048 observations before generating a
+module. Narrow the function list or lower the bounds to fit this limit.
+To turn a candidate identity into a checked replacement, see the
+[end-to-end simplification](research/optimization_contracts.md#follow-one-simplification-end-to-end).
 
 ## Native program compile
 
@@ -342,9 +478,10 @@ column in the captured source.
 The builder accepts up to 32 source files, 64 KiB each and 256 KiB in total.
 If a nested import is missing or exceeds a source-collection limit, the
 diagnostic shows the import path from the entry file to the failing source.
-For example, an import of `std/bytes.ouro` reaches the native runtime through
-`std/string.ouro` and exceeds the browser's 32-file limit. For byte lists
-in the browser profile, use `std/byte_validation.ouro` to validate octets,
+The source graphs of `std/bytes.ouro`, `std/crypto.ouro` and `std/jsonrpc.ouro`
+fit the collection limits. Export signatures and supported primitives
+still depend on the browser profile. For byte lists, use
+`std/byte_validation.ouro` to validate octets,
 `std/hex.ouro` to decode ASCII hex, or `std/leb128.ouro` to read an
 unsigned LEB128 value.
 
@@ -656,7 +793,8 @@ or isolated-host independence.
 ## Formatter
 
 Preview formatted text on stdout, check a file without changing it or
-write the result in place. Replace the sample path with your file.
+write the result in place. Hosted `fmt` and `fix` resolve relative paths
+from the caller's directory. Replace the sample path with your file.
 
 ```sh
 sh scripts/ouro1.sh fmt samples/demo/01_hello.ouro
@@ -748,6 +886,104 @@ conflicting edits, cycles, and reopened formatting fail. The
 [Shed boundary](clippy_grade_firewall.md#fix-publication-and-convergence)
 records remaining convergence limits.
 
+## Enumeration list preview
+
+The experimental [enumeration tool](../tools/enum_list.ouro) checks a named
+list against the constructors of a type in the same file. It runs only on
+request. Run it from the root of a stable, trusted checkout. On Windows
+x86-64, use a current C host compiler and an existing
+[native builder](#standalone-native-tools). Keep the build receipt beside
+the tool and put the native reader in the same directory.
+
+```powershell
+python -B scripts/native_tool_build.py tools/enum_list.ouro _build/enum-list/ouro-enum-list.exe --compiler _build/c/ouro1 --fuel 200000
+& _build/native/ouro-native-build.exe tools/enum_list/read_main.ouro _build/enum-list/ouro-enum-read.exe
+& _build/enum-list/ouro-enum-list.exe --check tests/enum_list/families.ouro LintFamily lint_all_families
+```
+
+The [example](../tests/enum_list/families.ouro) reports `state=unchanged`.
+To preview a repair, omit `--check` and select a copy with `LintFamStyle`
+missing. Only the literal changes.
+
+```diff
+-[ LintFamLanguage, LintFamSemantic ]
++[ LintFamLanguage, LintFamStyle, LintFamSemantic ]
+```
+
+Select a public, nonempty inductive type with no parameters, indices or
+constructor fields. The target must be an ordinary public definition after
+the type, with an explicit `List` annotation and a flat constructor list.
+Comments inside the literal prevent replacement. Correct lists keep their
+original spelling and spacing.
+
+The tool captures the root and its imports once. It checks the original
+module, reads the accepted Core body before erasure and checks the list
+representation, constructor family and order. A matching list needs no
+second compilation. Every proposed edit goes through both checks again
+with the same imports. The report uses half-open byte ranges.
+The [consumer](../tests/enum_list/consumer.ouro) prints `language`, `style`
+and `semantic` on separate lines. The [witnesses](../tests/enum_list/witness.ouro)
+state that this particular list equals the handwritten order and contains
+each value once. The [tests](../tests/enum_witness_tests.ouro) check the
+proof dependencies before erasure. Comparing the handwritten order with
+the declaration still requires the separate constructor check.
+
+Preview never writes source files. A successful preview exits 0. With
+`--check`, a stale list exits 1. Input or verification errors exit 2.
+The reader checks the remaining byte budget on each open file before
+allocating its contents. A request permits 512 files, 8 MiB of source,
+256 constructors, 256 list entries and a 64 KiB edit. The compiler worker
+has 480 seconds, 5,120 MiB, one CPU, 512 KiB of stdout and 16 KiB of
+stderr. Each reader has 15 seconds and 1,024 MiB within this job. Process
+failure, invalid replies and exceeded limits suppress the preview.
+The job limits do not protect against a concurrent directory replacement
+or a same-length rewrite.
+
+The v2 report includes normalized input paths, the tool and compiler
+identities recorded in the build receipt, the rule, limits, and one
+reference per constructor to the source type's byte range. Each input
+row uses the analyzer's FNV-1a variant with offset `0x14650fb0739d0383`.
+`snapshot.sha256` covers the ordered rows joined by LF without a final
+newline. `candidate.sha256` covers the entire proposed root. Input
+fingerprints detect drift but provide no authentication. Preserve the
+exact source files, including uncommitted imports, along with the tool,
+reader and receipt. To replay, run the same command in the saved tree,
+compare the reports and review the diff before applying it by hand.
+
+### Generate a list and count
+
+Use `--declare ROOT TYPE LIST COUNT` to preview a new list and a count
+that calls `std/prelude.ouro`'s `length` on that list. Both names must
+be fresh or name the exact generated pair following the type. The tool
+checks the references and the computed count. It rejects conflicts,
+forward references, cycles and incomplete pairs.
+
+Use `--codec ROOT TYPE LIST COUNT PREFIX` to generate the pair and three
+functions under rule `enum-codec-and-fold.v1`. The root must provide the
+standard `String`, `prim_string_eq`, `Maybe` and `foldr` names.
+`PREFIX_serialize` returns the exact constructor spelling.
+`PREFIX_parse` matches it case-sensitively and returns `Nothing` for an
+unknown name. `PREFIX_fold A step initial` folds the list from the right
+in declaration order. Given the exact pair, the preview adds just these
+functions. A partial block, a name conflict or a changed function fails
+verification. The tool leaves the file untouched.
+
+The [analyzer table](../tools/analyze/host.ouro) contains ordinary Ouro
+definitions. Building it requires no generator. After adding a rule,
+update the list, serializer and parser together, or preview a fresh block
+on a copy with the old block removed. Review the diff and run the codec
+check on the resulting file. The script below repeats generation in two
+clean trees and runs the [consumer](../tests/enum_list/analyzer_consumer.ouro)
+against expected names and numbers. It also checks import drift, a changed
+label, reordered functions and a list shortened from 19 to 18 entries.
+
+```powershell
+& _build/enum-list/ouro-enum-list.exe tools/analyze/host.ouro AnalyzeRule analyzer_rule_values
+& _build/enum-list/ouro-enum-list.exe --check --declare tools/analyze/host.ouro AnalyzeRule analyzer_rule_values analyzer_rule_count
+& _build/enum-list/ouro-enum-list.exe --check --codec tools/analyze/host.ouro AnalyzeRule analyzer_rule_values analyzer_rule_count analyzer_rule
+python -B scripts/enum_list_check.py --tool _build/enum-list/ouro-enum-list.exe --builder _build/native/ouro-native-build.exe
+```
+
 ## Analyzer and linter
 
 ```sh
@@ -799,6 +1035,10 @@ fallbacks, and cross-language candidates. See
 
 ## User tests
 
+For closed natural-number observations, the hosted
+[`test --why` command](research/optimization_contracts.md#explain-a-disagreement)
+can compare a reference module or ask for judgments.
+
 Run a single test from the checkout root with the hosted launcher.
 
 ```sh
@@ -806,12 +1046,13 @@ sh scripts/ouro1.sh test samples/examples/test_demo.ouro
 ```
 
 Name a file explicitly or give a directory to discover `*_test.ouro`
-files. The runner checks each file. It also builds and runs files whose
-source contains both `-- @entry` and `def main`, as in
-[test_demo.ouro](../samples/examples/test_demo.ouro). For a runnable test,
-a sibling file with the same stem and the extension `.golden` supplies
-the expected stdout. The comparison strips carriage returns from both
-texts. See [the test helpers](../std/test.ouro) for assertions.
+files. The runner checks each file. A definition named `main`, an
+`@entry` comment naming `main`, or a sibling `.golden` file requests
+execution. The program must export `main` and exit successfully.
+A golden file supplies the expected stdout. The runner
+strips carriage returns from both texts before comparing them. Other files
+receive a type check. See [the example](../samples/examples/test_demo.ouro)
+and [test helpers](../std/test.ouro).
 
 On Windows x86-64, provision `coil.exe`, its checked build backend, and the
 standalone test runner before running these PowerShell examples.
@@ -851,9 +1092,8 @@ finds no tests, the runner prints `test: no tests found` and exits 1.
 An unreadable or exhausted native inventory fails explicitly. Native checks and
 builds use sibling `coil.exe` and pass fixture stdin through bounded capture.
 
-The hosted wrapper expands ordinary paths in the shell and splits the
-result on whitespace. Use the standalone runner for paths containing spaces.
-Manifest and native-suite modes are forwarded directly. Repository-owned
+The hosted wrapper forwards paths and options to the same runner. Quote
+shell arguments that contain spaces or wildcard characters. Repository-owned
 check batches use the same native tool in strict manifest mode.
 
 ```sh
@@ -977,9 +1217,90 @@ retain their file identity. Malformed JSON-RPC request envelopes receive
 Direct requests to `textDocument/prepareRename` and `textDocument/rename`
 receive `Method not found` (`-32601`).
 
-Hover and definition lookup follow a renamed declaration in a direct
-`exposing` import. If a local binding may shadow the imported name, lookup
-can return `null`.
+### Select a checked expression
+
+The experimental Windows request `ouro/synthesize` uses an optional sibling
+process. Build the [worker](../tools/lsp_synthesis_worker.ouro) with a C
+host compiler and place it beside the language server.
+
+```powershell
+python -B scripts/native_tool_build.py tools/lsp_synthesis_worker.ouro _build/tools/ouro-synthesize.exe --compiler _build/c/ouro1 --fuel 200000
+```
+
+In an open document, select the entire `_` or `?name` in a definition
+with an explicit result type. For example, the
+selection in `def keep (A : Type) (x : A) : A := _;` starts at UTF-16
+column 35 and ends at 36. The only candidate is `x`. Send the current
+document URI, version and half-open range in the request parameters.
+
+```json
+{
+  "textDocument": {"uri": "file:///C:/project/example.ouro", "version": 1},
+  "range": {"start": {"line": 0, "character": 35}, "end": {"line": 0, "character": 36}}
+}
+```
+
+The response echoes the document and range and supplies `status` and
+`candidates`. Only `unique` and `ambiguous` offer edits. The client must
+ask the user to select one and recheck the document version before editing.
+`noSolution` means the supported search finished without a match.
+Other outcomes are `stale`, `unsupported`, `budget` and
+`rejected`. A compiler rejection includes its numeric code and detail.
+
+The worker inspects a checked identity function in the original parameter
+context. It follows the selected expression through a lambda, a `let` body,
+an annotated initializer, a branch of a single-subject `match` or a positional
+argument of a named function or constructor. For example, selecting
+`?arg` in the following definition offers `(g x)`. The parentheses keep
+the replacement inside the argument of `f`.
+
+```ouro
+def compose (A B C : Type) (f : B -> C) (g : A -> B) (x : A) : C := f ?arg;
+```
+
+Simple names and applications provide the types for these steps.
+Match arms require a non-indexed constructor pattern with flat fields.
+The worker checks the whole module and its imports for every replacement,
+then compares the selected part of the checked body with the candidate.
+Within a multi-file request it can [reuse preparation and parsing](architecture.md)
+for unchanged modules.
+
+The search tries local variables and matching nullary constructors first,
+then other visible values, calls with one or two arguments and nested calls
+such as `f (g x)`. It returns the first group with accepted candidates.
+Earlier definitions and constructors in the root and public names from
+direct imports can supply candidates. This includes renamed `exposing`
+imports. Qualified names, private imports and ambiguous spellings are
+excluded. If imported names exceed the search budget, the worker can still
+offer a local solution. An unsuccessful local search then reports `budget`.
+
+In files with directives or records, the worker uses the compiler's
+source map to locate the selected hole and its result annotation.
+Both must correspond to original source text. A hole inside a macro
+invocation is outside the supported selection.
+
+The selected path supports up to 31 steps and eight enclosing binders.
+The search considers up to 32 names, 128 intermediate applications and
+4,096 type comparisons per layer. It checks at most eight complete
+substitutions. A candidate can contain seven names and occupy 256 bytes.
+The worker accepts up to 32 modules, 64 KiB per module and 512 KiB total. The server bounds
+the process to 30 seconds and 3,072 MiB. Normal compiler checks still
+reject an unresolved goal. The request never writes to the workspace.
+
+### Navigation and completion
+
+Type `#` to request completions for [source directives](syntax.md#source-directives)
+and local macros. Hover shows the directive syntax or macro signature.
+Macros stay in the defining file. The server indexes declarations generated
+by `#reflect` and `#derive` and points definition requests back to the
+directive. For example, `level_parse` leads to `#derive Level as level;`.
+These suggestions use source expansion and can appear before checking finishes.
+
+Hover and definition lookup follow direct module aliases and renamed
+`exposing` imports. A qualified reference uses the member's original name.
+When an ordinary reference may refer to a local binder, or several imported
+declarations share the name, lookup can return `null`. Identifier text
+inside comments and literals has no definition.
 
 Completion keeps name-prefix suggestions. In a direct top-level definition
 with a simple explicit result type, such as `def value : Choice := Re`, it also
@@ -998,6 +1319,12 @@ publication includes the checked document version when the client provides
 one. The server ignores a change older than or equal to the retained version.
 A full edit over the source byte limit makes that open document unavailable.
 Checks that reach it fail until the client sends a valid newer edit or closes it.
+
+The native checker reports `OURO-META-001` through `OURO-META-005` at
+the original directive location when it can identify the source uniquely.
+If an import fails, the importing document receives a check failure naming
+the dependency. The server converts source byte positions to UTF-16 columns
+in the affected document. Each check starts a separate process.
 
 The server waits for each checker or formatter response before reading its
 next request. Native checks and formatting use the

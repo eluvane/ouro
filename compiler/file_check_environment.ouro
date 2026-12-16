@@ -187,3 +187,33 @@ def check_environment_ind (name : Nat) (environment : CheckEnvironment) : Maybe 
 inductive IndexedDeclarationResult : Type :=
   | IndexedDeclarationsOk : CheckEnvironment -> IndexedDeclarationResult
   | IndexedDeclarationsErr : Nat -> CheckPhase -> CheckFailure -> IndexedDeclarationResult;
+
+inductive DeclarationStep (A : Type) : Type :=
+  | DeclarationAccepted : A -> DeclarationStep A
+  | DeclarationRefused : Nat -> CheckPhase -> CheckFailure -> DeclarationStep A;
+
+def check_ordered_declarations_go (A : Type) (pending_name : List FileItem -> Nat)
+    (cover_item : FileItem -> List Nat -> List Nat) (environment : A -> CheckEnvironment)
+    (check_one : CheckMode -> Nat -> A -> FileItem -> DeclarationStep A)
+    (mode : CheckMode) (poll : Nat -> CheckDirective)
+    : Nat -> Nat -> List Nat -> A -> List FileItem -> IndexedDeclarationResult :=
+  fix go (fuel : Nat) (ordinal : Nat) (required : List Nat)
+      (sig : A) (items : List FileItem) : IndexedDeclarationResult := match poll ordinal with
+    | CheckStop => IndexedDeclarationsErr (pending_name items)
+        CheckDeclarationPlan CheckCancelled
+    | CheckContinue => match fuel with
+        | Z => IndexedDeclarationsErr (pending_name items)
+            CheckDeclarationPlan CheckResourceLimit
+        | S remaining => match items with
+            | Nil => match required with | Nil => IndexedDeclarationsOk (environment sig)
+                | Cons missing _ => IndexedDeclarationsErr missing CheckDeclarationPlan
+                    (CheckMalformedCore (CheckUnboundGlobal missing))
+                end
+            | Cons item rest => match check_one mode remaining sig item with
+                | DeclarationRefused name phase failure => IndexedDeclarationsErr name phase failure
+                | DeclarationAccepted checked => go remaining (S ordinal)
+                    (cover_item item required) checked rest
+                end
+            end
+        end
+    end;

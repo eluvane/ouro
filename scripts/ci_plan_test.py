@@ -611,7 +611,7 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         policy = {"python-lint", "ci-runner-selftest", "github-workflow-gate", "github-project-gate", "structural-quality"}
         bootstrap = {"stage-loop-fixpoint-and-generated-drift", "cache-parity-full", "selfhost-bootstrap-evidence"}
         scenarios = (
-            ([], False, guard | policy | bootstrap, required_platforms, True),
+            ([], False, (guard - {"compiler-depth-contracts"}) | {"compiler-depth"} | policy | bootstrap, required_platforms, True),
             (["unclassified/input"], False, guard, set(), True),
             ([".github/workflows/ouro-pr.yml"], False, policy, set(), False),
             (["scripts/ci_gate.py"], False, policy, set(), False),

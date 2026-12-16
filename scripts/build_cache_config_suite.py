@@ -307,6 +307,19 @@ def test_destructive_path_policy(tmp: Path) -> None:
 def test_seal_parse() -> None:
     import ouro_seal
 
+    fixture = ROOT / "tests/pkg_config.seal"
+    fields = ouro_seal.load_build_keys(fixture)
+    assert fields["c_build_dir"] == "actual #output--dir"
+    assert fields["cache_size_mb"] == 2048
+    for bad_size in ("auto", '"12kb"', "true"):
+        source = f"seal 1\ncache {{\nsize_mb = {bad_size}\n}}\n"
+        try:
+            ouro_seal.parse_seal_text(source, fixture)
+        except SystemExit as error:
+            assert f"{fixture}:3:" in str(error), error
+        else:
+            raise AssertionError(f"invalid cache size accepted: {bad_size}")
+
     ouro_seal.self_check()
     manifest = Path("Ouro.seal")
     longest = "a." + "x" * 126
@@ -527,7 +540,7 @@ def test_c_cache_hit_hashes(tmp: Path) -> None:
         assert warm["link"]["output_sha256"] == cold["link"]["output_sha256"]
         assert paths.count(obj) == 2, paths
         assert paths.count(output) == 1, paths
-        assert paths[:3] == [source, *headers], paths
+        assert paths[:5] == [cc, Path(sys.executable), source, *headers], paths
         assert [call.args[0] for call in reads.call_args_list].count(dep) == 1
         assert sum(call.args[0] == source.resolve() for call in path_keys.call_args_list) == 3
         roots = [call.args[0] for call in resolves.call_args_list].count(build_driver.ROOT)
@@ -654,7 +667,8 @@ def test_c_compile_priority_preserves_link_order(tmp: Path) -> None:
         obj = work / (label + ".o")
         return obj, {"label": label, "source": str(path), "cache": "miss", "elapsed_s": 0}
 
-    def link_objects(_cfg, _cc, _identity, _target, objects, *_options):
+    def link_objects(_cfg, _cc, _identity, _target, objects, *_options, reuse_stamps):
+        assert reuse_stamps
         linked.extend(path.stem for path in objects)
         return {"cache": "miss", "elapsed_s": 0}
 
@@ -5916,6 +5930,85 @@ def test_frontend_native_async_protocol(tmp: Path) -> None:
                     raise AssertionError("invalid native async source closure accepted")
 
 
+def install_launcher_verifier(repo: Path) -> None:
+    scripts = repo / "scripts"
+    shutil.copyfile(ROOT / "scripts/python.sh", scripts / "python.sh")
+    (scripts / "native_tool_build.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "assert sys.argv[3] == '--compiler' and sys.argv[5:] == ['--verify-published', '--launch-context']\n"
+        "raise SystemExit(0 if Path(sys.argv[2]).is_file() else 1)\n", encoding="utf-8")
+
+
+def test_hosted_check_options_and_seal(tmp: Path) -> None:
+    repo = tmp / "check-options"
+    (repo / "scripts").mkdir(parents=True)
+    for script in ("ouro1.sh", "python.sh", "ouro_seal.py"):
+        shutil.copyfile(ROOT / "scripts" / script, repo / "scripts" / script)
+    (repo / "sample.ouro").write_text("def example : Nat := 7;\n", encoding="utf-8")
+    compiler = repo / "compiler"
+    compiler.write_text(
+        '#!/bin/sh\nset -eu\nprintf "%s\\n" "$OURO_C_BUILD_DIR"\n'
+        'if [ "${4:-}" = --emit-checked-program ]; then cat "$2" >"$5"; fi\n'
+        'printf "CHECK_OK\\n"\n', encoding="utf-8")
+    compiler.chmod(0o755)
+    collector = repo / "collector"
+    collector.write_text('#!/bin/sh\nprintf "%s\\n" "$1"\n', encoding="utf-8")
+    collector.chmod(0o755)
+    env = isolated_env()
+    env.update(OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
+               OURO_PREPARED_COLLECTOR=collector.as_posix())
+    shell = shutil.which("sh")
+    assert shell, "hosted check tests require the supported POSIX shell"
+
+    def invoke(*args):
+        return subprocess.run([shell, "scripts/ouro1.sh", "check", *args], env=env, cwd=repo,
+                              text=True, encoding="utf-8", capture_output=True, timeout=30, check=False)
+
+    manifest = repo / "Ouro.seal"
+    source = (ROOT / "tests/pkg_config.seal").read_text(encoding="utf-8")
+    manifest.write_text(source, encoding="utf-8")
+    artifact = repo / "out with spaces.checked"
+    valid = invoke("sample.ouro", "321", "--emit-checked-program", artifact.name)
+    assert valid.returncode == 0 and valid.stdout.endswith("/actual #output--dir\nCHECK_OK\n"), valid
+    assert artifact.read_bytes() == (repo / "sample.ouro").read_bytes()
+    artifact.write_text("stale", encoding="utf-8")
+    named = invoke("--program", "main", "--emit-checked-program", artifact.name, "321")
+    assert named.returncode == 0 and named.stdout == valid.stdout, named
+    assert artifact.read_bytes() == (repo / "sample.ouro").read_bytes()
+
+    python_setup = repo / "scripts/python.sh"
+    python_setup.rename(python_setup.with_suffix(".unused"))
+    fields = ['c_out = "alias"', 'c_build_dir = "canonical"']
+    for order in (fields, list(reversed(fields)), fields[:1]):
+        manifest.write_text("seal 1\nbuild {\n" + "\n".join(order) + "\n}\n", encoding="utf-8")
+        selected = invoke("sample.ouro")
+        path = "canonical" if len(order) == 2 else "alias"
+        assert selected.returncode == 0 and selected.stdout.endswith(f"/{path}\nCHECK_OK\n"), selected
+    python_setup.with_suffix(".unused").rename(python_setup)
+    manifest.write_text('seal 1\nbuild {\nc_out = ""\n}\n', encoding="utf-8")
+    empty_path = invoke("sample.ouro")
+    assert empty_path.returncode == 0 and empty_path.stdout.endswith("/.\nCHECK_OK\n"), empty_path
+
+    manifest.write_text(source.replace("2048mb", "1.5mb"), encoding="utf-8")
+    invalid = invoke("sample.ouro")
+    line = next(i for i, value in enumerate(source.splitlines(), 1) if "2048mb" in value)
+    assert invalid.returncode != 0 and not invalid.stdout and f"Ouro.seal:{line}:" in invalid.stderr, invalid
+
+    manifest.unlink()
+    artifact.write_text("old", encoding="utf-8")
+    env["OURO1_COMPILER"] = (repo / "unavailable").as_posix()
+    for args in (["--unknown", "sample.ouro"], ["sample.ouro", "--unknown"],
+                 ["sample.ouro", "bad-fuel"], ["sample.ouro", "1", "2"],
+                 ["sample.ouro", "--emit-checked-program"], ["sample.ouro", "--emit-checked-program", "--unknown"],
+                 ["sample.ouro", "--unknown", "--emit-checked-program", artifact.name],
+                 ["sample.ouro", "--emit-checked-program", artifact.name, "--ignored"],
+                 ["sample.ouro", "--emit-checked-program", artifact.name, "--emit-checked-program", "other"]):
+        rejected = invoke(*args)
+        assert rejected.returncode == 2 and not rejected.stdout and "CHECK_FAIL:" in rejected.stderr, rejected
+        assert artifact.read_text(encoding="utf-8") == "old"
+    assert not (repo / "other").exists()
+
+
 def test_collect_build_protocol(tmp: Path) -> None:
     """Cold collector setup must preserve check output and expose build failures."""
     repo = tmp / "collect-protocol"
@@ -5923,9 +6016,22 @@ def test_collect_build_protocol(tmp: Path) -> None:
     (repo / "tools").mkdir()
     shutil.copyfile(ROOT / "scripts/ouro1.sh", repo / "scripts/ouro1.sh")
     (repo / "tools/collect.ouro").write_text("-- collector input\n", encoding="utf-8")
-    shared = repo / "tools/collect_core.ouro"
-    shared.write_text("-- shared traversal\n", encoding="utf-8")
+    (repo / "std").mkdir()
+    shared = repo / "std/transitive.ouro"
+    shared.write_bytes(b"-- imported traversal\n")
+    (repo / "tools/collect_core.ouro").write_bytes(b'import "../std/transitive.ouro";\n')
     (repo / "input.ouro").write_text("def value : Nat := 0;\n", encoding="utf-8")
+    (repo / "bin").mkdir()
+    cc = repo / "bin/gcc"
+    cc.write_bytes(b"#!/bin/sh\nprintf 'fixture cc 1\\n'\n")
+    cc.chmod(0o755)
+    shutil.copyfile(ROOT / "scripts/python.sh", repo / "scripts/python.sh")
+    signature = 'actual=$(cksum std/transitive.ouro); actual="$actual ${OURO_OPT_LEVEL:-O1}"\n'
+    (repo / "scripts/native_tool_build.py").write_bytes((
+        '#!/bin/sh\nset -eu\n[ "$3" = --compiler ] && [ "$5" = --verify-published ] && [ "$6" = --launch-context ]\n'
+        '[ -x "$2" ] && [ -f "$2.build.json" ] || exit 1\n' + signature +
+        '[ "$(cat "$2.build.json")" = "$actual" ] || exit 1\n'
+        'printf "gcc\\n" && command -v gcc && printf "%s\\n" -\n').encode())
     compiler = repo / "compiler"
     compiler.write_text("#!/bin/sh\nprintf 'CHECK_OK\\n'\n", encoding="utf-8")
     compiler.chmod(0o755)
@@ -5933,10 +6039,13 @@ def test_collect_build_protocol(tmp: Path) -> None:
         "#!/bin/sh\nset -eu\nprintf 'build stdout\\n'\nprintf 'build stderr\\n' >&2\n"
         "[ \"${COLLECT_BUILD_FAIL:-0}\" = 0 ] || exit 23\n"
         "printf '%s\\n' '#!/bin/sh' \"printf '%s\\\\n' 'input.ouro'\" >\"$2\"\n"
-        "i=0; while [ \"$i\" -lt 4100 ]; do printf '#' >>\"$2\"; i=$((i + 1)); done\n"
-        "printf '\\n' >>\"$2\"\nchmod +x \"$2\"\n", encoding="utf-8")
+        "chmod +x \"$2\"\n" + signature +
+        'printf "%s\\n" "$actual" >"$2.build.json"\n'
+        'printf "%s\\n" tools/collect.ouro tools/collect_core.ouro std/transitive.ouro >"$2.sources"\n',
+        encoding="utf-8", newline="\n")
     env = isolated_env()
-    env.update(OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
+    env.update(OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(), CC="gcc", PYTHON="sh",
+               PATH=str(cc.parent) + os.pathsep + env["PATH"], OURO_OPT_LEVEL="O1",
                OURO_C_BUILD_DIR=(repo / "out").as_posix())
     shell = shutil.which("sh")
     assert shell, "collector wrapper tests require the supported POSIX shell"
@@ -5954,16 +6063,76 @@ def test_collect_build_protocol(tmp: Path) -> None:
     warm = invoke()
     assert (warm.returncode, warm.stdout, warm.stderr) == (0, "CHECK_OK\n", ""), warm
     assert log.stat().st_mtime_ns == original_time, "warm check rebuilt the collector"
-    changed_time = (repo / "out/ouro-collect").stat().st_mtime_ns + 2_000_000_000
-    os.utime(shared, ns=(changed_time, changed_time))
+    assert (repo / "out/ouro-collect.launch").is_file(), "verified collector should start without Python"
+    env["PYTHON"] = "missing-hot-path-python"
+    hot = invoke()
+    assert (hot.returncode, hot.stdout, hot.stderr) == (0, "CHECK_OK\n", ""), hot
+    env["PYTHON"] = "sh"
+    original_bytes = shared.read_bytes()
+    original_ns = shared.stat().st_mtime_ns
+    shared.write_bytes(b"-- different import!\n")
+    os.utime(shared, ns=(original_ns, original_ns))
     stale = invoke()
-    assert stale.returncode != 0 and stale.stdout == "", "shared collector change reused stale binary"
+    assert stale.returncode != 0 and not stale.stdout, "transitive content change reused stale binary"
     assert stale.stderr == "build stdout\nbuild stderr\n", stale
+    shared.write_bytes(original_bytes)
+    env["OURO_OPT_LEVEL"] = "O0"
+    stale = invoke()
+    assert stale.returncode != 0 and not stale.stdout and stale.stderr == "build stdout\nbuild stderr\n", stale
+    env["OURO_OPT_LEVEL"] = "O1"
     (repo / "out/ouro-collect").unlink()
     failure = invoke()
     assert failure.returncode != 0 and failure.stdout == "", failure
     assert failure.stderr == "build stdout\nbuild stderr\n", failure
     assert log.read_text(encoding="utf-8") == failure.stderr
+
+
+def test_hosted_companion_freshness(tmp: Path) -> None:
+    repo = tmp / "formatter-freshness"
+    scripts, output = repo / "scripts", repo / "out"
+    scripts.mkdir(parents=True)
+    output.mkdir()
+    for name in ("ouro1.sh", "python.sh"):
+        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    (scripts / "native_tool_build.py").write_bytes(
+        b'#!/bin/sh\nset -eu\n[ "$1" = tools/fmt.ouro ]\n[ "$5" = --verify-published ]\n'
+        b'[ "$(cat "${2%/*}/ouro-fix-check")" = "#!/bin/sh" ]\n'
+        b'printf "gcc\\n"; command -v gcc; printf "ouro-fix-check\\n"\n')
+    (scripts / "build_tool.sh").write_bytes(b"#!/bin/sh\necho 'test build refused' >&2\nexit 23\n")
+    (repo / "fmt.ouro").write_bytes(b"-- test source\n")
+    for name, script in (("ouro-fmt", b"#!/bin/sh\necho fmt-ran\n"),
+                         ("ouro-fix-check", b"#!/bin/sh\n"), ("compiler", b"#!/bin/sh\n"),
+                         ("gcc", b"#!/bin/sh\necho fixture-cc\n")):
+        image = output / name
+        image.write_bytes(script)
+        image.chmod(0o755)
+        if name.startswith("ouro-"):
+            (output / (name + ".sources")).write_bytes(b"fmt.ouro\n")
+            (output / (name + ".build.json")).write_bytes(b"fixture receipt\n")
+    env = isolated_env()
+    env.update(OURO_ROOT=repo.as_posix(), OURO1_COMPILER=(output / "compiler").as_posix(),
+               OURO_C_BUILD_DIR=output.as_posix(), PYTHON="sh", CC="gcc",
+               PATH=str(output) + os.pathsep + env["PATH"])
+    args = ["sh", "scripts/ouro1.sh", "fmt", "--check", "fmt.ouro"]
+
+    def invoke():
+        return subprocess.run(args, cwd=repo, env=env, text=True, capture_output=True, timeout=30)
+
+    assert invoke().stdout == "fmt-ran\n"
+    assert (output / "ouro-fmt.launch").is_file()
+    env["PYTHON"] = "missing-hot-path-python"
+    result = invoke()
+    assert (result.returncode, result.stdout, result.stderr) == (0, "fmt-ran\n", ""), result
+    env["PYTHON"] = "sh"
+    child = output / "ouro-fix-check"
+    timestamp = child.stat().st_mtime_ns
+    child.write_bytes(b"#!/bin/sh\nexit 1\n")
+    os.utime(child, ns=(timestamp, timestamp))
+    for missing in (False, True):
+        if missing:
+            child.unlink()
+        result = invoke()
+        assert result.returncode != 0 and not result.stdout and "test build refused" in result.stderr, result
 
 
 def test_collected_unit_arguments(tmp: Path) -> None:
@@ -5973,6 +6142,7 @@ def test_collected_unit_arguments(tmp: Path) -> None:
     (repo / "tools").mkdir()
     (repo / "out").mkdir()
     shutil.copyfile(ROOT / "scripts/ouro1.sh", repo / "scripts/ouro1.sh")
+    install_launcher_verifier(repo)
     for name in ("collect.ouro", "collect_core.ouro"):
         (repo / "tools" / name).write_text("-- fixture\n", encoding="utf-8")
     entry = "корень 漢字.ouro"
@@ -5990,17 +6160,20 @@ def test_collected_unit_arguments(tmp: Path) -> None:
     compiler.chmod(0o755)
     log = repo / "compiler-argv"
     env = isolated_env()
-    env.update(OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
+    env.update(PYTHON=Path(sys.executable).as_posix(), OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
                OURO_C_BUILD_DIR=(repo / "out").as_posix(), COLLECT_ARGV_LOG=log.as_posix())
     shell = shutil.which("sh")
     assert shell, "collector argv tests require the supported POSIX shell"
     units = ["with space.ouro", "путь 漢字.ouro", "tab\tname.ouro", "literal[ab].ouro",
              "literal?.ouro", "literal*.ouro", "back\\slash.ouro", "  padded.ouro  ", entry]
 
-    def invoke(command, selected):
+    def invoke(command, selected, source=entry):
         log.unlink(missing_ok=True)
         env["COLLECT_UNITS"] = "\n".join(selected)
-        arguments = [shell, "scripts/ouro1.sh", command, entry]
+        arguments = [shell, "scripts/ouro1.sh", command, source]
+        if "\n" in source or "\r" in source:
+            env["COLLECT_TEST_SOURCE"] = source
+            arguments = [shell, "-c", 'set -- "$1" "$COLLECT_TEST_SOURCE"; . ./scripts/ouro1.sh', "ouro1.sh", command]
         if command == "eval":
             arguments += ["--eval", "value"]
         result = subprocess.run(arguments, cwd=repo, env=env, capture_output=True,
@@ -6020,6 +6193,66 @@ def test_collected_unit_arguments(tmp: Path) -> None:
     assert result.returncode == 0 and forwarded == ["check", entry, "16000"], (result, forwarded)
     result, forwarded = invoke("check", [])
     assert result.returncode == 1 and "empty source closure" in result.stderr and forwarded is None, result
+    (repo / "neighbor.ouro").write_bytes(b"another root\n")
+    for action in ("check", "collect"):
+        result, forwarded = invoke(action, ["neighbor.ouro"])
+        assert result.returncode == 1 and not result.stdout and forwarded is None, result
+        assert entry in result.stderr and "neighbor.ouro" in result.stderr, result
+    if os.name == "posix":
+        (repo / "duo").mkdir()
+        (repo / "duo/b.ouro").write_bytes(b"slash\n")
+        (repo / "duo\\b.ouro").write_bytes(b"backslash\n")
+        for action in ("check", "collect"):
+            result, forwarded = invoke(action, ["duo/b.ouro"], "duo\\b.ouro")
+            assert result.returncode == 1 and not result.stdout and forwarded is None, result
+        (repo / "fs/sub").mkdir(parents=True)
+        (repo / "fs" / entry).write_bytes(b"symlink parent\n")
+        (repo / "alias").symlink_to("fs/sub", target_is_directory=True)
+        for action in ("check", "collect"):
+            result, forwarded = invoke(action, [entry], f"alias/../{entry}")
+            assert result.returncode == 1 and not result.stdout and forwarded is None, result
+        shared = repo / "shared.ouro"
+        shared.write_bytes(b"same file, different relative imports\n")
+        for directory in (repo, repo / "fs"):
+            (directory / "linked.ouro").symlink_to(shared)
+        for action in ("check", "collect"):
+            result, forwarded = invoke(action, ["linked.ouro"], "alias/../linked.ouro")
+            assert result.returncode == 1 and not result.stdout and forwarded is None, result
+    for source in ("split\nname.ouro", "split\rname.ouro"):
+        result, forwarded = invoke("check", [entry], source)
+        assert result.returncode == 1 and "line break" in result.stderr and forwarded is None, result
+
+
+def test_hosted_edit_caller(tmp: Path) -> None:
+    repo = tmp / "edit-caller"
+    caller = repo / "project"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "out").mkdir()
+    caller.mkdir()
+    shutil.copyfile(ROOT / "scripts/ouro1.sh", repo / "scripts/ouro1.sh")
+    install_launcher_verifier(repo)
+    (repo / "scripts/build_tool.sh").write_bytes(b"#!/bin/sh\nexit 0\n")
+    shell = shutil.which("sh")
+    assert shell, "hosted edit tests require the supported POSIX shell"
+    entries = ("one file.ouro", "юникод.ouro")
+    tools = {}
+    for name in ("fmt", "fix", "compiler"):
+        binary = repo / "out" / ("ouro-" + name)
+        binary.write_bytes(b'#!/bin/sh\nset -eu\n[ "$1" = --write ]; shift\nfor file do printf "updated\\n" >"$file"; done\n')
+        binary.chmod(0o755)
+        tools[name] = binary
+    env = isolated_env()
+    env.update(PYTHON=Path(sys.executable).as_posix(), OURO_ROOT=repo.as_posix(), OURO1_COMPILER=tools["compiler"].as_posix(), OURO_C_BUILD_DIR=(repo / "out").as_posix())
+    for command in ("fmt", "fix"):
+        for name in entries:
+            (repo / name).write_bytes(b"toolchain\n")
+            (caller / name).write_bytes(b"caller\n")
+        args = [shell, (repo / "scripts/ouro1.sh").as_posix(), command, "--write", *entries]
+        result = subprocess.run(args, cwd=caller, env=env, capture_output=True, timeout=30, check=False)
+        assert result.returncode == 0, (command, result)
+        for name in entries:
+            assert (repo / name).read_bytes() == b"toolchain\n", command
+            assert (caller / name).read_bytes() == b"updated\n", command
 
 
 def test_hosted_build_target_selection(tmp: Path) -> None:
@@ -6027,7 +6260,7 @@ def test_hosted_build_target_selection(tmp: Path) -> None:
     (repo / "scripts").mkdir(parents=True)
     (repo / "out").mkdir()
     shutil.copyfile(ROOT / "scripts/ouro1.sh", repo / "scripts/ouro1.sh")
-    shutil.copyfile(ROOT / "scripts/python.sh", repo / "scripts/python.sh")
+    install_launcher_verifier(repo)
     compiler = repo / "compiler"
     compiler.write_bytes(b"#!/bin/sh\nexit 99\n")
     compiler.chmod(0o755)
@@ -6035,7 +6268,7 @@ def test_hosted_build_target_selection(tmp: Path) -> None:
     producer.write_bytes(b'#!/bin/sh\nprintf "%s %s\\n" "$1" "${2##*/}"\n#' + b"x" * 4100 + b"\n")
     producer.chmod(0o755)
     env = isolated_env()
-    env.update(OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
+    env.update(PYTHON=Path(sys.executable).as_posix(), OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
                OURO_C_BUILD_DIR=(repo / "out").as_posix())
     shell = shutil.which("sh")
     assert shell, "hosted build target tests require a POSIX shell"
@@ -6128,26 +6361,33 @@ def test_user_test_wrapper_selection(tmp: Path) -> None:
     compiler = repo / "stage" / "producer"
     installed = repo / "_build/c/ouro-test"
     prepared = repo / "prepared tools" / "ouro-test"
-    for path, body in ((compiler, "exit 20"), (installed, "exit 21"), (prepared, 'printf "%s\\n" "$@"; exit 22')):
+    for path, body in ((compiler, "exit 20"), (installed, "exit 21"),
+                       (prepared, 'if [ "$#" -gt 0 ]; then printf "%s\\n" "$@"; fi\nexit 22')):
         path.parent.mkdir(parents=True)
         path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
         path.chmod(0o755)
     caller = repo / "caller"
     (caller / "_build").mkdir(parents=True)
+    (caller / "empty").mkdir()
     (caller / "local_test.ouro").touch()
+    (caller / "literal r_test.ouro").touch()
     (caller / "_build/pruned_test.ouro").touch()
     env = isolated_env()
     env.update(PYTHON=sys.executable, OURO1_COMPILER=compiler.as_posix(), VERIFY_LOG=str(log), VERIFY_STATUS="0")
     command = ["sh", str(scripts / "ouro1.sh"), "test"]
 
-    def launch():
-        return subprocess.run(command, cwd=caller, env=env, text=True, capture_output=True, timeout=15)
+    def launch(*arguments: str):
+        return subprocess.run([*command, *arguments], cwd=caller, env=env, text=True, capture_output=True, timeout=15)
 
     result = launch()
-    assert result.returncode == 21 and not log.exists(), result
+    assert result.returncode == 21 and log.is_file(), result
+    args = json.loads(log.read_text())
+    assert args[0] == "tools/test/main.ouro" and Path(args[1]).resolve() == installed, args
+    assert args[4:] == ["--verify-published", "--launch-context"], args
     env["OURO_PREPARED_TEST_RUNNER"] = prepared.as_posix()
-    result = launch()
-    assert result.returncode == 22 and result.stdout.splitlines() == ["./local_test.ouro"], result
+    for arguments in ([], ["empty"], ["--out", "my dir", "--", "literal [run]_test.ouro"]):
+        result = launch(*arguments)
+        assert result.returncode == 22 and result.stdout.splitlines() == arguments, result
     options = json.loads(log.read_text())
     assert options[0] == "tools/test/main.ouro" and Path(options[1]).resolve() == prepared, options
     assert options[2] == "--compiler" and Path(options[3]).resolve() == compiler, options
@@ -6925,8 +7165,11 @@ def main() -> int:
         test_memory_preparation_failure(tmp)
         test_memory_preparation_outputs(tmp)
         test_memory_case_requires_current_watch_report(tmp)
+        test_hosted_check_options_and_seal(tmp)
         test_collect_build_protocol(tmp)
+        test_hosted_companion_freshness(tmp)
         test_collected_unit_arguments(tmp)
+        test_hosted_edit_caller(tmp)
         test_hosted_build_target_selection(tmp)
         test_build_tool_caller_paths(tmp)
         test_user_test_wrapper_selection(tmp)

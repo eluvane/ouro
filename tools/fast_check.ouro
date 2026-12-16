@@ -1,0 +1,98 @@
+import "native_build_core.ouro";
+import "../compiler/edit_check.ouro" as Edit exposing (EditUnitCheck, check_units_in_session);
+
+def fast_check_files (previous : Maybe EditUnitCheck) (fuel : Nat) (root : String) (files : NativeBuildFiles)
+    : Either NativeBuildFailure (Pair EditUnitCheck Nat) :=
+    match Edit.check_units_in_session previous fuel (str_codes (native_build_normalize root)) files with
+    | COk result => Right NativeBuildFailure (Pair EditUnitCheck Nat) result
+    | CErr error =>
+        -- The session keeps no diagnostic spans. Locate a refusal in the same captured bytes.
+        let failure : NativeBuildFailure := match native_build_check_files_with_origin fuel root files with
+          | Left detailed => detailed
+          | Right _ => NativeBuildSource (NativeSourceCheckError error)
+          end in
+        Left NativeBuildFailure (Pair EditUnitCheck Nat) failure
+    end;
+
+private def fast_check_diagnostic (source : String) (failure : NativeBuildFailure) : IO Unit :=
+    eprintln (str_cat4 "CHECK_FAIL " source ": " (native_build_error_message failure));
+
+private def fast_check_batch_step (passed : Bool) (source : String) : IO Bool :=
+    match! native_build_check_source source native_build_check_default_fuel with
+    | Left failure => do fast_check_diagnostic source failure; io_pure Bool False
+    | Right _ => do println (str_concat "CHECK_OK " source); flush; io_pure Bool passed
+    end;
+
+private def fast_check_watch_one (source : String) (previous : Maybe EditUnitCheck)
+    : IO (Pair (Maybe EditUnitCheck) Nat) :=
+    let reject (failure : NativeBuildFailure) : IO (Pair (Maybe EditUnitCheck) Nat) :=
+      do fast_check_diagnostic source failure; println "CHECK_FAIL"; flush;
+         io_pure (Pair (Maybe EditUnitCheck) Nat) (MkPair (Maybe EditUnitCheck) Nat previous 1) in
+    match! native_build_load_source source with
+    | Left failure => reject failure
+    | Right snapshot =>
+        let (MkPair root files) := snapshot in
+        match fast_check_files previous native_build_check_default_fuel root files with
+        | Left failure => reject failure
+        | Right result =>
+            let (MkPair saved reused) := result in
+            do println (str_concat "CHECK_OK reused=" (str_of_nat reused)); flush;
+               io_pure (Pair (Maybe EditUnitCheck) Nat)
+                 (MkPair (Maybe EditUnitCheck) Nat (Just EditUnitCheck saved) 0)
+        end
+    end;
+
+inductive FastCheckCommand : Type :=
+  | FastCheckAgain : FastCheckCommand
+  | FastCheckQuit : FastCheckCommand
+  | FastCheckInvalid : FastCheckCommand;
+
+def fast_check_command (line : String) (ended_by_lf : Bool) : FastCheckCommand :=
+    if ended_by_lf then
+      if str_eq line "check" || str_eq line "check\r" then FastCheckAgain
+      else if str_eq line "quit" || str_eq line "quit\r" then FastCheckQuit
+      else FastCheckInvalid
+    else if str_null line then FastCheckQuit else FastCheckInvalid;
+
+private def fast_check_read_command : IO FastCheckCommand :=
+    (fix read (room : Nat) (line : String) : IO FastCheckCommand := match room with
+      | Z => io_pure FastCheckCommand FastCheckInvalid
+      | S next =>
+          do let! byte := prim_stdin_read_bytes 1;
+             if str_null byte then io_pure FastCheckCommand (fast_check_command line False)
+             else if str_eq byte "\n" then io_pure FastCheckCommand (fast_check_command line True)
+             else read next (str_concat line byte)
+      end) 7 "";
+
+private def fast_check_watch_stop (message : String) : IO Unit :=
+    do eprintln message; println "CHECK_FAIL"; flush; exit 2;
+
+private def fast_check_serve (source : String) : Nat -> Maybe EditUnitCheck -> Nat -> IO Unit :=
+    fix serve (remaining : Nat) (previous : Maybe EditUnitCheck) (status : Nat) : IO Unit :=
+      match! fast_check_read_command with
+      | FastCheckQuit => exit status
+      | FastCheckInvalid => fast_check_watch_stop "check --fast --watch: expected check or quit followed by LF"
+      | FastCheckAgain => match remaining with
+        | Z => fast_check_watch_stop "check --fast --watch: 64 checks completed, start a new session"
+        | S next => match! fast_check_watch_one source previous with
+          | MkPair saved result => serve next saved result
+          end
+        end
+      end;
+
+-- Restart after 64 snapshots so a long-lived compiler process can release its arena.
+private def fast_check_watch (source : String) : IO Unit :=
+    match! fast_check_watch_one source (Nothing EditUnitCheck) with
+    | MkPair saved result => fast_check_serve source 63 saved result
+    end;
+
+def fast_check_main (watch : Bool) (paths : List String) : IO Unit :=
+    match paths with
+    | Nil => do eprintln "check --fast: expected at least one source path"; exit 2
+    | Cons first rest => if watch then match rest with
+        | Nil => fast_check_watch first
+        | Cons _ _ => do eprintln "check --fast --watch: expected one source path"; exit 2
+        end
+      else do let! passed := io_fold String Bool fast_check_batch_step True paths;
+              exit (if passed then 0 else 1)
+    end;

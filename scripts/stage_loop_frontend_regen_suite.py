@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -393,6 +394,25 @@ def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_
     assert output.read_bytes() == expected
 
 
+def check_packed_getters(packed: str, module: str, bindings: tuple[tuple[str, str | None, int | None], ...]) -> None:
+    prefix = f"ouro_{module}_"
+    tables = _read_export_tables(packed.replace(prefix + "g", "ouro_g"), "_" + module)
+    for name, wrapper, arity in bindings:
+        slot = tables.labels[name]
+        getter = tables.getters[slot]
+        gid = getter.removeprefix("ouro_g")
+        dispatch = rf"\bcase {slot}:\s*return {prefix}g{gid}\(\);"
+        assert re.search(dispatch, packed), f"packed {module} export {name} lost its module prefix"
+        cache = f"{prefix}c{gid}"
+        value = f"ouro_clos({prefix}f{gid}_,env)"
+        if wrapper:
+            argument = "" if arity is None else f",{arity}"
+            value = f"{wrapper}({value}{argument})"
+        body = (f"static ouro_v *{prefix}g{gid}(void){{ouro_env *env=0;(void)env;if({cache}==0){{"
+                f"ouro_static_begin();{cache}={value};ouro_static_end();}}return {cache};}}")
+        assert packed.count(body) == 1, f"packed {module} export {name} has the wrong getter: {getter}"
+
+
 def test_frontend_final_and_tu_cache(tmp: Path) -> None:
     repo = tmp / "frontend_repo"
     copy_repo(repo)
@@ -448,37 +468,30 @@ def test_frontend_final_and_tu_cache(tmp: Path) -> None:
             cache_enabled=False, report_path=None, jobs=2, wait_for_abi_slot=lambda: b"1")
     assert deferred_out.read_bytes() == expected
     assert deferred_report["units"] == parallel_report["units"]
-    for index, arity in enumerate((7, 2, 2, 1)):
-        gid = 900 + index
-        assignment = f"ouro_pl_c{gid}=ouro_wrap_module_pure_scope(ouro_clos(ouro_pl_f{gid}_,env),{arity});"
-        assert assignment.encode() in expected, "split pipeline scope was not packed"
-    for gid, wrapper in ((904, "ouro_wrap_module_maps_for_scope"),
-                         (905, "ouro_wrap_module_rewrite_decls_scope"),
-                         (906, "ouro_wrap_module_rewrite_decls_scope"),
-                         (907, "ouro_wrap_module_scope_maps_scope"),
-                         (908, "ouro_wrap_module_bare_ctors_scope"),
-                         (909, "ouro_wrap_module_invalid_maps_scope")):
-        assignment = f"ouro_pl_c{gid}={wrapper}(ouro_clos(ouro_pl_f{gid}_,env));"
-        assert assignment.encode() in expected, "split prefix scope was not packed"
-    assignment = "ouro_pl_c910=ouro_wrap_module_pure_scope(ouro_clos(ouro_pl_f910_,env),7);"
-    assert assignment.encode() in expected, "split module rewrite unit scope was not packed"
-    for gid, wrapper in ((911, "ouro_wrap_module_maps_for_scope"),
-                         (912, "ouro_wrap_module_pure_scope")):
-        raw = f"ouro_clos(ouro_pl_f{gid}_,env)"
-        wrapped = f"{wrapper}({raw},7)" if gid == 912 else f"{wrapper}({raw})"
-        assert f"ouro_pl_c{gid}={wrapped};".encode() in expected, "cached module scope was not packed"
-    lookup = "ouro_clos(ouro_lo_f900_,env)"
-    if frontend_regen.lower_ctor_lookup_capability(
-            (repo / "runtime/frontend_link.c").read_text(encoding="utf-8")):
-        lookup = f"ouro_wrap_lower_ctor_lookup({lookup})"
-    assert f"ouro_lo_c900={lookup};".encode() in expected, "split lower ctor lookup was not packed"
-    local_lookup = "ouro_clos(ouro_lo_f901_,env)"
-    if frontend_regen.module_lookup_capability(
-            (repo / "runtime/frontend_link.c").read_text(encoding="utf-8")):
-        local_lookup = f"ouro_wrap_module_lookup({local_lookup})"
-    assert f"ouro_lo_c901={local_lookup};".encode() in expected, "split lower local lookup was not packed"
-    definition = b"ouro_lo_c902=ouro_wrap_lower_def_lookup(ouro_clos(ouro_lo_f902_,env));"
-    assert definition in expected, "split lower definition lookup was not packed"
+    packed = expected.decode("utf-8")
+    check_packed_getters(packed, "pl", (
+        ("module_members", "ouro_wrap_module_pure_scope", 7),
+        ("module_owned_exports", "ouro_wrap_module_pure_scope", 2),
+        ("module_shadow_exports", "ouro_wrap_module_pure_scope", 2),
+        ("module_unique_exports", "ouro_wrap_module_pure_scope", 1),
+        ("module_maps_for", "ouro_wrap_module_maps_for_scope", None),
+        ("module_rewrite_decls_with_opens_pure", "ouro_wrap_module_rewrite_decls_scope", None),
+        ("module_rewrite_decl_pure", "ouro_wrap_module_rewrite_decls_scope", None),
+        ("module_scope_maps", "ouro_wrap_module_scope_maps_scope", None),
+        ("module_bare_ctors", "ouro_wrap_module_bare_ctors_scope", None),
+        ("module_invalid_maps", "ouro_wrap_module_invalid_maps_scope", None),
+        ("module_rewrite_unit_pure", "ouro_wrap_module_pure_scope", 7),
+        ("module_maps_for_cached_pure", "ouro_wrap_module_maps_for_scope", None),
+        ("module_rewrite_unit_cached_pure", "ouro_wrap_module_pure_scope", 7),
+    ))
+    runtime = (repo / "runtime/frontend_link.c").read_text(encoding="utf-8")
+    ctor = "ouro_wrap_lower_ctor_lookup" if frontend_regen.lower_ctor_lookup_capability(runtime) else None
+    local = "ouro_wrap_module_lookup" if frontend_regen.module_lookup_capability(runtime) else None
+    check_packed_getters(packed, "lo", (
+        ("lookup_ctor", ctor, None),
+        ("lookup_local", local, None),
+        ("lookup_def_info", "ouro_wrap_lower_def_lookup", None),
+    ))
     second = run(repo, common, env)
     assert "final cache-hit" in second.stdout, second.stdout
     assert output.read_bytes() == expected
@@ -638,7 +651,7 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
         staged[work / f"stage0_{name}"] = source
     cfg = stage_loop.StageConfig(
         promote=False, max_stages=2, fuel="16000", pack_strict="1", cc="fixture-cc",
-        c_build_dir=cdir, build_dir=tmp, cache_root=tmp / "cache", cache_enabled=False,
+        c_build_dir=cdir, build_dir=tmp, cache_root=tmp / "cache", cache_enabled=True,
         work=work, result=work / "result.json", status_pub=work / "status.json", env={},
         build_cfg=stage_loop.OB.ResolvedConfig({"opt_level": "O0", "reproducible": False}, {}),
     )
@@ -674,6 +687,11 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
         source.write_bytes(source.read_bytes() + b"\n# updated seed\n")
         copy_atomic(source, dest)
 
+    def reject_promotion(*_args):
+        pending = stage_loop.load_json(cfg.result)
+        assert pending["pass"] is False and pending["pending"] == "promotion"
+        raise RuntimeError("fixture bootstrap refusal")
+
     log = StringIO()
     with (
         redirect_stdout(log),
@@ -682,6 +700,7 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
         patch.object(stage_loop, "ROOT", tmp),
         patch.object(stage_loop.freg, "capture_unit_inputs", return_value=({}, {})),
         patch.object(stage_loop.OB, "compiler_id", return_value="fixture cc"),
+        patch.object(stage_loop, "c_compile_identity", return_value=None),
         patch.object(Path, "symlink_to", autospec=True, side_effect=partial_symlink),
         patch.object(os.path, "samefile", side_effect=samefile_with_driver_link),
         patch.object(stage_loop, "emit_backend", side_effect=emit_backend),
@@ -715,22 +734,63 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
         builder.reset_mock()
         for fields in (
             {"pass": "false"}, {"fixpoint": "false"}, {"stages": "2"},
-            {"stages": "bad"}, {"stages": 3}, {"artifacts": []},
+            {"stages": "bad"}, {"stages": 3}, {"artifacts": []}, {"gate": "other"},
+            {"backend_eq": False}, {"frontend_eq": False}, {"stage_reports": []},
+            {"stage_reports": [first["stage_reports"][0], {**first["stage_reports"][1], "eq_prev": {"backend": False, "frontend": True}}]},
         ):
             stage_loop.write_json_atomic(cfg.result, {**first, **fields})
             assert stage_loop.run_loop(cfg) == 0, fields
             assert stage_loop.load_json(cfg.result)["fast_path"] is False, fields
         builder.assert_not_called()
 
+        for damaged in ("stage1/driver_u.c", "stage1/backend_u.c", "ouro1_stage1"):
+            (work / damaged).unlink()
+            builder.reset_mock()
+            assert stage_loop.run_loop(cfg) == 0
+            assert stage_loop.load_json(cfg.result)["fast_path"] is False
+            assert [call.args[3] for call in builder.call_args_list] == [1]
+
+        stage1 = work / "stage1"
+        stage1_stamp = stage1 / "stage.stamp.json"
+        valid_stage1 = stage_loop.load_json(stage1_stamp)
+        for component in ("driver_u.c", "backend_u.c"):
+            path = stage1 / component
+            saved = path.read_bytes()
+            path.write_bytes(saved + b"\n")
+            arts = stage_loop.artifact_summary(stage1, work / "ouro1_stage1")
+            reports = [{**first["stage_reports"][0], "artifacts": arts}, first["stage_reports"][1]]
+            stage_loop.write_json_atomic(stage1_stamp, {**valid_stage1, "artifacts": arts})
+            stage_loop.write_json_atomic(cfg.result, {**first, "stage_reports": reports})
+            builder.reset_mock()
+            assert stage_loop.run_loop(cfg) == 1, component
+            assert stage_loop.load_json(cfg.result)["fixpoint"] is False
+            builder.assert_not_called()
+            path.write_bytes(saved)
+            stage_loop.write_json_atomic(stage1_stamp, valid_stage1)
+
         stamp = work / "stage2/stage.stamp.json"
         valid_stamp = stage_loop.load_json(stamp)
-        for fields in ({"stage": 2.0}, {"artifacts": []}):
+        for fields in ({"stage": 2.0}, {"artifacts": []}, {"prev_sha256": "0" * 64}):
             stage_loop.write_json_atomic(stamp, {**valid_stamp, **fields})
             cfg.result.unlink()
             builder.reset_mock()
             assert stage_loop.run_loop(cfg) == 0, fields
             assert [call.args[3] for call in builder.call_args_list] == [2], fields
 
+        cfg.promote = True
+        builder.reset_mock()
+        with patch.object(stage_loop, "promote", side_effect=reject_promotion):
+            assert stage_loop.run_loop(cfg) == 1
+        failed = stage_loop.load_json(cfg.result)
+        assert failed["pass"] is False and failed["failed_at"] == "promotion" and "promoted" not in failed
+        assert [call.args[3] for call in builder.call_args_list] == [1, 2]
+        cfg.promote = False
+
+        cfg.cache_enabled = False
+        builder.reset_mock()
+        assert stage_loop.run_loop(cfg) == 0
+        assert stage_loop.load_json(cfg.result)["fast_path"] is False
+        assert [call.args[3] for call in builder.call_args_list] == [1, 2]
         builder.reset_mock()
         with (
             patch.dict(os.environ, {"OURO_STAGE_FAST_PATH": "0"}),

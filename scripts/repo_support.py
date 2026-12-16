@@ -21,6 +21,14 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Sequence
 
 
+C_TOOLCHAIN_ENV_KEYS = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT",
+                        "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH")
+
+
+def c_toolchain_environment() -> dict[str, str]:
+    return {name: value for name in C_TOOLCHAIN_ENV_KEYS if (value := os.environ.get(name)) is not None}
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
@@ -84,6 +92,12 @@ def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
 def git_blob(data: bytes) -> str:
     """Return the Git blob object identity for exact bytes."""
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data, usedforsecurity=False).hexdigest()
+
+
+def write_source_fixture(root: Path, name: str, source: str) -> None:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
 
 
 def write_json_atomic(path: Path, data: Any, *additional_paths: Path) -> None:

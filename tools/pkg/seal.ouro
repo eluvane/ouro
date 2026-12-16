@@ -96,6 +96,18 @@ def seal_parse_string (s : String) : Maybe String :=
       else Nothing String
     else Nothing String;
 
+private def seal_decimal_digits (s : String) : Bool :=
+    notb (str_null s) && all Nat is_digit (str_codes s);
+
+private def seal_numeric_text (s : String) : Bool :=
+    match str_strip_prefix s "-" with
+    | Just unsigned => seal_decimal_digits unsigned
+    | Nothing => match str_strip_suffix (str_lower s) "mb" with
+        | Just size => seal_decimal_digits size
+        | Nothing => False
+        end
+    end;
+
 def seal_parse_value (raw : String) : Maybe SealVal :=
     let s : String := str_trim raw in
     if str_null s then Nothing SealVal
@@ -105,7 +117,7 @@ def seal_parse_value (raw : String) : Maybe SealVal :=
         else if str_eq s "false" then Just(SealVal, SealBool False)
         else match str_parse_nat s with
           | Just n => Just(SealVal, SealNat n)
-          | Nothing => if seal_ident_ok s then Just(SealVal, SealStr s) else Nothing SealVal
+          | Nothing => if seal_ident_ok s || seal_numeric_text s then Just(SealVal, SealStr s) else Nothing SealVal
           end
       end;
 
@@ -191,8 +203,12 @@ def seal_step (st : SealParse) (line : String) : SealParse :=
             if str_eq name "deps" then seal_parse_dep_binding line s else seal_parse_binding s in
           match binding with
           | Nothing => SPFail
-          | Just bind => let (MkPair k _) := bind in
-            match seal_field fields k with
+          | Just bind => let (MkPair k v) := bind in
+            let valid : Bool := if str_eq name "cache" && (str_eq k "size" || str_eq k "size_mb") then
+              let size : String := str_trim (seal_val_text v) in seal_decimal_digits size || seal_numeric_text size
+              else True in
+            if notb valid then SPFail
+            else match seal_field fields k with
             | Just _ => SPFail
             | Nothing => SPInBlock ver blocks name (Cons (Pair String SealVal) bind fields)
             end
@@ -203,8 +219,20 @@ def seal_finish (st : SealParse) : Maybe SealDoc :=
     if let SPReady ver blocks := st then Just(SealDoc, MkSealDoc(ver, seal_rev SealBlock blocks))
     else Nothing SealDoc;
 
+def seal_parse_checked (text : String) : Either Nat SealDoc :=
+    (fix scan (lines : List String) (number : Nat) (state : SealParse) : Either Nat SealDoc :=
+      match lines with
+      | Nil => match seal_finish state with
+          | Just doc => Right Nat SealDoc doc
+          | Nothing => Left Nat SealDoc (if let SPNeedHeader := state then 1 else number)
+          end
+      | Cons line rest => let next : SealParse := seal_step state line in
+          if let SPFail := next then Left Nat SealDoc (S number)
+          else scan rest (if str_null line && nullb String rest then number else S number) next
+      end) (str_lines text) 0 SPNeedHeader;
+
 def seal_parse (text : String) : Maybe SealDoc :=
-    seal_finish (foldl String SealParse seal_step SPNeedHeader (str_lines text));
+    match seal_parse_checked text with | Left _ => Nothing SealDoc | Right doc => Just SealDoc doc end;
 
 def seal_doc_blocks (d : SealDoc) : List SealBlock := let (MkSealDoc _ blocks) := d in blocks;
 

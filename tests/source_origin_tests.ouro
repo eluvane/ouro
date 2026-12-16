@@ -26,13 +26,16 @@ def origin_test_cover (mapping : OriginalSourceMap) (interval : Pair Nat Nat)
   | Right envelope => origin_test_envelope expected generated envelope
   end;
 
+private def origin_test_error_code (error : SourceOriginError) : Nat :=
+  match error with
+  | SourceOriginBounds => 1 | SourceOriginCoverage => 2 | SourceOriginCopyWidth => 3
+  | SourceOriginOccurrence => 4 | SourceOriginUnit => 5
+  end;
+
 def origin_test_map_error (mapping : OriginalSourceMap) (expected : Nat) : Bool :=
   match original_map_validate mapping with
   | Right _ => False
-  | Left error => eqNat expected (match error with
-      | SourceOriginBounds => 1 | SourceOriginCoverage => 2 | SourceOriginCopyWidth => 3
-      | SourceOriginOccurrence => 4 | SourceOriginUnit => 5
-      end)
+  | Left error => eqNat expected (origin_test_error_code error)
   end;
 
 def origin_test_named (compilation : SourceOriginCompilation) (path : String)
@@ -226,6 +229,38 @@ def origin_test_capture : Bool :=
     end
   end;
 
+private def origin_test_static_replacements : Bool :=
+  let input : List Nat := b"  def f := #eval(1) + #eval(22); #assert True; --tail" in
+  let (MkPair prepared captured) := meta_static True empty_rec_reg input in
+  let (MkPair _ result) := prepared in
+  match result with | PrepErr _ _ => False | PrepOk output =>
+    match captured with | Left _ => False | Right optional => match optional with
+    | Nothing => False | Just mapping =>
+      let (OriginalSourceMapOf _ regions) := mapping in
+      let slice (bytes : List Nat) (span : Pair Nat Nat) :=
+        let (MkPair first past) := span in take Nat (sub past first) (drop Nat first bytes) in
+      (fix check (rows : List OriginalRegion) (parents : List (Pair Nat Nat)) : Bool := match rows with
+        | Nil => match parents with | Nil => True | Cons _ _ => False end
+        | Cons row rest => let (OriginalRegionOf span origin) := row in match origin with
+          | OriginalUnknown => False
+          | OriginalCopy original => andb(source_bytes_equal (slice input original) (slice output span), check rest parents)
+          | OriginalParent envelope => match parents with
+            | Nil => False | Cons expected more =>
+                andb(origin_test_envelope expected True (Just OriginalEnvelope envelope), check rest more) end
+          end
+        end) regions [MkPair Nat Nat 2 5, MkPair Nat Nat 11 19, MkPair Nat Nat 22 31, MkPair Nat Nat 33 46]
+    end end end;
+
+private def origin_test_capture_errors : Bool :=
+  let initial := original_capture_start True in
+  let at (first past output_first output_past : Nat) :=
+    original_capture_at initial (MkPair Nat Nat first past) (MkPair Nat Nat output_first output_past) True in
+  let rejects (capture : OriginalCapture) (expected : Nat) := match original_capture_finish capture [1, 2, 3, 4] [1, 2, 3, 4] with
+    | Right _ => False | Left error => eqNat expected (origin_test_error_code error) end in
+  andb(rejects (at 3 5 3 4) 1, andb(rejects (at 3 4 3 5) 1,
+    andb(rejects (at 1 2 2 3) 3, andb(rejects (at 1 2 1 3) 3,
+      rejects (original_capture_change initial [1, 2, 3, 4, 5] [3, 4] [] [5] True) 1))));
+
 def origin_test_duplicate_unknown : Bool :=
   let row : OwnedSourceOccurrence := OwnedSourceOccurrenceOf 11
     (MkPair ParsedSourceOccurrence (Maybe OriginalEnvelope)
@@ -281,6 +316,8 @@ def origin_test_laws : List Test :=
   , assert_true "copied interval keeps exact half-open original bytes"
       (origin_test_cover (original_identity 10) (MkPair Nat Nat 2 8) (MkPair Nat Nat 2 8) False)
   , assert_true "replacement boundaries retain generated parent and copied tail" origin_test_capture
+  , assert_true "inline evaluations and assertions preserve each parent and every copied byte" origin_test_static_replacements
+  , assert_true "replacement ranges retain bounds and copy width diagnostics" origin_test_capture_errors
   , assert_true "record expansion and body rewrite compose actual parent origin" origin_test_composition
   , assert_true "out-of-input origin refuses metadata"
       (origin_test_map_error (OriginalSourceMapOf (MkPair Nat Nat 4 4)

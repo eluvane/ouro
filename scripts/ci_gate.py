@@ -276,6 +276,7 @@ KERNEL_PATHS = {
     "scripts/test_suite.sh",
     "tools/test/suites.ouro",
     "tools/repo_gate/compiler_boundary.ouro",
+    "tools/repo_gate/checker_boundary_paths.ouro",
     KERNEL_BOUNDARY_ENTRY,
 }
 DEPENDENCY_PATHS = {
@@ -1240,7 +1241,7 @@ def hosted_contract_gates(selection: PathSelection, *, pull_request: bool = Fals
 
 
 HOST_INVENTORIES = ("tools/ci_gate/host_inventory.ouro", "tools/ci_gate/host_inventory_python.ouro",
-                    "tools/ci_gate/host_inventory_observers.ouro")
+                    "tools/ci_gate/host_inventory_observers.ouro", "tools/ci_gate/host_inventory_experiments.ouro")
 
 
 def hosted_script_inventory() -> set[str]:
@@ -1277,6 +1278,14 @@ def known_hosted_input(path: str, host_scripts: set[str]) -> bool:
     return Path(path).suffix in suffixes.get(root, ()) and is_regular_repo_file(path)
 
 
+HOSTED_CONTRACT_OWNERS = {"compiler-depth-contracts": "compiler-depth", "lint-semantic-contracts": "lint-clippy"}
+
+
+def hosted_gate_ids(names: set[str]) -> tuple[str, ...]:
+    covered = {gate for gate, owner in HOSTED_CONTRACT_OWNERS.items() if owner in names}
+    return tuple(sorted(names - covered))
+
+
 def hosted_pr_selection(paths: Sequence[str], *, full: bool = False, docs_text: bool = False) -> PathSelection:
     from bootstrap_compiler import HELPERS, RUNTIME
     from native_tool_build import BUILD_INPUTS
@@ -1303,14 +1312,14 @@ def hosted_pr_selection(paths: Sequence[str], *, full: bool = False, docs_text: 
         selection = full_path_selection("complete validation requested")
         names = {*selection.gates, *PR_FALLBACK_LINT_GROUPS, *(gate for group in PR_TRUST_GROUPS.values() for gate in group)}
         names.difference_update(("lint", "strict-quality-firewall", "cache-parity-module"))
-        return replace(selection, paths=normalized, gates=tuple(sorted(names)), windows=True, complete=True)
+        return replace(selection, paths=normalized, gates=hosted_gate_ids(names), windows=True, complete=True)
     if not normalized:
         selection = full_path_selection("changed inputs unavailable")
         names = set(selection.gates) | HOSTED_GUARD_GATES
         names.update((*PR_TRUST_GROUPS["bootstrap-evidence"], *PR_TRUST_GROUPS["cache-parity-full"],
                       *SHARED_TRUST_GROUPS["stage-fixpoint"]))
         names.difference_update(("lint", "analyze-precision", "cache-parity-module", "strict-quality-firewall"))
-        return replace(selection, gates=tuple(sorted(names)), windows=True)
+        return replace(selection, gates=hosted_gate_ids(names), windows=True)
 
     bootstrap_platform = any(path in {*BUILD_INPUTS, "runtime/bootstrap.c", "Ouro.seal"}
                              or (path.startswith("compiler/stage0/") and hosted_portable_input(path)) for path in normalized)
@@ -1380,7 +1389,7 @@ def hosted_pr_selection(paths: Sequence[str], *, full: bool = False, docs_text: 
     if portable:
         names.add("python-syntax")
     core = selection.core or selection.expanded or bootstrap or (not selection.docs and bool(names - {"ci-runner-selftest"}))
-    return replace(selection, paths=normalized, core=core, gates=tuple(sorted(names)), windows=windows,
+    return replace(selection, paths=normalized, core=core, gates=hosted_gate_ids(names), windows=windows,
                    kernel=selection.kernel or selection.expanded or bootstrap, portable=portable,
                    analyzer_families=families, analyzer_cores=cores)
 
@@ -1596,6 +1605,9 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         omitted_gates["strict-quality-firewall"] = "the selected syntax quality suite runs the complete release scan"
     if "cache-parity-full" in selected_gates:
         omitted_gates["cache-parity-module"] = "the selected full cache parity suite runs module parity"
+    for gate, owner in HOSTED_CONTRACT_OWNERS.items():
+        if owner in selected_gates and gate not in selected_gates:
+            omitted_gates[gate] = f"{owner} runs and reports these contract cases"
     omitted_gates["lint-changed"] = ("the selected production shards run the full sweep" if selection.complete
                                      else "the hosted PR selects fast source lint and explicit semantic contracts")
     for group in PR_FALLBACK_LINT_GROUPS:
@@ -3263,6 +3275,9 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ["scripts/release_admission.py", "--self-test"], ["scripts/local_scheduler_test.py"], ["scripts/ci_timing_report_test.py"],
         ["scripts/lint_shard_timing_test.py"], ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
         ["scripts/windows_targeted_producer_test.py"],
+        ["-m", "unittest", "discover", "-s", "scripts", "-p", "fast_check*_test.py"],
+        ["-m", "unittest", "discover", "-s", "scripts", "-p", "*law*_test.py"],
+        ["-m", "unittest", "discover", "-s", "scripts", "-p", "lab_*_test.py"],
     ):
         try:
             result = subprocess.run([sys.executable, "-B", *args], cwd=ROOT, capture_output=True, text=True,
@@ -3406,6 +3421,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
         (("runtime/ouro_rt.c",), (True, True, False, True)),
         (("scripts/kernel_scale.py",), (True, True, False, False)),
         (("tools/repo_gate/compiler_boundary.ouro",), (True, True, False, True)),
+        (("tools/repo_gate/checker_boundary_paths.ouro",), (True, True, False, True)),
         (("quality/smith/strategies.json",), (True, True, False, False)),
         (("tools/fmt.ouro",), (True, False, False, False)),
         (("tests/analyze/architecture_bad/a.ouro",), (True, False, False, False)),
@@ -4152,6 +4168,11 @@ def area_selection_contract_failures() -> list[str]:
     boundary_entry = hosted_pr_selection([KERNEL_BOUNDARY_ENTRY])
     if not boundary_entry.portable or not boundary_entry.kernel or "kernel-hardening" not in boundary_entry.gates:
         failures.append("compiler boundary entry must retain Linux and macOS hardening")
+    boundary_policy = hosted_pr_selection(["tools/repo_gate/compiler_boundary.ouro"])
+    checker_paths = hosted_pr_selection(["tools/repo_gate/checker_boundary_paths.ouro"])
+    checker_gates = set(boundary_policy.gates) | {"analyze-precision-affected"}
+    if not checker_paths.kernel or not checker_gates.issubset(checker_paths.gates):
+        failures.append("pure checker module list must select compiler boundary and analyzer checks")
     with patch(__name__ + ".affected_compiler_gates", return_value={"compiler-checking-3"}):
         shared = plan_paths(["quality/kernel_budgets.json", "tools/lsp.ouro"])
         if "compiler-checking-3" not in shared.gates or not shared.portable:
@@ -5526,7 +5547,9 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
     measure_memory = measure_shard or (gate.name.startswith("lint-production-") and env.get(LINT_STAGE_ENV) != "setup")
     quality_cases = gate.name in ci_results.QUALITY_CASE_GATES and bool(os.environ.get(ci_results.PLAN_ENV))
     if quality_cases:
-        ci_results.quality_report_path(workspace, gate.name, os.environ).unlink(missing_ok=True)
+        report_path = ci_results.quality_report_path(workspace, gate.name, os.environ)
+        env["OURO_CI_SHADOW_REPORT"] = str(report_path)
+        report_path.unlink(missing_ok=True)
     kernel_probe = gate.name in ci_results.KERNEL_SCALE_GATES
     if kernel_probe:
         report = workspace.resolve() / "_build/kernel_scale" / gate.name.removeprefix("compiler-") / "report.json"

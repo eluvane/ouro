@@ -264,6 +264,33 @@ def collect_path_normalize (path : String) : String :=
     let normalized : String := path_normalize path in
     if collect_unc_prefix path then str_concat "/" normalized else normalized;
 
+private def collect_host_path_supported (path : String) : Bool :=
+    notb (str_contains path "\n" || str_contains path "\r" || str_contains path "\u{0}");
+
+private def collect_host_parent_matches (spelling normalized : String) : IO Bool :=
+    let parent := path_dirname spelling in
+    let selected := path_dirname normalized in
+    if str_eq parent selected then io_pure Bool True
+    else do let! requested := prim_fs_realpath parent;
+            let! resolved := prim_fs_realpath selected;
+            io_pure Bool (notb (str_null requested) && str_eq requested resolved);
+
+def collect_host_entry (spelling : String) : IO (Either String String) :=
+    let accept (path : String) : IO (Either String String) := io_pure (Either String String) (Right String String path) in
+    let reject (message : String) : IO (Either String String) := io_pure (Either String String) (Left String String message) in
+    if notb (collect_host_path_supported spelling) then reject "collect_units: unsupported character in source path"
+    else let normalized := collect_path_normalize spelling in
+      if str_eq spelling normalized then accept spelling
+      else let changed := reject (str_cat4 "collect_units: normalization changes source " spelling " to " normalized) in
+        do let! requested := prim_fs_realpath spelling;
+           if str_null requested then reject (str_concat "collect_units: missing " spelling)
+           -- Windows realpath returns a drive or UNC path. POSIX backslashes name file bytes.
+           else if str_contains spelling "\\" && str_starts requested "/" && notb (str_starts requested "//") then changed
+           else do let! selected := prim_fs_realpath normalized;
+                   if notb (str_eq requested selected) then changed
+                   else do let! same_parent := collect_host_parent_matches spelling normalized;
+                           if same_parent then accept normalized else changed;
+
 private def collect_path_parent (base : String) : String :=
     let directory : String := path_dirname base in
     if andb (collect_unc_prefix base) (notb (str_starts directory "//")) then str_concat "/" directory
@@ -280,8 +307,8 @@ def add_unit (path : String) (seen : List String) : List String :=
   if elem String str_eq path seen then seen else append String seen (singleton String path);
 
 private def collect_dependencies (State : Type) (walk : State -> String -> IO (Either String State))
-  (state : State) (path : String) (source : String) : IO (Either String State) :=
-  match import_paths source with
+  (state : State) (path : String) (parsed : Col) : IO (Either String State) :=
+  match parsed with
   | ColErr error => io_pure (Either String State) (Left String State (str_cat3 error " in " path))
   | ColOk imports =>
       (fix follow (remaining : List String) (current : State) (parent : Maybe String)
@@ -312,7 +339,7 @@ def collect_after (walk : List String -> List String -> String -> IO Col)
       match! walk current vis (collect_path_normalize dependency) with
       | ColErr error => io_pure (Either String (List String)) (Left String (List String) error)
       | ColOk paths => io_pure (Either String (List String)) (Right String (List String) paths)
-      end) seen path src with
+      end) seen path (import_paths src) with
   | Left error => io_pure (Col, ColErr error)
   | Right paths => io_pure (Col, ColOk (add_unit path paths))
   end;
@@ -322,7 +349,9 @@ inductive CollectReadError : Type :=
   | CollectReadFailure : FsError -> CollectReadError;
 
 def collect_read_checked (path : String) : IO (Either CollectReadError String) :=
-  match! fs_read_checked path with
+  if notb (collect_host_path_supported path) then io_pure (Either CollectReadError String)
+      (Left CollectReadError String (CollectReadFailure (FsOperationFailed "unsupported source path" path)))
+  else match! fs_read_checked path with
   | Left error =>
       let reason : CollectReadError := match error with
         | FsEmptyPath => CollectMissing | FsMissing _ => CollectMissing
@@ -333,18 +362,25 @@ def collect_read_checked (path : String) : IO (Either CollectReadError String) :
   | Right source => io_pure (Either CollectReadError String) (Right CollectReadError String source)
   end;
 
+private def collect_read_message (path : String) (error : CollectReadError) : String := match error with
+  | CollectMissing => str_concat "collect_units: missing " path
+  | CollectReadFailure cause => str_cat3 "collect_units: could not read " path (str_concat ": " (fs_error_message cause))
+  end;
+
 private def collect_read_source (reader : String -> IO (Either CollectReadError String))
   (path : String) : IO (Either String String) := match! reader path with
-  | Left error => io_pure (Either String String) (Left String String (match error with
-       | CollectMissing => str_concat "collect_units: missing " path
-       | CollectReadFailure cause => str_cat3 "collect_units: could not read " path
-           (str_concat(": ", fs_error_message cause))
-       end))
+  | Left error => io_pure (Either String String) (Left String String (collect_read_message path error))
   | Right source => io_pure (Either String String) (Right String String source)
   end;
 
-private def collect_visit (State : Type) (reader : String -> IO (Either CollectReadError String))
-  (contains : State -> String -> Bool) (record_unit : State -> String -> String -> State)
+private def collect_allow_imports (_path : String) (_parsed : Col) : Maybe CollectReadError := Nothing CollectReadError;
+
+-- Charge an accepted read before visiting its imports. Publish the unit only
+-- after all of its imports succeed, preserving dependency order.
+private def collect_visit_checked (State : Type) (check : String -> Col -> Maybe CollectReadError)
+  (reader : State -> String -> IO (Either String String))
+  (contains : State -> String -> Bool) (enter : State -> String -> State)
+  (record_unit : State -> String -> String -> State)
     : Nat -> State -> List String -> String -> IO (Either String State) :=
   fix visit (fuel : Nat) (state : State) (visiting : List String)
       (input : String) : IO (Either String State) := match fuel with
@@ -353,25 +389,41 @@ private def collect_visit (State : Type) (reader : String -> IO (Either CollectR
         if contains state path then io_pure (Either String State) (Right String State state)
         else if any String (prim_string_eq path) visiting then io_pure (Either String State)
             (Left String State (str_concat "collect_units: import cycle at " path))
-        else match! collect_read_source reader path with
+        else match! reader state path with
           | Left error => io_pure (Either String State) (Left String State error)
-          | Right source => let active : List String := Cons String path visiting in
-              match! collect_dependencies State
-                (fun (current : State) (dependency : String) =>
-                  -- Visit normalizes its input. Removing dot segments can expose a drive prefix.
-                  visit remaining current active
-                    (if str_contains dependency ":" then collect_path_normalize dependency else dependency))
-                state path source with
-              | Left error => io_pure (Either String State) (Left String State error)
-              | Right completed => io_pure (Either String State)
-                  (Right String State (record_unit completed path source))
+          | Right source => let parsed : Col := import_paths source in
+              match check path parsed with
+              | Just reason => io_pure (Either String State) (Left String State (collect_read_message path reason))
+              | Nothing => let active : List String := Cons String path visiting in
+                  match! collect_dependencies State
+                    (fun (current : State) (dependency : String) =>
+                      -- Visit normalizes its input. Removing dot segments can expose a drive prefix.
+                      visit remaining current active
+                        (if str_contains dependency ":" then collect_path_normalize dependency else dependency))
+                    (enter state source) path parsed with
+                  | Left error => io_pure (Either String State) (Left String State error)
+                  | Right completed => io_pure (Either String State)
+                      (Right String State (record_unit completed path source))
+                  end
               end
           end
     end;
 
+def collect_visit_with (State : Type) (reader : State -> String -> IO (Either String String))
+  (contains : State -> String -> Bool) (enter : State -> String -> State)
+  (record_unit : State -> String -> String -> State) : Nat -> State -> List String -> String -> IO (Either String State) :=
+  collect_visit_checked State collect_allow_imports reader contains enter record_unit;
+
+private def collect_visit (State : Type) (reader : String -> IO (Either CollectReadError String))
+  (check : String -> Col -> Maybe CollectReadError)
+  (contains : State -> String -> Bool) : (State -> String -> String -> State) ->
+    Nat -> State -> List String -> String -> IO (Either String State) :=
+  collect_visit_checked State check (fun (_state : State) => collect_read_source reader) contains
+    (fun (state : State) (_source : String) => state);
+
 def collect_walk_with_reader (reader : String -> IO (Either CollectReadError String))
   (fuel : Nat) (seen : List String) (visiting : List String) (path : String) : IO Col :=
-  match! collect_visit (List String) reader
+  match! collect_visit (List String) reader collect_allow_imports
     (fun (paths : List String) (name : String) => any String (prim_string_eq name) paths)
     (fun (paths : List String) (name : String) (_source : String) => Cons String name paths)
     fuel (reverse_lin String seen) visiting path with
@@ -390,9 +442,10 @@ def collect_snapshot_root (snapshot : CollectSnapshot) : String :=
 def collect_snapshot_files (snapshot : CollectSnapshot) : List (Pair String String) :=
   let (MkCollectSnapshot _ files) := snapshot in files;
 
-def collect_snapshot_with_reader (reader : String -> IO (Either CollectReadError String))
-  (fuel : Nat) (input : String) : IO (Either String CollectSnapshot) :=
-  match! collect_visit (List (Pair String String)) reader
+-- The check may reject raw spellings. The collector follows its own parse of the captured source.
+def collect_snapshot_with_import_check (reader : String -> IO (Either CollectReadError String))
+  (check : String -> Col -> Maybe CollectReadError) (fuel : Nat) (input : String) : IO (Either String CollectSnapshot) :=
+  match! collect_visit (List (Pair String String)) reader check
     (fun (files : List (Pair String String)) (path : String) =>
       let same_path : String -> Bool := prim_string_eq path in
       any (Pair String String) (fun (file : Pair String String) =>
@@ -408,5 +461,12 @@ def collect_snapshot_with_reader (reader : String -> IO (Either CollectReadError
     end
   end;
 
-def collect_walk : Nat -> List String -> List String -> String -> IO Col :=
-  collect_walk_with_reader collect_read_checked;
+def collect_snapshot_with_reader (reader : String -> IO (Either CollectReadError String))
+  (fuel : Nat) (input : String) : IO (Either String CollectSnapshot) :=
+  collect_snapshot_with_import_check reader collect_allow_imports fuel input;
+
+def collect_walk (fuel : Nat) (seen visiting : List String) (input : String) : IO Col :=
+  match! collect_host_entry input with
+  | Left error => io_pure Col (ColErr error)
+  | Right path => collect_walk_with_reader collect_read_checked fuel seen visiting path
+  end;

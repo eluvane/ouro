@@ -41,6 +41,7 @@ typechecking the source.
 - [std/io_hype_inline.ouro](std_io_hype_inline.md) — 2 declarations
 - [std/iter.ouro](std_iter.md) — 9 declarations
 - [std/json.ouro](std_json.md) — 40 declarations
+- [std/json_string_scan.ouro](std_json_string_scan.md) — 6 declarations
 - [std/json_types.ouro](std_json_types.md) — 1 declaration
 - [std/jsonrpc.ouro](std_jsonrpc.md) — 43 declarations
 - [std/jsonx.ouro](std_jsonx.md) — 29 declarations
@@ -60,6 +61,7 @@ typechecking the source.
 - [std/prelude.ouro](std_prelude.md) — 12 declarations
 - [std/process.ouro](std_process.md) — 55 declarations
 - [std/processx.ouro](std_processx.md) — 29 declarations
+- [std/proofs.ouro](std_proofs.md) — 0 declarations
 - [std/range.ouro](std_range.md) — 12 declarations
 - [std/record_demo.ouro](std_record_demo.md) — 6 declarations
 - [std/report.ouro](std_report.md) — 23 declarations

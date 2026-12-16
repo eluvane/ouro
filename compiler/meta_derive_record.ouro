@@ -1,0 +1,103 @@
+import "meta_derive_common.ouro";
+
+private inductive DeriveScalar : Type :=
+  | DeriveNat : DeriveScalar | DeriveBool : DeriveScalar | DeriveString : DeriveScalar | DeriveUnit : DeriveScalar;
+
+private inductive DeriveColumn : Type :=
+  | DeriveColumnOf : List Nat -> DeriveScalar -> Nat -> DeriveColumn;
+
+private def derive_scalar (ty : List Nat) : Maybe DeriveScalar :=
+    if source_bytes_equal ty b"Nat" then Just DeriveScalar DeriveNat
+    else if source_bytes_equal ty b"Bool" then Just DeriveScalar DeriveBool
+    else if source_bytes_equal ty b"String" then Just DeriveScalar DeriveString
+    else if source_bytes_equal ty b"Unit" then Just DeriveScalar DeriveUnit else Nothing DeriveScalar;
+
+private def derive_columns : List RecField -> Nat -> Maybe (List DeriveColumn) :=
+    fix collect (fields : List RecField) (index : Nat) : Maybe (List DeriveColumn) := match fields with
+    | Nil => Just (List DeriveColumn) []
+    | Cons field rest => let (MkRecField label ty) := field in
+        if meta_identifier label then
+          let? (Nothing, Just) : Maybe (List DeriveColumn) do
+            let scalar : DeriveScalar := (derive_scalar ty)?;
+            let tail : List DeriveColumn := (collect rest (S index))?;
+            Cons DeriveColumn (DeriveColumnOf ty scalar index) tail
+          end
+        else Nothing (List DeriveColumn)
+    end;
+
+private def derive_col_var (stem side : List Nat) (column : DeriveColumn) : List Nat :=
+    let (DeriveColumnOf _ _ number) := column in flatten Nat [stem, side, derive_decimal number];
+
+private def derive_ctor (ctor stem side : List Nat) (columns : List DeriveColumn) : List Nat :=
+    derive_join b" " (Cons (List Nat) ctor (map DeriveColumn (List Nat) (derive_col_var stem side) columns));
+
+private def derive_column_eq (stem : List Nat) (col : DeriveColumn) : List Nat :=
+    let (DeriveColumnOf _ codec _) := col in
+    let left := derive_col_var stem b"l" col in
+    let right := derive_col_var stem b"r" col in
+    match codec with
+    | DeriveNat => flatten Nat [b"eq_nat ", left, b" ", right]
+    | DeriveBool => flatten Nat [b"(if ", left, b" then ", right, b" else notb ", right, b")"]
+    | DeriveString => flatten Nat [b"prim_string_eq ", left, b" ", right]
+    | DeriveUnit => b"True"
+    end;
+
+private def derive_column_text (stem : List Nat) (col : DeriveColumn) : List Nat :=
+    let (DeriveColumnOf _ codec _) := col in
+    let value := derive_col_var stem b"f" col in
+    match codec with
+    | DeriveNat => flatten Nat [b"str_of_nat ", value]
+    | DeriveBool => flatten Nat [b"(if ", value, b" then \"true\" else \"false\")"]
+    | DeriveString => flatten Nat [b"str_concat \"s\" (hex_encode_str ", value, b")"]
+    | DeriveUnit => b"\"unit\""
+    end;
+
+private def derive_column_parse (stem : List Nat) (col : DeriveColumn) : List Nat :=
+    let (DeriveColumnOf ty codec number) := col in
+    let piece := append Nat stem b"part" in
+    let cursor := append Nat stem b"parts" in
+    let next := append Nat cursor (derive_decimal number) in
+    let prior := append Nat cursor (derive_decimal (sub number 1)) in
+    let read := flatten Nat [b"(let ", piece, b" := head String \"\" ", next, b" in "] in
+    let decode := match codec with
+      | DeriveNat => flatten Nat [b"parse_nat ", piece]
+      | DeriveBool => flatten Nat [b"if prim_string_eq ", piece, b" \"true\" then Just Bool True else ",
+          b"if prim_string_eq ", piece, b" \"false\" then Just Bool False else Nothing Bool"]
+      | DeriveString => flatten Nat [b"if str_starts ", piece, b" \"s\" then hex_decode_str (str_tail ", piece,
+          b") else Nothing String"]
+      | DeriveUnit => flatten Nat [b"if prim_string_eq ", piece, b" \"unit\" then Just Unit MkUnit else Nothing Unit"]
+      end in
+    flatten Nat [b"let ", next, b" := tail String ", prior, b";\nlet ", derive_col_var stem b"f" col, b" : ", ty,
+      b" := ", read, decode, b")?;\n"];
+
+private def derive_record_parse (name prefix stem ctor wire : List Nat) (columns : List DeriveColumn) : List Nat :=
+    let parts := append Nat stem b"parts0" in
+    let result := append Nat stem b"result" in
+    let fail := derive_missing name in
+    let bindings := flatten Nat (map DeriveColumn (List Nat) (derive_column_parse stem) columns) in
+    let body := flatten Nat [b"let ", parts, b" := str_split ", wire, b" 58 in\n",
+      b"if eq_nat (length String ", parts, b") ", derive_decimal (S (length DeriveColumn columns)), b" then\n",
+      b"let? (Nothing, Just) : Maybe ", name, b" do\n", bindings,
+      b"let ", result, b" : ", name, b" := ", derive_ctor ctor stem b"f" columns, b";\n",
+      b"(if prim_string_eq (", prefix, b"_serialize ", result, b") ", wire, b" then Just ", name, b" ", result,
+        b" else ", fail, b")?\nend else ", fail] in
+    derive_definition prefix b"_parse" (derive_argument wire b"String") (derive_result_type name) body;
+
+private def derive_record_definitions (name prefix stem ctor : List Nat) (columns : List DeriveColumn) : List Nat :=
+    let left := append Nat stem b"left" in
+    let right := append Nat stem b"right" in
+    let subject := append Nat stem b"value" in
+    let comparisons := map DeriveColumn (List Nat) (derive_column_eq stem) columns in
+    let equal := if nullb DeriveColumn columns then b"True" else derive_join b" && " comparisons in
+    let eq := derive_definition prefix b"_eq" (flatten Nat [derive_argument left name, derive_argument right name])
+      b"Bool" (flatten Nat [b"match ", left, b", ", right, b" with | ", derive_ctor ctor stem b"l" columns, b", ",
+        derive_ctor ctor stem b"r" columns, b" => ", equal, b" end"]) in
+    let texts := Cons (List Nat) (derive_quote name) (map DeriveColumn (List Nat) (derive_column_text stem) columns) in
+    let serialize := derive_definition prefix b"_serialize" (derive_argument subject name) b"String"
+      (flatten Nat [b"match ", subject, b" with | ", derive_ctor ctor stem b"f" columns, b" => str_join \":\" [",
+        derive_join b", " texts, b"] end"]) in
+    flatten Nat [serialize, eq, derive_record_parse name prefix stem ctor (append Nat stem b"wire") columns,
+      derive_hash_definition name prefix subject];
+
+def derive_record (name prefix stem ctor : List Nat) (fields : List RecField) : Maybe (List Nat) :=
+    mapMaybe (List DeriveColumn) (List Nat) (derive_record_definitions name prefix stem ctor) (derive_columns fields 1);

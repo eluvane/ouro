@@ -2150,6 +2150,49 @@ static int test_scalar_body(void)
 	return 0;
 }
 
+static int test_runtime_initialization(void)
+{
+	ouro_v *empty = test_nil();
+	ouro_v *term = ouro_ctor(2, 1, &empty);
+	ouro_v *block = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(0), empty, term});
+	ouro_v *entry = ouro_ctor(0, 7, (ouro_v *[]){ouro_nat(1), empty, empty,
+		empty, empty, ouro_nat(0), test_cons(block, empty)});
+	ouro_v *frame = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(40), empty});
+	ouro_v *assemble = FIND(lo, "codegen_assemble");
+	ouro_v *context = ouro_ctor(12, 1, (ouro_v *[]){ouro_nat(0)});
+	ouro_v *allocation = ouro_ctor(11, 5, (ouro_v *[]){ouro_nat(1),
+		ouro_nat(2), ouro_nat(3), ouro_nat(6), test_use(0)});
+	ouro_v *other = test_replace_field(allocation, 3, ouro_nat(5));
+	ouro_v *instructions[] = {empty, test_cons(context, empty), test_cons(allocation, empty),
+		cgasm_list((ouro_v *[]){allocation, other, allocation}, 3)};
+	int mode;
+
+	(void)FIND(lo, "codegen_body");
+	for (mode = 0; mode < 4; mode++) {
+		ouro_v *helper_block = test_replace_field(block, 1, instructions[mode]);
+		ouro_v *locals = test_cons(test_local(0, mode == 3 ? CGN_MANAGED_PTR : CGN_RAW_PTR), empty);
+		ouro_v *helper = ouro_ctor(0, 7, (ouro_v *[]){ouro_nat(2), empty, empty,
+			locals, empty, ouro_nat(0), test_cons(helper_block, empty)});
+		ouro_v *program = ouro_ctor(0, 4, (ouro_v *[]){test_cons(entry, test_cons(helper, empty)),
+			empty, empty, ouro_nat(1)});
+		cgn_frame_slots slots = { .source = empty };
+		cgb_block_context blocks = { 0 };
+		ouro_v *fast = cgb_emit_body(program, entry, frame, &slots, &blocks);
+		ouro_v *pure = test_apply(g_raw_cbody, (ouro_v *[]){program, entry, frame}, 3);
+		ouro_v *args[] = {empty, ouro_nat(4096), ouro_nat(0)};
+		cgb_release_blocks(&blocks);
+		free(slots.entries);
+		if (!fast || fast->tag != 1 || fast->n != 1 || !pure || pure->tag != 1 || pure->n != 1)
+			return test_fail("runtime descriptor initialization body");
+		args[0] = OURO_F(fast, 0);
+		fast = test_apply(assemble, args, 3);
+		args[0] = OURO_F(pure, 0);
+		if (!test_assembly_output_equal(fast, test_apply(assemble, args, 3)))
+			return test_fail("runtime descriptor initialization bytes or relocations");
+	}
+	return 0;
+}
+
 static int test_scratch_body(void)
 {
 	ouro_v *slot_items[] = {test_slot(0, 6, 32), test_slot(1, 4, 40),
@@ -3096,6 +3139,8 @@ int main(int argc, char **argv)
 			result = test_slot_root_state();
 		if (result == 0)
 			result = test_scalar_body();
+		if (result == 0)
+			result = test_runtime_initialization();
 		if (result == 0)
 			result = test_scratch_body();
 		if (result == 0)

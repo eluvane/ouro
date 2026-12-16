@@ -620,6 +620,14 @@ def hook_emission_scopes(text: str, units: list[str], *, installed: bool = False
         for name, getter in bindings.items():
             original = hook_named_getter(original, name, "ouro_wrap_quality_pure",
                                          installed=installed, scoped_getter=getter)
+    synthesis = "tools/lsp_synthesis.ouro"
+    if synthesis in units:
+        name = "synthesis_cached_packet"
+        getter = packer.scoped_host_export_getters(
+            original, units, canonical_units, entry, sources, ((name, name, (synthesis,)),),
+            export_index=export_index, private_getters=True)[name]
+        original = hook_named_getter(original, name, "ouro_wrap_settled3",
+                                     installed=installed, scoped_getter=getter)
     capable = ((packer.MODULE_LOOKUP_OWNER in units or packer.LOWER_LOCAL_LOOKUP_OWNER in units)
                and frontend.module_lookup_capability((ROOT / "runtime/frontend_link.c").read_text(encoding="utf-8")))
     if packer.MODULE_LOOKUP_OWNER in units and capable:
@@ -929,6 +937,8 @@ def _verify_generated_tool_source_snapshot(source_snapshot: _GeneratedToolSource
                                             expected_sources: dict, *,
                                             parse_bytes: frontend.ImportBytesParser | None = None) -> None:
     text, digest = source_snapshot
+    # Release the installed C text once the export projection replaces it.
+    del source_snapshot
     if expected_sources != {"backend": digest}:
         raise RuntimeError("generated tool source digest changed")
     if text is None:
@@ -958,10 +968,12 @@ def _verify_generated_tool_source_snapshot(source_snapshot: _GeneratedToolSource
 
 
 def verify_generated_tool_source(generated: Path, inputs: dict, expected_sources: dict, *,
+                                 expected_raw_sha256: str | None = None,
                                  parse_bytes: frontend.ImportBytesParser | None = None) -> None:
     """Recheck the retained source and installed export view."""
-    snapshot = _read_generated_tool_source(generated, inputs["sources"])
-    _verify_generated_tool_source_snapshot(snapshot, inputs, expected_sources, parse_bytes=parse_bytes)
+    _verify_generated_tool_source_snapshot(
+        _read_generated_tool_source(generated, inputs["sources"], expected_raw_sha256=expected_raw_sha256),
+        inputs, expected_sources, parse_bytes=parse_bytes)
 
 
 def build_artifacts_current(directory: Path, cfg: build.ResolvedConfig, inputs: dict,
@@ -981,16 +993,15 @@ def build_artifacts_current(directory: Path, cfg: build.ResolvedConfig, inputs: 
                 or hash_json(shards["settings"]) != hash_json(SHARD_SETTINGS)
                 or shards["generator_hash"] != build.GCS.generator_digest(SHARD_SETTINGS)):
             return False
-        source_snapshot = _read_generated_tool_source(generated, inputs["sources"], expected_raw_sha256=generated_hash)
         ok, _reason = build.GCS.manifest_valid(read_current_shard_manifest(manifest, manifest_hash),
             generator_hash=shards["generator_hash"], source_digests=shards["sources"], plan_meta=shards["shards"])
         if not ok:
             return False
         try:
-            _verify_generated_tool_source_snapshot(source_snapshot, inputs, shards["sources"], parse_bytes=parse_bytes)
+            verify_generated_tool_source(generated, inputs, shards["sources"],
+                                         expected_raw_sha256=generated_hash, parse_bytes=parse_bytes)
         except RuntimeError:
             return False
-        del source_snapshot
         sources = []
         for item in shards["shards"]:
             path = (ROOT / item["path"]).resolve()
@@ -1109,6 +1120,7 @@ def _tool_output_paths(destination: Path) -> tuple[Path, Path]:
 
 def _tool_output_files(logical: Path, executable: Path) -> tuple[Path, ...]:
     return (logical, executable, Path(str(logical) + ".sources"), Path(str(logical) + ".build.json"),
+            Path(str(logical) + ".launch"),
             executable.with_name(f".{executable.name}{OUTPUT_LOCK_SUFFIX}"))
 
 
@@ -1360,7 +1372,14 @@ def verify_published_tool(args: argparse.Namespace, *,
             verify(companion_entry, output.parent / name)
         return key
 
-    return {"current": True, "key": verify(args.entry, args.output)}
+    key = verify(args.entry, args.output)
+    if getattr(args, "launch_context", False):
+        cc, location = build.locate_cc(cfg)
+        print(cfg.values["cc"])
+        print(Path(location or cc).absolute().as_posix())
+        outputs = _tool_outputs(args.entry, args.output)
+        print(" ".join(logical.name for _, logical, _ in outputs[1:]) or "-")
+    return {"current": True, "key": key}
 
 
 def build_requests(args: argparse.Namespace) -> list[argparse.Namespace]:
@@ -1453,6 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--check", action="store_true", help="check installed content without building")
     check.add_argument("--verify-published", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--launch-context", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--prepared-companions", type=Path, help=argparse.SUPPRESS)
     build.add_common(parser)
     args = parser.parse_args(argv)
@@ -1460,6 +1480,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--fuel must be positive")
     if args.verify_published and args.prepared_companions is not None:
         parser.error("--verify-published cannot be combined with --prepared-companions")
+    if args.launch_context and not args.verify_published:
+        parser.error("--launch-context requires --verify-published")
     try:
         args.compiler_shard_c_workers = _compiler_shard_c_workers() if getattr(args, "jobs", None) is None else None
         requests = build_requests(args)

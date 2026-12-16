@@ -1,0 +1,135 @@
+import "preprocess_record_text.ouro", "interpolation.ouro";
+
+inductive MetaStaticToken : Type :=
+  | MetaStaticTokenOf : List Nat -> Nat -> Nat -> List (List Nat) -> MetaStaticToken;
+
+def meta_static_word (token : MetaStaticToken) : List Nat :=
+    let (MetaStaticTokenOf word _ _ _) := token in word;
+
+def meta_static_start (token : MetaStaticToken) : Nat :=
+    let (MetaStaticTokenOf _ first _ _) := token in first;
+
+def meta_static_past (token : MetaStaticToken) : Nat :=
+    let (MetaStaticTokenOf _ _ past _) := token in past;
+
+def meta_static_mentions (token : MetaStaticToken) : List (List Nat) :=
+    let (MetaStaticTokenOf word _ _ fields) := token in Cons (List Nat) word fields;
+
+private def meta_static_fields (fuel : Nat) (after_quote : List Nat) : List (List Nat) :=
+    match interpolation_scan (fun (_ : List Nat) => True) fuel after_quote with
+    | InterpolationMalformed => [b"#invalid"] | InterpolationExhausted => [b"#invalid"]
+    | InterpolationScanned parts _ =>
+        (fix fields (items : List InterpolationPart) : List (List Nat) := match items with | Nil => []
+          | Cons part tail => match part with | Left _ => fields tail
+              | Right name => Cons (List Nat) name (fields tail) end end) parts end;
+
+def meta_static_contains (word : List Nat) : List Nat -> Bool :=
+  fix search (source : List Nat) : Bool := match source with | Nil => False
+    | Cons _ rest => if source_starts word source then True else search rest end;
+
+def meta_static_tokens (source : List Nat) : List MetaStaticToken :=
+    (fix go (fuel : Nat) (bytes : List Nat) (position : Nat) (prior : Bool)
+        (tokens : List MetaStaticToken) : List MetaStaticToken := match fuel with
+      | Z => reverse_lin MetaStaticToken tokens
+      | S left => match bytes with
+      | Nil => reverse_lin MetaStaticToken tokens
+      | Cons byte rest => if source_is_ws byte then go left rest (S position) False tokens
+        else if source_is_comment bytes then
+          let (MkPair tail next) := source_skip_line_pos bytes position in go left tail next False tokens
+        else if interpolation_start byte rest then
+          let next := S position in go left rest next True (Cons MetaStaticToken
+            (MetaStaticTokenOf b"#format" position next (meta_static_fields left (drop Nat 1 rest))) tokens)
+        else if let Just literal := source_copy_literal_at prior [] bytes then
+          let (MkPair content tail) := literal in let next := add position (length Nat content) in
+          go left tail next False (Cons MetaStaticToken (MetaStaticTokenOf [] position next []) tokens)
+        else
+          let read (word tail : List Nat) (ident : Bool) : List MetaStaticToken :=
+            let next := add position (length Nat word) in
+            go left tail next ident (Cons MetaStaticToken (MetaStaticTokenOf word position next []) tokens) in
+          if source_is_ident_char byte then
+            let (MkPair word tail) := source_take_ident bytes in read word tail True
+          else if source_word_at b"#eval" bytes then read b"#eval" (drop Nat 5 bytes) False
+          else if source_word_at b"#assert" bytes then read b"#assert" (drop Nat 7 bytes) False
+          else if source_starts b":=" bytes then read b":=" (drop Nat 2 bytes) False
+          else if source_starts b"=>" bytes then read b"=>" (drop Nat 2 bytes) False
+          else if source_starts b"<-" bytes then read b"<-" (drop Nat 2 bytes) False
+          else read [byte] rest False
+      end end) (S (length Nat source)) source Z False [];
+
+def meta_static_decl_word (word : List Nat) : Bool :=
+    name_in word [b"def", b"axiom", b"inductive", b"intrinsic", b"extern", b"representation",
+      b"effect", b"record", b"import"];
+
+def meta_static_head : List MetaStaticToken -> Maybe (Pair (List Nat) (List MetaStaticToken)) :=
+  fix head (tokens : List MetaStaticToken) : Maybe (Pair (List Nat) (List MetaStaticToken)) :=
+    match tokens with | Nil => Nothing (Pair (List Nat) (List MetaStaticToken))
+    | Cons token rest =>
+        let word := meta_static_word token in
+        let result (name : List Nat) (tail : List MetaStaticToken) : Maybe (Pair (List Nat) (List MetaStaticToken)) :=
+          Just (Pair (List Nat) (List MetaStaticToken)) (MkPair (List Nat) (List MetaStaticToken) name tail) in
+        if source_bytes_equal word b"private" then
+          if let Just next := head rest then
+            let (MkPair name tail) := next in
+            if meta_static_decl_word name then result name tail else Nothing (Pair (List Nat) (List MetaStaticToken))
+          else Nothing (Pair (List Nat) (List MetaStaticToken))
+        else if source_bytes_equal word b"static" then
+          if let Cons next tail := rest then
+            if source_bytes_equal (meta_static_word next) b"def" then result b"def" tail
+            else Nothing (Pair (List Nat) (List MetaStaticToken))
+          else Nothing (Pair (List Nat) (List MetaStaticToken))
+        else if orb (meta_static_decl_word word) (source_bytes_equal word b"#assert") then result word rest
+        else Nothing (Pair (List Nat) (List MetaStaticToken))
+    end;
+
+def meta_static_segment (tokens : List MetaStaticToken) : Pair (List MetaStaticToken) (List MetaStaticToken) :=
+    (fix go (remaining rev : List MetaStaticToken) : Pair (List MetaStaticToken) (List MetaStaticToken) :=
+      if let Cons token rest := remaining then
+        let boundary := if let Just _ := meta_static_head remaining then
+          if source_bytes_equal (meta_static_word token) b"static" then match rev with | Nil => False
+            | Cons previous _ => source_bytes_equal (meta_static_word previous) b";" end
+          else True
+        else False in
+        if boundary then
+          MkPair (List MetaStaticToken) (List MetaStaticToken) (reverse_lin MetaStaticToken rev) remaining
+        else go rest (Cons MetaStaticToken token rev)
+      else MkPair (List MetaStaticToken) (List MetaStaticToken) (reverse_lin MetaStaticToken rev) []) tokens [];
+
+def meta_static_closer (word : List Nat) : Maybe (List Nat) :=
+    if source_bytes_equal word b"(" then Just (List Nat) b")"
+    else if source_bytes_equal word b"[" then Just (List Nat) b"]"
+    else if source_bytes_equal word b"{" then Just (List Nat) b"}" else Nothing (List Nat);
+
+inductive MetaStaticQuote : Type :=
+  | MetaStaticQuoteOf : List MetaStaticToken -> MetaStaticToken -> List MetaStaticToken -> MetaStaticQuote;
+
+def meta_static_quote (stop : List Nat) (tokens : List MetaStaticToken) : Maybe MetaStaticQuote :=
+  (fix go (remaining : List MetaStaticToken) (stack : List (List Nat)) (rev : List MetaStaticToken)
+      : Maybe MetaStaticQuote := match remaining with | Nil => Nothing MetaStaticQuote
+    | Cons token rest => let word := meta_static_word token in
+        if orb (name_in word [b"#eval", b"#assert", b"#"]) (name_in b"#invalid" (meta_static_mentions token)) then Nothing MetaStaticQuote
+        else if let Just close := meta_static_closer word then
+          go rest (Cons (List Nat) close stack) (Cons MetaStaticToken token rev)
+        else if name_in word [b")", b"]", b"}", b";"] then match stack with
+          | Nil => if source_bytes_equal word stop then match rev with | Nil => Nothing MetaStaticQuote
+              | Cons _ _ => Just MetaStaticQuote (MetaStaticQuoteOf (reverse_lin MetaStaticToken rev) token rest) end
+            else Nothing MetaStaticQuote
+          | Cons close more => if source_bytes_equal word close then go rest more (Cons MetaStaticToken token rev)
+              else Nothing MetaStaticQuote end
+        else go rest stack (Cons MetaStaticToken token rev)
+    end) tokens [] [];
+
+def meta_static_identifier (word : List Nat) : Bool := match word with | Nil => False
+  | Cons first _ => if source_is_ident_start first then notb (name_in word
+      [b"Type", b"fun", b"forall", b"let", b"in", b"fix", b"match", b"with", b"end",
+       b"if", b"then", b"else", b"do", b"handle", b"perform", b"for", b"open"])
+    else False end;
+
+inductive MetaStaticScope : Type := | MetaStaticOutside : MetaStaticScope
+  | MetaStaticBinder : Bool -> MetaStaticScope;
+
+def meta_static_scope (scope : MetaStaticScope) (word : List Nat) : MetaStaticScope :=
+    if name_in word [b"fun", b"forall", b"fix", b"let", b"for", b"with", b"|"] then MetaStaticBinder True
+    else if name_in word [b":=", b"=>", b"in", b"do", b"end"] then MetaStaticOutside
+    else match scope with | MetaStaticOutside => scope | MetaStaticBinder _ =>
+      if name_in word [b"(", b"{", b"["] then MetaStaticBinder True
+      else if name_in word [b":", b")", b"}", b"]"] then MetaStaticBinder False else scope end;

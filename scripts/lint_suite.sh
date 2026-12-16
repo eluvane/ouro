@@ -135,8 +135,7 @@ elif [ "${OURO_CI_PREPARED_LINT:-}" != 1 ]; then
 fi
 
 lint_launcher_prepared=${OURO_CI_PREPARED_LINT:-0}
-# The normal launcher check needs cache artifacts. Reuse the published receipt
-# when the suite and the launcher select the same compiler and build directory.
+# Reuse the published bundle when the suite and launcher select the same producer.
 if [ "$suite_lint" = 1 ] || { [ "${OURO_CACHE:-}" = 0 ] && [ -n "${OURO_C_BUILD_DIR:-}" ] && [ -z "${OURO1_COMPILER:-}" ]; }; then
 	lint_launcher_prepared=1
 fi
@@ -259,13 +258,23 @@ out=$(CDPATH='' cd "$out" && pwd)
 		echo "LINT_SUITE: FAIL parser rejection was masked" >&2
 		exit 1
 	}
-	broken="$out/launcher-failure"
-	mkdir -p "$broken"
+	broken=$(mktemp -d "$out/launcher-failure.XXXXXX")
+	trap 'rm -rf "$broken"' EXIT
 	printf '%s\n' '#!/bin/sh' 'echo "simulated out of memory" >&2' 'exit 137' >"$broken/ouro-lint"
 	printf '%s\n' '#!/bin/sh' 'exit 99' >"$broken/ouro1"
 	chmod +x "$broken/ouro-lint" "$broken/ouro1"
+	"$PYTHON" -B -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from language_speed_simplicity_suite import bind_lint_test_worker
+root = Path(sys.argv[2])
+bind_lint_test_worker(root, root / "ouro-lint")
+' "$ROOT/scripts" "$broken"
+	printf '%s\n' '#!/bin/sh' 'echo "BUILD_TOOL: FAIL changed test worker" >&2' 'exit 23' >"$broken/scripts/build_tool.sh"
 	set +e
-	OURO_C_BUILD_DIR="$broken" OURO1_COMPILER="$broken/ouro1" \
+	OURO_ROOT="$broken" OURO_CI_PREPARED_LINT=0 OURO_CI_GATE_NAME='' PYTHON="$PYTHON" \
+		OURO_C_BUILD_DIR="$broken" OURO1_COMPILER="$broken/ouro1" \
 		sh "$ROOT/scripts/ouro1.sh" lint good/expression-0.ouro \
 		>"$out/launcher-failure.out" 2>"$out/launcher-failure.err"
 	st=$?
@@ -274,10 +283,12 @@ out=$(CDPATH='' cd "$out" && pwd)
 		echo "LINT_SUITE: FAIL launcher masked child failure" >&2
 		exit 1
 	fi
-	# A stale injected worker must not bypass the normal rebuild boundary.
-	touch -t 200001010000 "$broken/ouro-lint"
+	cp -p "$broken/ouro-lint" "$broken/worker.mtime"
+	printf '%s\n' '# changed' >>"$broken/ouro-lint"
+	touch -r "$broken/worker.mtime" "$broken/ouro-lint"
 	set +e
-	OURO_C_BUILD_DIR="$broken" OURO1_COMPILER="$broken/ouro1" \
+	OURO_ROOT="$broken" OURO_CI_PREPARED_LINT=0 OURO_CI_GATE_NAME='' PYTHON="$PYTHON" \
+		OURO_C_BUILD_DIR="$broken" OURO1_COMPILER="$broken/ouro1" \
 		sh "$ROOT/scripts/ouro1.sh" lint good/expression-0.ouro \
 		>"$out/launcher-stale.out" 2>"$out/launcher-stale.err"
 	st=$?

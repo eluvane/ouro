@@ -78,7 +78,11 @@ def ctor_universes_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (nparam
           (fun (_universe : Unit) => constructors rest)
     end;
 
-def check_ind_extension_indexed (fuel : Nat) (sig : CheckEnvironment)
+private def replay_positive_prefix (fuel : Nat) (sig : CheckEnvironment) : CheckResult (List PositiveFunctor) :=
+    positive_environment_checked fuel (check_environment_entries sig);
+
+private def check_ind_extension_using (prior : Nat -> CheckEnvironment -> CheckResult (List PositiveFunctor))
+    (fuel : Nat) (sig : CheckEnvironment)
     (decl : IndDecl) : CheckResult CheckEnvironment :=
     let (MkIndDecl name params _ sort ctors) := decl in
     check_bind Unit CheckEnvironment (is_type_checked_indexed fuel sig (ind_family_type decl))
@@ -94,7 +98,7 @@ def check_ind_extension_indexed (fuel : Nat) (sig : CheckEnvironment)
               end in
             let checked : CheckResult Unit := check_bind (Maybe Nat) Unit constructor_sort
               (fun (maximum : Maybe Nat) =>
-                check_bind (List PositiveFunctor) Unit (positive_environment_checked(fuel, check_environment_entries sig))
+                check_bind (List PositiveFunctor) Unit (prior fuel sig)
                   (fun (known : List PositiveFunctor) => check_bind Unit Unit
                       (check_require_result (positive_inductive_checked_indexed fuel sig known decl)
                         (CheckTypeFailure CheckNonPositive))
@@ -105,6 +109,9 @@ def check_ind_extension_indexed (fuel : Nat) (sig : CheckEnvironment)
                         end))) in
             check_map Unit CheckEnvironment (fun (_checked : Unit) => with_ind) checked
         end);
+
+def check_ind_extension_indexed (fuel : Nat) (sig : CheckEnvironment) (decl : IndDecl) : CheckResult CheckEnvironment :=
+    check_ind_extension_using replay_positive_prefix fuel sig decl;
 
 def check_ind_decl_indexed (fuel : Nat) (sig : CheckEnvironment) (decl : IndDecl) : CheckResult Unit :=
     check_map CheckEnvironment Unit (fun (_checked : CheckEnvironment) => MkUnit)
@@ -166,7 +173,8 @@ def declaration_bound_indexed (name : Nat) (sig : CheckEnvironment) (typ : CoreT
 
 -- Both modes check the exact Core that enters the environment. Source mode
 -- first elaborates explicit candidates; it does not relax the strict checker.
-def check_indexed_declaration (mode : CheckMode) (fuel : Nat) (sig : CheckEnvironment)
+private def check_declaration_using (prior : Nat -> CheckEnvironment -> CheckResult (List PositiveFunctor))
+    (mode : CheckMode) (fuel : Nat) (sig : CheckEnvironment)
     (item : FileItem) : IndexedDeclarationResult :=
     let name : Nat := file_item_name item in
     match declaration_name_conflict_indexed item sig with
@@ -189,7 +197,7 @@ def check_indexed_declaration (mode : CheckMode) (fuel : Nat) (sig : CheckEnviro
             | CheckOk annotation =>
                 IndexedDeclarationsOk (check_environment_cons(MkEntry name annotation (Nothing CoreTerm), sig))
             end
-        | FInd decl => match check_ind_extension_indexed fuel sig decl with
+        | FInd decl => match check_ind_extension_using prior fuel sig decl with
             | CheckErr failure => IndexedDeclarationsErr name CheckInductiveDeclaration failure
             | CheckOk environment => IndexedDeclarationsOk environment end
         | FIntrinsic _ typ key specialization => match declaration_native_type_indexed mode fuel sig typ with
@@ -215,6 +223,27 @@ def check_indexed_declaration (mode : CheckMode) (fuel : Nat) (sig : CheckEnviro
       end
     end;
 
+def check_indexed_declaration (mode : CheckMode) (fuel : Nat) (sig : CheckEnvironment)
+    (item : FileItem) : IndexedDeclarationResult :=
+    check_declaration_using replay_positive_prefix mode fuel sig item;
+
+-- Only a declaration accepted against this exact prefix can extend its proofs.
+private inductive CheckedDeclarationPrefix : Type :=
+  | CheckedDeclarationPrefixOf : CheckEnvironment -> PositivePrefix -> CheckedDeclarationPrefix;
+
+def DeclarationPrefix : Type := CheckedDeclarationPrefix;
+
+private def prefix_environment (prefix : DeclarationPrefix) : CheckEnvironment :=
+    let (CheckedDeclarationPrefixOf environment _) := prefix in environment;
+
+def check_prefix_declaration (mode : CheckMode) (fuel : Nat) (prefix : DeclarationPrefix)
+    (item : FileItem) : DeclarationStep DeclarationPrefix :=
+    let (CheckedDeclarationPrefixOf earlier proofs) := prefix in
+    match check_declaration_using (positive_prefix_read proofs) mode fuel earlier item with
+    | IndexedDeclarationsErr name phase failure => DeclarationRefused DeclarationPrefix name phase failure
+    | IndexedDeclarationsOk checked => DeclarationAccepted DeclarationPrefix
+        (CheckedDeclarationPrefixOf checked (positive_prefix_extend proofs earlier item))
+    end;
 
 def indexed_declaration_result (result : IndexedDeclarationResult) : DeclarationResult := match result with
     | IndexedDeclarationsOk environment => DeclarationsOk (check_environment_entries environment)
@@ -274,30 +303,32 @@ def check_declarations_with (check_one : CheckMode -> Nat -> List Entry -> FileI
     (required : List Nat) (items : List FileItem) : DeclarationResult :=
     check_declarations_go check_one mode poll fuel Z required (Nil Entry) items;
 
+private def cover_item (item : FileItem) : List Nat -> List Nat := remove_selected_name (file_item_name item);
+
 def check_indexed_declarations_go
     (check_one : CheckMode -> Nat -> CheckEnvironment -> FileItem -> IndexedDeclarationResult)
     (mode : CheckMode) (poll : Nat -> CheckDirective)
     : Nat -> Nat -> List Nat -> CheckEnvironment -> List FileItem -> IndexedDeclarationResult :=
-  fix go (fuel : Nat) (ordinal : Nat) (required : List Nat)
-      (sig : CheckEnvironment) (items : List FileItem) : IndexedDeclarationResult := match poll ordinal with
-    | CheckStop => IndexedDeclarationsErr (next_declaration_name items)
-        CheckDeclarationPlan CheckCancelled
-    | CheckContinue => match fuel with
-        | Z => IndexedDeclarationsErr (next_declaration_name items)
-            CheckDeclarationPlan CheckResourceLimit
-        | S remaining => match items with
-            | Nil => match required with | Nil => IndexedDeclarationsOk sig
-                | Cons missing _ => IndexedDeclarationsErr missing CheckDeclarationPlan
-                    (CheckMalformedCore (CheckUnboundGlobal missing))
-                end
-            | Cons item rest => match check_one mode remaining sig item with
-                | IndexedDeclarationsErr name phase failure => IndexedDeclarationsErr name phase failure
-                | IndexedDeclarationsOk checked => go remaining (S ordinal)
-                    (remove_selected_name(file_item_name item, required)) checked rest
-                end
-            end
-        end
-    end;
+    check_ordered_declarations_go CheckEnvironment next_declaration_name cover_item (fun sig => sig)
+      (fun m fuel sig item => match check_one m fuel sig item with
+        | IndexedDeclarationsOk checked => DeclarationAccepted CheckEnvironment checked
+        | IndexedDeclarationsErr name phase failure => DeclarationRefused CheckEnvironment name phase failure end)
+      mode poll;
+
+private def check_prefix_go
+    (check_one : CheckMode -> Nat -> DeclarationPrefix -> FileItem -> DeclarationStep DeclarationPrefix)
+    (mode : CheckMode) (poll : Nat -> CheckDirective) (fuel reused : Nat) (required : List Nat)
+    (sig : CheckEnvironment) (items : List FileItem) : IndexedDeclarationResult :=
+    let proofs := positive_prefix_begin fuel reused (check_environment_entries sig) items in
+    check_ordered_declarations_go DeclarationPrefix next_declaration_name cover_item prefix_environment
+      check_one mode poll fuel reused required
+      (CheckedDeclarationPrefixOf sig proofs) items;
+
+def check_prefix_declarations_with
+    (check_one : CheckMode -> Nat -> DeclarationPrefix -> FileItem -> DeclarationStep DeclarationPrefix)
+    (mode : CheckMode) (poll : Nat -> CheckDirective) (fuel : Nat)
+    (required : List Nat) (items : List FileItem) : DeclarationResult :=
+    indexed_declaration_result (check_prefix_go check_one mode poll fuel Z required check_environment_empty items);
 
 def check_indexed_declarations_with
     (check_one : CheckMode -> Nat -> CheckEnvironment -> FileItem -> IndexedDeclarationResult)
@@ -340,16 +371,22 @@ def check_indexed_module_with
     check_module_coverage required items
       (check_indexed_declarations_with check_one CheckSourceCore keep_checking fuel [] items);
 
+def check_prefix_module_with
+    (check_one : CheckMode -> Nat -> DeclarationPrefix -> FileItem -> DeclarationStep DeclarationPrefix)
+    (fuel : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
+    check_module_coverage required items
+      (check_prefix_declarations_with check_one CheckSourceCore keep_checking fuel [] items);
+
 def check_declarations (mode : CheckMode) (poll : Nat -> CheckDirective)
     (fuel : Nat) (items : List FileItem) : DeclarationResult :=
-    check_indexed_declarations_with check_indexed_declaration mode poll fuel (Nil Nat) items;
+    check_prefix_declarations_with check_prefix_declaration mode poll fuel (Nil Nat) items;
 
 def check_module_with (check_one : CheckMode -> Nat -> List Entry -> FileItem -> DeclarationResult)
     (fuel : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
     check_declarations_with check_one CheckSourceCore keep_checking fuel required items;
 
 def check_module (fuel : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
-    check_indexed_module_with check_indexed_declaration fuel required items;
+    check_prefix_module_with check_prefix_declaration fuel required items;
 
 -- The checked entry lists share tails. Rebuild only the index at the resume point.
 private def CheckedDeclarationStep : Type := Pair FileItem (List Entry);
@@ -422,25 +459,26 @@ private def check_edit_tail (remaining : Nat) (reused : Nat) (entries : List Ent
     | Nil => if let S _ := remaining then DeclarationsOk entries
         else DeclarationsErr (next_declaration_name rest) CheckDeclarationPlan CheckResourceLimit
     | Cons _ _ => indexed_declaration_result
-        (check_indexed_declarations_go check_indexed_declaration CheckSourceCore keep_checking
+        (check_prefix_go check_prefix_declaration CheckSourceCore keep_checking
           remaining reused [] (check_environment_from_entries entries) rest)
     end;
 
+private inductive EditResume : Type :=
+  | EditResumeAt : Nat -> Nat -> List Entry -> List FileItem -> Bool -> EditResume;
+
+private def find_edit_prefix (fuel : Nat) (steps : List CheckedDeclarationStep) (items : List FileItem) : EditResume :=
+    (fix seek (budget reused : Nat) (history : List CheckedDeclarationStep) (entries : List Entry)
+        (input : List FileItem) : EditResume :=
+      let stop := EditResumeAt budget reused entries input (nullb CheckedDeclarationStep history) in
+      if let S next := budget then if let Cons checkpoint more := history then
+        if let Cons item rest := input then let (MkPair original checked) := checkpoint in
+          if reuse_item_equal next original item then seek next (S reused) more checked rest else stop
+        else stop else stop else stop) fuel Z steps [] items;
+
 private def reuse_checked_prefix (fuel : Nat) (steps : List CheckedDeclarationStep) (required : List Nat)
     (items : List FileItem) : Pair Nat DeclarationResult :=
-      let (MkPair remaining pending) :=
-        (fix seek (budget : Nat) (history : List CheckedDeclarationStep) (entries : List Entry)
-            (input : List FileItem) : Pair Nat (Pair (List Entry) (List FileItem)) :=
-          let stop : Pair Nat (Pair (List Entry) (List FileItem)) :=
-            MkPair Nat (Pair (List Entry) (List FileItem)) budget
-              (MkPair (List Entry) (List FileItem) entries input) in
-          if let S next := budget then if let Cons checkpoint more := history then
-            if let Cons item rest := input then let (MkPair original checked) := checkpoint in
-              if reuse_item_equal next original item then seek next more checked rest else stop
-            else stop else stop else stop) fuel steps [] items in
-      let (MkPair entries rest) := pending in
-      let reused : Nat := sub fuel remaining in
-      MkPair Nat DeclarationResult reused (check_module_coverage required items (check_edit_tail remaining reused entries rest));
+    let (EditResumeAt remaining reused entries rest _) := find_edit_prefix fuel steps items in
+    MkPair Nat DeclarationResult reused (check_module_coverage required items (check_edit_tail remaining reused entries rest));
 
 def recheck_declarations (saved : EditDeclarationCheck) (fuel : Nat) (required : List Nat) (items : List FileItem)
     : Pair Nat DeclarationResult := match saved with
@@ -448,26 +486,53 @@ def recheck_declarations (saved : EditDeclarationCheck) (fuel : Nat) (required :
     | EditCheckedPrefix initial steps => if eqNat initial fuel then reuse_checked_prefix fuel steps required items
     else fresh_edit_check fuel required items end;
 
-def check_module_for_edit (fuel : Nat) (required : List Nat) (items : List FileItem)
-    : Pair DeclarationResult EditDeclarationCheck :=
-    let (MkPair result steps) :=
-      (fix capture (budget : Nat) (environment : CheckEnvironment) (rest : List FileItem)
+private def capture_edit_suffix (fuel reused : Nat) (initial : CheckEnvironment) (items : List FileItem)
+    : Pair IndexedDeclarationResult (List CheckedDeclarationStep) :=
+      (fix capture (budget : Nat) (prefix : DeclarationPrefix) (rest : List FileItem)
           (history : List CheckedDeclarationStep) : Pair IndexedDeclarationResult (List CheckedDeclarationStep) :=
         let done (outcome : IndexedDeclarationResult) : Pair IndexedDeclarationResult (List CheckedDeclarationStep) :=
           MkPair IndexedDeclarationResult (List CheckedDeclarationStep) outcome history in
         match budget with | Z => done (IndexedDeclarationsErr (next_declaration_name rest) CheckDeclarationPlan CheckResourceLimit)
-        | S next => match rest with | Nil => done (IndexedDeclarationsOk environment)
-          | Cons item tail => match check_indexed_declaration CheckSourceCore next environment item with
-            | IndexedDeclarationsErr name phase failure => done (IndexedDeclarationsErr name phase failure)
-            | IndexedDeclarationsOk checked => capture next checked tail
-                (Cons CheckedDeclarationStep (MkPair FileItem (List Entry) item (check_environment_entries checked)) history)
+        | S next => match rest with | Nil => done (IndexedDeclarationsOk (prefix_environment prefix))
+          | Cons item tail => match check_prefix_declaration CheckSourceCore next prefix item with
+            | DeclarationRefused name phase failure => done (IndexedDeclarationsErr name phase failure)
+            | DeclarationAccepted checked => capture next checked tail
+                (Cons CheckedDeclarationStep (MkPair FileItem (List Entry) item
+                  (check_environment_entries (prefix_environment checked))) history)
             end
           end
-        end) fuel check_environment_empty items [] in
-    let verdict : DeclarationResult := check_module_coverage required items (indexed_declaration_result result) in
-    MkPair DeclarationResult EditDeclarationCheck verdict
-      (if let DeclarationsOk _ := verdict then EditCheckedPrefix fuel (reverse_lin CheckedDeclarationStep steps)
-       else EditFresh);
+        end) fuel (CheckedDeclarationPrefixOf initial
+          (positive_prefix_begin fuel reused (check_environment_entries initial) items)) items [];
+
+def recheck_module_for_edit (previous : Maybe EditDeclarationCheck) (fuel : Nat) (required : List Nat)
+    (items : List FileItem) : Pair Nat (Pair DeclarationResult EditDeclarationCheck) :=
+    let steps : List CheckedDeclarationStep := match previous with
+      | Nothing => [] | Just saved => match saved with
+        | EditFresh => [] | EditCheckedPrefix limit history => if eqNat limit fuel then history else [] end
+      end in
+    let (EditResumeAt remaining reused entries rest prior_exhausted) := find_edit_prefix fuel steps items in
+    let finish (result : DeclarationResult) (suffix : List CheckedDeclarationStep)
+        : Pair Nat (Pair DeclarationResult EditDeclarationCheck) :=
+      let verdict := check_module_coverage required items result in
+      let history : EditDeclarationCheck := match verdict with
+        | DeclarationsErr _ _ _ => EditFresh
+        | DeclarationsOk _ =>
+            let prefix : List CheckedDeclarationStep := if prior_exhausted then steps else take CheckedDeclarationStep reused steps in
+            EditCheckedPrefix fuel (match suffix with | Nil => prefix
+              | Cons _ _ => append CheckedDeclarationStep prefix (reverse_lin CheckedDeclarationStep suffix) end)
+        end in
+      MkPair Nat (Pair DeclarationResult EditDeclarationCheck) reused
+        (MkPair DeclarationResult EditDeclarationCheck verdict history) in
+    match rest with
+    | Nil => finish (check_edit_tail remaining reused entries rest) []
+    | Cons _ _ => let (MkPair result suffix) := capture_edit_suffix remaining reused (check_environment_from_entries entries) rest in
+        finish (indexed_declaration_result result) suffix
+    end;
+
+def check_module_for_edit (fuel : Nat) (required : List Nat) (items : List FileItem)
+    : Pair DeclarationResult EditDeclarationCheck :=
+    snd Nat (Pair DeclarationResult EditDeclarationCheck)
+      (recheck_module_for_edit (Nothing EditDeclarationCheck) fuel required items);
 
 -- Compatibility views for existing Core fixtures. They contain no independent
 -- checking traversal; production consumers use the typed declaration result.
@@ -491,7 +556,7 @@ def check_file (fuel : Nat) (items : List FileItem) : FileResult :=
 
 def check_file_selected (fuel : Nat) (required : List Nat) (items : List FileItem) : FileResult :=
     declaration_file_result CheckExactCore
-      (check_indexed_declarations_with check_indexed_declaration CheckExactCore keep_checking fuel required items);
+      (check_prefix_declarations_with check_prefix_declaration CheckExactCore keep_checking fuel required items);
 
 def elaborate_file_selected (fuel : Nat) (required : List Nat) (items : List FileItem) : FileResult :=
     declaration_file_result(CheckSourceCore, check_module fuel required items);
@@ -562,7 +627,7 @@ private def surface_fuel_after_prefix : List FileItem -> Nat -> Nat :=
 -- An earlier declaration or a rejected annotation still takes precedence.
 private def surface_scope_failure (fuel : Nat) (prefix : List FileItem) (name : Nat)
     (annotation : Maybe CoreTerm) : FileResult :=
-  match check_indexed_declarations_go check_indexed_declaration CheckSourceCore keep_checking
+  match check_prefix_go check_prefix_declaration CheckSourceCore keep_checking
       fuel Z (Nil Nat) check_environment_empty prefix with
   | IndexedDeclarationsErr failed phase fault =>
       FRErr (declaration_failure_code CheckSourceCore phase fault) failed

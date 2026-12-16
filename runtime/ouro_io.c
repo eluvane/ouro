@@ -754,26 +754,51 @@ static ouro_v *scalar_to_nat(ouro_env *env, ouro_v *value)
 	return value;
 }
 
-static const struct {
-	const char *key;
-	enum scalar_kind from, to;
-} scalar_conversions[] = {
-	{"i8.i32.sext", SC_I8, SC_I32}, {"i16.i32.sext", SC_I16, SC_I32},
-	{"i32.i64.sext", SC_I32, SC_I64}, {"u16.u32.zext", SC_U16, SC_U32},
-	{"u8.i8.reinterpret", SC_U8, SC_I8}, {"i8.u8.reinterpret", SC_I8, SC_U8},
-	{"u16.i16.reinterpret", SC_U16, SC_I16}, {"i16.u16.reinterpret", SC_I16, SC_U16},
-	{"u64.i64.reinterpret", SC_U64, SC_I64}, {"i64.u64.reinterpret", SC_I64, SC_U64},
-	{"u32.f32.reinterpret", SC_U32, SC_F32}, {"f32.u32.reinterpret", SC_F32, SC_U32},
-	{"u64.f64.reinterpret", SC_U64, SC_F64}, {"f64.u64.reinterpret", SC_F64, SC_U64},
-	{"u32.i32.reinterpret", SC_U32, SC_I32}, {"i32.u32.reinterpret", SC_I32, SC_U32},
-	{"u32.u64.zext", SC_U32, SC_U64}, {"u64.u32.narrow.wrap", SC_U64, SC_U32},
-	{"i32.f32.float", SC_I32, SC_F32}, {"i32.f64.float", SC_I32, SC_F64}
-};
+static int scalar_key_part(const char **key, enum scalar_kind *kind)
+{
+	size_t i;
+	for (i = 0; i < sizeof scalar_kinds / sizeof scalar_kinds[0]; i++) {
+		size_t length = strlen(scalar_kinds[i].key);
+		if (strncmp(*key, scalar_kinds[i].key, length) == 0 && (*key)[length] == '.') {
+			*key += length + 1;
+			*kind = (enum scalar_kind)i;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int scalar_float_carrier(enum scalar_kind word, enum scalar_kind carrier)
+{
+	return (word == SC_F32 && carrier == SC_U32) || (word == SC_F64 && carrier == SC_U64);
+}
+
+static int scalar_checked_kind(enum scalar_kind word)
+{
+	return word == SC_I32 || word == SC_U8 || word == SC_U32 || word == SC_U64 || word == SC_USIZE;
+}
+
+/* These modes match the checked signatures in compiler/primitive_contracts.ouro. */
+static int scalar_conversion_valid(enum scalar_kind from, enum scalar_kind to, const char *mode)
+{
+	unsigned src = scalar_kinds[from].width, dst = scalar_kinds[to].width;
+	if (from == SC_F32 || from == SC_F64 || to == SC_F32 || to == SC_F64) {
+		if (strcmp(mode, "float") == 0)
+			return from == SC_I32 && (to == SC_F32 || to == SC_F64);
+		return strcmp(mode, "reinterpret") == 0 && (scalar_float_carrier(from, to) || scalar_float_carrier(to, from));
+	}
+	if (strcmp(mode, "checked") == 0)
+		return from != to && scalar_checked_kind(from) && scalar_checked_kind(to);
+	if (src == dst)
+		return strcmp(mode, "reinterpret") == 0;
+	if (src > dst)
+		return strcmp(mode, "narrow.wrap") == 0;
+	return strcmp(mode, scalar_kinds[from].is_signed ? "sext" : "zext") == 0;
+}
 
 static ouro_v *scalar_convert(ouro_env *env, ouro_v *value)
 {
-	unsigned index = (unsigned)env->v->n;
-	enum scalar_kind from = scalar_conversions[index].from, to = scalar_conversions[index].to;
+	enum scalar_kind from = (enum scalar_kind)env->v->n, to = (enum scalar_kind)ouro_get(env, 1)->n;
 	uint64_t bits = scalar_bits(from, value);
 	uint64_t sign = scalar_sign(from);
 	if (from == SC_I32 && (to == SC_F32 || to == SC_F64)) {
@@ -783,6 +808,21 @@ static ouro_v *scalar_convert(ouro_env *env, ouro_v *value)
 	if (scalar_kinds[from].width < scalar_kinds[to].width && (bits & sign))
 		bits |= ~scalar_mask(from);
 	return ouro_nat_u64(bits & scalar_mask(to));
+}
+
+static ouro_v *scalar_checked_convert(ouro_env *env, ouro_v *value)
+{
+	enum scalar_kind from = (enum scalar_kind)env->v->n, to = (enum scalar_kind)ouro_get(env, 1)->n;
+	uint64_t bits = scalar_bits(from, value);
+	if (bits & scalar_sign(from)) {
+		uint64_t magnitude = -bits & scalar_mask(from);
+		if (magnitude > scalar_sign(to))
+			return v_nothing();
+		bits = -magnitude;
+	} else if (bits > (scalar_mask(to) ^ scalar_sign(to))) {
+		return v_nothing();
+	}
+	return v_just(ouro_nat_u64(bits & scalar_mask(to)));
 }
 
 static ouro_v *scalar_primitive(const char *name)
@@ -798,20 +838,20 @@ static ouro_v *scalar_primitive(const char *name)
 		{"mul.checked", NULL, SC_MUL_CHECKED}, {"div.checked", NULL, SC_DIV_CHECKED},
 		{"rem.checked", NULL, SC_REM_CHECKED}, {NULL, "div", SC_FDIV}
 	};
-	size_t i, k;
+	enum scalar_kind k;
+	size_t i;
 	if (strncmp(name, "convert.", 8) == 0) {
-		for (i = 0; i < sizeof scalar_conversions / sizeof scalar_conversions[0]; i++)
-			if (strcmp(name + 8, scalar_conversions[i].key) == 0)
-				return ouro_clos(scalar_convert, ouro_cons(ouro_nat((unsigned long)i), NULL));
-		return NULL;
+		enum scalar_kind from, to;
+		ouro_env *env;
+		name += 8;
+		if (!scalar_key_part(&name, &from) || !scalar_key_part(&name, &to) || !scalar_conversion_valid(from, to, name))
+			return NULL;
+		env = ouro_cons(ouro_nat(from), ouro_cons(ouro_nat(to), NULL));
+		return ouro_clos(strcmp(name, "checked") == 0 ? scalar_checked_convert : scalar_convert, env);
 	}
-	for (k = 0; k < sizeof scalar_kinds / sizeof scalar_kinds[0]; k++) {
-		size_t length = strlen(scalar_kinds[k].key);
+	if (scalar_key_part(&name, &k)) {
 		int floating = k == SC_F32 || k == SC_F64;
-		const char *suffix;
-		if (strncmp(name, scalar_kinds[k].key, length) != 0 || name[length] != '.')
-			continue;
-		suffix = name + length + 1;
+		const char *suffix = name;
 		if (!floating && strcmp(suffix, "literal") == 0)
 			return ouro_clos(scalar_literal, ouro_cons(ouro_nat((unsigned long)k), NULL));
 		if (!floating && strcmp(suffix, "from_nat.checked") == 0)
@@ -825,7 +865,6 @@ static ouro_v *scalar_primitive(const char *name)
 				return ouro_clos(scalar_apply_left, ouro_cons(ouro_nat(ops[i].op), env));
 			}
 		}
-		break;
 	}
 	return NULL;
 }
@@ -1626,9 +1665,8 @@ static ouro_v *f_str_sum_u32_le(ouro_env *env, ouro_v *source)
 	return ouro_clos(f_str_sum_u32_le_start, ouro_cons(source, 0));
 }
 
-/* JSON strings are the one potentially huge recursive leaf in the Ouro
-   parser. Decode that leaf in one bounded host loop; arrays/objects retain the
-   Ouro depth and fuel checks. The returned Pair is (Maybe String, next byte). */
+/* Older generated C calls this host ABI directly. The returned Pair is
+   (Maybe String, next byte). */
 static ouro_v *json_string_parse_run(ouro_env *env, ouro_v *index_v)
 {
 	ouro_v *value_v = env->v;

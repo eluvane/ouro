@@ -1,8 +1,12 @@
 -- In-memory inputs exercise the same checker function called by coil check.
-import "analyze/precision/assertions.ouro",
+import "analyze/precision/assertions.ouro", "native_cli_work_erasure.ouro",
+  "native_cli_type_locations.ouro",
   "../compiler/source_excerpt.ouro",
   "../tools/native_build_core.ouro",
   "../tools/native_build_programs.ouro";
+import "../tools/fast_check.ouro" as Fast exposing
+  (fast_check_files, fast_check_command, FastCheckCommand, FastCheckAgain, FastCheckQuit, FastCheckInvalid);
+import "../compiler/edit_check.ouro" as Edit exposing (EditUnitCheck);
 
 private def native_cli_check_bad_program_path (path : String) : Bool :=
     let seal : String := str_cat3 "seal 1\nprograms {\n  demo = \"" path "\"\n}\n" in
@@ -62,6 +66,32 @@ def native_cli_check_origin_dependency (dependency : String) : Either NativeBuil
     native_build_check_files_with_origin 5000 "main.ouro"
       ([native_cli_check_unit "dep.ouro" dependency,
         native_cli_check_unit "main.ouro" "import \"dep.ouro\"; def value : Nat := Z;"] : List (Pair(List Nat, List Nat)));
+
+private def native_cli_meta_root (source id message : String) (code : Nat) : Bool :=
+    let prefix := "-- π😀\r\n  " in
+    match native_cli_check_origin_single (str_concat prefix source) with
+    | Right _ => False
+    | Left error => if let NativeBuildCheck failure _ excerpt := (error : NativeBuildFailure) then
+        let (SourceFailureOf actual _) := failure in let (ErrCode number offset) := actual in
+        eq_nat number code && eq_nat offset (str_len prefix) &&
+          str_eq excerpt (str_cat4 "\n" id " error main.ouro:2:3 " message)
+      else False
+    end;
+
+private def native_cli_meta_import : Bool :=
+    let path := "sub/part file.ouro" in
+    let source := "-- π😀\r\n#macro keep(x) := x;\r\n  #reflect Missing as info;" in
+    let files := [native_cli_check_unit path source,
+      native_cli_check_unit "main.ouro" "import \"sub/part file.ouro\";"] in
+    match native_build_check_files_with_origin 5000 "main.ouro" files with
+    | Right _ => False | Left error => str_ends (native_build_error_message error)
+        "\nOURO-META-001 error sub/part file.ouro:3:3 invalid #reflect directive or target" end;
+
+private def native_cli_meta_unverified : Bool :=
+    let file : Pair (List Nat) (List Nat) := native_cli_check_unit "main.ouro" "#reflect Missing as info;" in
+    let reported (files : List (Pair (List Nat) (List Nat))) (offset : Nat) : String :=
+      native_build_check_excerpt 5000 files (source_failure_unknown (ErrCode 111 offset)) empty_intern in
+    str_null (reported [file] 1) && str_null (reported [file, file] 0);
 
 def native_cli_check_origin_success (legacy : CompResult CheckedProgram)
     (reported : Either NativeBuildFailure CheckedProgram) : Bool :=
@@ -214,6 +244,49 @@ private def native_cli_check_work_source (body : String) : String :=
 private def native_cli_check_work_duplicate : String :=
     native_cli_check_work_source "plus (work n) (work n);";
 
+private def native_cli_fast_import : Bool :=
+    let run (previous : Maybe EditUnitCheck) (dependency : String) : Either NativeBuildFailure (Pair EditUnitCheck Nat) :=
+      let files : List (Pair (List Nat) (List Nat)) := [native_cli_check_unit "dep.ouro" dependency,
+        native_cli_check_unit "main.ouro" "import \"dep.ouro\"; def value : Nat := Z;"] in
+      Fast.fast_check_files previous 5000 "main.ouro" files in
+    match run (Nothing EditUnitCheck) native_cli_check_nat with
+    | Left _ => False
+    | Right initial =>
+        let (MkPair saved cold) := initial in
+        let prior : Maybe EditUnitCheck := Just EditUnitCheck saved in
+        match run prior (str_concat native_cli_check_nat "def hidden : Nat := Type;") with
+        | Right _ => False
+        | Left failure =>
+            let message : String := native_build_error_message failure in
+            eq_nat cold 0 && str_starts message "source:41:" && str_contains message "unit=dep.ouro" &&
+              str_contains message "def hidden : Nat := Type;" &&
+              match run prior native_cli_check_nat with
+              | Left _ => False
+              | Right repaired => ltb_nat 0 (snd EditUnitCheck Nat repaired)
+              end
+        end
+    end;
+
+private def native_cli_fast_repeated_work : Bool :=
+    let files : List (Pair (List Nat) (List Nat)) := [native_cli_check_unit "main.ouro" native_cli_check_work_duplicate] in
+    match Fast.fast_check_files (Nothing EditUnitCheck) 5000 "main.ouro" files with
+    | Right _ => False
+    | Left failure =>
+        let message : String := native_build_error_message failure in
+        str_starts message "source:66:" && str_contains message "OURO-WORK-001" &&
+          str_contains message "unit=main.ouro"
+    end;
+
+private def native_cli_fast_command_frames : Bool :=
+    let again (line : String) : Bool :=
+      if let FastCheckAgain := (Fast.fast_check_command line True : FastCheckCommand) then True else False in
+    let quit (line : String) (lf : Bool) : Bool :=
+      if let FastCheckQuit := (Fast.fast_check_command line lf : FastCheckCommand) then True else False in
+    let invalid (line : String) (lf : Bool) : Bool :=
+      if let FastCheckInvalid := (Fast.fast_check_command line lf : FastCheckCommand) then True else False in
+    again "check" && again "check\r" && quit "quit" True && quit "quit\r" True && quit "" False &&
+      invalid "" True && invalid "check" False && invalid "quit\r" False && invalid "check now" True;
+
 private def native_cli_check_replace (last : String) : CompResult CheckedProgram :=
     native_cli_check_single (str_cat4
       "intrinsic String : Type := \"ouro.string\"; intrinsic join : String -> String -> String := \"ouro.string.concat\"; "
@@ -304,6 +377,19 @@ private def native_cli_check_work_paths : List (Pair String Bool) :=
 def native_cli_check_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-cli-check/module-without-main"
         (native_cli_check_ok (native_cli_check_single "axiom Library : Type;"))
+    , MkPair String Bool "native-cli-check/reflect-location"
+        (native_cli_meta_root "#reflect Missing as info;" "OURO-META-001" "invalid #reflect directive or target" 111)
+    , MkPair String Bool "native-cli-check/derive-location"
+        (native_cli_meta_root "#derive Missing as bit;" "OURO-META-002" "invalid #derive directive or target" 112)
+    , MkPair String Bool "native-cli-check/macro-location"
+        (native_cli_meta_root "#missing(0);" "OURO-META-003" "invalid macro definition or invocation" 113)
+    , MkPair String Bool "native-cli-check/directive-limit-location"
+        (native_cli_meta_root "#macro many(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q) := 0;" "OURO-META-004"
+          "directive expansion limit exceeded" 114)
+    , MkPair String Bool "native-cli-check/assertion-location"
+        (native_cli_meta_root "#assert ;" "OURO-META-005" "malformed #assert or #eval expression" 115)
+    , MkPair String Bool "native-cli-check/imported-directive-original-location" native_cli_meta_import
+    , MkPair String Bool "native-cli-check/unverified-directive-location" native_cli_meta_unverified
     , MkPair String Bool "native-cli-check/higher-order-main"
         (native_cli_check_ok (native_cli_check_single
           "def identity (A : Type) (value : A) : A := value; def main (A : Type) (value : A) : A := identity A value;"))
@@ -311,6 +397,9 @@ def native_cli_check_laws : List (Pair String Bool) :=
         (native_cli_check_ok (native_cli_check_dependency (str_concat native_cli_check_nat "def hidden : Nat := Z;")))
     , MkPair String Bool "native-cli-check/imported-unused-bad-body"
         (native_cli_check_error(41, native_cli_check_dependency (str_concat native_cli_check_nat "def hidden : Nat := Type;")))
+    , MkPair String Bool "native-cli-check/fast-refuses-changed-import-and-reuses-after-repair" native_cli_fast_import
+    , MkPair String Bool "native-cli-check/fast-keeps-repeated-work-diagnostic" native_cli_fast_repeated_work
+    , MkPair String Bool "native-cli-check/fast-watch-frames-and-truncated-eof" native_cli_fast_command_frames
     , MkPair String Bool "native-cli-check/root-bad-body"
         (native_cli_check_error(41, native_cli_check_single (str_concat native_cli_check_nat "def value : Nat := Type;")))
     , MkPair String Bool "native-cli-check/rejects-repeated-work-in-arguments"
@@ -513,6 +602,10 @@ private def native_cli_check_snapshot : IO Bool :=
 -- @entry main
 def main : IO Unit :=
     do let! snapshot := native_cli_check_snapshot;
-       precision_run "native-cli-check" (append (Pair String Bool) native_cli_check_laws
+       let erased := native_cli_work_erasure_laws
+         (fun (source : String) => native_cli_check_ok (native_cli_check_single source))
+         (fun (source : String) => native_cli_check_error 66 (native_cli_check_single source));
+       precision_run "native-cli-check" (append (Pair String Bool)
+         (append (Pair String Bool) native_cli_check_laws native_cli_type_locations)
          (Cons (Pair String Bool) (MkPair String Bool "native-cli-check/captured-bytes-reach-checker" snapshot)
-           native_cli_check_work_paths));
+           (append (Pair String Bool) native_cli_check_work_paths erased)));

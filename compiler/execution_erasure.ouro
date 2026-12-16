@@ -154,22 +154,29 @@ def execution_erasure_body (fuel : Nat) (environment : CheckEnvironment) (site :
     else CheckErr (Pair CoreTerm CoreTerm) (CheckUnsupported 22);
 
 private def execution_erasure_arguments (fuel : Nat) (environment : CheckEnvironment)
-    : List ExecutionErasureParameter -> List CoreTerm -> CheckResult (List CoreTerm) :=
-  fix select (parameters : List ExecutionErasureParameter) (arguments : List CoreTerm)
-      : CheckResult (List CoreTerm) := match parameters with
-    | Nil => CheckOk (List CoreTerm) arguments
-    | Cons parameter rest => match arguments with | Nil => CheckErr (List CoreTerm) (CheckUnsupported 26)
-        | Cons argument tail => match parameter with
-            | ExecutionKeptParameter _ => check_map (List CoreTerm) (List CoreTerm)
-                (Cons CoreTerm argument) (select rest tail)
+    (prepare : CoreTerm -> CoreTerm -> CheckResult CoreTerm)
+    : List CoreTerm -> List ExecutionErasureParameter -> CoreTerm -> CheckResult (List CoreTerm) :=
+  fix select (arguments : List CoreTerm) (parameters : List ExecutionErasureParameter) (function : CoreTerm)
+      : CheckResult (List CoreTerm) := match arguments with
+    | Nil => match parameters with | Nil => CheckOk (List CoreTerm) (Nil CoreTerm)
+        | Cons _ _ => CheckErr (List CoreTerm) (CheckUnsupported 26) end
+    | Cons argument tail =>
+        let next : CoreTerm := CApp function argument in
+        let keep (rest : List ExecutionErasureParameter) : CheckResult (List CoreTerm) :=
+          check_bind CoreTerm (List CoreTerm) (prepare function argument) (fun (value : CoreTerm) =>
+            check_map (List CoreTerm) (List CoreTerm) (Cons CoreTerm value) (select tail rest next)) in
+        match parameters with | Nil => keep (Nil ExecutionErasureParameter)
+        | Cons parameter rest => match parameter with
+            | ExecutionKeptParameter _ => keep rest
             | ExecutionErasedParameter _ _ => check_bind Unit (List CoreTerm)
                 (execution_erasure_proof fuel environment argument)
-                (fun (_checked : Unit) => select rest tail)
+                (fun (_checked : Unit) => select tail rest next)
             end
         end
     end;
 
-def execution_erasure_named_call (fuel : Nat) (environment : CheckEnvironment) (term : CoreTerm)
+def execution_erasure_named_call_using (fuel : Nat) (environment : CheckEnvironment)
+    (prepare : CoreTerm -> CoreTerm -> CheckResult CoreTerm) (term : CoreTerm)
     : CheckResult (Maybe (Pair Nat (List CoreTerm))) :=
     let miss : CheckResult (Maybe (Pair Nat (List CoreTerm))) :=
       CheckOk (Maybe (Pair Nat (List CoreTerm))) (Nothing (Pair Nat (List CoreTerm))) in
@@ -184,9 +191,14 @@ def execution_erasure_named_call (fuel : Nat) (environment : CheckEnvironment) (
               | Just telescope => let (ExecutionErasureTelescopeOf parameters _) := telescope in
                   check_map (List CoreTerm) (Maybe (Pair Nat (List CoreTerm)))
                     (fun (kept : List CoreTerm) => Just (Pair Nat (List CoreTerm)) (MkPair Nat (List CoreTerm) name kept))
-                    (execution_erasure_arguments fuel environment parameters arguments)
+                    (execution_erasure_arguments fuel environment prepare arguments parameters head)
               end)
         else miss);
+
+def execution_erasure_named_call (fuel : Nat) (environment : CheckEnvironment)
+    : CoreTerm -> CheckResult (Maybe (Pair Nat (List CoreTerm))) :=
+    execution_erasure_named_call_using fuel environment
+      (fun (_ : CoreTerm) (argument : CoreTerm) => CheckOk CoreTerm argument);
 
 private def execution_erasure_validate (fuel : Nat) (environment : CheckEnvironment)
     (apply_markers : List Nat) (function_markers : List Nat) (erased : List Nat) (start : Nat)

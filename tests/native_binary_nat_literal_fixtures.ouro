@@ -6,9 +6,19 @@ import "../compiler/native/lower_binary_nat.ouro", "../compiler/extract.ouro", "
   "native_nat_test_support.ouro";
 
 private def binary_nat_literal_fixture : String :=
-    prim_string_concat
-      "inductive Nat : Type := | Z : Nat | S : Nat -> Nat; representation Nat := \"ouro.nat\"; def first_large : Nat := 256; def max_u32 : Nat := 4294967295; def above_u32 : Nat := 4294967296; def max_u64 : Nat := 18446744073709551615; def above_u64 : Nat := 18446744073709551616;"
-      " intrinsic Word : Type := \"ouro.u32\"; intrinsic bits : Nat -> Word := \"ouro.u32.literal\"; def wrapped : Word := bits 18446744078004518913;";
+    foldr String String prim_string_concat ""
+      ["inductive Nat : Type := | Z : Nat | S : Nat -> Nat; representation Nat := \"ouro.nat\";",
+       " def first_large : Nat := 256; def max_u32 : Nat := 4294967295; def above_u32 : Nat := 4294967296;",
+       " def max_u64 : Nat := 18446744073709551615; def above_u64 : Nat := 18446744073709551616;",
+       " intrinsic Word : Type := \"ouro.u32\"; intrinsic bits : Nat -> Word := \"ouro.u32.literal\";",
+       " def wrapped : Word := bits 18446744078004518913;",
+       " intrinsic Tiny : Type := \"ouro.u8\"; intrinsic tiny : Nat -> Tiny := \"ouro.u8.literal\";",
+       " inductive Outputs : Type := | Words : Word -> Tiny -> Outputs | Whole : Word -> Nat -> Outputs;",
+       " def bound : Word := let x : Nat := 1048576 in bits x;",
+       " def alias : Word := let x : Nat := 1048576 in let y : Nat := x in bits y;",
+       " def words : Outputs := let x : Nat := 18446744078004518913 in Words (bits x) (tiny x);",
+       " def mixed : Outputs := let x : Nat := 4294967296 in Whole (bits x) x;",
+       " def wider_mixed : Outputs := let x : Nat := 18446744078004518913 in let y : Nat := x in Whole (bits x) y;"];
 
 private def binary_nat_literal_fuel : Nat := mul 100 160;
 
@@ -64,6 +74,17 @@ private def binary_nat_literal_c_word (program : CheckedProgram) : Bool :=
         if let JApp _ argument := ordinary then if let JApp _ _ := argument then
           pe_bytes_equal bytes [1,0,0,0,1,0,0,0] else False else False
       else False else False);
+
+private def binary_nat_literal_c_let (program : CheckedProgram) (name : String) (expected : Maybe (List Nat)) : Bool :=
+    nat_test_with_body binary_nat_literal_fuel program name (fun (_ : Nat) (_ : CoreTerm) (body : CoreTerm) =>
+      let word : JsIR := extract_term_with_bindings (checked_program_c_shims program) (Nil Nat) body in
+      if let JLet _ value _ := word then match expected with
+        | Nothing => if let JApp _ _ := value then True else False
+        | Just want => if let JNat64 bytes := value then
+            let ordinary : JsIR := extract_term_with (Nil Nat) body in
+            if let JLet _ original _ := ordinary then if let JApp _ _ := original then
+              pe_bytes_equal bytes want else False else False else False end
+      else False);
 
 private def binary_nat_literal_near_shape (program : CheckedProgram) : Bool :=
     nat_test_with_body binary_nat_literal_fuel program "first_large" (fun (_ : Nat) (typ : CoreTerm) (body : CoreTerm) =>
@@ -122,6 +143,16 @@ def native_binary_nat_literal_tests (_ : Unit) : List StartupTest :=
        startup_test_assert "checked managed literal allocates one Nat and no closures" (binary_nat_literal_managed program "above_u32" 8),
        startup_test_assert "scalar literal keeps low bits of a 65-bit Nat" (binary_nat_literal_scalar_word program),
        startup_test_assert "C extraction packs only the registered word literal" (binary_nat_literal_c_word program),
+       startup_test_assert "C packs a let-bound machine literal"
+         (binary_nat_literal_c_let program "bound" (Just (List Nat) [0,0,16])),
+       startup_test_assert "C follows local aliases to the machine consumer"
+         (binary_nat_literal_c_let program "alias" (Just (List Nat) [0,0,16])),
+       startup_test_assert "C shares low bits across two machine widths"
+         (binary_nat_literal_c_let program "words" (Just (List Nat) [1,0,0,0,1,0,0,0])),
+       startup_test_assert "C keeps all 33 bits for a full Nat consumer"
+         (binary_nat_literal_c_let program "mixed" (Just (List Nat) [0,0,0,0,1])),
+       startup_test_assert "C preserves a 65-bit Nat used outside the machine operations"
+         (binary_nat_literal_c_let program "wider_mixed" (Nothing (List Nat))),
        startup_test_assert "managed word literal allocates only its result box"
          (binary_nat_literal_managed program "wrapped" (managed_word_kind PrimitiveWordU32))]
     end;

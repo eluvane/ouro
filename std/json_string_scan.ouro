@@ -1,0 +1,117 @@
+-- Scan a quoted JSON string. The caller supplies the rule for Unicode escapes.
+
+import "natx.ouro", "string_prims.ouro";
+
+def json_byte_scan_depth (fuel : Nat) : Nat :=
+    (fix grow (left : Nat) (span : Nat) (depth : Nat) : Nat := match left with
+      | Z => depth
+      | S rest => if leb_nat fuel span then depth else grow rest (add span span) (S depth)
+      end) fuel 1 Z;
+
+def json_short_escape (c : Nat) : Maybe Nat :=
+    (fix go (xs : List (Pair Nat Nat)) : Maybe Nat := match xs with
+      | Nil => Nothing Nat
+      | Cons p rest => let (MkPair code decoded) := p in
+        if eq_nat c code then Just Nat decoded else go rest
+      end)
+    ([ MkPair Nat Nat 110 10
+     , MkPair Nat Nat 116 9
+     , MkPair Nat Nat 114 13
+     , MkPair Nat Nat 34 34
+     , MkPair Nat Nat 92 92
+     , MkPair Nat Nat 47 47
+     , MkPair Nat Nat 98 8
+     , MkPair Nat Nat 102 12 ] : List (Pair Nat Nat));
+
+-- A balanced composition of byte builders keeps both scanning and final list
+-- construction linear without relying on C tail-call optimization.
+inductive JsonByteProgress : Type :=
+  | JsonBytesMore : Nat -> Nat -> (List Nat -> List Nat) -> JsonByteProgress
+  | JsonBytesEnd : Nat -> (List Nat -> List Nat) -> JsonByteProgress
+  | JsonBytesError : Nat -> JsonByteProgress;
+
+private def json_bytes_plain_run (s : String) (len : Nat) (fuel : Nat)
+    (start : Nat) (first : Nat) : JsonByteProgress :=
+    let next : Nat := add 1 start in
+    -- Fuel already excludes the first byte. Leave the next special byte to the decoder.
+    let limit : Nat := minNat 63 (minNat fuel (sub len next)) in
+    let after : Nat :=
+      (fix scan (left : Nat) (cursor : Nat) : Nat := match left with
+        | Z => cursor
+        | S rest => let byte : Nat := prim_string_byte_at s cursor in
+            if leb_nat byte 31 then cursor
+            else if eq_nat byte 34 then cursor
+            else if eq_nat byte 92 then cursor else scan rest (add 1 cursor)
+        end) limit next in
+    if eq_nat after next then JsonBytesMore(fuel, next, fun (rest : List Nat) => Cons Nat first rest)
+    else
+      let bytes : List Nat := prim_string_to_char_codes (prim_string_slice s start (sub after start)) in
+      JsonBytesMore (sub fuel (sub after next)) after (fun (rest : List Nat) => append Nat bytes rest);
+
+private def json_bytes_step (unicode_escape : String -> Nat -> Pair (Maybe (List Nat)) Nat) (batch_plain_bytes : Bool)
+    (fuel : Nat) (input : Pair String Nat) (i : Nat) : JsonByteProgress :=
+    let (MkPair s len) := input in
+    match fuel with
+    | Z => JsonBytesError (pred i)
+    | S fuel2 =>
+        if leb_nat len i then JsonBytesError (pred i)
+        else
+          let c : Nat := prim_string_byte_at s i in
+          if eq_nat c 34 then JsonBytesEnd(add i 1, fun (rest : List Nat) => rest)
+          else if leb_nat c 31 then JsonBytesError i
+          else if eq_nat c 92 then
+            let escaped : Nat := add i 1 in
+            if leb_nat len escaped then JsonBytesError i
+            else
+              let marker : Nat := prim_string_byte_at s escaped in
+              if eq_nat marker 117 then
+                let (MkPair decoded next) := unicode_escape s escaped in
+                match decoded with
+                | Nothing => JsonBytesError next
+                | Just bytes => JsonBytesMore fuel2 next (fun (rest : List Nat) => append Nat bytes rest)
+                end
+              else match json_short_escape marker with
+                | Nothing => JsonBytesError escaped
+                | Just byte => JsonBytesMore fuel2 (S escaped) (fun (rest : List Nat) => Cons Nat byte rest)
+                end
+          else if batch_plain_bytes then json_bytes_plain_run s len fuel2 i c
+          else JsonBytesMore(fuel2, add i 1, fun (rest : List Nat) => Cons Nat c rest)
+    end;
+
+private def json_bytes_join (prefix : List Nat -> List Nat) (result : JsonByteProgress) : JsonByteProgress :=
+    match result with
+    | JsonBytesError offset => JsonBytesError offset
+    | JsonBytesEnd next suffix => JsonBytesEnd(next, fun (rest : List Nat) => prefix (suffix rest))
+    | JsonBytesMore fuel next suffix => JsonBytesMore fuel next (fun (rest : List Nat) => prefix (suffix rest))
+    end;
+
+def json_byte_scan_tree (unicode_escape : String -> Nat -> Pair (Maybe (List Nat)) Nat) (batch_plain_bytes : Bool)
+    : Nat -> Pair String Nat -> Nat -> Nat -> JsonByteProgress :=
+    fix scan (depth : Nat) (input : Pair String Nat) (fuel : Nat) (i : Nat) : JsonByteProgress :=
+      match depth with
+      | Z => json_bytes_step unicode_escape batch_plain_bytes fuel input i
+      | S rest => match scan rest input fuel i with
+        | JsonBytesError offset => JsonBytesError offset
+        | JsonBytesEnd next bytes => JsonBytesEnd next bytes
+        | JsonBytesMore remaining next prefix => json_bytes_join(prefix, scan rest input remaining next)
+        end
+      end;
+
+def json_byte_scan_result (prefix : List Nat -> List Nat) (scan : JsonByteProgress) : Pair (Maybe String) Nat :=
+    match scan with
+    | JsonBytesError offset => MkPair(Maybe String, Nat, Nothing String, offset)
+    | JsonBytesMore _ next _ => MkPair(Maybe String, Nat, Nothing String, pred next)
+    | JsonBytesEnd next bytes => MkPair (Maybe String) Nat
+        (Just(String, prim_string_of_char_codes (prefix (bytes (Nil Nat))))) next
+    end;
+
+-- The escape handler starts at the u byte. It returns decoded bytes and the
+-- next offset on success, or Nothing and the failing byte offset.
+def json_read_quoted_bytes (unicode_escape : String -> Nat -> Pair (Maybe (List Nat)) Nat)
+    (s : String) (i : Nat) : Pair (Maybe String) Nat :=
+    let len : Nat := prim_string_length s in
+    if andb(ltb_nat i len, eq_nat(prim_string_byte_at s i, 34)) then
+      let fuel : Nat := sub len i in
+      json_byte_scan_result (fun (rest : List Nat) => rest)
+        (json_byte_scan_tree unicode_escape True (json_byte_scan_depth fuel) (MkPair String Nat s len) fuel (S i))
+    else MkPair(Maybe String, Nat, Nothing String, i);

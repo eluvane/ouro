@@ -491,6 +491,14 @@ def load_baseline_rows(source: Path, cache: dict[Path, ApiBaselineRows]) -> ApiB
     return rows
 
 
+def rows_for_scope(loaded: ApiBaselineRows, rel: str) -> list[str]:
+    # POSIX paths can contain tabs, so the first column can end inside the path.
+    if "\t" in rel:
+        prefix = f"{rel}\t"
+        return [line for line in loaded.data if line.startswith(prefix)]
+    return loaded.by_scope.get(rel, [])
+
+
 def filtered_baseline_flags(
     passthrough: Sequence[str], rel: str, scratch: Path, cache: dict[Path, ApiBaselineRows]
 ) -> list[str]:
@@ -498,12 +506,7 @@ def filtered_baseline_flags(
     loaded = load_baseline_rows(source, cache)
     if loaded is None:
         return list(passthrough)
-    # A POSIX filename can contain a tab. Keep the full prefix match for that path.
-    if "\t" in rel:
-        prefix = f"{rel}\t"
-        rows = [line for line in loaded.data if line.startswith(prefix)]
-    else:
-        rows = loaded.by_scope.get(rel, [])
+    rows = rows_for_scope(loaded, rel)
     if loaded.data and not rows:
         rows = [BASELINE_SENTINEL]
     target = scratch / "api-baseline" / Path(rel).with_suffix(".tsv")
@@ -572,10 +575,10 @@ class SkeletonInput(NamedTuple):
         return ArchitectureSkeletonInput(hashlib.sha256(self.data).digest(), self.regions.imports)
 
 
-def skeleton_regions(text: str, lines: list[str], line_filter) -> SkeletonRegions:
+def skeleton_regions(text: str, line_filter) -> SkeletonRegions:
     regions = SkeletonRegions([], [])
     if line_filter in (skeleton_line, local_skeleton_line, format_skeleton_line):
-        from api_baseline_regen import collect_signature
+        from api_baseline_regen import signature_at
         from structural_quality import lex
 
         tokens, _comments = lex(text, "ouro")
@@ -590,10 +593,11 @@ def skeleton_regions(text: str, lines: list[str], line_filter) -> SkeletonRegion
                 # malformed tails; the analyzer still owns its syntax errors.
                 finish_line = first.line + text.count("\n", first.start, last.end)
                 regions.imports.append(range(first.line, finish_line + 1))
+            elif first.value == "record" and line_filter != skeleton_line:
+                regions.definitions.append(range(first.line, last.line + 1))
             elif first.value == "def" and line_filter != skeleton_line:
                 try:
-                    _signature, finish_line = collect_signature(lines, first.line - 1,
-                                                               "analyzer input")
+                    _signature, finish_line = signature_at(tokens, start, "analyzer input")
                 except ValueError:
                     # Preserve malformed headers for native diagnostics too.
                     finish_line = first.line + text.count("\n", first.start, last.end)
@@ -616,12 +620,13 @@ def render_skeleton(lines: list[str], line_filter, regions: SkeletonRegions) -> 
 
 def source_skeleton(text: str, line_filter) -> str:
     lines = text.splitlines(keepends=True)
-    return render_skeleton(lines, line_filter, skeleton_regions(text, lines, line_filter))
+    return render_skeleton(lines, line_filter, skeleton_regions(text, line_filter))
 
 
 def write_skeleton_file(source: Path, target: Path, line_filter, *,
                         local_input: SkeletonInput | None = None,
-                        architecture_input: ArchitectureSkeletonInput | None = None) -> SkeletonInput:
+                        architecture_input: ArchitectureSkeletonInput | None = None,
+                        keep_source: bool = False) -> SkeletonInput:
     target.parent.mkdir(parents=True, exist_ok=True)
     data = source.read_bytes()
     if line_filter == format_skeleton_line and local_input is not None and data == local_input.data:
@@ -637,9 +642,10 @@ def write_skeleton_file(source: Path, target: Path, line_filter, *,
                     and hashlib.sha256(data).digest() == architecture_input.digest):
                 regions = SkeletonRegions(architecture_input.imports, [])
             else:
-                regions = skeleton_regions(text, lines, line_filter)
+                regions = skeleton_regions(text, line_filter)
             snapshot = SkeletonInput(data, regions, lines)
-        handle.write(render_skeleton(snapshot.lines, line_filter, snapshot.regions))
+        contents = "".join(snapshot.lines) if keep_source else render_skeleton(snapshot.lines, line_filter, snapshot.regions)
+        handle.write(contents)
     return snapshot
 
 
@@ -802,14 +808,19 @@ def run_bounded(binary: Path, passthrough: Sequence[str], files: Sequence[Path])
             if strict_enabled:
                 trace(f"phase=strict-format file={rel}")
                 target = scratch / Path(rel)
-                formatted_input = write_skeleton_file(path, target, format_skeleton_line, local_input=local_input)
+                format_flags = filtered_baseline_flags(["--strict"], rel, scratch, baseline_cache)
+                format_rows = load_baseline_rows(DEFAULT_API_BASELINE, baseline_cache)
+                # The format worker also checks the full public surface against its shard.
+                has_exports = format_rows is not None and bool(rows_for_scope(format_rows, rel))
+                formatted_input = write_skeleton_file(path, target, format_skeleton_line,
+                                                      local_input=local_input, keep_source=has_exports)
                 architecture_inputs[rel] = formatted_input.architecture_input()
                 local_input = None
                 del formatted_input
                 fmt = run_native(
                     binary,
                     [
-                        *filtered_baseline_flags(["--strict"], rel, scratch, baseline_cache),
+                        *format_flags,
                         "--local-only",
                         "--scope",
                         rel,
@@ -885,6 +896,9 @@ def import_skeleton_self_test() -> None:
 def header_skeleton_self_test() -> int:
     from api_baseline_regen import collect_signature, hash_text
 
+    record = "record Datum : Type where\n  number : Nat;\nend;\n"
+    assert source_skeleton(record, local_skeleton_line) == record
+    assert source_skeleton(record, format_skeleton_line) == "\n" * 3
     for line, expected in (
         ("", ""), ("body\n", "\n"), ("body ", "body "), ("body \n", "body \n"),
         ("body\r\n", "body\r\n"), ("body\r", "body\r"), ("\tbody\n", "\tbody\n"),

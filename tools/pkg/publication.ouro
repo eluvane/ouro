@@ -1,4 +1,5 @@
-import "../../std/fs.ouro", "../../std/listx.ouro", "../../std/stringx.ouro", "model.ouro";
+import "../../std/fs.ouro", "../../std/listx.ouro", "../../std/stringx.ouro", "model.ouro", "security.ouro", "tree.ouro";
+import "../../std/collections.ouro" as PkgCollections exposing (list_traverse_result);
 
 def pkg_stage_prefix : String := ".ouro-pkg-stage-";
 
@@ -89,10 +90,13 @@ private def pkg_restore (result : PkgPublication) (action : IO (Either FsError U
       pkg_recovery status error
     end;
 
-private def pkg_commit_lock : IO PkgPublication :=
-    match! fs_rename_checked (fs_child pkg_publication_root pkg_lock_name) pkg_lock_name with
-    | Left error => pkg_publication_fail error
-    | Right _ => pkg_publication_result PkgPublished
+private def pkg_commit_lock (names : List String) : IO PkgPublication :=
+    match! pkg_verify_vendor_names names with
+    | Left message => pkg_publication_result (PkgPublishFailed message)
+    | Right _ => match! fs_rename_checked (fs_child pkg_publication_root pkg_lock_name) pkg_lock_name with
+        | Left error => pkg_publication_fail error
+        | Right _ => pkg_publication_result PkgPublished
+        end
     end;
 
 -- Reverse moves in order of completion on a checked failure. Keep all
@@ -110,32 +114,60 @@ private def pkg_with_moved_directory (source : String) (target : String)
         end
     end;
 
-private def pkg_publish_packages : List String -> List String -> IO PkgPublication :=
-  fix publish (names : List String) (existing : List String) : IO PkgPublication :=
-    match names with
-    | Nil => pkg_commit_lock
+private def pkg_publish_packages (names existing : List String) : IO PkgPublication :=
+  (fix publish (pending : List String) : IO PkgPublication :=
+    match pending with
+    | Nil => pkg_commit_lock names
     | Cons name rest => let live : String := pkg_vendor_path name in
       let replace (_ : Unit) : IO PkgPublication := pkg_with_moved_directory
-        (pkg_claimed_package name) live (fun (_ : Unit) => publish rest existing) in
+        (pkg_claimed_package name) live (fun (_ : Unit) => publish rest) in
       if any String (str_eq name) existing then
         pkg_with_moved_directory live (fs_child pkg_backup_root name) replace
       else replace MkUnit
+    end) names;
+
+private def pkg_retire_package (entry : Locked) (next : Unit -> IO PkgPublication) : IO PkgPublication :=
+    let name : String := locked_name entry in
+    let live : String := pkg_vendor_path name in
+    let backup : String := fs_child pkg_backup_root name in
+    -- Rolling locks hash the original vendor path even while the tree is in backup.
+    pkg_with_moved_directory live backup (fun (_ : Unit) =>
+      do let! walked := fs_walk_checked backup;
+         match! pkg_tree_walked (pkg_locked_digest_is_sha256 entry) backup live (Nothing String) walked with
+         | Left error => pkg_publication_fail error
+         | Right digest => if str_eq digest (locked_digest entry) then next MkUnit
+           else pkg_publication_result (PkgPublishFailed (str_cat3 "modified retired package: " live
+             ". Move it to a backup outside _ouro_pkgs and retry."))
+         end);
+
+private def pkg_reconcile_packages (previous : List Locked) (names existing : List String) : IO PkgPublication :=
+    let retired : List String := filter String (fun (name : String) => notb (any String (str_eq name) names)) existing in
+    let from_lock (name : String) : Either String Locked := match lock_find previous name with
+      | Nothing => Left String Locked (pkg_unlisted_vendor name)
+      | Just entry => Right String Locked entry end in
+    match PkgCollections.list_traverse_result String String Locked from_lock (str_sort retired) with
+    | Left message => pkg_publication_result (PkgPublishFailed message)
+    | Right entries => do
+        io_foreach Locked (fun (entry : Locked) => println (str_concat "retiring " (locked_name entry))) entries;
+        (fix retire (pending : List Locked) : IO PkgPublication := match pending with
+          | Nil => pkg_publish_packages names existing
+          | Cons entry rest => pkg_retire_package entry (fun (_ : Unit) => retire rest)
+          end) entries
     end;
 
-private def pkg_publish_vendor (names : List String) : IO PkgPublication :=
-    match names with
-    | Nil => pkg_commit_lock
-    | Cons _ _ => match! fs_kind_checked "_ouro_pkgs" with
-        | Left error => pkg_publication_fail error
-        | Right kind => match kind with
-            | FsPathUnavailable => pkg_with_moved_directory
-                (pkg_packages_dir pkg_publication_root) "_ouro_pkgs" (fun (_ : Unit) => pkg_commit_lock)
-            | FsDirectory => match! pkg_publication_list "_ouro_pkgs" with
-                | Left error => pkg_publication_fail error
-                | Right existing => pkg_publish_packages names existing
-                end
-            | FsRegularFile | FsUnsafeEntry => pkg_publication_fail (FsExpectedDirectory "_ouro_pkgs")
+private def pkg_publish_vendor (previous : List Locked) (names : List String) : IO PkgPublication :=
+    match! fs_kind_checked "_ouro_pkgs" with
+    | Left error => pkg_publication_fail error
+    | Right kind => match kind with
+        | FsPathUnavailable => match names with
+            | Nil => pkg_commit_lock names
+            | Cons _ _ => pkg_with_moved_directory (pkg_packages_dir pkg_publication_root) "_ouro_pkgs"
+                (fun (_ : Unit) => pkg_commit_lock names)
             end
+        | FsDirectory => match! pkg_vendor_names with
+            | Left message => pkg_publication_result (PkgPublishFailed message)
+            | Right existing => pkg_reconcile_packages previous names existing end
+        | FsRegularFile | FsUnsafeEntry => pkg_publication_fail (FsExpectedDirectory "_ouro_pkgs")
         end
     end;
 
@@ -185,27 +217,27 @@ private def pkg_names_unique : List String -> Bool :=
          then False else unique rest)
     end;
 
-private def pkg_publish_validated (names : List String) (validate : Unit -> IO (Either String Unit))
+private def pkg_publish_validated (previous : List Locked) (names : List String) (validate : Unit -> IO (Either String Unit))
     : IO PkgPublication :=
     match! validate MkUnit with
     | Left error => pkg_publication_result (PkgPublishFailed error)
-    | Right _ => pkg_publish_vendor names
+    | Right _ => pkg_publish_vendor previous names
     end;
 
-private def pkg_publish_claimed (names : List String) (validate : Unit -> IO (Either String Unit))
+private def pkg_publish_claimed (previous : List Locked) (names : List String) (validate : Unit -> IO (Either String Unit))
     : IO PkgPublication :=
     match! fs_kind_checked pkg_lock_name with
     | Left error => pkg_publication_fail error
     | Right kind => match kind with
         | FsDirectory | FsUnsafeEntry => pkg_publication_fail (FsExpectedFile pkg_lock_name)
-        | FsRegularFile | FsPathUnavailable => pkg_publish_validated names validate
+        | FsRegularFile | FsPathUnavailable => pkg_publish_validated previous names validate
         end
     end;
 
 -- The caller owns a fresh stage in the project directory. Cooperating writers
 -- hold the claim while the lock and vendor paths are updated. Readers can
 -- observe the individual renames. Process termination can leave the claim.
-def pkg_publish_staged (stage : String) (names : List String)
+def pkg_publish_staged (stage : String) (previous : List Locked) (names : List String)
     (validate : Unit -> IO (Either String Unit)) : IO PkgPublication :=
     if andb (pkg_stage_name_ok stage) (pkg_names_unique names) then
       match! pkg_validate_stage stage names with
@@ -220,7 +252,7 @@ def pkg_publish_staged (stage : String) (names : List String)
                 -- Keep the claim populated so a competing rename cannot replace it.
                 match! pkg_move_directory stage pkg_publication_root with
                   | Left error => pkg_publication_fail error
-                  | Right _ => do let! result := pkg_publish_claimed names validate;
+                  | Right _ => do let! result := pkg_publish_claimed previous names validate;
                        if let PkgPublishRecovery _ := result then pkg_publication_result result
                        else pkg_restore result (pkg_move_directory pkg_publication_root stage)
                   end

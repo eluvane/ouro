@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Build an Ouro IO entry as a native binary. Host wrappers are compatibility-only
 # and require an explicit OURO_BUILD_TOOL_MODE=host-wrapper or =auto selection.
-# OURO_EMIT_IO_SHIMS binds runtime axioms to runtime/ouro_io.c for standalone programs.
+# OURO_EMIT_IO_SHIMS binds checked runtime primitives for standalone programs.
 
 set -eu
 if ! ulimit -s unlimited 2>/dev/null; then

@@ -1,0 +1,28 @@
+import "../std/string.ouro";
+
+private def work_erasure_source (body : String) : String :=
+    str_join "\n"
+      [ "inductive Bool : Type := | True : Bool | False : Bool;"
+      , "intrinsic discard : (A B : Type) -> (A -> B) -> A -> B := \"ouro.erased.apply\";"
+      , "intrinsic erased : (A : Type) -> (F : A -> Type) -> ((x : A) -> F x) -> (x : A) -> F x := \"ouro.erased.function\";"
+      , "def id (b : Bool) : Bool := b; def via (b : Bool) : Bool := id b;"
+      , "def both (a b : Bool) : Bool := match a with | True => b | False => False end;"
+      , "def keep (value : Bool) : Bool -> Bool := erased Bool (fun (_ : Bool) => Bool) (fun (_ : Bool) => value);"
+      , "def apply_erased (A B : Type) (f : A -> B) (x : A) : B := f x;"
+      , str_cat3 "def demo : Bool := " body ";" ];
+
+def native_cli_work_erasure_laws (accept refuse : String -> Bool) : List (Pair String Bool) :=
+    let duplicate := "(let x := True in both (via x) (via x))" in
+    let check (verdict : String -> Bool) (body : String) : Bool := verdict (work_erasure_source body) in
+    [ MkPair String Bool "native-cli-check/erased-apply-witness-work"
+        (check accept (str_concat "discard Bool Bool (fun (_ : Bool) => True) " duplicate))
+    , MkPair String Bool "native-cli-check/erased-named-witness-work"
+        (check accept (str_concat "keep True " duplicate))
+    , MkPair String Bool "native-cli-check/retained-named-argument-work"
+        (check refuse (str_cat3 "keep " duplicate " True"))
+    , MkPair String Bool "native-cli-check/retained-continuation-work"
+        (check refuse (str_cat3 "discard Bool Bool (fun (_ : Bool) => " duplicate ") True"))
+    , MkPair String Bool "native-cli-check/work-after-erased-witness"
+        (check refuse (str_cat4 "both (keep True " duplicate ") " duplicate))
+    , MkPair String Bool "native-cli-check/ordinary-erasure-name-retains-work"
+        (check refuse (str_concat "apply_erased Bool Bool (fun (_ : Bool) => True) " duplicate)) ];

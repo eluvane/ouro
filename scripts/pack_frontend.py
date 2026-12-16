@@ -343,6 +343,31 @@ def append (A : Type) : List A -> List A -> List A :=
 """),
 )
 
+LIST_REVERSE_SOURCE_SHAPES = (
+    (NAT_COMPARE_OWNER, "def", "reverse", """
+def reverse (A : Type) : List A -> List A :=
+    fix reverse (xs : List A) : List A :=
+      match xs with | Nil => Nil A | Cons x xs' => append A (reverse xs') [x] end;
+"""),
+)
+
+BRIDGE2_NTH_OWNER = "std/listx.ouro"
+BRIDGE2_NTH_SHAPES = (
+    *PRELUDE_LIST_LENGTH_SOURCE_SHAPES[:4],
+    (BRIDGE2_NTH_OWNER, "def", "nth", """
+def nth (A : Type) (d : A) : Nat -> List A -> A :=
+    fix nth (n : Nat) (xs : List A) : A :=
+      match xs with
+      | Nil => d
+      | Cons x xs2 =>
+        match n with
+        | Z => x
+        | S n2 => nth n2 xs2
+        end
+      end;
+"""),
+)
+
 
 PE_UNWIND_OWNER = "compiler/native/pe_unwind.ouro"
 LIST_DROP_SOURCE_SHAPES = (
@@ -921,6 +946,51 @@ def _curry_helper_body(function, result):
             f"ouro_env *env=ouro_cons(arg,env0);(void)env;return {result};}}")
 
 
+def restore_bridge2_list_nth(text, units, canonical_units, entry, sources, module, *, static_index=None):
+    if BRIDGE2_NTH_OWNER not in units:
+        return text
+    index = StaticSymbolIndex.for_text(text, static_index)
+    tokens = require_source_shapes(sources, BRIDGE2_NTH_SHAPES, "bridge2 list nth", token_cache=index.shape_tokens)
+    imports, _ = lex('import "natx.ouro";', "ouro")
+    values = tokens[BRIDGE2_NTH_OWNER].values
+    if values[:len(imports)] != [token.value for token in imports] or values.count("import") != 1:
+        raise RuntimeError("bridge2 list nth source imports changed")
+    routes = (("nth", "nth", (BRIDGE2_NTH_OWNER,)),)
+    getter = scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module,
+                                        export_index=index.exports)["nth"]
+    checks = _StaticChecks(index, "bridge2 list nth")
+    header, tail, cache, gid = checks.lookup_envelope(getter)
+    fast = f'static ouro_v *{getter}(void){{if({cache}==0){cache}=ouro_fast("nth");return {cache};}}'
+    old = checks.unique(re.escape(fast), "bound getter", symbol=getter)
+    if re.search(rf"\bouro_[ft](?:[0-9]+_)*{gid}_(?:_d[0-9]+)?\b", text):
+        raise RuntimeError("unexpected bridge2 list nth helper family")
+
+    # The archived host bound (list, index) -> Maybe A to a source function
+    # taking (default, index, list) -> A. Restore its checked constructor cases.
+    nil = f"ouro_t1_0_0_0_{gid}_"
+    zero = f"ouro_t1_0_0_2_0_0_0_{gid}_"
+    successor = f"ouro_f2_0_0_2_0_0_0_{gid}_"
+    cons_tail = f"ouro_f0_2_0_0_0_{gid}_"
+    cons = f"ouro_f2_0_0_0_{gid}_"
+    match_list = f"ouro_f0_0_{gid}_"
+    fix = f"ouro_f0_{gid}_"
+    start = f"ouro_f{gid}_"
+    functions = [
+        f"static ouro_v *{nil}(ouro_env *env,ouro_v *arg){{(void)arg;(void)env;return ouro_get(env,3);}}",
+        f"static ouro_v *{zero}(ouro_env *env,ouro_v *arg){{(void)arg;(void)env;return ouro_get(env,1);}}",
+        _curry_helper_body(successor, "ouro_app(ouro_app(ouro_get(env,5),ouro_get(env,0)),ouro_get(env,1))"),
+        _curry_helper_body(cons_tail, "ouro_case(ouro_get(env,3),2,(ouro_v *[]){"
+                          f"ouro_thunk({zero},env),ouro_clos({successor},env)}})"),
+        _curry_helper_body(cons, f"ouro_clos({cons_tail},env)"),
+        _curry_helper_body(match_list, "ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
+                          f"ouro_thunk({nil},env),ouro_clos({cons},env)}})"),
+        _curry_helper_body(fix, f"ouro_clos({match_list},env)"),
+        _curry_helper_body(start, f"ouro_fix({fix},env)"),
+        header + f"ouro_clos({start},env)" + tail,
+    ]
+    return replace_spans(text, [(old.start(), old.end(), "\n".join(functions))])
+
+
 def _membership_helper_bodies(gid, equality):
     nil = f"ouro_t1_0_0_{gid}_"
     cons = f"ouro_f2_0_0_{gid}_"
@@ -964,21 +1034,42 @@ def _list_drop_helper_bodies(gid):
                   "(void)arg;(void)env;return ouro_ctor(0,0,0);}")}
 
 
+def _list_reverse_helper_bodies(gid, append):
+    nil = f"ouro_t1_0_{gid}_"
+    cons = f"ouro_f2_0_{gid}_"
+    tail = f"ouro_f0_2_0_{gid}_"
+    results = {
+        f"ouro_f{gid}_": ("ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
+                         f"ouro_thunk({nil},env),ouro_clos({cons},env)}})"),
+        cons: f"ouro_clos({tail},env)",
+        tail: (f"ouro_app(ouro_app({append}(),ouro_app(ouro_get(env,3),ouro_get(env,0))),"
+               "ouro_ctor(1,2,(ouro_v *[]){ouro_get(env,1),ouro_ctor(0,0,0)}))"),
+    }
+    return {**{function: _curry_helper_body(function, result) for function, result in results.items()},
+            nil: (f"static ouro_v *{nil}(ouro_env *env,ouro_v *arg){{"
+                  "(void)arg;(void)env;return ouro_ctor(0,0,0);}")}
+
+
 def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                            module="", *, installed=False, static_index: StaticSymbolIndex | None = None):
-    fast_pattern = r'\bouro_fast\s*\(\s*"(add|mul|sub|compareNat|eqNat|memNat|length|append|drop)"\s*\)'
+    fast_pattern = r'\bouro_fast\s*\(\s*"([^"\\]*)"\s*\)'
     value_routes = (*PRELUDE_ARITHMETIC_ROUTES, PRELUDE_LIST_LENGTH_ROUTE[:2],
                     PRELUDE_LIST_APPEND_ROUTE[:2])
     if not module and PE_UNWIND_OWNER in units:
         value_routes += (("drop", NAT_COMPARE_OWNER),)
     selected = tuple((name, owner) for name, owner in value_routes if owner in units)
-    names = tuple(name for name, _owner in selected)
     if not selected:
         if re.search(fast_pattern, text):
             raise RuntimeError("canonical Nat/List fast value source owner is absent")
         return text
     static_index = StaticSymbolIndex.for_text(text, static_index)
     prelude_arithmetic_source_contract(sources, token_cache=static_index.shape_tokens)
+    if NAT_COMPARE_OWNER in units:
+        labels = static_index.exports.tables_for(text, module).labels
+        if "reverse" in labels or f"_ouro_m_{units.index(NAT_COMPARE_OWNER)}_reverse" in labels:
+            require_source_shapes(sources, LIST_REVERSE_SOURCE_SHAPES, "list reverse", token_cache=static_index.shape_tokens)
+            selected += (("reverse", NAT_COMPARE_OWNER),)
+    names = tuple(name for name, _owner in selected)
     routes = tuple((name, name, (owner,)) for name, owner in selected)
     getters = scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module,
                                          export_index=static_index.exports)
@@ -1031,7 +1122,7 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             raise RuntimeError("noncanonical installed canonical Nat/List fast value getter " + name)
         header, tail = _getter_envelope(getter, cache)
         if not already_fast:
-            if name in ("append", "drop"):
+            if name in ("append", "drop", "reverse"):
                 initializer = re.escape(f"ouro_fix(ouro_f{gid}_,env)")
             elif name == "memNat":
                 initializer = re.escape(f"ouro_clos(ouro_f{gid}_,env)")
@@ -1059,6 +1150,8 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             exact_bodies = _membership_helper_bodies(gid, getters["eqNat"])
         elif name == "drop":
             exact_bodies = _list_drop_helper_bodies(gid)
+        elif name == "reverse":
+            exact_bodies = _list_reverse_helper_bodies(gid, getters["append"])
         else:
             arity = PRELUDE_LIST_LENGTH_ROUTE[2] if name == PRELUDE_LIST_LENGTH_ROUTE[0] else 2
             for step in range(arity):

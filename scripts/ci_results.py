@@ -42,7 +42,7 @@ KERNEL_SCALE_GATES = {
     f"compiler-{profile}{suffix}": (profile, scope)
     for profile in ("scale", "depth") for suffix, scope in (("", "full"), ("-contracts", "contracts"))
 }
-QUALITY_CASE_GATES = {"lint-semantic-contracts": "lint", "analyze-precision-affected": "analyze-precision"}
+QUALITY_CASE_GATES = {"lint-clippy": "lint", "lint-semantic-contracts": "lint", "analyze-precision-affected": "analyze-precision"}
 
 
 def read_result(path: Path) -> dict:
@@ -127,8 +127,9 @@ def passed_gate(row: dict) -> bool:
 def quality_report_path(workspace: Path, gate: str, env: Mapping[str, str]) -> Path:
     job = env.get(JOB_ENV, "")
     path = workspace.resolve() / "_build/ci" / f"shadow-{job}" / "contracts-shadow.json"
+    requested = env.get("OURO_CI_SHADOW_REPORT", str(path) if gate == "lint-clippy" else "")
     if (gate not in QUALITY_CASE_GATES or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", job)
-            or not SHA256.fullmatch(env.get(PLAN_ENV, "")) or Path(env.get("OURO_CI_SHADOW_REPORT", "")) != path
+            or not SHA256.fullmatch(env.get(PLAN_ENV, "")) or Path(requested) != path
             or path.resolve() != path):
         raise ValueError(f"{gate}: invalid quality report path for the planned job")
     return path
@@ -138,8 +139,9 @@ def check_quality_cases(report: object, gate: str, command: list[str], tested_sh
     import quality_shadow
 
     suite = QUALITY_CASE_GATES[gate]
+    profile = "clippy" if gate == "lint-clippy" else "contracts"
     if (not isinstance(report, dict) or report.get("kind") != quality_shadow.REPORT_KIND
-            or report.get("suite") != suite or report.get("profile") != "contracts"
+            or report.get("suite") != suite or report.get("profile") != profile
             or report.get("github_sha") != tested_sha or report.get("status") != "passed"
             or not isinstance(report.get("cases"), dict)):
         raise ValueError(f"{gate}: no passing case report for the selected scope and commit")
@@ -193,10 +195,13 @@ def kernel_scale_scope(workspace: Path, gate: str) -> dict:
             failed = [key for key, passed in probes.items() if not passed or checks.get(prefix + key) is not True]
             if failed:
                 raise ValueError(f"incomplete {group_scope} probes: {sorted(failed)}")
-        return {"kind": kind, "profile": profile, "scope": scope, "report_sha256": sha256_bytes(data),
-                "cases": [[row["operation"], row["depth"]] for row in report["rows"]]}
+        evidence = {"kind": kind, "profile": profile, "scope": scope, "report_sha256": sha256_bytes(data),
+                    "cases": [[row["operation"], row["depth"]] for row in report["rows"]]}
+        if scope == "full":
+            evidence["contract_cases"] = [[row["operation"], row["depth"]] for row in report["contracts"]["rows"]]
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
         raise ValueError(f"{path}: invalid native kernel evidence: {exc}") from exc
+    return evidence
 
 
 def check_kernel_scale_scope(row: dict) -> None:
@@ -212,6 +217,11 @@ def check_kernel_scale_scope(row: dict) -> None:
             or evidence.get("cases") != [list(case) for case in kernel_scale.expected_cases(profile, scope)]
             or any(type(depth) is not int for _, depth in evidence["cases"])):
         raise ValueError(f"{gate}: missing or incomplete native {profile}/{scope} result")
+    if scope == "full":
+        contracts = evidence.get("contract_cases")
+        if (contracts != [list(case) for case in kernel_scale.expected_cases(profile, "contracts")]
+                or any(type(depth) is not int for _, depth in contracts)):
+            raise ValueError(f"{gate}: missing or incomplete native {profile}/contracts result")
 
 
 @cache
@@ -238,6 +248,7 @@ def check_commands(gates: list[dict], planned: dict, runner_python: object, test
         actual = row.get("command")
         if gate in KERNEL_SCALE_GATES:
             check_kernel_scale_scope(row)
+        if gate in KERNEL_SCALE_GATES or gate == "docs-text":
             if (expected[0] != "python" or not isinstance(runner_python, str)
                     or not (PurePosixPath(runner_python).is_absolute() or PureWindowsPath(runner_python).is_absolute())):
                 raise ValueError(f"{gate}: missing absolute Python interpreter from the worker")

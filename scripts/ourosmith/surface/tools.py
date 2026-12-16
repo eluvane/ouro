@@ -238,11 +238,13 @@ def user_test_runner(run, directory):
             rows.append('test_fail "broken" "intentional"')
             expected += "FAIL broken intentional\n"
         dependency = os.path.relpath(ROOT / "std/test.ouro", directory).replace("\\", "/")
-        source = (f'import "{dependency}";\n-- @entry main\ndef main : IO Unit :=\n'
+        entry = "def  main" if failing else "def main"
+        source = (f'import "{dependency}";\n-- @entry main\n{entry} : IO Unit :=\n'
                   f'  do let! label := io_pure String "seed{run.seed}";\n'
                   '     println label;\n     test_run ([' + ", ".join(rows) + "] : List Test)\n")
         path = write(directory / f"{name}_test.ouro", source)
-        write(path.with_suffix(".golden"), expected)
+        if not failing:
+            write(path.with_suffix(".golden"), expected)
         exe = directory / (name + ".exe")
         sh = shell()
         built = run.command([sh, ROOT / "scripts/build_tool.sh", path, exe], ROOT, "test-program-build",
@@ -271,9 +273,23 @@ def user_test_runner(run, directory):
     run.require(discovered.returncode == 1 and discovered.stdout == "ok run ./success_test.ouro\n"
                 and discovered.stderr == expected_failure,
                 "test-runner-discovery", "discover and run the passing and intentionally failing local tests", run.output(discovered))
+    (directory / "empty").mkdir(exist_ok=True)
+    empty = run.command([sh, ROOT / "scripts/ouro1.sh", "test", "empty"], directory,
+                        "test-runner-empty", env=discovery_env, timeout=180)
+    run.require(empty.returncode == 1 and not empty.stdout and empty.stderr == "test: no tests found\n",
+                "test-runner-empty", "exit 1 for the empty selection", run.output(empty))
+    literal = write(directory / "literal [case] 雪.ouro", "axiom OnlyCheck : Type;\n")
+    selected = run.command([sh, ROOT / "scripts/ouro1.sh", "test", literal.name], directory,
+                           "test-runner-literal", env=discovery_env, timeout=180)
+    run.require(selected.ok and selected.stdout == f"ok check {literal.name}\ntest: ok\n" and not selected.stderr,
+                "test-runner-literal", "check the exact path", run.output(selected))
     write(files[0].with_suffix(".golden"), "deliberately wrong golden\n")
-    result = run.command([runner, files[0]], directory, "test-runner-golden", env=env, timeout=120)
-    run.require(result.returncode == 1 and "FAIL golden" in result.stderr, "test-runner-golden", "exit 1, golden mismatch", run.output(result))
+    write(literal.with_suffix(".golden"), "requires a runnable program\n")
+    result = run.command([runner, files[0], literal.name], directory, "test-runner-golden", env=env, timeout=120)
+    failures = result.stderr.splitlines()
+    run.require(result.returncode == 1 and "FAIL golden" in result.stderr
+                and any(f"FAIL {phase} {literal.name}" in failures for phase in ("build", "run")),
+                "test-runner-golden", "reject a stdout mismatch and a missing entry point", run.output(result))
 
 
 def selftest_missing_golden(run, directory):

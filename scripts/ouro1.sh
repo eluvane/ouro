@@ -11,17 +11,21 @@ fi
 # source paths passed to compile_units.
 if command -v cygpath >/dev/null 2>&1; then
 	case "$ROOT" in
-	[A-Za-z]:*) ROOT=$(cygpath -u "$ROOT") ;;
+	[A-Za-z]:*|*\\*) ROOT=$(cygpath -u -- "$ROOT") ;;
 	esac
 fi
-ROOT=$(printf '%s\n' "$ROOT" | tr "\\\\" '/')
-OLDPWD_OURO=$(pwd)
+OLDPWD_OURO=$(pwd -P)
 cd "$ROOT"
+ROOT=$(pwd -P)
 export OURO_ROOT="$ROOT"
 
 usage() {
 	printf '%s\n' "usage:" "  ouro1 <file.ouro> [fuel] [--module SUF] [--unit PATH]..." \
 		"  ouro1 check FILE [fuel] [--emit-checked-program FILE]" "  ouro1 collect FILE" \
+		"  ouro1 check --fast [--base REF | FILE ...] [--jobs N] [--plan | --watch] [--lint]" \
+		"  ouro1 laws FILE [--functions NAME,...] [--depth N] [--max-length N] [--proofs N] [--induct]" \
+		"  ouro1 lab (collections|specialize|ornament|cost|euclid|simplify) ..." \
+		"  ouro1 test --why FILE [--root NAME] [--against FILE | --ask]" \
 		"  ouro1 eval FILE (--eval EXPR | --print NAME) [--type TYPE]" \
 		"  ouro1 rebuild" "  ouro1 analyze [--strict] [--dump-facts] [--enable-FAMILY|--enable-style|--enable-light|--enable-heavy|--enable-all] [--scope PATH]..." \
 		"  ouro1 lint [--deny] [--profile project|strict|release] [--family language|style|semantic] [PATH...]" \
@@ -95,31 +99,58 @@ case "$cmd" in
 		;;
 esac
 
-# Read only the scalar C output setting to avoid Python startup on hosted
-# commands. ouro_build.py owns full validation, overrides, and cache policy.
 cfg_c_build_dir() {
 	[ -f "$ROOT/Ouro.seal" ] || return 0
-	awk '
+	# Keep the warm compiler path free of Python for standard build settings.
+	# Delegate other seal syntax to the build driver's parser.
+	if projection=$(awk '
 	function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+	function fallback() { slow = 1; exit }
+	/^[[:space:]]*(#|--|$)/ { next }
 	{
-		line = $0; out = ""; quote = ""
-		for (i = 1; i <= length(line); i++) {
-			ch = substr(line, i, 1)
-			if ((ch == "\"" || ch == "\047") && quote == "") quote = ch
-			else if (ch == quote) quote = ""
-			if (ch == "#" && quote == "") break
-			if (ch == "-" && quote == "" && i < length(line) && substr(line, i + 1, 1) == "-") break
-			out = out ch
+		if ($0 ~ /["\047]/ && $0 ~ /#|--/) fallback()
+		out = $0; sub(/(#|--).*/, "", out); out = trim(out)
+		if (!header) {
+			if (out != "seal 1") fallback()
+			header = 1; next
 		}
-		if (out ~ /^[[:space:]]*(c_out|c_build_dir)[[:space:]]*=/) {
-			sub(/^[^=]*=/, "", out); out = trim(out)
-			if ((substr(out, 1, 1) == "\"" && substr(out, length(out), 1) == "\"") ||
-			    (substr(out, 1, 1) == "\047" && substr(out, length(out), 1) == "\047")) {
-				out = substr(out, 2, length(out) - 2)
-			}
-			print out; exit
+		if (block == "") {
+			if (out !~ /^(project|build|cache|trust)[[:space:]]*\{$/) fallback()
+			sub(/[[:space:]]*\{$/, "", out)
+			if (out in blocks) fallback()
+			blocks[out] = 1; block = out; next
 		}
-	}' "$ROOT/Ouro.seal"
+		if (out == "}") { block = ""; next }
+		if (out !~ /^[a-z_]+[[:space:]]*=/) fallback()
+		key = out; sub(/[[:space:]]*=.*/, "", key)
+		if ((block, key) in seen) fallback()
+		seen[block, key] = 1
+		if ((block == "project" && key !~ /^(name|version|root)$/) ||
+			(block == "build" && key !~ /^(jobs|profile|cc|opt|out|c_out|c_build_dir|verbosity|reproducible)$/) ||
+			(block == "cache" && key !~ /^(enabled|dir|size|cleanup|ccache)$/) ||
+			(block == "trust" && key !~ /^(compiler|generated|effects)$/)) fallback()
+		sub(/^[^=]*=/, "", out); out = trim(out)
+		if (out ~ /^"[^"]*"$/) out = substr(out, 2, length(out) - 2)
+		else if (out !~ /^[A-Za-z_][A-Za-z0-9_-]*$/ && out !~ /^[0-9]+([mM][bB])?$/) fallback()
+		else if (block == "build" && key ~ /^(c_out|c_build_dir)$/) fallback()
+		if (out == "") fallback()
+		if (block == "cache" && key == "size" && out !~ /^[0-9]+([mM][bB])?$/) fallback()
+		if (block == "build") paths[key] = out
+	}
+	END {
+		if (slow || !header || block != "") exit 2
+		print (("c_build_dir" in paths) ? paths["c_build_dir"] : paths["c_out"])
+	}' "$ROOT/Ouro.seal"); then
+		printf '%s\n' "$projection"
+	else
+		# shellcheck source=scripts/python.sh
+		. "$ROOT/scripts/python.sh"
+		if [ -z "${PYTHON:-}" ]; then
+			echo "CONFIG: cannot read $ROOT/Ouro.seal without Python" >&2
+			return 127
+		fi
+		"$PYTHON" -B "$ROOT/scripts/ouro_seal.py" --c-build-dir "$ROOT/Ouro.seal"
+	fi
 }
 
 make_abs() {
@@ -142,6 +173,70 @@ if [ -z "$C_BUILD_DIR" ]; then
 fi
 C_BUILD_DIR=$(make_abs "$C_BUILD_DIR")
 export OURO_C_BUILD_DIR="$C_BUILD_DIR"
+
+run_prepared_driver() {
+	driver=$1
+	python_error=$2
+	shift 2
+	# shellcheck source=scripts/python.sh
+	. "$ROOT/scripts/python.sh"
+	if [ -z "${PYTHON:-}" ]; then
+		printf '%s\n' "$python_error" >&2
+		exit 127
+	fi
+	cd "$OLDPWD_OURO"
+	exec "$PYTHON" -B "$ROOT/scripts/$driver" "$@"
+}
+
+if [ "$cmd" = check ] && [ "${2:-}" = --fast ] && [ -z "$program" ]; then
+	shift 2
+	run_prepared_driver fast_check.py "CHECK_FAIL: no working Python for check --fast" "$@"
+fi
+
+if [ "$cmd" = laws ]; then
+	shift
+	run_prepared_driver ouro_laws.py "LAWS_FAIL: no working Python for laws" "$@"
+fi
+
+if [ "$cmd" = lab ]; then
+	shift
+	run_prepared_driver ouro_lab.py "LAB_FAIL: no working Python for lab" "$@"
+fi
+
+if [ "$cmd" = test ] && [ "${2:-}" = --why ]; then
+	shift 2
+	run_prepared_driver ouro_lab.py "LAB_FAIL: no working Python for test --why" why "$@"
+fi
+
+if [ "$cmd" = check ]; then
+	shift
+	case "${1:-}" in
+	''|-*) echo "CHECK_FAIL: expected a source path" >&2; exit 2 ;;
+	esac
+	file=$1
+	shift
+	fuel=""
+	artifact=""
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--emit-checked-program)
+			[ -z "$artifact" ] || { echo "CHECK_FAIL: duplicate --emit-checked-program" >&2; exit 2; }
+			case "${2:-}" in
+			''|-*) echo "CHECK_FAIL: --emit-checked-program needs a path" >&2; exit 2 ;;
+			esac
+			artifact=$2
+			shift 2
+			;;
+		-*) echo "CHECK_FAIL: unexpected argument: $1" >&2; exit 2 ;;
+		''|*[!0-9]*) echo "CHECK_FAIL: invalid check fuel: $1" >&2; exit 2 ;;
+		*)
+			[ -z "$fuel" ] || { echo "CHECK_FAIL: unexpected argument: $1" >&2; exit 2; }
+			fuel=$1
+			shift
+			;;
+		esac
+	done
+fi
 
 COMPILER="${OURO1_COMPILER:-$C_BUILD_DIR/ouro1}"
 prepared_lint=0
@@ -181,6 +276,140 @@ if [ "$prepared_lint" -eq 1 ] && [ ! -x "$COMPILER" ]; then
 	exit 1
 fi
 
+installed_executable() {
+	case "$1" in *.exe) printf '%s\n' "$1"; return ;; esac
+	if [ ! -x "$1" ] && [ -x "${1}.exe" ]; then
+		printf '%s\n' "${1}.exe"
+		return
+	fi
+	case "$(uname -s)" in
+	MINGW*|MSYS*|CYGWIN*|Windows_NT*)
+		if [ -x "${1}.exe" ]; then printf '%s\n' "${1}.exe"; return; fi ;;
+	esac
+	printf '%s\n' "$1"
+}
+
+launch_cc() {
+	case "${CC:-cc}" in cc|gcc|clang) ;; *) return 1 ;; esac
+	command -v "${CC:-cc}" || { [ "${CC:-cc}" = cc ] && command -v gcc; }
+}
+
+launch_companions() {
+	case "$1" in
+	tools/fmt.ouro|tools/fix/main.ouro) printf '%s\n' ouro-fix-check ;;
+	*) printf '%s\n' - ;;
+	esac
+}
+
+launch_digest() (
+	entry=$1
+	out=$2
+	images=$out
+	companion=$(launch_companions "$entry")
+	if [ "$companion" != - ]; then images=$(printf '%s\n' "$out" "${out%/*}/$companion"); fi
+	[ -f "$out.sources" ] && [ -s "$out.sources" ] && [ -f "$tool_compiler" ] && [ -x "$tool_compiler" ] || return 1
+	if command -v sha256sum >/dev/null 2>&1; then
+		launch_hash() { sha256sum "$@"; }
+	else
+		launch_hash() { shasum -a 256 "$@"; }
+	fi
+	cc=$(launch_cc) || return 1
+	[ -f "$cc" ] || return 1
+	version=$("$cc" --version 2>&1) || return 1
+	host=$(uname -sm) || return 1
+	environment=$(printf '%s\0' "${CC-}" "${OURO_PROFILE-}" "${OURO_OPT_LEVEL-}" "${OURO_REPRODUCIBLE-}" \
+		"${OURO_JOBS-}" "${OURO_CACHE_SIZE_MB-}" "${OURO_CACHE-}" "${OURO_CCACHE-}" \
+		"${OURO_VERBOSITY-}" "${OURO_CACHE_CLEANUP_POLICY-}" \
+		"${CPATH+x}${CPATH-}" "${C_INCLUDE_PATH+x}${C_INCLUDE_PATH-}" "${LIBRARY_PATH+x}${LIBRARY_PATH-}" \
+		"${SDKROOT+x}${SDKROOT-}" "${MACOSX_DEPLOYMENT_TARGET+x}${MACOSX_DEPLOYMENT_TARGET-}" \
+		"${SOURCE_DATE_EPOCH+x}${SOURCE_DATE_EPOCH-}" "$host" "$entry" "$version" | launch_hash) || return 1
+	set -- "$cc" "$tool_compiler" scripts/ouro1.sh
+	if [ -e Ouro.seal ]; then [ -f Ouro.seal ] || return 1; set -- "$@" Ouro.seal; fi
+	for header in runtime/*.h; do
+		if [ -e "$header" ]; then [ -f "$header" ] || return 1; set -- "$@" "$header"; fi
+	done
+	while IFS= read -r logical; do
+		exe=$(installed_executable "$logical") || return 1
+		[ -f "$exe" ] && [ -x "$exe" ] && [ -f "$logical.build.json" ] && [ -f "$logical.sources" ] || return 1
+		if [ "$logical" != "$exe" ]; then
+			for path in "$logical"*; do [ "$logical" != "$path" ] || return 1; done
+		fi
+		set -- "$@" "$exe" "$logical.build.json" "$logical.sources"
+	done <<EOF
+$images
+EOF
+	cr=$(printf '\r')
+	while IFS= read -r path; do
+		path=${path%"$cr"}
+		[ -f "$path" ] || return 1
+		case "$path" in -*) path=./$path ;; esac
+		set -- "$@" "$path"
+	done <"$out.sources"
+	files=$(launch_hash -- "$@") || return 1
+	printf '%s\n' "$environment" "$files" | launch_hash
+)
+
+prepare_tool() (
+	cd "$ROOT" || return 1
+	entry=$1
+	out=$2
+	mode=${3:-${OURO_BUILD_TOOL_MODE:-native}}
+	tool_compiler=${OURO_BUILD_TOOL_COMPILER-"$COMPILER"}
+	stamp="$out.launch"
+	before=
+	if [ "$mode" = native ]; then
+		before=$(launch_digest "$entry" "$out" 2>/dev/null) || before=
+		if [ -n "$before" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$before" ]; then
+			installed_executable "$out"
+			return
+		fi
+		# shellcheck source=scripts/python.sh
+		. "$ROOT/scripts/python.sh"
+		[ -n "${PYTHON:-}" ] || { echo "BUILD_TOOL: FAIL receipt verification requires Python: $entry" >&2; return 1; }
+		verify() {
+			"$PYTHON" "$ROOT/scripts/native_tool_build.py" "$entry" "$out" \
+				--compiler "$tool_compiler" --verify-published --launch-context
+		}
+	fi
+	if [ "$mode" != native ] || ! context=$(verify 2>/dev/null); then
+		mkdir -p "${out%/*}" || return 1
+		if ! OURO_BUILD_TOOL_MODE="$mode" OURO_BUILD_TOOL_COMPILER="$tool_compiler" \
+			sh "$ROOT/scripts/build_tool.sh" "$entry" "$out" >"$out.build.log" 2>&1; then
+			cat "$out.build.log" >&2
+			return 1
+		fi
+		if [ "$mode" = native ]; then
+			before=$(launch_digest "$entry" "$out" 2>/dev/null) || before=
+			context=$(verify) || return 1
+		elif grep -q '^BUILD_TOOL_BACKEND: host-wrapper ' "$out.build.log"; then
+			printf '%s\n' "$out"
+			return
+		fi
+	fi
+	# Record a hot launch only if the inputs stayed unchanged across full verification.
+	if [ "$mode" = native ] && [ -n "$before" ]; then
+		cc=$(launch_cc) || cc=
+		context=$(printf '%s\n' "$context" | tr -d '\r')
+		newline='
+'
+		companions=${context##*"$newline"}
+		context=${context%"$newline"*}
+		expected_cc=${context#*"$newline"}
+		requested_cc=${context%%"$newline"*}
+		if [ "$companions" = "$(launch_companions "$entry")" ] &&
+			[ "$requested_cc" = "${CC:-cc}" ] && [ "$cc" -ef "$expected_cc" ]; then
+			if [ "$(launch_digest "$entry" "$out" 2>/dev/null)" != "$before" ]; then
+				echo "BUILD_TOOL: FAIL inputs changed during receipt verification: $entry" >&2
+				return 1
+			fi
+			if [ -e "$stamp" ] && [ ! -f "$stamp" ]; then installed_executable "$out"; return; fi
+			tmp=$(mktemp "$stamp.XXXXXX") || { installed_executable "$out"; return; }
+			if ! printf '%s\n' "$before" >"$tmp" || ! mv -f "$tmp" "$stamp"; then rm -f "$tmp"; fi
+		fi
+	fi
+	installed_executable "$out"
+)
+
 ensure_collect() {
 	if [ "$prepared_check" -eq 1 ]; then
 		COLLECT=$OURO_PREPARED_COLLECTOR
@@ -190,103 +419,54 @@ ensure_collect() {
 		fi
 		return 0
 	fi
-	COLLECT="$C_BUILD_DIR/ouro-collect"
-	# Windows gcc -o ouro-collect writes ouro-collect.exe and can leave a
-	# host-shim script in the un-suffixed name. ouro1 check/collect must
-	# use the native collector (`collect_units: import cycle`), not
-	# frontend_regen via host_tools.py.
-	if [ -f "$COLLECT" ] && [ "$(wc -c <"$COLLECT")" -lt 4096 ]; then
-		case "$(head -n 1 "$COLLECT" 2>/dev/null)" in
-		'#!'*) rm -f "$COLLECT" ;;
-		esac
-	fi
-	if [ -x "$C_BUILD_DIR/ouro-collect.exe" ]; then
-		COLLECT="$C_BUILD_DIR/ouro-collect.exe"
-	fi
-	if [ ! -x "$COLLECT" ] || [ -n "$(find "$ROOT/tools/collect.ouro" \
-		"$ROOT/tools/collect_core.ouro" \
-		-newer "$COLLECT" -print -quit 2>/dev/null)" ]; then
-		mkdir -p "$C_BUILD_DIR"
-		# Keep successful bootstrap output out of the check/collect protocol.
-		# Failed builds retain their complete diagnostics on stderr.
-		if ! OURO_BUILD_TOOL_MODE=native \
-			sh "$ROOT/scripts/build_tool.sh" tools/collect.ouro \
-			"$C_BUILD_DIR/ouro-collect" >"$C_BUILD_DIR/ouro-collect.build.log" 2>&1; then
-			cat "$C_BUILD_DIR/ouro-collect.build.log" >&2
-			return 1
-		fi
-		if [ -x "$C_BUILD_DIR/ouro-collect.exe" ]; then
-			COLLECT="$C_BUILD_DIR/ouro-collect.exe"
-		else
-			COLLECT="$C_BUILD_DIR/ouro-collect"
-		fi
-	fi
+	COLLECT=$(prepare_tool tools/collect.ouro "$C_BUILD_DIR/ouro-collect" native)
 }
 
 ensure_native_build() {
-	NATIVE_BUILD="$C_BUILD_DIR/ouro-native-build"
-	if [ -f "$NATIVE_BUILD" ] && [ "$(wc -c <"$NATIVE_BUILD")" -lt 4096 ]; then
-		case "$(head -n 1 "$NATIVE_BUILD" 2>/dev/null)" in
-		'#!'*) rm -f "$NATIVE_BUILD" ;;
-		esac
-	fi
-	if [ -x "$C_BUILD_DIR/ouro-native-build.exe" ]; then
-		NATIVE_BUILD="$C_BUILD_DIR/ouro-native-build.exe"
-	fi
-	if [ ! -x "$NATIVE_BUILD" ] || [ -n "$(find "$ROOT/tools/native_build.ouro" \
-		"$ROOT/tools/native_build_core.ouro" \
-		"$ROOT/tools/native_build_args.ouro" \
-		"$ROOT/tools/native_build_programs.ouro" \
-		"$ROOT/tools/native_build_execution_contracts.ouro" \
-		"$ROOT/compiler/native/execution_contracts.ouro" \
-		"$ROOT/compiler/native/mir_reachable.ouro" \
-		"$ROOT/compiler/native/codegen.ouro" \
-		"$ROOT/tools/native_cli_args.ouro" \
-		"$ROOT/tools/pkg/seal.ouro" \
-		"$ROOT/tools/collect_core.ouro" \
-		"$ROOT/compiler/pipeline_abi.ouro" \
-		"$ROOT/compiler/pipeline_support.ouro" \
-		"$ROOT/compiler/repeated_work.ouro" \
-		"$ROOT/compiler/source_failure_locations.ouro" \
-		"$ROOT/compiler/source_failure_excerpt.ouro" \
-		"$ROOT/compiler/source_excerpt.ouro" \
-		"$COMPILER" \
-		"$ROOT/compiler/native/lower_source.ouro" \
-		"$ROOT/compiler/native/managed_stdio_compile.ouro" \
-		"$ROOT/compiler/native/diagnostics.ouro" \
-		-newer "$NATIVE_BUILD" -print -quit 2>/dev/null)" ]; then
-		mkdir -p "$C_BUILD_DIR"
-		if ! OURO_BUILD_TOOL_MODE=native \
-			sh "$ROOT/scripts/build_tool.sh" tools/native_build.ouro \
-			"$C_BUILD_DIR/ouro-native-build" 60000 \
-			>"$C_BUILD_DIR/ouro-native-build.build.log" 2>&1; then
-			cat "$C_BUILD_DIR/ouro-native-build.build.log" >&2
-			return 1
-		fi
-		if [ -x "$C_BUILD_DIR/ouro-native-build.exe" ]; then
-			NATIVE_BUILD="$C_BUILD_DIR/ouro-native-build.exe"
-		else
-			NATIVE_BUILD="$C_BUILD_DIR/ouro-native-build"
-		fi
-	fi
+	NATIVE_BUILD=$(prepare_tool tools/native_build.ouro "$C_BUILD_DIR/ouro-native-build" native)
 }
 
 # Host collect on Windows may emit CRLF. IFS splitting must not keep CR in paths.
 collect_unit_lines() {
 	_units=$("$COLLECT" "$1") || return 1
-	printf '%s\n' "$_units" | tr -d '\r'
+	printf '%s\n' "$_units" | sed "s/$(printf '\r')\$//"
+}
+
+host_source_spelling() {
+	case "$1" in
+	*"$(printf '\r')"*|*'
+'*) echo "collect_units: source path contains a line break" >&2; return 1 ;;
+	esac
+	case "$1" in
+	*\\*|[A-Za-z]:*)
+		if command -v cygpath >/dev/null 2>&1; then
+			cygpath -u -- "$1"
+			return
+		fi
+		case "$1" in *\\*) echo "collect_units: backslash in POSIX source path: $1" >&2; return 1 ;; esac
+		;;
+	esac
+	printf '%s\n' "$1"
+}
+
+collect_entry_lines() {
+	_entry_units=$(collect_unit_lines "$1") || return 1
+	[ -n "$_entry_units" ] || { echo "CHECK_FAIL: empty source closure" >&2; return 1; }
+	_entry_last=${_entry_units##*'
+'}
+	# Two links to one source can have different relative imports.
+	if [ "$1" != "$_entry_last" ] &&
+		{ [ ! "$1" -ef "$_entry_last" ] || [ ! "$(dirname -- "$1")" -ef "$(dirname -- "$_entry_last")" ]; }; then
+		printf 'collect_units: requested %s but collector returned %s\n' "$1" "$_entry_last" >&2
+		return 1
+	fi
+	printf '%s\n' "$_entry_units"
 }
 
 # compile_units match-fails if the root is absolute under ROOT while units are
 # repo-relative. Keep the same spelling as `ouro1 check`.
 normalize_ouro_source() {
-	_src=$1
-	if command -v cygpath >/dev/null 2>&1; then
-		case "$_src" in
-		[A-Za-z]:*) _src=$(cygpath -u "$_src") ;;
-		esac
-	fi
-	_src=$(printf '%s\n' "$_src" | tr "\\\\" '/')
+	_src=$(host_source_spelling "$1") || return 1
 	case "$_src" in
 	"$ROOT"/*) _src=${_src#"$ROOT"/} ;;
 	esac
@@ -294,7 +474,7 @@ normalize_ouro_source() {
 }
 
 native_build_program() {
-	_root=$(normalize_ouro_source "$1")
+	_root=$(normalize_ouro_source "$1") || return 1
 	_out=$2
 	"$NATIVE_BUILD" "$_root" "$_out"
 }
@@ -387,7 +567,7 @@ case "$cmd" in
 $units
 EOF
 		set +e
-		OURO_EMIT_IO_SHIMS=1 "$COMPILER" "$wrap" "$fuel" "$@" >"$emitted" 2>"$frontend_err"
+		OURO_EMIT_EVAL_TYPE=1 OURO_EMIT_IO_SHIMS=1 "$COMPILER" "$wrap" "$fuel" "$@" >"$emitted" 2>"$frontend_err"
 		st=$?
 		set -e
 		if [ "$st" -ne 0 ]; then
@@ -399,7 +579,7 @@ EOF
 		CC_BIN="${CC:-cc}"
 		command -v "$CC_BIN" >/dev/null 2>&1 || CC_BIN=gcc
 		set +e
-		"$CC_BIN" -O1 -std=c99 -Werror=implicit-function-declaration \
+		"$CC_BIN" -O1 -std=c99 -DOURO_EVAL_CHECKED -Werror=implicit-function-declaration \
 			-I "$ROOT/runtime" -o "$exe" "$emitted" \
 			"$ROOT/runtime/ouro_rt.c" "$ROOT/runtime/ouro_io.c" "$ROOT/runtime/ouro_eval_main.c" \
 			>"$cc_log" 2>&1
@@ -425,7 +605,10 @@ EOF
 		shift
 		ensure_collect
 		cd "$OLDPWD_OURO"
-		exec "$COLLECT" "$@"
+		[ "$#" -eq 1 ] || { echo "usage: ouro1 collect FILE.ouro" >&2; exit 2; }
+		file=$(host_source_spelling "$1") || exit 1
+		collect_entry_lines "$file"
+		exit $?
 		;;
 	build)
 		shift
@@ -501,7 +684,8 @@ EOF
 		fi
 		ensure_native_build || exit 1
 		if [ -n "$noalloc$tailrec" ]; then
-			set -- --coil-dispatch build "$(normalize_ouro_source "$file")" --out "$out"
+			file=$(normalize_ouro_source "$file") || exit 1
+			set -- --coil-dispatch build "$file" --out "$out"
 			if [ -n "$noalloc" ]; then set -- "$@" --noalloc "$noalloc"; fi
 			if [ -n "$tailrec" ]; then set -- "$@" --tailrec "$tailrec"; fi
 			exec "$NATIVE_BUILD" "$@"
@@ -543,71 +727,26 @@ EOF
 		exec "$NATIVE_BUILD" doctor "$@"
 		;;
 	check)
-		shift
-		file=${1:?usage: ouro1 check FILE [fuel] [--emit-checked-program FILE]}
-		shift
-		fuel=""
-		artifact=""
-		if [ -z "$program" ]; then
-			case "${1:-}" in
-			''|-*) ;;
-			*) fuel=$1; shift ;;
-			esac
-		fi
-		while [ $# -gt 0 ]; do
-			case "$1" in
-				--emit-checked-program)
-					[ $# -ge 2 ] || { echo "CHECK_FAIL: --emit-checked-program needs a path" >&2; exit 2; }
-				if [ -n "$program" ]; then
-					[ -z "$artifact" ] || { echo "CHECK_FAIL: duplicate --emit-checked-program" >&2; exit 2; }
-					case "$2" in
-					''|-*) echo "CHECK_FAIL: --emit-checked-program needs a path" >&2; exit 2 ;;
-					esac
-				fi
-					artifact=$2
-					shift 2
-					;;
-				*)
-					[ -n "$program" ] || break
-					case "$1" in
-					-*) echo "CHECK_FAIL: unexpected argument: $1" >&2; exit 2 ;;
-					''|*[!0-9]*) echo "CHECK_FAIL: invalid check fuel: $1" >&2; exit 2 ;;
-					esac
-					[ -z "$fuel" ] || { echo "CHECK_FAIL: unexpected argument: $1" >&2; exit 2; }
-					fuel=$1
-					shift
-					;;
-			esac
-		done
-		if [ -n "$program" ] && [ -n "$artifact" ]; then
+		if [ -n "$artifact" ]; then
 			artifact=$(make_abs "$artifact" "$OLDPWD_OURO")
 		fi
 		[ -n "$fuel" ] || fuel="${OURO1_CHECK_FUEL:-16000}"
 		# Resolve relative input paths from the caller's directory. For example,
 		# pkg verify passes files from its project outside the toolchain root.
+		file=$(host_source_spelling "$file") || exit 1
 		case "$file" in
 			/*) ;;
-			[A-Za-z]:*) ;;
 			*) file="$OLDPWD_OURO/$file" ;;
 		esac
 		if [ ! -f "$file" ]; then
 			printf '%s\n' "CHECK_FAIL: missing $file" >&2
 			exit 1
 		fi
-		# compile_units matches the input against the collector's repository-
-		# relative unit paths. Convert Windows drive paths to MSYS form before
-		# stripping the repository root.
-		if command -v cygpath >/dev/null 2>&1; then
-			case "$file" in
-				[A-Za-z]:*) file=$(cygpath -u "$file") ;;
-			esac
-		fi
-		file=$(printf '%s\n' "$file" | tr "\\\\" '/')
 		case "$file" in
 			"$ROOT"/*) file=${file#"$ROOT"/} ;;
 		esac
 		ensure_collect
-		units=$(collect_unit_lines "$file") || exit 1
+		units=$(collect_entry_lines "$file") || exit 1
 		set --
 		nunits=0
 		first_unit=""
@@ -670,34 +809,7 @@ EOF
 				esac
 			fi
 		done
-		BIN="$C_BUILD_DIR/ouro-analyze"
-		DRIVE="$C_BUILD_DIR/ouro-analyze-drive"
-		# Cross-host shells can report Linux while the configured compiler emits
-		# PE files. Reuse the executable instead of rebuilding it on every run.
-		if [ ! -e "$BIN" ] && [ -x "${BIN}.exe" ]; then
-			BIN="${BIN}.exe"
-		fi
-		if [ ! -e "$DRIVE" ] && [ -x "${DRIVE}.exe" ]; then
-			DRIVE="${DRIVE}.exe"
-		fi
-		if [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/tools/analyze/main.ouro" \
-			"$ROOT/tools/analyze/model.ouro" "$ROOT/tools/analyze/extract.ouro" \
-			"$ROOT/tools/analyze/extract_tokens.ouro" "$ROOT/tools/analyze/hash.ouro" \
-			"$ROOT/tools/analyze/families.ouro" "$ROOT/tools/analyze/policy.ouro" \
-			"$ROOT/tools/analyze/architecture.ouro" \
-			"$ROOT/tools/analyze/deadcode.ouro" \
-			"$ROOT/tools/analyze/suppressions.ouro" \
-			"$ROOT/tools/analyze/api_surface.ouro" \
-			"$ROOT/tools/analyze/trust.ouro" "$ROOT/scripts/ouro1.sh" \
-			-type f \( -name '*.ouro' -o -name 'ouro1.sh' \) \
-			! -name 'drive_main.ouro' \
-			-newer "$BIN" -print -quit 2>/dev/null)" ]; then
-			# Native only. The cone is tools/analyze plus the five fact cores
-			# policy.ouro imports; structured cores stay in ouro-analyze-drive.
-			# Launcher changes also retire any previously installed host shim.
-			OURO_BUILD_TOOL_MODE=native \
-				sh "$ROOT/scripts/build_tool.sh" tools/analyze/main.ouro "$BIN" >&2
-		fi
+		BIN=$(prepare_tool tools/analyze/main.ouro "$C_BUILD_DIR/ouro-analyze" native)
 		want_drive=0
 		for a in "$@"; do
 			case "$a" in
@@ -742,17 +854,8 @@ EOF
 		: >"$drive_tmp"
 		st2=0
 		if [ "$want_drive" -eq 1 ] && [ "$st" -ne 2 ]; then
-			if [ ! -x "$DRIVE" ] || [ -n "$(find "$ROOT/tools/analyze" \
-				"$ROOT/tools/analyze/drive_main.ouro" "$ROOT/tools/quality" \
-				-type f -name '*.ouro' ! -path '*/test/*' \
-				-newer "$DRIVE" -print -quit 2>/dev/null)" ]; then
-				# Build the structured cone only after the base safety preflight.
-				# Ordinary rc=1 diagnostics still get their structured companions.
-				OURO_BUILD_TOOL_MODE=native \
-					sh "$ROOT/scripts/build_tool.sh" \
-					tools/analyze/drive_main.ouro "$DRIVE" >&2
-				st2=$?
-			fi
+			DRIVE=$(prepare_tool tools/analyze/drive_main.ouro "$C_BUILD_DIR/ouro-analyze-drive" native)
+			st2=$?
 			if [ "$st2" -eq 0 ]; then
 				if [ -n "${PYTHON:-}" ]; then
 					"$PYTHON" "$ROOT/scripts/analyze_bounded.py" --drive \
@@ -849,80 +952,52 @@ EOF
 		fi
 		lint_dir=$C_BUILD_DIR
 		BIN="$C_BUILD_DIR/ouro-lint"
-		lint_stub=0
-		if [ "$prepared_lint" -eq 0 ] && [ -f "$BIN" ] && [ "$(wc -c <"$BIN")" -lt 4096 ]; then
-			case "$(head -n 1 "$BIN" 2>/dev/null)" in
-			'#!'*) lint_stub=1 ;;
-			esac
+		# shellcheck source=scripts/python.sh
+		. "$ROOT/scripts/python.sh"
+		if [ -z "${PYTHON:-}" ]; then
+			echo "LINT_FAIL: native build receipt verification requires Python" >&2
+			exit 127
 		fi
-		# Retain the existing freshness boundary for injected shell test workers.
-		# A stale worker or a Windows native image must enter receipt validation.
-		if [ "$lint_stub" -eq 1 ]; then
-			if [ -x "${BIN}.exe" ] || [ -n "$(find "$ROOT/tools/lint.ouro" \
-				"$ROOT/tools/lint_worker.ouro" "$ROOT/tools/lint_host.ouro" "$ROOT/tools/lint_names.ouro" \
-				"$ROOT/tools/quality" "$ROOT/compiler/lint.ouro" \
-				"$ROOT/tools/clippy/session_policy.ouro" "$ROOT/scripts/native_tool_build.py" \
-				-newer "$BIN" -print -quit 2>/dev/null)" ]; then
-				lint_stub=0
-			fi
-		fi
-		if [ "$lint_stub" -eq 0 ]; then
-			# shellcheck source=scripts/python.sh
-			. "$ROOT/scripts/python.sh"
-			if [ -z "${PYTHON:-}" ]; then
-				echo "LINT_FAIL: native build receipt verification requires Python" >&2
-				exit 127
-			fi
-			# Successful preparation must preserve lint's quiet-success protocol.
-			if [ "$prepared_lint" -eq 1 ]; then
+		# Successful preparation must preserve lint's quiet-success protocol.
+		if [ "$prepared_lint" -eq 1 ]; then
+			"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/lint.ouro "$BIN" \
+				--compiler "$COMPILER" --verify-published >/dev/null
+		elif [ "$lint_bundle" != all ]; then
+			# A partial receipt must never replace the published bundle.
+			lint_dir="$C_BUILD_DIR/lint-families/$lint_bundle"
+			BIN="$lint_dir/ouro-lint"
+			lint_selected() {
 				"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/lint.ouro "$BIN" \
-					--compiler "$COMPILER" --verify-published >/dev/null
-			elif [ "$lint_bundle" != all ]; then
-				# A partial receipt must never replace the published bundle.
-				lint_dir="$C_BUILD_DIR/lint-families/$lint_bundle"
-				BIN="$lint_dir/ouro-lint"
-				lint_selected() {
-					"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/lint.ouro "$BIN" \
-						--compiler "$COMPILER" --lint-companions "$lint_bundle" "$@"
-				}
-				if ! lint_selected --check >/dev/null 2>&1; then
-					mkdir -p "$lint_dir"
-					if ! lint_selected >"$lint_dir/ouro-lint.build.log" 2>&1; then
-						cat "$lint_dir/ouro-lint.build.log" >&2
-						exit 1
-					fi
-				fi
-			elif ! "$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/lint.ouro "$BIN" \
-				--compiler "$COMPILER" --check >/dev/null 2>&1; then
-				mkdir -p "$C_BUILD_DIR"
-				if ! OURO_BUILD_TOOL_MODE=native \
-					sh "$ROOT/scripts/build_tool.sh" tools/lint.ouro "$BIN" \
-					>"$C_BUILD_DIR/ouro-lint.build.log" 2>&1; then
-					cat "$C_BUILD_DIR/ouro-lint.build.log" >&2
+					--compiler "$COMPILER" --lint-companions "$lint_bundle" "$@"
+			}
+			if ! lint_selected --check >/dev/null 2>&1; then
+				mkdir -p "$lint_dir"
+				if ! lint_selected >"$lint_dir/ouro-lint.build.log" 2>&1; then
+					cat "$lint_dir/ouro-lint.build.log" >&2
 					exit 1
 				fi
 			fi
-			if [ -x "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
+		else
+			BIN=$(prepare_tool tools/lint.ouro "$BIN" native)
 		fi
-		if [ "$lint_stub" -eq 0 ]; then
-			# MSYS may resolve a suffixless -e test to .exe. Native companion
-			# validation still needs the actual filename in its environment.
-			if [ "$need_style" -eq 1 ]; then
-				STYLE="$lint_dir/ouro-lint-style"
-				if [ -x "${STYLE}.exe" ]; then
-					STYLE="${STYLE}.exe"
-				fi
-				OURO_LINT_STYLE_EXE="$STYLE"
-				export OURO_LINT_STYLE_EXE
+		BIN=$(installed_executable "$BIN")
+		# MSYS may resolve a suffixless -e test to .exe. Native companion
+		# validation still needs the actual filename in its environment.
+		if [ "$need_style" -eq 1 ]; then
+			STYLE="$lint_dir/ouro-lint-style"
+			if [ -x "${STYLE}.exe" ]; then
+				STYLE="${STYLE}.exe"
 			fi
-			if [ "$need_semantic" -eq 1 ]; then
-				SEMANTIC="$lint_dir/ouro-clippy-grade-firewall"
-				if [ -x "${SEMANTIC}.exe" ]; then
-					SEMANTIC="${SEMANTIC}.exe"
-				fi
-				OURO_LINT_SEMANTIC_EXE="$SEMANTIC"
-				export OURO_LINT_SEMANTIC_EXE
+			OURO_LINT_STYLE_EXE="$STYLE"
+			export OURO_LINT_STYLE_EXE
+		fi
+		if [ "$need_semantic" -eq 1 ]; then
+			SEMANTIC="$lint_dir/ouro-clippy-grade-firewall"
+			if [ -x "${SEMANTIC}.exe" ]; then
+				SEMANTIC="${SEMANTIC}.exe"
 			fi
+			OURO_LINT_SEMANTIC_EXE="$SEMANTIC"
+			export OURO_LINT_SEMANTIC_EXE
 		fi
 		cd "$OLDPWD_OURO"
 		# Ouro owns selection, exclusions, import discovery and per-file child
@@ -954,30 +1029,19 @@ EOF
 		;;
 	fmt)
 		shift
-		BIN="$C_BUILD_DIR/ouro-fmt"
-		if [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/tools/fmt.ouro" "$ROOT/tools/fmt_pipeline.ouro" \
-			"$ROOT/tools/analyze/format.ouro" \
-			"$ROOT/scripts/ouro1.sh" \
-			-newer "$BIN" \
-			-print -quit 2>/dev/null)" ]; then
-			OURO_BUILD_TOOL_MODE=native \
-				sh "$ROOT/scripts/build_tool.sh" tools/fmt.ouro "$BIN" >&2
-		fi
+		BIN=$(prepare_tool tools/fmt.ouro "$C_BUILD_DIR/ouro-fmt" native)
+		cd "$OLDPWD_OURO"
 		exec "$BIN" "$@"
 		;;
 	fix)
 		shift
-		BIN="$C_BUILD_DIR/ouro-fix"
-		sh "$ROOT/scripts/build_tool.sh" tools/fix/main.ouro "$BIN" >&2
+		BIN=$(prepare_tool tools/fix/main.ouro "$C_BUILD_DIR/ouro-fix")
+		cd "$OLDPWD_OURO"
 		exec "$BIN" "$@"
 		;;
 	doc)
 		shift
-		BIN="$C_BUILD_DIR/ouro-doc"
-		if [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/tools/doc.ouro" "$ROOT/tools/doc" -newer "$BIN" \
-			-print -quit 2>/dev/null)" ]; then
-			sh "$ROOT/scripts/build_tool.sh" tools/doc.ouro "$BIN" >&2
-		fi
+		BIN=$(prepare_tool tools/doc.ouro "$C_BUILD_DIR/ouro-doc")
 		exec "$BIN" "$@"
 		;;
 	pkg)
@@ -988,17 +1052,11 @@ EOF
 			OURO_PKG_CHECK="$ROOT/scripts/ouro1.sh"
 			export OURO_PKG_CHECK
 		fi
-		BIN="$C_BUILD_DIR/ouro-pkg"
-		if [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/tools/pkg" -newer "$BIN" \
-			-print -quit 2>/dev/null)" ]; then
-			sh "$ROOT/scripts/build_tool.sh" tools/pkg/main.ouro "$BIN" >&2
-		fi
+		BIN=$(prepare_tool tools/pkg/main.ouro "$C_BUILD_DIR/ouro-pkg")
 		cd "$OLDPWD_OURO"
 		exec "$BIN" "$@"
 		;;
 	test)
-		# The hosted wrapper expands ordinary path arguments. The Ouro runner
-		# handles test execution, manifests, and native suite selection.
 		shift
 		if [ -z "${OURO_TEST_CHECK:-}" ]; then
 			OURO_TEST_CHECK="$ROOT/scripts/ouro1.sh"
@@ -1017,53 +1075,16 @@ EOF
 			fi
 			"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/test/main.ouro "$BIN" \
 				--compiler "$COMPILER" --verify-published >/dev/null || exit 125
-		elif [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/tools/test" "$ROOT/std/test.ouro" \
-			-newer "$BIN" -print -quit 2>/dev/null)" ]; then
-			mkdir -p "$C_BUILD_DIR"
-			if ! sh "$ROOT/scripts/build_tool.sh" tools/test/main.ouro "$BIN" \
-				>"$C_BUILD_DIR/ouro-test.build.log" 2>&1; then
-				cat "$C_BUILD_DIR/ouro-test.build.log" >&2
-				exit 1
-			fi
+		else
+			BIN=$(prepare_tool tools/test/main.ouro "$BIN")
 		fi
 		cd "$OLDPWD_OURO"
-		case "${1:-}" in
-		--manifest|--manifest=*|--native-suite|--native-suite=*|--suite-probe-failure|--help)
-			exec "$BIN" "$@"
-			;;
-		esac
-		if [ "$#" -eq 0 ]; then
-			set -- .
-		fi
-		list=$(mktemp)
-		for p in "$@"; do
-			if [ -d "$p" ]; then
-				find "$p" -type f -name '*_test.ouro' |
-				while IFS= read -r f; do
-					case "$f" in
-					*/_build/*|*/_cache/*|*/_opam/*|*/_tools/*|*/.git/*|*/bad/*|*/future/*|*/fixtures/*|*/bench/*)
-						continue
-						;;
-					esac
-					printf '%s\n' "$f"
-				done >>"$list"
-			else
-				printf '%s\n' "$p" >>"$list"
-			fi
-		done
-		# shellcheck disable=SC2046
-		set -- $(cat "$list")
-		rm -f "$list"
 		exec "$BIN" "$@"
 		;;
 	lsp)
 		# Resolve the language client's relative paths from the caller's directory.
 		shift
-		BIN="$C_BUILD_DIR/ouro-lsp"
-		if [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/tools/lsp.ouro" "$ROOT/tools/lsp_model.ouro" "$ROOT/tools/lsp_text_encoding.ouro" "$ROOT/tools/doc.ouro" "$ROOT/tools/doc/model.ouro" \
-			-newer "$BIN" -print -quit 2>/dev/null)" ]; then
-			sh "$ROOT/scripts/build_tool.sh" tools/lsp.ouro "$BIN" >&2
-		fi
+		BIN=$(prepare_tool tools/lsp.ouro "$C_BUILD_DIR/ouro-lsp")
 		cd "$OLDPWD_OURO"
 		exec "$BIN" "$@"
 		;;

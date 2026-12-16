@@ -1,7 +1,7 @@
 -- Host for lint.ouro: lex/parse/spans/filter. Keep this cone off std/char
 -- and tools/analyze so lexer.ch_* and parser RSS stay out of ouro-analyze.
 
-import "../std/io.ouro", "../std/listx.ouro", "../compiler/lint.ouro", "../compiler/lexer.ouro",
+import "../std/string_prims.ouro", "../std/listx.ouro", "../compiler/lint.ouro", "../compiler/lexer.ouro",
   "../compiler/parser.ouro", "../compiler/semantic_scope.ouro", "../compiler/preprocess_import.ouro",
   "../compiler/preprocess_record.ouro", "lint_names.ouro", "quality/diagnostic.ouro";
 
@@ -287,7 +287,7 @@ def line_col_of (src : String) (idx : Nat) : Pair Nat Nat :=
     MkPair Nat Nat (length String before) (S (prim_string_length (last String "" before)));
 
 def warn_needle (st : InternState) (w : Warning) : String := match w with
-    | WHole n => if eqNat n Z then "_" else concat("?", lint_display_name st n)
+    | WHole n => if eqNat n Z then "_" else prim_string_concat("?", lint_display_name st n)
     | WMatchOnHole n => if eqNat n Z then "_" else lint_display_name st n
     | WMatchOnLit _ | WMatchOnSort _ => "match"
     | WUnbound n => lint_display_name st n | WUnused n => lint_display_name st n
@@ -322,7 +322,7 @@ def warn_diagnostic (path : String) (src : String) (st : InternState) (w : Warni
 def show_warn (path : String) (src : String) (st : InternState) (w : Warning) : String :=
     let needle : String := warn_needle st w in
     let rendered : String := quality_text_head("warning", warn_diagnostic_with_needle path src needle w) in
-    if let WUnbound _ := w then concat(rendered, concat(": ", needle)) else rendered;
+    if let WUnbound _ := w then prim_string_concat(rendered, prim_string_concat(": ", needle)) else rendered;
 
 def lint_one (scope : Scope) (ctx : List Nat) (e : Expr) : List Warning := lintCtx (adapt e) scope ctx False;
 
@@ -379,9 +379,12 @@ private def lint_filter_body_warnings (type_ast : Ast) : List Warning -> List Wa
     end;
 
 def lint_decl (st : InternState) (scope : Scope) (ctx : List Nat) (d : Decl) : List Warning := match d with
-    | DDef _ ty body _ _ => let type_ast : Ast := adapt ty in
-        append Warning (filter(Warning, keep_type_warn st, lintCtx type_ast scope ctx False))
-          (lint_filter_body_warnings type_ast (lint_one scope ctx body))
+    | DDef _ ty body _ metadata =>
+        -- An omitted static type has a parser placeholder with no source expression.
+        if static_def_infers_type metadata then lint_one scope ctx body
+        else let type_ast : Ast := adapt ty in
+          append Warning (filter(Warning, keep_type_warn st, lintCtx type_ast scope ctx False))
+            (lint_filter_body_warnings type_ast (lint_one scope ctx body))
     | DAxiom _ ty => lint_one scope ctx ty
     | DInductive n ps ty cs _ => let pctx : List Nat := Cons Nat n (append Nat (param_ids ps) ctx) in
         append Warning (lint_one scope pctx ty)
@@ -453,10 +456,10 @@ def lint_lines (path : String) (src : String) (known : List String)
     (ctor_names : List String) (codes : List Nat) : List String :=
     let fuel : Nat := lint_fuel (prim_string_length src) in
     match lex_all_import fuel codes with
-    | LexMalformed _ => str1 (concat path ": lex-malformed")
-    | LexExhausted _ => str1 (concat path ": lex-exhausted")
+    | LexMalformed _ => str1 (prim_string_concat path ": lex-malformed")
+    | LexExhausted _ => str1 (prim_string_concat path ": lex-exhausted")
     | LexOk toks st => match parse_file parse fuel toks Z with
-        | PErr _ => str1 (concat path ": parse-fail")
+        | PErr _ => str1 (prim_string_concat path ": parse-fail")
         | POk ds _ _ =>
             let (MkLintLocalSymbols local_names rec_fields local_ctors) := harvest_local_symbols src in
             let imported : List String := append String known (append String ctor_names local_ctors) in

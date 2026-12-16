@@ -178,6 +178,18 @@ def run_checks(run, directory, saved=None):
         run.count("features", "parity:" + case["name"])
     first = next(case for case in cases if "expected" in case)
     path = directory / first["name"] / "main.ouro"
+    switch = directory / "switch.ouro"
+    switch.write_text("inductive Switch : Type := | Off : Switch | On : Switch -> Switch;\n"
+                      "def off : Switch := Off;\n", encoding="utf-8")
+    for mode, term, expected in (("--print", "off", "{t:0,a:[]}\n"),
+                                 ("--eval", "On off", "{t:1,a:[{t:0,a:[]}]}\n")):
+        result = run.command([*wrapper, "eval", switch, "--type", "Switch", mode, term], directory,
+                             "eval-constructor", env=_eval_environment(run, sh), timeout=60)
+        run.require(result.ok and result.stdout == expected, "eval-constructor", expected, run.output(result))
+    switch.write_text("inductive Nat : Type := | Off : Nat | On : Nat;\n", encoding="utf-8")
+    result = run.command([*wrapper, "eval", switch, "--eval", "Off"], directory, "eval-homonym",
+                         env=_eval_environment(run, sh), timeout=60)
+    run.require(result.ok and result.stdout == "{t:0,a:[]}\n", "eval-homonym", "{t:0,a:[]}", run.output(result))
     failures = [([path], 2, "EVAL_FAIL: require exactly one of --eval / --print"),
                 ([path, "--print", "result", "--eval", "result"], 2, "EVAL_FAIL: require exactly one of --eval / --print"),
                 ([directory / "missing.ouro", "--print", "result"], 2, "EVAL_FAIL: missing"),

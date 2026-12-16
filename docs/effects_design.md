@@ -56,6 +56,10 @@ The **C host** is the transitional runtime under `runtime/` used by
 identity and signature. Backend availability and runtime failures depend on
 the selected host.
 
+The C emitter selects host adapters by checked primitive binding. Applying
+an ordinary function axiom in a standalone C program reports the global
+name and exits with status 70.
+
 | Task | Standard-library entry points | Runtime details |
 | --- | --- | --- |
 | Read and write streams | [`std/io.ouro`](../std/io.ouro) provides `readLine`, `print`, `println`, and `eprintln` | [Console streams and exit](#console-streams-and-exit) |
@@ -68,6 +72,13 @@ the selected host.
 its checked intrinsics. `std/runtime.ouro` imports those declarations and
 defines the stream, exit, argument, environment, clock, filesystem,
 temporary-file, and process intrinsics.
+
+Importing `std/io.ouro` also loads the checked Windows providers and
+managed allocator through `std/runtime.ouro`, including on the C host.
+The Win64 backend resolves these providers from the program's checked
+modules. Code that only transforms text can import `std/string.ouro`.
+Code that only composes actions can use `Runtime`, `runtime_pure`, and
+`runtime_bind` from [the runtime types module](../runtime/native_types.ouro).
 
 ### Console streams and exit
 
@@ -474,10 +485,9 @@ def answer : String :=
   end;
 ```
 
-In this example, the compiler replaces `perform Ask` with `"Ouro"` and
-lowers the `pure` clause to the equivalent of
-`let x : String := "Ouro" in x`. The result is a pure string. Declaring
-an operation supplies no implementation for host IO.
+The compiler checks the clause against the declared result type `String`.
+Each `perform Ask` calls that implementation in its lexical scope. The
+`pure` clause receives the resulting string.
 
 Check the original tutorial from the repository root.
 
@@ -491,28 +501,38 @@ The supported rewrite has these limits.
   [two-operation example](../samples/examples/effect_demo.ouro) handles
   `perform write (perform read (S Z))`. The clause `| write (n) k => k n`
   names the operation argument in parentheses and the continuation last.
-- For a matched operation, the clause needs one binder per supplied
-  argument and a direct call `k value`. The continuation name must differ
-  from every argument name. The resumed value cannot use `k` again.
-  Nesting the call in a larger expression such as
-  `add n (k value)` falls outside the rewrite. The compiler substitutes
-  arguments simultaneously. Pattern variables shadow names only in their
-  own branch. Free names in the clause keep their scope at the handler.
+- An operation clause takes one binder per declared argument and ends in
+  a direct call `k value`. Give the continuation a distinct name and use
+  it once. The checker validates the clause against the operation signature
+  even when the computation never performs it. Each call checks every
+  supplied argument, including arguments the clause ignores. Free names in
+  the clause keep their scope at the handler.
 - The [nested example](../samples/examples/effect_nested_ask.ouro) uses
   the nearest handler with a matching clause. Its inner `Ask` supplies
   `"inner"`.
 - End the clauses with `| pure x => body`. The compiler binds `x` to
   the rewritten computation at the expected result type. For `IO Unit`,
   `x` is the action itself. The [IO example](../samples/examples/effect_ask_io.ouro)
-  supplies a name while leaving the write and exit as runtime actions.
+  resumes three operations with writes and supplies a pure string for the
+  final write. For an operation declared to return `IO A`, a `let!` runs
+  the resumed action once and binds its payload, including when the payload is unused. A
+  literal, ascribed value, and named value produce the same sequencing.
+  A `let!` on a handled operation with a declared inductive or string
+  result binds the value directly. For an opaque result, the ordinary
+  IO bind must typecheck.
   A [pure-only handler](../samples/examples/io_handler_do_bind.ouro) can
   also return an existing IO action unchanged.
 
 The [rewrite](../compiler/lower_rewrite.ouro) operates on source expressions.
 The [declaration plan](../compiler/pipeline_check.ouro) represents operation
 signatures as axioms. The checker validates the declarations and resulting
-Core, including imports. This does not establish that every operation has a
-handler. The implementation provides no general effect-row checking,
+Core, including imports. A proof that reaches an unhandled operation depends
+on its declared axiom. The source analyzer reports an unhandled `perform`
+as `OURO-EFF003`. Strict proof-dependency checking rejects a witness that
+reaches this axiom. A handled operation can supply a checked witness.
+[Strict proof dependencies](tcb.md#emission-and-proof-dependencies)
+
+The implementation provides no general effect-row checking,
 multi-shot continuations, or arbitrary handler composition. The syntax is
 experimental.
 

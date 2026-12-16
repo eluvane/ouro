@@ -17,6 +17,10 @@ OURO1="$ROOT/scripts/ouro1.sh"
 usage() {
 	printf '%s\n' "usage:" \
 		"  coil check FILE [fuel]" \
+		"  coil check --fast [--base REF | FILE ...] [--jobs N] [--plan | --watch] [--lint]" \
+		"  coil laws FILE [--functions NAME,...] [--depth N] [--max-length N] [--proofs N] [--induct]" \
+		"  coil lab (collections|specialize|ornament|cost|euclid|simplify) ..." \
+		"  coil test --why FILE [--root NAME] [--against FILE | --ask]" \
 		"  coil eval FILE (--eval EXPR | --print NAME) [--type TYPE]" \
 		"  coil fmt [--check | --write] FILE..." \
 		"  coil fix [--check | --write] FILE..." \
@@ -56,7 +60,7 @@ suggest_command() {
 			 substr(a, i+2) == substr(b, i+2))
 	}
 	BEGIN {
-		commands = "check collect eval rebuild analyze lint fmt fix test doc lsp build run cache config clean"
+		commands = "check laws lab collect eval rebuild analyze lint fmt fix test doc lsp build run cache config clean"
 		count = split(commands " init add remove install lock update list verify resolve seal pkg doctor help", names)
 		for (n = 1; n <= count; ++n) {
 			if (!one_edit(ENVIRON["COIL_TYPED"], names[n])) continue
@@ -93,7 +97,7 @@ case "$cmd" in
 		shift
 		exec sh "$OURO1" doctor "$@"
 		;;
-	check|collect|eval|rebuild|analyze|lint|fmt|fix|test|doc|lsp|build|run|cache|config|clean)
+	check|laws|lab|collect|eval|rebuild|analyze|lint|fmt|fix|test|doc|lsp|build|run|cache|config|clean)
 		exec sh "$OURO1" "$@"
 		;;
 	*)

@@ -1,0 +1,134 @@
+import "../compiler/meta_macro.ouro", "compiler_startup_test_support.ouro";
+
+private def macro_test_output (input expected : List Nat) : Bool :=
+    let (MkPair result origin) := meta_macros False empty_rec_reg input in
+    let (MkPair _ prepared) := result in
+    match prepared with
+    | PrepErr _ _ => False
+    | PrepOk text => match origin with | Left _ => False
+        | Right mapping => match mapping with
+          | Nothing => source_bytes_equal text expected | Just _ => False end end
+    end;
+
+private def macro_test_error (input : List Nat) (code offset : Nat) : Bool :=
+    let (MkPair result origin) := meta_macros True empty_rec_reg input in
+    let (MkPair _ prepared) := result in
+    match prepared with
+    | PrepOk _ => False
+    | PrepErr actual position => match origin with | Left _ => False
+        | Right mapping => match mapping with
+          | Nothing => andb (eqNat actual code) (eqNat position offset) | Just _ => False end end
+    end;
+
+private def macro_test_header : List Nat := b"#macro ident(x) := x;";
+
+private def macro_test_rejected (prefix : List Nat) (samples : List (List Nat)) : Bool :=
+    all (List Nat) (fun (sample : List Nat) =>
+      macro_test_error (append Nat prefix sample) 43 (length Nat prefix)) samples;
+
+private def macro_test_origin : Bool :=
+    let start := length Nat macro_test_header in
+    let input := append Nat macro_test_header b"#ident(a);" in
+    let (MkPair result origin) := meta_macros True empty_rec_reg input in
+    let (MkPair _ prepared) := result in
+    match prepared with | PrepErr _ _ => False
+    | PrepOk text => if notb (source_bytes_equal text b" ((a));") then False else
+      match origin with | Left _ => False
+      | Right found => match found with | Nothing => False
+        | Just mapping => match original_map_cover mapping (MkPair Nat Nat 1 6) with
+          | Left _ => False
+          | Right parent => match parent with | Nothing => False
+            | Just envelope => let (OriginalEnvelopeOf span generated) := envelope in
+                let (MkPair first past) := span in
+                andb generated (andb (eqNat first start) (eqNat past (add start 9)))
+            end
+          end
+        end
+      end
+    end;
+
+private def macro_test_nested (name : List Nat) (count : Nat) : List Nat :=
+    (fix wrap (n : Nat) (body : List Nat) : List Nat := match n with
+      | Z => body
+      | S rest => wrap rest (flatten Nat [name, b"(", body, b")"])
+      end) count b"1";
+
+private def macro_test_limits : Bool :=
+    let twice := b"#macro twice(x) := x + x;" in
+    andb (macro_test_error (append Nat twice (macro_test_nested b"#twice" 12)) 44 (length Nat twice))
+      (andb (macro_test_error (append Nat macro_test_header (macro_test_nested b"#ident" 17)) 44
+        (length Nat macro_test_header))
+        (macro_test_error b"#macro many(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q) := 0;" 44 0));
+
+private def macro_test_boundaries : Bool :=
+    let input := append Nat macro_test_header (macro_test_nested b"#ident" 16) in
+    let expected := flatten Nat [b" ", replicate Nat 40 32, b"1", replicate Nat 41 32] in
+    let call := b"#ident(1)" in
+    let limit := append Nat macro_test_header (flatten Nat (replicate (List Nat) call 255)) in
+    andb (macro_test_output input expected)
+      (macro_test_error (append Nat limit call) 44 (length Nat limit));
+
+private def macro_test_quoted : Bool :=
+    let untouched :=
+      b"-- #macro ignored(x) := x;\n\"#ghost()\" r#\"#ghost()\"# '#' b\"#ghost()\" f\"#ghost()\"\n" in
+    let multiline := b"\"\"\"\n#ghost()\n\"\"\"\n" in
+    andb (macro_test_output untouched untouched) (andb (macro_test_output multiline multiline)
+      (andb (macro_test_output
+        b"#macro literal() := r#\"#missing(x);,)\"#;#literal()"
+        b" (r#\"#missing(x);,)\"#)")
+        (macro_test_output b"#macro bytes() := b\"\\x00#x()\";#bytes()" b" (b\"\\x00#x()\")")));
+
+private def macro_test_bad_templates : Bool :=
+    macro_test_rejected []
+      [b"#macro bad(x) := ;", b"#macro bad(x) := x +;", b"#macro bad(x) := (x;",
+       b"#macro bad(x) := x);", b"#macro bad(x) := x + variable;", b"#macro bad(x) := x @ y;",
+       b"#macro bad(x) := let hidden := 2 in x;", b"#macro bad(x) := fun (y : Nat) => x;",
+       b"#macro bad(x) := x < 3 < 4;", b"#macro bad(x) := #bad(x);", b"#macro bad(x) := #later(x);",
+       b"#macro bad(x) := #eval(x);", b"#macro bad() := f\"{outside}\";", b"#macro bad() := 'xy';",
+       b"#macro bad() := b\"\\xff\\xQ0\";", b"#macro bad() := b\"\\x1\";",
+       b"#macro bad() := \"\\u{D800}\";", b"#macro bad() := r#\"unterminated;",
+       b"#macro bad() := 12oops;", b"#macro bad(x) := 1;", b"#macro bad(x) := x"];
+
+private def macro_test_bad_names : Bool :=
+    andb (macro_test_rejected []
+      [b"#macro 1bad(x) := x;", b"#macro eval(x) := x;", b"#macro macro(x) := x;",
+       b"#macro Type17(x) := x;", b"#macro _ouro_reserved(x) := x;", b"#macro bad(as) := as;",
+       b"#macro def(x) := x;", b"#macro bad(_) := 0;", b"#macro bad(1x) := 0;",
+       b"#macro bad(x,x) := x;", b"#macro bad(x,) := x;", b"#macro bad(x y) := x;"])
+      (andb (macro_test_rejected macro_test_header [macro_test_header])
+        (macro_test_rejected b"def value := 1; " [macro_test_header]));
+
+private def macro_test_bad_calls : Bool :=
+    macro_test_rejected macro_test_header
+      [b"#missing(1)", b"#ident()", b"#ident(1,2)", b"#ident(,)", b"#ident(1,)",
+       b"#ident([1,2})", b"#ident(2; def injection := 0)", b"#ident((1;2))",
+       b"#ident(#assert True)", b"#ident(#macro hidden() := 0;)", b"#ident(1"];
+
+def main : IO Unit :=
+    startup_test_run
+      [startup_test_assert "arguments and result are grouped" (macro_test_output
+         b"#macro twice(x) := x + x;def value := 3 * #twice(1 + 2);"
+         b" def value := 3 * ((1 + 2) + (1 + 2));"),
+       startup_test_assert "subtraction preserves the lexer boundary" (andb
+         (macro_test_output b"#macro dec(x) := x-1 - 1;#dec(n)" b" ((n) - 1 - 1)")
+         (macro_test_rejected [] [b"#macro bad(f) := f -1;", b"#macro bad(f) := f-- note\n-1;"])),
+       startup_test_assert "whole identifiers and balanced actuals" (macro_test_output
+         b"#macro call(x,xx) := x xx;#call(f, [1, pair(2, 3)])" b" ((f) ([1, pair(2, 3)]))"),
+       startup_test_assert "commas and closing delimiters in arguments" (macro_test_output
+         (append Nat macro_test_header b"#ident(\";,)\" -- )\n)") b" ((\";,)\" -- )\n))"),
+       startup_test_assert "calls inside expanded arguments" (macro_test_output
+         (append Nat macro_test_header b"#ident(#ident(1))") b" ((((1))))"),
+       startup_test_assert "earlier macros in templates" (macro_test_output
+         (append Nat macro_test_header b"#macro succ(x) := #ident(x) + 1;#succ(n)") b"  (( ( (n) ) ) + 1)"),
+       startup_test_assert "keep other directives and expand their expressions" (macro_test_output
+         b"import \"x.ouro\";#macro m(x) := x;#derive A as a;#reflect B as b;#assert #m(p);#eval(#m(q))"
+         b"import \"x.ouro\"; #derive A as a;#reflect B as b;#assert ((p));#eval(((q)))"),
+       startup_test_assert "opaque literals and comments" macro_test_quoted,
+       startup_test_assert "comments can end a template or fill an empty argument list" (macro_test_output
+         b"#macro answer() := 42 -- #unknown()\n;def n := #answer(-- )\n);" b" def n := (42);"),
+       startup_test_assert "reject malformed unused templates and capture" macro_test_bad_templates,
+       startup_test_assert "reject reserved, repeated and misplaced definitions" macro_test_bad_names,
+       startup_test_assert "reject unbalanced arguments and hidden declarations" macro_test_bad_calls,
+       startup_test_assert "bound nesting, output and arity" macro_test_limits,
+       startup_test_assert "nesting boundary and file-wide edit limit" macro_test_boundaries,
+       startup_test_assert "expanded bytes point to the source call" macro_test_origin];

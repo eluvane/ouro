@@ -92,8 +92,9 @@ arguments. Replace `NAME`, `DIR`, and `RANGE` with your values.
 | `list` | Show the project, direct dependencies and locked versions and digests. |
 | `verify [--sha256]` | Check installed trees and their Ouro sources against the existing lock. |
 
-`--help` and `help` print usage and exit 0. A missing value for `--name`,
-`--registry`, or `--range` is an error. `add` and `remove` change only
+`--help` and `help` print usage and exit 0. Use `--sha256` as a flag
+without a value. Unknown options, repeated options, extra positional
+arguments, and missing option values are errors. `add` and `remove` change only
 `Ouro.seal`. Run `install` after changing dependencies.
 
 ## Seal
@@ -102,7 +103,9 @@ Write `Ouro.seal` in the versioned seal format. Version 1 starts with
 `seal 1` and uses named blocks with `key = value` entries. Outside strings,
 `#` and `--` start comments. A valid dependency key such as `my--lib`
 can contain `--` before the equals sign. Use double quotes for strings.
-The format has no string escapes.
+The format has no string escapes. Cache sizes accept bare or quoted
+megabytes, for example `size = 2048mb`. On malformed syntax the package
+tool reports `Ouro.seal` and the input line.
 
 ```text
 seal 1
@@ -191,6 +194,14 @@ tool checks each tree against its candidate lock entry. An extra file in a
 previously installed package stops publication. Move the reported file to a
 backup outside `_ouro_pkgs` before retrying.
 
+Before moving any installed directories, the tool lists the previously
+locked packages it will retire. It moves each such directory into the
+publication backup and checks its contents against the old lock. A digest
+mismatch restores the directory and aborts the update. Move local changes
+outside `_ouro_pkgs` before retrying.
+Unlisted entries also block publication. Successful installation removes
+obsolete direct and transitive packages from the import path.
+
 The tool claims `.ouro-pkg-update` during publication, installs the selected
 package directories, and replaces `Ouro.lock` last. A resolution or staging
 error leaves the previous install in place. On a reported rename failure the
@@ -232,12 +243,13 @@ empty. `list` and `verify` reject an unreadable or malformed
 lockfile. With a valid manifest and no lockfile, `list` prints `locked: none`.
 `verify` requires a lockfile.
 
-`verify` takes its inventory from `Ouro.lock`. It does not resolve the
-current manifest or look for unlisted packages. It recomputes each listed
+`verify` takes its inventory from `Ouro.lock`. It checks that the top-level
+entries in `_ouro_pkgs` match the locked package names. An empty lock permits
+an absent or empty vendor directory. Verification recomputes each listed
 tree's digest and checks every `.ouro` file in that tree after the digest
 matches. Checker success requires exit 0 and `CHECK_OK` without `CHECK_FAIL`.
 Process errors fail verification. Before reporting success the verifier
-rereads the lock and rejects a change to its contents.
+checks the vendor directory listing again and rereads the lock.
 
 For a [locked browser build](tooling.md#build-an-external-project), use a version
 2 lock and pass both `--project-root DIR` and `--locked` to the builder.

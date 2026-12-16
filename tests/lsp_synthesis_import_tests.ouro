@@ -1,0 +1,73 @@
+import "../tools/lsp_synthesis.ouro", "../std/test.ouro";
+
+private def synthesis_import_request (prefix : String) (peers : List (Pair String String)) : LspSynthesisResult :=
+    let path := "main.ouro" in
+    let start := str_len prefix in
+    lsp_synthesize path "1" "1" start (S start)
+      (Cons (Pair String String) (MkPair String String path (str_concat prefix "_;")) peers);
+
+private def synthesis_import_one (prefix expected : String) (peers : List (Pair String String)) : Bool :=
+    if let SynthesisUnique actual := synthesis_import_request prefix peers then str_eq actual expected else False;
+
+private def synthesis_import_none (prefix : String) (peers : List (Pair String String)) : Bool :=
+    if let SynthesisNoSolution := synthesis_import_request prefix peers then True else False;
+
+private def synthesis_import_types : String := "axiom Input : Type; axiom Output : Type; ";
+
+private def synthesis_import_convert : String :=
+    "private axiom oracle : Input -> Output; def convert (x : Input) : Output := oracle x;";
+
+private def synthesis_import_api : Pair String String :=
+    MkPair String String "api.ouro" (str_concat synthesis_import_types synthesis_import_convert);
+
+private def synthesis_import_enum : Pair String String :=
+    MkPair String String "enum.ouro" "inductive Answer : Type := | First : Answer | Second : Answer;";
+
+private def synthesis_import_collision : Bool :=
+    let unit := str_concat "import \"types.ouro\"; " synthesis_import_convert in
+    synthesis_import_none (str_join "" ["import \"left.ouro\" as L exposing (convert); ",
+      "import \"bridge.ouro\"; def choose (x : Input) : Output := "])
+      [MkPair String String "types.ouro" synthesis_import_types,
+       MkPair String String "left.ouro" unit, MkPair String String "right.ouro" unit,
+       MkPair String String "bridge.ouro" "import \"right.ouro\";"];
+
+private def synthesis_import_large (extra : Nat) : List (Pair String String) :=
+    let declarations := (fix make (count : Nat) (out : List String) : List String := match count with
+      | Z => out | S next => make next (Cons String (str_cat3 "axiom Extra" (str_of_nat next) " : Type; ") out)
+      end) extra [] in
+    [MkPair String String "large.ouro" (str_concat synthesis_import_types (str_join "" declarations))];
+
+def lsp_synthesis_import_tests : List Test :=
+    [ assert_true "a grouped plain import supplies a checked function"
+        (synthesis_import_one "import \"./api.ouro\", \"empty.ouro\"; def choose (x : Input) : Output := " "convert x"
+          [synthesis_import_api, MkPair String String "empty.ouro" ""])
+    , assert_true "a selected function may use a name absent from the source body"
+        (synthesis_import_one "import \"api.ouro\" as A exposing (Input, Output, convert as cast); def choose (x : Input) : Output := "
+          "cast x" [synthesis_import_api])
+    , assert_true "a renamed constructor retains its original family and ordinal"
+        (synthesis_import_one "import \"enum.ouro\" exposing (Answer as Outcome, Second as Pick); def choose : Outcome := "
+          "Pick" [synthesis_import_enum])
+    , assert_true "selecting only a type leaves its constructors out of scope"
+        (synthesis_import_none "import \"enum.ouro\" exposing (Answer); def choose : Answer := " [synthesis_import_enum])
+    , assert_true "a universe token cannot be offered as a renamed constructor"
+        (synthesis_import_none "import \"enum.ouro\" exposing (Answer, Second as Type1); def choose : Answer := "
+          [synthesis_import_enum])
+    , assert_true "an imported private definition is unavailable"
+        (synthesis_import_none "import \"hidden.ouro\"; def choose : Output := "
+          [MkPair String String "hidden.ouro" "axiom Output : Type; private axiom seed : Output; private def hidden : Output := seed;"])
+    , assert_true "a parameter shadows an imported function"
+        (synthesis_import_none "import \"api.ouro\"; def choose (convert : Input) : Output := " [synthesis_import_api])
+    , assert_true "a private declaration in the root shadows an imported function"
+        (synthesis_import_none (str_concat "import \"api.ouro\" as A exposing (Input, Output, convert); "
+          "private def convert (x : Input) : Input := x; def choose (x : Input) : Output := ") [synthesis_import_api])
+    , assert_true "a transitive collision suppresses the ambiguous direct spelling" synthesis_import_collision
+    , assert_true "a local solution survives a large import"
+        (synthesis_import_one "import \"large.ouro\"; def choose (x : Input) : Input := "
+          "x" (synthesis_import_large lsp_synthesis_atom_limit))
+    , assert_true "two local names remain available when imports fill every atom slot"
+        (synthesis_import_one "import \"large.ouro\"; def choose (f : Input -> Output) (x : Input) : Output := "
+          "f x" (synthesis_import_large (sub lsp_synthesis_atom_limit 2)))
+    , assert_true "a large import reports the search budget without a partial result"
+        (if let SynthesisBudget := synthesis_import_request "import \"large.ouro\"; def choose : Output := "
+          (synthesis_import_large lsp_synthesis_atom_limit) then True else False)
+    ];

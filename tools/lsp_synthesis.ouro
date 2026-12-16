@@ -1,0 +1,194 @@
+import "lsp_synthesis_applications.ouro", "lsp_synthesis_nested.ouro", "lsp_synthesis_imports.ouro";
+import "../compiler/incremental_units.ouro" as Reuse exposing (SourceUnitCache, empty_source_unit_cache,
+    source_unit_cache_modules, compile_source_packet_cached);
+
+private def SynthesisUnits : Type := List (Pair (List Nat) (List Nat));
+
+private def SynthesisChecked : Type := Either LspSynthesisResult (Pair CheckedSourcePacket InternState);
+
+private inductive SynthesisSnapshot : Type :=
+  | SynthesisSnapshotOf : String -> SynthesisUnits -> SynthesisSnapshot;
+
+private def synthesis_snapshot (root : String) (files : List (Pair String String))
+    : Either LspSynthesisResult SynthesisSnapshot :=
+    (fix scan (pending : List (Pair String String)) (count bytes : Nat) (seen : List String)
+        (selected : Maybe String) (units : SynthesisUnits) : Either LspSynthesisResult SynthesisSnapshot :=
+      match pending with
+      | Nil => match selected with | Nothing => Left LspSynthesisResult SynthesisSnapshot SynthesisUnsupported
+          | Just source => Right LspSynthesisResult SynthesisSnapshot
+              (SynthesisSnapshotOf source (reverse_lin (Pair (List Nat) (List Nat)) units))
+          end
+      | Cons row rest => let (MkPair path source) := row in let size := str_len source in
+        if eqNat count 0 || ltb_nat lsp_synthesis_fuel size || ltb_nat bytes size then
+          Left LspSynthesisResult SynthesisSnapshot SynthesisBudget
+        else if str_null path || elem String str_eq path seen then Left LspSynthesisResult SynthesisSnapshot SynthesisUnsupported
+        else scan rest (sub count 1) (sub bytes size) (Cons String path seen)
+          (if str_eq path root then Just String source else selected)
+          (Cons (Pair (List Nat) (List Nat)) (MkPair (List Nat) (List Nat) (str_codes path) (str_codes source)) units)
+      end) files 32 (mul 8 lsp_synthesis_fuel) (Nil String) (Nothing String) (Nil (Pair (List Nat) (List Nat)));
+
+private def synthesis_verdict (checked : Pair (SourceResult CheckedSourcePacket) InternState) : SynthesisChecked :=
+    let (MkPair result state) := checked in
+    match result with
+    | SourceErr failure => let (SourceFailureOf error _) := failure in let (ErrCode code _) := error in
+        let exhausted := eqNat code lex_exhausted_err_code || eqNat code (add 40 (check_failure_code 1 CheckResourceLimit)) in
+        Left LspSynthesisResult (Pair CheckedSourcePacket InternState)
+          (if exhausted then SynthesisBudget else SynthesisRejected error)
+    | SourceOk packet => Right LspSynthesisResult (Pair CheckedSourcePacket InternState)
+        (MkPair CheckedSourcePacket InternState packet state)
+    end;
+
+private def synthesis_cached_packet (path : List Nat) (units : SynthesisUnits) (cache : SourceUnitCache)
+    : Pair SourceUnitCache SynthesisChecked :=
+    let (MkPair next checked) := Reuse.compile_source_packet_cached cache lsp_synthesis_fuel path units in
+    MkPair SourceUnitCache SynthesisChecked next (synthesis_verdict checked);
+
+private def synthesis_compile (root source : String) (units : SynthesisUnits) (cache : SourceUnitCache)
+    : Pair SourceUnitCache SynthesisChecked :=
+    let path := str_codes root in
+    let candidate := str_codes source in
+    let changed := map (Pair (List Nat) (List Nat)) (Pair (List Nat) (List Nat))
+      (fun (item : Pair (List Nat) (List Nat)) => let (MkPair name _) := item in
+        if source_bytes_equal name path then MkPair (List Nat) (List Nat) name candidate else item) units in
+    -- Only dependencies survive the replacement of the root text.
+    if nullb (Pair (List Nat) (List Nat)) (drop (Pair (List Nat) (List Nat)) 1 units) then
+      MkPair SourceUnitCache SynthesisChecked cache
+        (synthesis_verdict (compile_checked_units_with_source_packet lsp_synthesis_fuel path changed))
+    else synthesis_cached_packet path changed cache;
+
+private inductive SynthesisRemaining : Type :=
+  | SynthesisRemainingOf : Nat -> Maybe CompError -> SourceUnitCache -> SynthesisRemaining;
+
+private inductive SynthesisPass : Type :=
+  | SynthesisDone : LspSynthesisResult -> SynthesisPass
+  | SynthesisMore : SynthesisRemaining -> SynthesisPass;
+
+private def synthesis_empty (rejected : Maybe CompError) : LspSynthesisResult :=
+    maybe CompError LspSynthesisResult SynthesisNoSolution SynthesisRejected rejected;
+
+private def synthesis_verify (root source : String) (units : SynthesisUnits)
+    (selection : LspSynthesisGoal) (start past : Nat) (grouped : Bool)
+    (focus : CoreTerm -> Maybe CoreTerm) (candidates : List LspSynthesisCandidate)
+    (remaining : SynthesisRemaining) : SynthesisPass :=
+    let (SynthesisRemainingOf available prior initial) := remaining in
+    let before := str_slice source 0 start in
+    let after := str_slice source past (sub (str_len source) past) in
+    let count := length LspSynthesisCandidate candidates in
+    if ltb_nat available count then SynthesisDone SynthesisBudget
+    else (fix check (pending : List LspSynthesisCandidate) (accepted : List String) (rejected : Maybe CompError)
+        (cache : SourceUnitCache) : SynthesisPass := match pending with
+      | Nil => match accepted with
+        | Nil => SynthesisMore (SynthesisRemainingOf (sub available count) rejected cache)
+        | Cons name rest => SynthesisDone (if nullb String rest then SynthesisUnique name
+              else SynthesisAmbiguous (reverse_lin String accepted))
+        end
+      | Cons choice rest => let spelling := lsp_synthesis_spelling choice in
+        let name := match choice with | SynthesisAtom _ => spelling
+          | SynthesisApply _ _ => if grouped then str_cat3 "(" spelling ")" else spelling end in
+        if ltb_nat 256 (str_len name) then SynthesisDone SynthesisBudget
+        else if str_null name then SynthesisDone SynthesisUnsupported
+        else let (MkPair next verdict) := synthesis_compile root (str_cat3 before name after) units cache in
+          match verdict with
+          | Left error => if let SynthesisRejected failure := (error : LspSynthesisResult) then
+              check rest accepted (match rejected with | Just _ => rejected | Nothing => Just CompError failure end) next
+            else SynthesisDone error
+          | Right result => let (MkPair packet state) := result in
+              if lsp_synthesis_matches root selection focus choice state packet then check rest (Cons String name accepted) rejected next
+              else SynthesisDone SynthesisUnsupported
+          end
+      end) candidates [] prior initial;
+
+private def synthesis_check_applications (context : LspSynthesisContext) (atoms : List LspSynthesisTerm)
+    (verify : List LspSynthesisCandidate -> SynthesisRemaining -> SynthesisPass)
+    : Nat -> List LspSynthesisTerm -> SynthesisRemaining -> LspSynthesisResult :=
+  fix search (levels : Nat) (previous : List LspSynthesisTerm) (progress : SynthesisRemaining)
+      : LspSynthesisResult := let (SynthesisRemainingOf _ rejected _) := progress in match levels with
+    | Z => synthesis_empty rejected
+    | S remaining => match lsp_synthesis_applications context atoms previous (sub 3 levels) with
+      | Left error => error
+      | Right terms => if nullb LspSynthesisTerm terms then synthesis_empty rejected
+        else match lsp_synthesis_application_choices context terms [] with | Left error => error
+          | Right choices => match verify choices progress with
+            | SynthesisDone result => result | SynthesisMore next => search remaining terms next end
+          end
+      end
+    end;
+
+private def synthesis_search (root : String) (selection : LspSynthesisGoal) (context : LspSynthesisContext)
+    (state : InternState)
+    (packet : CheckedSourcePacket) (cache : SourceUnitCache)
+    (verify : List LspSynthesisCandidate -> SynthesisRemaining -> SynthesisPass)
+    : LspSynthesisResult :=
+    match lsp_synthesis_candidates root selection context state packet with | Left error => error
+    | Right candidates => match verify candidates (SynthesisRemainingOf lsp_synthesis_width (Nothing CompError) cache) with
+      | SynthesisDone result => result
+      | SynthesisMore remaining => match lsp_synthesis_atoms root selection context state packet with
+        | Left error => error
+        | Right atoms => match lsp_synthesis_global_choices context atoms candidates with
+          | Left error => error
+          | Right names => match verify names remaining with
+            | SynthesisDone result => result
+            | SynthesisMore next => synthesis_check_applications context atoms verify 2 [] next
+            end
+          end
+        end
+      end
+    end;
+
+private def synthesis_at_selection (root source : String) (units : SynthesisUnits) (start past : Nat)
+    (selection : LspSynthesisSelection) (state : InternState) (packet : CheckedSourcePacket) (cache : SourceUnitCache)
+    : LspSynthesisResult :=
+    let (LspSynthesisSelectionOf original parsed path) := selection in
+    let (LspSynthesisGoalOf target parameters family globals probe) := original in
+    match lsp_synthesis_context root original state packet with
+    | Left error => error
+    | Right outer =>
+      let imports := lsp_synthesis_imports root (Reuse.source_unit_cache_modules cache) state in
+      let scope := match imports with
+        | Left _ => globals
+        | Right names => mapMaybe (List LspSynthesisReference) (List LspSynthesisReference)
+            (fun (local : List LspSynthesisReference) => append LspSynthesisReference local names) globals
+        end in
+      let visible := LspSynthesisGoalOf target parameters family scope probe in
+      match lsp_synthesis_focus root state packet parsed path visible outer with
+      | Left error => match imports with | Left failure => failure | Right _ => error end
+      | Right focus => let (SynthesisFocusOf binders _ _ project) := focus in
+        let context := lsp_synthesis_focus_context outer focus in
+        let grouped := if let Cons last _ := reverse_lin LspSynthesisStep path then
+            if let SynthesisArgument _ := last then True else False
+          else False in
+        let verify := synthesis_verify root source units original start past grouped project in
+        let run (references : Maybe (List LspSynthesisReference)) :=
+          let goal := LspSynthesisGoalOf target binders family references probe in
+          synthesis_search root goal context state packet cache verify in
+        -- A complete local search can still succeed when the import layer does not fit.
+        let overflow (_ : Unit) := let result := run globals in
+          if let SynthesisNoSolution := (result : LspSynthesisResult) then SynthesisBudget else result in
+        match imports with
+        | Left failure => if let SynthesisBudget := failure then overflow MkUnit else failure
+        | Right _ => match scope with
+          | Nothing => overflow MkUnit
+          | Just refs =>
+            let names := append String binders (map LspSynthesisReference String lsp_synthesis_name refs) in
+            if ltb_nat lsp_synthesis_atom_limit (length String (nub String str_eq names))
+            then overflow MkUnit else run scope
+          end
+        end
+      end
+    end;
+
+def lsp_synthesize (root requested_version current_version : String) (start past : Nat)
+    (files : List (Pair String String)) : LspSynthesisResult :=
+    if str_null requested_version || notb (str_eq requested_version current_version) then SynthesisStale
+    else match synthesis_snapshot root files with | Left error => error
+    | Right snapshot => let (SynthesisSnapshotOf source units) := snapshot in
+      match lsp_synthesis_locate root source start past with | Left error => error
+      | Right selection => let (LspSynthesisSelectionOf original _ _) := selection in
+        let (LspSynthesisGoalOf _ _ _ _ probe) := original in
+        let (MkPair cache verdict) := synthesis_compile root probe units empty_source_unit_cache in
+        match verdict with | Left error => error
+        | Right result => let (MkPair packet state) := result in
+          synthesis_at_selection root source units start past selection state packet cache
+        end
+      end
+    end;

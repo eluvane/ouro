@@ -1,0 +1,87 @@
+import "../tools/enum_list/snapshot.ouro", "../std/test.ouro";
+
+private def enum_snapshot_main : String := "import \"left.ouro\", \"right.ouro\";";
+private def enum_snapshot_left : String := "import \"leaf.ouro\";";
+private def enum_snapshot_right : String := "import \"./leaf.ouro\";";
+private def enum_snapshot_leaf : String := "-- π\r\n";
+
+private def enum_snapshot_total : Nat :=
+    add (str_len enum_snapshot_main)
+      (add (str_len enum_snapshot_left) (add (str_len enum_snapshot_leaf) (str_len enum_snapshot_right)));
+
+private def enum_snapshot_reply (result : Either String String) : IO (Either String String) :=
+    io_pure (Either String String) result;
+
+private def enum_snapshot_graph (cap : Nat) (path : String) : IO (Either String String) :=
+    let read (expected : Nat) (source : String) : IO (Either String String) := enum_snapshot_reply
+      (if eq_nat cap expected then Right String String source
+       else Left String String (str_concat "unexpected remaining budget at " path)) in
+    let right := str_len enum_snapshot_right in
+    let leaf := add (str_len enum_snapshot_leaf) right in
+    if str_eq path "main.ouro" then read enum_snapshot_total enum_snapshot_main
+    else if str_eq path "left.ouro" then read (add (str_len enum_snapshot_left) leaf) enum_snapshot_left
+    else if str_eq path "leaf.ouro" then read leaf enum_snapshot_leaf
+    else if str_eq path "right.ouro" then read right enum_snapshot_right
+    else enum_snapshot_reply (Left String String (str_concat "unexpected read of " path));
+
+private def enum_snapshot_error (message : String) (result : Either String (List (Pair String String))) : Bool :=
+    match result with | Left error => str_eq message error | Right _ => False end;
+
+private def enum_snapshot_exact (result : Either String (List (Pair String String))) : Bool :=
+    match result with
+    | Left _ => False
+    | Right files =>
+        let names := map (Pair String String) String (fst String String) files in
+        let bytes := map (Pair String String) String (snd String String) files in
+        str_eq (str_join "/" names) "leaf.ouro/left.ouro/right.ouro/main.ouro" &&
+          str_eq (str_join "" bytes) (str_cat4 enum_snapshot_leaf enum_snapshot_left enum_snapshot_right enum_snapshot_main)
+    end;
+
+private def enum_snapshot_empty (result : Either String (List (Pair String String))) : Bool :=
+    match result with
+    | Left _ => False
+    | Right files => if let Cons file rest := (files : List (Pair String String)) then
+        let (MkPair path source) := file in str_eq path "empty.ouro" && str_null source && nullb (Pair String String) rest
+      else False
+    end;
+
+def enum_snapshot_tests : IO (List Test) :=
+    let blocked (_cap : Nat) (_path : String) : IO (Either String String) :=
+      enum_snapshot_reply (Left String String "reader was called") in
+    let zero (cap : Nat) (_path : String) : IO (Either String String) := enum_snapshot_reply
+      (if eq_nat cap 0 then Right String String "" else Left String String "expected a zero cap") in
+    let oversize (_cap : Nat) (_path : String) : IO (Either String String) := enum_snapshot_reply (Right String String "α") in
+    let cycle (_cap : Nat) (_path : String) : IO (Either String String) :=
+      enum_snapshot_reply (Right String String "import \"root.ouro\";") in
+    let child_import := "import \"child.ouro\";" in
+    let child (_cap : Nat) (path : String) : IO (Either String String) :=
+      enum_snapshot_reply (Right String String (if str_eq path "root.ouro" then child_import else "x")) in
+    let fixture := "tests/enum_list/families.ouro" in
+    let external (_cap : Nat) (path : String) : IO (Either String String) :=
+      enum_snapshot_reply (if str_eq path fixture then Right String String "import \"../../../outside.ouro\";"
+        else Left String String "read outside project") in
+    do let! graph := enum_list_capture_with enum_snapshot_graph 4 enum_snapshot_total "./dir/../main.ouro";
+       let! full := enum_list_capture_with enum_snapshot_graph 3 enum_snapshot_total "main.ouro";
+       let! none := enum_list_capture_with blocked 0 0 "empty.ouro";
+       let! empty := enum_list_capture_with zero 1 0 "empty.ouro";
+       let! large := enum_list_capture_with oversize 1 1 "root.ouro";
+       let! accumulated := enum_list_capture_with child 2 (str_len child_import) "root.ouro";
+       let! recursive := enum_list_capture_with cycle 1 64 "root.ouro";
+       let! escaped := enum_list_snapshot_with blocked "../outside.ouro";
+       let! device := enum_list_snapshot_with blocked "tests/COM1 .ouro";
+       let! imported := enum_list_snapshot_with external fixture;
+       io_pure (List Test)
+         [ assert_true "shared dependency is read once and active ancestors consume the byte budget" (enum_snapshot_exact graph)
+         , assert_true "active ancestors consume file slots before following imports"
+             (enum_snapshot_error "snapshot file budget exceeded at right.ouro" full)
+         , assert_true "a zero file limit calls no reader" (enum_snapshot_error "snapshot file budget exceeded at empty.ouro" none)
+         , assert_true "an empty source fits a zero byte limit" (enum_snapshot_empty empty)
+         , assert_true "an oversized reader result produces no snapshot" (enum_snapshot_error "snapshot byte budget exceeded at root.ouro" large)
+         , assert_true "an import that exceeds the remaining bytes produces no snapshot"
+             (enum_snapshot_error "snapshot byte budget exceeded at child.ouro" accumulated)
+         , assert_true "an import cycle fails before a second read" (enum_snapshot_error "collect_units: import cycle at root.ouro" recursive)
+         , assert_true "a project escape is rejected before the reader" (enum_snapshot_error "expected a local regular Ouro file at ../outside.ouro" escaped)
+         , assert_true "a Windows device alias is rejected before the reader" (enum_snapshot_error "expected a local regular Ouro file at tests/COM1 .ouro" device)
+         , assert_true "an escaping import is refused before reading its file"
+             (enum_snapshot_error "expected a local regular Ouro file at ../outside.ouro" imported)
+         ]

@@ -411,7 +411,20 @@ check_style_launcher() (
 	launcher_dir=$(CDPATH='' cd "$launcher_dir" && pwd)
 	trap 'rm -rf "$launcher_dir"' EXIT
 	mkdir -p "$launcher_dir/scripts" "$launcher_dir/_build/c"
-	printf '%s\n' 'PYTHON=' >"$launcher_dir/scripts/python.sh"
+	cat >"$launcher_dir/scripts/python.sh" <<'INTERPRETER'
+case "${1:-}" in
+tools/analyze/main.ouro|tools/analyze/drive_main.ouro) PYTHON=sh ;;
+*) PYTHON= ;;
+esac
+INTERPRETER
+	cat >"$launcher_dir/scripts/native_tool_build.py" <<'VERIFY'
+set -eu
+case "$1:${2##*/}" in
+tools/analyze/main.ouro:ouro-analyze|tools/analyze/drive_main.ouro:ouro-analyze-drive) ;;
+*) exit 1 ;;
+esac
+[ -x "$2" ] && [ "$3" = --compiler ] && [ -x "$4" ] && [ "$5" = --verify-published ] && [ "$6" = --launch-context ]
+VERIFY
 	printf '%s\n' '#!/usr/bin/env sh' 'exit 99' >"$launcher_dir/_build/c/ouro1"
 	cat >"$launcher_dir/_build/c/ouro-analyze" <<'BASE'
 #!/usr/bin/env sh

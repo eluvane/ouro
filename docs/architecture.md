@@ -52,14 +52,52 @@ the module uses none of the imported names.
 
 ### Parsing and module scope
 
-The frontend preprocesses import aliases, selectors and records before
-lexing. The [import preprocessor](../compiler/preprocess_import.ouro) leaves
+The frontend preprocesses import aliases and selectors, expands
+[source directives](syntax.md#source-directives), then expands records
+before lexing. The [import preprocessor](../compiler/preprocess_import.ouro) leaves
 expression-level opens in place so the parser can delimit their scope.
+With collector output the record preprocessor walks from dependencies to the
+entry. It also accepts the reverse ordering used by in-memory drivers. The
+parser interns names in the supplied unit order in both cases.
 The [record preprocessor](../compiler/preprocess_record.ouro) records the
 owner and member of generated qualified references. The resolver checks
 these references against the file's imports. Raw code cannot supply the
 internal qualification marker. See [canonical source](canonical_source.md)
 for token positions, directive metadata and hash inputs.
+
+The [directive dispatcher](../compiler/meta_dispatch.ouro) runs expression
+macros before reflection and derivation. It then lifts closed expressions
+into static definitions. It composes byte ranges between passes so errors
+can refer to the original directive. Expansion reads the current source
+unit and emits ordinary source. It cannot provide an accepted Core term.
+
+The [incremental driver](../compiler/incremental_units.ouro) retains the
+previous batch of prepared and parsed modules in memory. Start a session
+with `empty_source_unit_cache` and pass the first result of
+`compile_source_units_cached` to the next call. The other result has the
+same type as `compile_checked_units_with_source_origins`.
+Import preprocessing depends on the path and source bytes. Preparing a
+module also depends on the incoming record registry. Parsing checks the
+expanded bytes, source map, parser fuel and incoming intern tables.
+`source_unit_cache_hits` reports how many units skipped preparation and
+how many skipped parsing. Switching source map collection on or off
+starts a fresh batch.
+
+The [enumeration preview](tooling.md#enumeration-list-preview) requests
+source maps for its original and candidate checks. For multi-file synthesis,
+`compile_source_packet_cached` skips map collection and shares the batch
+between the probe and substitutions. Both callers resolve imports and check
+the full declaration plan for each candidate. The [edit checker](../compiler/edit_check.ouro)
+uses the same preparation and parsing steps before its existing declaration
+prefix check. Each worker discards the batch when it exits.
+
+In a [native edit session](tooling.md#fast-checks-while-editing),
+`check_units_in_session` retains the last successful source cache and
+declaration history. With the same fuel, it compares the new resolved
+items in order, including their bodies. At the first mismatch it rebuilds
+the environment index from the matching prefix and checks the remaining
+items. Success replaces the history, including any shortened tail.
+Failure leaves the previous snapshot available for the next request.
 
 The C-hosted multi-file frontend carries two spelling indexes across the units
 in one compilation. Identifiers, string literals, source paths, and resolved
@@ -88,9 +126,14 @@ declaration's canonical unit ID. The final reversal puts dependencies before
 their importers and restores source order within each unit.
 `resolve_import_paths` uses the same graph walk to return only paths.
 `resolve_imports_fuel` returns the ordered declarations without unit IDs.
-The default recursion budget is 256. Visiting a unit and traversing its
-imports spend fuel. Ordinary declarations do not. Cycles, missing units
-and exhaustion report the affected path and stop the traversal.
+The resolver uses one budget for the complete walk. A closed graph with
+`E` reachable import occurrences takes `2E + 2` steps. Repeated imports
+count toward this limit and each unit contributes its declarations once.
+The default budget allows 262,144 import occurrences. The C host accepts
+at most 512 `--unit` arguments. Callers can supply a smaller budget to
+`resolve_imports_fuel`. The public `resolve_imports_cap` constant remains
+256 for callers that use this explicit budget. Cycles, missing units and
+exhaustion report the affected path and stop the traversal.
 
 ### Lowering and elaboration
 
@@ -135,9 +178,14 @@ lowering failure retains code 2 and its original detail.
 
 `compile_checked_units_with_origin` returns the result and intern table.
 The span remains `Nothing`. After rejection, the CLI can parse the original
-bytes of the reported unit with token spans to underline a unique definition
-or two direct calls. Missing or ambiguous source data leaves the diagnostic
-without an excerpt. This step does not run the checker again. The single-input
+bytes of the reported unit with token spans. For a type mismatch between two
+parameterless inductive types, it can mark the argument of a direct call, a
+typed `let` value, or a match branch and print both type names. It also marks
+a nested named hole or an unknown name when the local scope establishes the
+cause. Dependent types, aliases and incomplete scope retain the declaration
+excerpt. Repeated-work errors can show both direct calls. Missing or ambiguous
+source data leaves the diagnostic without an excerpt. This step does not run
+the checker again. The single-input
 `compile_checked_source_with_origin` takes no path and reports `<input>`.
 The older diagnostic remapping APIs retain their own messages.
 
@@ -225,6 +273,11 @@ switches, fixpoints and strings. The [C printer](../compiler/print_c.ouro)
 emits definitions and export tables. The standalone
 [`pieces_to_c`](../compiler/backend.ouro) entry accepts only numbered
 Core bodies and emits an empty export table.
+
+For a checked machine-word literal, C extraction can load up to eight
+little-endian bytes through a local `let`. A full `Nat` use shares the
+packed value when it fits in 64 bits. For a wider value, extraction keeps
+the constructor form whenever a consumer needs the full `Nat`.
 
 For [`ouro1 eval`](tooling.md#check-and-evaluate), the shell wrapper copies
 the source to a temporary file beside the original and appends a typed
@@ -524,6 +577,92 @@ narrower than the general compiler and toolchain surface. Native compiler
 bootstrap and sustained compiler workloads require separate completion
 evidence.
 
+#### Win64 structure layout
+
+The layout API describes naturally aligned Win64 records and fixed-size
+arrays as Ouro data. Use the foreign function's prototype to choose the
+layout and access permissions for caller-owned storage passed by pointer.
+The foreign declaration checker validates the calling convention, argument
+types and return type. [Layout module](../runtime/win64_layout.ouro) ·
+[Foreign declaration checker](../compiler/primitive_registry.ouro)
+
+`win64_scalar_layout` supports signed and unsigned 8-, 16-, 32- and 64-bit
+integers, `F32`, `F64`, `USize` and `Win64Pointer`. A pointer field stores a
+`RawPtr U8`. Scalar size and alignment are 1, 2, 4 or 8 bytes.
+`win64_struct_layout fields` places fields in declaration order, aligns each
+field start and pads the final size to the largest field alignment.
+`win64_array_layout element count` uses the full element size, including tail
+padding, as the stride. Records and arrays can nest. Both constructors return
+`Either Win64LayoutError Win64Layout` and reject empty records, zero counts
+and sizes outside `USize`.
+
+In a source file at the project root, this record has byte offsets 0, 8 and
+16. `win64_layout_size` returns 24 and `win64_layout_alignment` returns 8.
+
+```ouro
+import "runtime/win64_layout.ouro";
+
+def example_layout : Either Win64LayoutError Win64Layout :=
+    win64_struct_layout [win64_scalar_layout Win64U8,
+      win64_scalar_layout Win64Pointer, win64_scalar_layout Win64U16];
+```
+
+`win64_root layout` selects the complete layout. `win64_field parent index`
+selects a record field and `win64_element parent index` selects an array
+element. Indices start at zero. Both operations preserve the root and return a
+typed error for an invalid index or parent kind. `win64_offset location` gives
+the byte offset from the root.
+
+`win64_address base capacity location` checks that the base is nonzero and
+aligned for the root, that the full root fits within capacity and that the
+last byte address fits in `USize`. It returns the selected address as a
+`RawPtr U8`. Use `win64_scalar_pointer Win64U16 base capacity location` for a
+`RawPtr U16` suitable for `raw_load_u16` or `raw_store_u16`. This operation
+also checks the declared scalar kind, distinguishing signed, unsigned, float
+and pointer fields of the same width. Both operations are `Runtime` actions
+with an `Either Win64LayoutError` result.
+[Pointer operations](../runtime/win64_layout_pointer.ouro)
+
+The caller supplies the true allocation extent and keeps the allocation live
+for every access. Loads require initialized bytes. Stores and foreign calls
+must meet the allocation's permission and aliasing requirements and the
+function's contract. A stored pointer also requires a live target when
+dereferenced. Bit fields, unions, flexible arrays, explicit packing and
+aggregate-by-value calls are unsupported.
+
+`windows_file_metadata_into path units base capacity` validates the output
+buffer and calls `GetFileAttributesExW` with `GetFileExInfoStandard` (0).
+Pass a terminated UTF-16 path and a separate writable output allocation of
+at least 36 bytes aligned to four bytes. The path length in code units
+excludes the terminator. Both addresses are borrowed until the synchronous
+call returns. Windows status zero yields the root location of the initialized
+record. Failure returns a layout error or Windows status and leaves the
+output bytes unspecified. [Metadata adapter](../runtime/platform/windows_file_layout.ouro) ·
+[Raw Windows call](../runtime/platform/windows_fs.ouro)
+
+In `WIN32_FILE_ATTRIBUTE_DATA`, the attribute word begins at offset 0, the
+three nested `FILETIME` records at 4, 12 and 20, and the high and low size
+words at 28 and 32. The compiler's file kind and file predicate helpers use
+the allocation size and attribute offset from the same
+[ABI description](../runtime/platform/windows_file_metadata_abi.ouro).
+
+Run the probe from the repository root on Windows x86-64 with a prepared
+native builder, a GCC-compatible C11 compiler and the Windows headers.
+
+```powershell
+python -B scripts/win32_file_layout.py --builder _build/native/ouro-native-build.exe
+```
+
+The C fixture checks the structure, field offsets and calling convention
+against `windows.h`. The probe compares all nine words read by the C and
+Ouro fixtures for the same file and the status for a missing file. It checks
+rejection of the by-value signature and direct use of the private location
+constructor. The layout tests cover nested arrays, padding, machine
+overflow, address checks and typed memory access. They also check the
+compiler's two layout constants against the computed record.
+[Probe](../scripts/win32_file_layout.py) · [C fixture](../tests/win32_file_layout.c) ·
+[Ouro fixture](../tests/win32_file_layout.ouro) · [Layout tests](../tests/win64_layout_tests.ouro)
+
 ### Experimental Linux backend
 
 [`native_compile_linux_units`](../compiler/native/lower_linux_source.ouro)
@@ -583,6 +722,80 @@ including deferred accesses, and 65,536 bytes of simultaneously live buffer
 payload. The result can contain scalar reads or a typed error.
 [Checked `Sys`](../compiler/systems/checked.ouro) ·
 [Win64 executor](../runtime/systems_buffer.ouro)
+
+The [PE section example](../tests/pe_buffer_program.ouro) transfers the
+owner of a 40-byte U8 buffer, initializes it in order under an exclusive
+loan, then reads it after the loan closes. It compares all bytes with a
+manual fixture and checks the four fields with the PE section decoder.
+The [host tests](../tests/pe_buffer_tests.ouro) also reject a moved owner,
+a conflicting loan and a read beyond the initialized prefix. The
+[allocation audit](../tests/pe_buffer_audit.py) instruments a temporary
+copy of the Win64 executor. It checks matching allocation and release
+addresses on normal return and on a handled error.
+
+```powershell
+python -B tests/pe_buffer_audit.py _build/native/ouro-native-build.exe
+```
+
+#### Checked buffer ranges
+
+`systems_buffer_check_ranges layout extent operations` turns range fills,
+copies and reads into a checked `Sys` program for a scoped `U8` or `U32`
+buffer. In a source file at the project root, this program initializes four
+bytes and replaces the middle two. [Range operations](../compiler/systems/ranges.ouro) ·
+[Structured buffer programs](#structured-buffer-programs)
+
+```ouro
+import "compiler/systems/ranges.ouro";
+
+def packet_program : Either SystemsRangeError Sys :=
+    let packet := MkSystemsBufferRange 0 4 in
+    let middle := MkSystemsBufferRange 1 2 in
+    systems_buffer_check_ranges SystemsBufferU8 4
+      [ BufferRangeFill packet (SystemsBufferByte (u8_literal 0))
+      , BufferRangeCopyIn middle [SystemsBufferByte (u8_literal 80), SystemsBufferByte (u8_literal 69)]
+      , BufferRangeRead packet
+      ];
+```
+
+Import `runtime/systems_buffer.ouro` and `runtime/managed.ouro` in the Win64
+entry module. Pass the successful result to `systems_run_windows`. Its four
+byte reads are `0, 80, 69, 0`. The Win64 example copies the result of reading
+one allocation into another. [Win64 example](../tests/native_managed/systems_ranges.ouro)
+
+`MkSystemsBufferRange start count` describes a half-open range in elements.
+For `U32`, elements 1 and 2 have byte offsets 4 and 8. The whole range must
+fit the allocation. An empty range may start at its end.
+`systems_buffer_subrange parent inner` checks a relative range and returns
+the corresponding absolute range. Its bounds are checked against the
+allocation when used.
+
+| Operation | Behavior |
+|---|---|
+| `BufferRangeFill range scalar` | Stores the value in each element under one exclusive loan. |
+| `BufferRangeCopyIn range values` | Stores the supplied scalar values under one exclusive loan. Their number must equal the range count. |
+| `BufferRangeRead range` | Reads the elements under one shared loan. The executor returns every read in program order. |
+
+Stores must match the layout and can extend the initialized prefix one
+element at a time. Reads require every selected element to be initialized.
+Empty operations still acquire a loan. An empty fill stores no scalar and
+an empty copy requires an empty input list.
+
+The range checker validates the extent, range bounds and copy inputs.
+Allocation costs one operation. Each range costs one loan plus one access
+per element. A single fill can therefore cover 1,022 elements within the
+1,024-operation limit. The byte limit is 65,536 for either layout. The
+checker verifies the remaining budget before building each range's accesses.
+`BufferRangeAt` identifies the one-based range operation. `BufferRangeRejected`
+preserves the diagnostic from checking the expanded program.
+
+To insert a range into a program with other allocations, moves or loans,
+call `systems_buffer_range_loan extent owner fresh operation` with the
+owner's element count, current binding and next fresh loan name. Put the
+resulting `SysOp` inside the owner's scope and call `systems_check` on the
+whole program. It checks the actual bindings, permissions, bounds of each
+access, initialization and total operation budget. An empty loan has no
+element access, so the declared extent is its only range check.
 
 ### Windows parallel U32 reduction
 
@@ -648,6 +861,12 @@ Each type has a lowercase `PrimitiveTypeOnly` key such as `ouro.i16` or
 type the [lowerer](../compiler/lower_numeric.ouro) checks integer bounds
 or computes the [rounded IEEE bits](../compiler/literal_float.ouro).
 
+The [natural literal lowerer](../compiler/lower_nat.ouro) uses successor
+chains through 255. For a known zero/successor family, larger literals use
+closed applications with size proportional to the digit count. Conversion
+can compare identical applications directly. A structural recursion that
+inspects every successor can spend more work unfolding those applications.
+
 [Infix operators](syntax.md#arithmetic-and-comparisons) enter the frontend
 as applications with an operator head. For `Nat` the module resolver maps
 the source operation to its visible global definition. For machine types
@@ -707,6 +926,11 @@ for its lowercase name. After MIR validation, x64 shifts with a literal
 count use a width-masked immediate count. A masked count of zero needs no shift instruction. Dynamic
 counts use the count register. Right shifts copy the sign bit for signed types.
 [x64 instruction selection](../compiler/native/codegen_ops.ouro)
+
+The C host implements the registered integer truncations, extensions,
+reinterpretations and checked conversions. A checked conversion returns
+`Nothing` when the mathematical value falls outside the destination range.
+[C host runtime](../runtime/ouro_io.c)
 
 | Registry key and checked signature | Result and failure | Lowering and MIR |
 | --- | --- | --- |

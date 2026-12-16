@@ -95,10 +95,7 @@ def doc_selftest_signature_boundaries : Bool :=
 
 private def doc_selftest_whitespace_boundaries : Bool :=
     let closes (line : String) : Bool :=
-      match scan_header (scan_line scan_empty line (Nil String)) with
-      | Nothing => False
-      | Just _ => True
-      end in
+      list_eq String str_eq (mod_docs (doc_module "" (str_cat3 "-- header\n" line "\n"))) ["header"] in
     andb (all String closes ["", " \t\r\n"])
       (andb (all String (fun (line : String) => notb (closes line))
           [" \t雪", str_of_codes [32, 0], str_of_codes [32, 11, 12]])
@@ -123,6 +120,16 @@ private def doc_selftest_comment_boundaries : Bool :=
            (andb (eq_nat (decl_line decl) 8) (list_eq String str_eq (decl_docs decl) ["first", "", "last"]))
        end);
 
+private def doc_selftest_literal_declarations : Bool :=
+    let source : String := str_join "\r\n" ["def text : String := \"\"\"", "def phantom : Nat := Z;",
+      "-- phantom documentation", "\"\"\";", "def raw : String := r#\"", "record Phantom : Type where",
+      "\"#;", "-- visible", "def real : Eq String \":=\" \":=\" := witness;"] in
+    let decls : List DocDecl := mod_decls (doc_module "literals.ouro" source) in
+    list_eq String str_eq (map DocDecl String decl_name decls) ["text", "raw", "real"] &&
+      list_eq Nat eq_nat (map DocDecl Nat decl_line decls) [1, 5, 9] &&
+      (match last DocDecl (MkDecl "" "" "" [] 0) decls with | MkDecl _ _ sig docs _ =>
+        str_eq sig "def real : Eq String \":=\" \":=\"" && list_eq String str_eq docs ["visible"] end);
+
 
 def doc_selftest_fixture (exe : String) (out : String) (fixtures : String)
     (probe_failure : Bool) : IO DocSelftestResult :=
@@ -146,7 +153,7 @@ def doc_selftest_fixture (exe : String) (out : String) (fixtures : String)
             if all Bool (fun (boundary_passed : Bool) => boundary_passed)
                 [doc_selftest_kind_boundaries, doc_selftest_name_boundaries, doc_selftest_signature_boundaries,
                  doc_selftest_whitespace_boundaries, doc_selftest_assignment_boundaries,
-                 doc_selftest_comment_boundaries] then
+                 doc_selftest_comment_boundaries, doc_selftest_literal_declarations] then
               doc_selftest_success "fixture"
             else
               doc_selftest_failure "fixture" "signatures" "declaration signatures or lines differ\n"

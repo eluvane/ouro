@@ -1,0 +1,81 @@
+-- @entry main
+import "enum_list/declarations.ouro", "enum_list/report.ouro", "enum_list/snapshot.ouro",
+  "enum_list/provenance.ouro";
+
+private def enum_list_inputs (files : List (Pair String String)) : EnumListFiles :=
+    map (Pair String String) (Pair (List Nat) (List Nat))
+      (fun (item : Pair String String) => let (MkPair path source) := item in
+        MkPair (List Nat) (List Nat) (str_codes path) (str_codes source)) files;
+
+private def enum_list_fail (reason : String) : IO Unit :=
+    do eprintln reason; exit 2
+
+private def enum_list_worker (binary request path family target total prefix : String) : IO Unit :=
+    let fail (reason : String) := enum_list_fail (str_cat3 request "\n" reason) in
+    match! fs_read_checked (str_concat binary ".build.json") with
+    | Left error => fail (fs_error_message error)
+    | Right receipt => match enum_list_build receipt with
+      | Left reason => fail reason
+      | Right build => match! enum_list_snapshot_with (enum_list_read_bounded binary) path with
+        | Left reason => fail reason
+        | Right snapshot =>
+          let files := enum_list_inputs snapshot in
+          let root := str_codes path in
+          let declare := notb (str_null total) in
+          let codec := notb (str_null prefix) in
+          match enum_list_source root files with
+          | Left error => fail (enum_list_error_text error)
+          | Right bytes =>
+            let result := if codec then enum_codec_preview enum_list_fuel root (str_codes family)
+                (str_codes target) (str_codes total) (str_codes prefix) files
+              else if declare then enum_declarations_preview enum_list_fuel root (str_codes family)
+                (str_codes target) (str_codes total) files
+              else enum_list_preview enum_list_fuel root (str_codes family) (str_codes target) files in
+            match result with
+            | Left error => fail (enum_list_error_text error)
+            | Right preview => let (EnumListPreviewOf candidate _ _) := preview in
+              let inventory := enum_list_inventory build snapshot (str_of_codes candidate) in
+              let report := enum_list_report declare (enum_list_rule_name declare codec) inventory bytes preview in
+              print (enum_list_frame (str_cat3 request "\n" report))
+            end
+          end
+        end
+      end
+    end
+
+private def enum_list_run (binary : String) (check worker : Bool) (root family target total prefix : String) : IO Unit :=
+    let path := collect_path_normalize root in
+    let args := if notb (str_null prefix) then ["--codec", path, family, target, total, prefix]
+      else if str_null total then [path, family, target] else ["--declare", path, family, target, total] in
+    let request := str_concat "enum-list " (str_join " " args) in
+    if worker then enum_list_worker binary request path family target total prefix
+    else match! enum_list_capture enum_list_limits binary (Cons String "--worker" args) with
+      | Left error => enum_list_fail (str_cat3 request "\n" error)
+      | Right result => match enum_list_reply request result with
+        | Left reason => enum_list_fail reason
+        | Right report =>
+          do println report;
+             if check && str_contains report "\nstate=stale\n" then exit 1 else io_unit
+        end
+      end
+
+private def enum_list_argument (value : String) : Bool :=
+    notb (str_null value) && leb_nat (str_len value) 1024 &&
+      all Nat (fun (byte : Nat) => leb_nat 32 byte && notb (eq_nat byte 127)) (str_codes value);
+
+def main : IO Unit :=
+    do let! args := prim_argv;
+       let arg := nth String "" in
+       let check := str_eq (arg 1 args) "--check" in
+       let worker := str_eq (arg 1 args) "--worker" in
+       let first := if check || worker then 2 else 1 in
+       let codec := str_eq (arg first args) "--codec" in
+       let declare := codec || str_eq (arg first args) "--declare" in
+       let offset := if declare then S first else first in
+       let count := if codec then 5 else if declare then 4 else 3 in
+       if eq_nat (length String args) (add offset count) && all String enum_list_argument (drop String offset args) then
+         do let! binary := prim_fs_realpath (arg 0 args);
+            if path_is_abs binary then enum_list_run binary check worker (arg offset args) (arg (S offset) args)
+              (arg (add offset 2) args) (arg (add offset 3) args) (arg (add offset 4) args)
+            else enum_list_fail "enum-list could not locate its executable. Run it by path."
+       else enum_list_fail "usage: ouro-enum-list [--check] {ROOT TYPE LIST | --declare ROOT TYPE LIST COUNT | --codec ROOT TYPE LIST COUNT PREFIX}"

@@ -2,7 +2,12 @@
 """Public API header and baseline preservation contracts; no native claims."""
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import api_baseline_regen as api
@@ -45,6 +50,10 @@ class SignatureContracts(unittest.TestCase):
                 self.assertEqual(self.signature(source),
                                  f"def key : Eq String {literal} {literal}")
 
+    def test_triple_quoted_signature_keeps_embedded_declarations_and_delimiters(self):
+        source = 'def key : Eq String """\nraw " := --\ndef hidden : Nat := Z;\n""" value := body;'
+        self.assertEqual(self.signature(source), 'def key : Eq String """ raw " := -- def hidden : Nat := Z; """ value')
+
     def test_character_boundaries_and_primed_names(self):
         source = "def key' : Eq Char ')' ')'\n := witness;"
         self.assertEqual(self.signature(source), "def key' : Eq Char ')' ')'")
@@ -67,21 +76,72 @@ class SignatureContracts(unittest.TestCase):
                     ValueError, "unterminated API signature"):
                 self.signature("def incomplete : Nat\n" + declaration)
 
-    def test_inventory_metadata_and_synthetic_rows_survive(self):
-        source = api.ROOT / "std/api.ouro"
-        signature = self.signature("def continued (x : Nat)\n : Nat := x;")
-        generated = [("std/api.ouro", "continued", f"{api.hash_text(signature):x}", signature)]
-        synthetic = "std/api.ouro\tfield\t123\taccessors\tplanned\t# generated accessor"
-        existing = [("std/api.ouro", "continued",
-                     "std/api.ouro\tcontinued\t1\tstable-namespace\tplanned"),
-                    ("std/api.ouro", "field", synthetic)]
-        with patch.object(api, "std_sources", return_value=[source]), \
-                patch.object(api, "rows_for", return_value=generated), \
-                patch.object(api, "existing_rows", return_value=existing):
-            rendered, rows, sources = api.render_baseline()
-        self.assertEqual((rows, sources), (2, 1))
-        self.assertIn("\tstable-namespace\tplanned\t# def continued (x : Nat) : Nat\n", rendered)
-        self.assertIn(synthetic + "\n", rendered)
+class InventoryContracts(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.module = root / "std" / "api.ouro"
+        self.module.parent.mkdir()
+        self.baseline = root / "api_surface.tsv"
+        self.baseline.write_text(api.HEADER + "\n", encoding="utf-8")
+        self.report = root / "report.json"
+        self.enterContext(patch.multiple(api, ROOT=root, BASELINE=self.baseline, BASELINE_FRAGMENT_DIR=root / "fragments"))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def run_baseline(self, *args):
+        return api.main([*args, "--report", str(self.report)])
+
+    def test_removed_renamed_private_and_moved_exports(self):
+        original = "def visible : Nat := Z;\n"
+        moved = self.module.with_name("moved.ouro")
+        self.module.write_text(original, encoding="utf-8")
+        self.assertEqual(self.run_baseline(), 0)
+        snapshot = self.baseline.read_bytes()
+        for replacement in ("", "private " + original, original.replace("visible", "renamed"), "-- moved"):
+            with self.subTest(replacement=replacement):
+                self.module.write_text(replacement, encoding="utf-8")
+                if replacement == "-- moved":
+                    moved.write_text(original, encoding="utf-8")
+                self.assertEqual(self.run_baseline("--check"), 1)
+                self.assertEqual(json.loads(self.report.read_text())["members"]["removed"], ["std/api.ouro::visible"])
+                self.assertEqual(self.baseline.read_bytes(), snapshot)
+
+    def test_check_detects_extractor_omitting_an_available_definition(self):
+        self.module.write_text("def live_export : Nat := Z;\n", encoding="utf-8")
+        self.assertEqual(self.run_baseline(), 0)
+        snapshot = self.baseline.read_bytes()
+        self.assertEqual([row[1] for row in api.rows_for(self.module)], ["live_export"])
+        with patch.object(api, "rows_for", return_value=[]):
+            self.assertEqual(self.run_baseline("--check"), 1)
+            self.assertEqual(self.run_baseline(), 1)
+            self.assertEqual(self.baseline.read_bytes(), snapshot)
+            self.assertEqual(self.run_baseline("--allow-removals"), 0)
+            self.assertNotIn("live_export", self.baseline.read_text(encoding="utf-8"))
+
+    def test_metadata_survives_only_while_the_source_exports_the_name(self):
+        self.module.write_text("record Pairing : Type where\n field : Nat;\nend;\n"
+                               "def continued (x : Nat)\n : Nat := x;\n", encoding="utf-8")
+        self.assertEqual(self.run_baseline(), 0)
+        text = self.baseline.read_text(encoding="utf-8")
+        self.assertIn("# def Pairing_field (p : Pairing) : Nat", text)
+        self.baseline.write_text(text.replace("\tstd\tpublic", "\tmaintainer\tplanned"), encoding="utf-8")
+        self.assertEqual(self.run_baseline("--check"), 0)
+        self.module.write_text("private record Pairing : Type where field : Nat; end;\n"
+                               "def continued (x : Nat) : Nat := x;\n", encoding="utf-8")
+        self.assertEqual(self.run_baseline("--check"), 1)
+        self.assertEqual(json.loads(self.report.read_text())["members"]["removed"], ["std/api.ouro::Pairing_field"])
+
+    def test_multiline_literals_and_comments_cannot_supply_exports(self):
+        self.module.write_text('def text : String := """\ndef phantom : Nat := Z;\n""";\n'
+                               'def raw : String := r#"\nrecord Fake : Type where x : Nat; end;\n"#;\n'
+                               '-- def comment : Nat := Z;\ndef visible : Nat := Z;\n', encoding="utf-8")
+        self.assertEqual([row[1] for row in api.rows_for(self.module)], ["text", "raw", "visible"])
+
+    def test_record_projection_binders_and_comments_match_the_generated_header(self):
+        self.module.write_text("record Datum : Type where constructor p; value : -- pick a binder\n _p; end;\n"
+                               "record Plain : Type where value : Module@p; end;\n", encoding="utf-8")
+        self.assertEqual([row[3] for row in api.rows_for(self.module)], [
+            "def Datum_value (__p : Datum) : _p", "def Plain_value (p : Plain) : Module@p",
+        ])
 
 
 if __name__ == "__main__":

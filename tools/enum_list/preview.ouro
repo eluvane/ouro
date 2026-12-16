@@ -1,0 +1,58 @@
+import "inspect.ouro", "../../std/collections.ouro";
+
+def enum_list_literal (names : List (List Nat)) : Either EnumListError (List Nat) :=
+    let size := foldl (List Nat) Nat
+      (fun (total : Nat) (name : List Nat) => add total (add 2 (length Nat name))) 2 names in
+    if ltb_nat (mul 256 256) size then Left EnumListError (List Nat) EnumListLimit
+    else Right EnumListError (List Nat) (append Nat [91, 32]
+      (append Nat (flatten Nat (intersperse (List Nat) [44, 32] names)) [32, 93]));
+
+private def enum_list_same_subject (expected actual : EnumListSubject) : Bool :=
+    let (EnumListSubjectOf root family target _) := expected in
+    let (EnumListSubjectOf other_path other_type other_def _) := actual in
+    source_bytes_equal root other_path && source_bytes_equal family other_type && source_bytes_equal target other_def;
+
+def enum_list_verify (expected actual : EnumListSpec) : Either EnumListError Unit :=
+    let (EnumListSpecOf original constructors _ _ _) := expected in
+    let (EnumListSpecOf subject names _ _ mismatch) := actual in
+    if notb (enum_list_same_subject original subject) then Left EnumListError Unit EnumListOwner
+    else if notb (list_eq (List Nat) source_bytes_equal constructors names) then Left EnumListError Unit EnumListFamily
+    else match mismatch with
+      | Just position => Left EnumListError Unit (EnumListMismatch position)
+      | Nothing => Right EnumListError Unit MkUnit
+      end;
+
+private def enum_list_check_candidate (cache : SourceUnitCache) (fuel : Nat) (path family target bytes : List Nat)
+    (files : EnumListFiles) (original : EnumListSpec) : Either EnumListError EnumListPreview :=
+    let updated := map (Pair (List Nat) (List Nat)) (Pair (List Nat) (List Nat))
+      (fun (file : Pair (List Nat) (List Nat)) => let (MkPair name _) := file in
+        if source_bytes_equal name path then MkPair (List Nat) (List Nat) name bytes else file) files in
+    let (MkPair _ checked) := enum_list_analyze_cached cache fuel path family target updated in
+    match checked with
+    | Left error => Left EnumListError EnumListPreview (EnumListCandidate error)
+    | Right actual => match enum_list_verify original actual with
+      | Left error => Left EnumListError EnumListPreview (EnumListCandidate error)
+      | Right _ => Right EnumListError EnumListPreview (EnumListPreviewOf bytes original actual)
+      end
+    end;
+
+def enum_list_preview (fuel : Nat) (path family target : List Nat) (files : EnumListFiles)
+    : Either EnumListError EnumListPreview :=
+    let (MkPair cache checked) := enum_list_analyze_cached empty_source_unit_cache fuel path family target files in
+    match checked with
+    | Left error => Left EnumListError EnumListPreview error
+    | Right original => let (EnumListSpecOf _ names _ interval mismatch) := original in
+      let (MkPair first past) := interval in
+      if ltb_nat (mul 256 256) (sub past first) then Left EnumListError EnumListPreview EnumListLimit
+      else match enum_list_source path files with
+        | Left error => Left EnumListError EnumListPreview error
+        | Right bytes => match mismatch with
+          | Nothing => Right EnumListError EnumListPreview (EnumListPreviewOf bytes original original)
+          | Just _ => match enum_list_literal names with
+            | Left error => Left EnumListError EnumListPreview error
+            | Right body => let candidate := append Nat (take Nat first bytes) (append Nat body (drop Nat past bytes)) in
+              enum_list_check_candidate cache fuel path family target candidate files original
+            end
+          end
+        end
+    end;

@@ -252,6 +252,15 @@ def positive_functor_checked_indexed (fuel : Nat) (sig : CheckEnvironment)
         end
     end;
 
+def positive_extend_fresh (fuel : Nat) (earlier : CheckEnvironment)
+    (known : List PositiveFunctor) (declaration : IndDecl) : CheckResult (List PositiveFunctor) :=
+    let (MkIndDecl name parameters _ _ _) := declaration in
+    match parameters with | Nil => CheckOk (List PositiveFunctor) known
+    | Cons _ _ => check_map Bool (List PositiveFunctor) (fun (certified : Bool) =>
+        if certified then Cons PositiveFunctor (MkPositiveFunctor name (length Param parameters)) known
+        else known) (positive_functor_checked_indexed fuel earlier known declaration)
+    end;
+
 -- The declaration checker forbids duplicate names. Keep the proof table safe
 -- even for a caller supplying such an environment: dependent certificates can
 -- become stale too, so a replacement invalidates all earlier certificates.
@@ -331,16 +340,9 @@ private def positive_replay_entry (add_entry : Entry -> EntryIndex -> EntryIndex
        | MkRoleEntry _ => CheckOk(List PositiveFunctor, previous)
        | MkIndEntry name declaration =>
            let known : List PositiveFunctor := positive_prior_indexed name earlier previous in
-           let (MkIndDecl declared_name parameters _ _ _) := declaration in
-           match parameters with | Nil => CheckOk(List PositiveFunctor, known)
-           | Cons _ _ => check_bind Bool (List PositiveFunctor)
-                 (check_and (CheckOk(Bool, eqNat name declared_name))
-                   (fun (_named : Unit) => positive_functor_checked_indexed fuel earlier known declaration))
-                 (fun (certified : Bool) => CheckOk (List PositiveFunctor)
-                   (if certified then
-                      Cons PositiveFunctor (MkPositiveFunctor(name, length Param parameters)) known
-                    else known))
-           end
+           let (MkIndDecl declared_name _ _ _ _) := declaration in
+           if eqNat name declared_name then positive_extend_fresh fuel earlier known declaration
+           else CheckOk (List PositiveFunctor) known
        end);
 
 private def positive_replay_certificate_entry (fuel : Nat) (entry : Entry) (entries : List Entry)
@@ -398,6 +400,43 @@ def positive_environment_checked : Nat -> List Entry -> CheckResult (List Positi
           | PositiveReplayUnindexed => Nil PositiveFunctor | PositiveReplayIndexed _ known => known end)
         (positive_replay_checked positive_replay_certificate_entry fuel False sig);
 
+inductive PositivePrefix : Type :=
+  | PositiveReplayRequired : PositivePrefix
+  | PositivePrefixProved : Nat -> List PositiveFunctor -> PositivePrefix;
+
+-- A later declaration spends one unit to enter each step and one to replay
+-- each earlier entry. Its raw proof gets at least this floor.
+private def positive_prefix_budget : Nat -> List FileItem -> Nat :=
+    fix budget (fuel : Nat) (items : List FileItem) : Nat := match items with
+      | Nil => fuel | Cons _ rest => match fuel with | Z => Z
+          | S next => match next with | Z => Z | S remaining => budget remaining rest end end
+      end;
+
+def positive_prefix_begin (fuel reused : Nat) (entries : List Entry) (items : List FileItem) : PositivePrefix :=
+    let floor : Nat := sub (positive_prefix_budget fuel items) reused in
+    match floor with | Z => PositiveReplayRequired
+    | S _ => match positive_environment_checked floor entries with
+        | CheckOk known => PositivePrefixProved floor known | CheckErr _ => PositiveReplayRequired end
+    end;
+
+def positive_prefix_read (prefix : PositivePrefix) (fuel : Nat) (sig : CheckEnvironment)
+    : CheckResult (List PositiveFunctor) := match prefix with
+    | PositiveReplayRequired => positive_environment_checked fuel (check_environment_entries sig)
+    | PositivePrefixProved _ known => CheckOk (List PositiveFunctor) known
+    end;
+
+def positive_prefix_extend (prefix : PositivePrefix) (earlier : CheckEnvironment) (item : FileItem)
+    : PositivePrefix := match prefix with | PositiveReplayRequired => prefix
+    | PositivePrefixProved floor known => match item with | FInd declaration =>
+        let (MkIndDecl _ parameters _ _ _) := declaration in match parameters with
+          | Nil => prefix
+          | Cons _ _ => match positive_extend_fresh floor earlier known declaration with
+              -- The actual replay may have more fuel. It owns any failure.
+              | CheckOk next => PositivePrefixProved floor next | CheckErr _ => PositiveReplayRequired end
+          end
+        | FDef _ _ _ => prefix | FAxiom _ _ => prefix | FExtern _ _ _ => prefix
+        | FIntrinsic _ _ _ _ => prefix | FRepresentation _ _ => prefix end
+    end;
 
 def positive_absent_checked (fuel : Nat) (sig : List Entry) (focus : PositiveFocus) (term : CoreTerm) : CheckResult Bool :=
     positive_absent_checked_indexed fuel (check_environment_from_entries sig) focus term;

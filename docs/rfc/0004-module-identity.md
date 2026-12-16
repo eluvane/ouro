@@ -97,9 +97,11 @@ The original proposal deferred private declarations, explicit re-exports,
 and two same-named record declarations. Record generation used a shared
 registry before declaration ownership was assigned.
 
-The [module registry](../../compiler/module_registry.ouro) rewrites identities
-when the reached graph contains an alias, a selective import, or a private
-declaration. The declaring file can use its private names. Other files
+The [module registry](../../compiler/module_registry.ouro) resolves each
+file's references against its own declarations and the exports reachable
+through its imports. This includes graphs that contain only plain imports.
+A root importing two independent files gives neither file access to the
+other's declarations. The declaring file can use its private names. Other files
 cannot reach them through plain imports, selectors, aliases, local opens,
 or generated record references. Explicit re-export control remains outside
 the supported syntax.
@@ -110,7 +112,9 @@ to such a graph still leaves public collisions invalid.
 
 ## Compatibility and migration
 
-Existing plain imports with unique short names keep their spelling. Code that
+Existing plain imports with unique short names keep their spelling. If two
+siblings previously shared names through their common importer, add a plain
+import to the file that uses the declaration. Code that
 relied on `A.member` to find a declaration from another imported file must
 import that file directly and use its own alias. In a graph with aliases or
 selectors, qualify an ambiguous imported reference or use a scoped open.

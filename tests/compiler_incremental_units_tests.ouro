@@ -1,0 +1,245 @@
+-- @entry main
+import "../compiler/incremental_units.ouro", "../compiler/incremental_state.ouro", "../compiler/edit_check.ouro",
+  "compiler_program_lookup.ouro", "../std/test.ouro";
+
+private def incremental_test_fuel : Nat := 5000;
+
+private def incremental_test_files (root dependency : String) : List (Pair (List Nat) (List Nat)) :=
+  [compiler_test_unit "main.ouro" root, compiler_test_unit "dep.ouro" dependency];
+
+private def incremental_test_request (cache : SourceUnitCache) (root : String) (fuel : Nat)
+    (files : List (Pair (List Nat) (List Nat))) : Pair SourceUnitCache SourceOriginCompilation :=
+  compile_source_units_cached cache fuel (prim_string_to_char_codes root) files;
+
+private def incremental_test_hits (cache : SourceUnitCache) (prepared parsed : Nat) : Bool :=
+  source_slot_equal (source_unit_cache_hits cache) (MkPair Nat Nat prepared parsed);
+
+private def incremental_test_checked_programs (first second : CheckedProgram) : Bool :=
+  match checked_program_dump incremental_test_fuel first with
+  | CErr _ => False
+  | COk bytes => match checked_program_dump incremental_test_fuel second with
+    | CErr _ => False | COk expected => source_bytes_equal bytes expected end
+  end;
+
+private def incremental_test_programs (first second : CheckedSourcePacket) : Bool :=
+  incremental_test_checked_programs (checked_source_packet_program first) (checked_source_packet_program second);
+
+private def incremental_test_errors (first second : SourceFailure) : Bool :=
+  let (SourceFailureOf error _) := first in let (SourceFailureOf prior _) := second in
+  let (ErrCode code detail) := error in let (ErrCode previous position) := prior in
+  eqNat code previous && eqNat detail position;
+
+private def incremental_test_agrees (compilation : SourceOriginCompilation) (accepted : Bool)
+    (root : String) (fuel : Nat) (files : List (Pair (List Nat) (List Nat))) : Bool :=
+  let (MkPair result state) := source_origin_compilation_original compilation in
+  let (MkPair reference original) := source_origin_compilation_original
+    (compile_checked_units_with_source_origins fuel (prim_string_to_char_codes root) files) in
+  andb(incremental_intern_state_equal state original, match result with
+  | SourceOk packet => match reference with
+    | SourceErr _ => False | SourceOk other => andb(accepted, incremental_test_programs packet other) end
+  | SourceErr failure => match reference with
+    | SourceOk _ => False | SourceErr before => andb(notb accepted, incremental_test_errors failure before) end
+  end);
+
+private def incremental_test_span (compilation : SourceOriginCompilation) (file name : String)
+    (begin finish : Nat) : Bool :=
+  let (MkPair _ state) := source_origin_compilation_original compilation in
+  let (MkIntern names _ _ _) := state in
+  if let Right metadata := source_origin_compilation_metadata compilation then
+    if let Just unit := pipeline_literal_id state (prim_string_to_char_codes file) then
+      if let Just identifier := source_lookup_id names (prim_string_to_char_codes name) then
+      let (SourceOriginMetadataOf locations _) := metadata in let (MkPair _ rows) := locations in
+      if let Just envelope := source_origin_occurrence unit (MkPair Nat Nat 0 identifier) rows then
+        let (OriginalEnvelopeOf span generated) := envelope in
+        notb generated && source_slot_equal span (MkPair Nat Nat begin finish)
+      else False else False else False else False;
+
+private def incremental_test_reuse : List Test :=
+  let root := "import \"dep.ouro\"; def item : Token := Hit;" in
+  let dependency := "inductive Token : Type := | Hit : Token;" in
+  let files := incremental_test_files root dependency in
+  let run (cache : SourceUnitCache) := incremental_test_request cache "main.ouro" incremental_test_fuel in
+  let agrees (result : SourceOriginCompilation) (accepted : Bool) :=
+    incremental_test_agrees result accepted "main.ouro" incremental_test_fuel in
+  let (MkPair cold initial) := run empty_source_unit_cache files in
+  let (MkPair warm repeated) := run cold files in
+  let shifted := incremental_test_files "--x\nimport \"dep.ouro\"; def item : Token := Hit;" dependency in
+  let (MkPair changed edited) := run warm shifted in
+  let changed_name := incremental_test_files "import \"dep.ouro\"; def keep : Token := Hit;" dependency in
+  let (MkPair renamed replacement) := run warm changed_name in
+  let (MkPair limited exhausted) := incremental_test_request warm "main.ouro" 1 files in
+  let (MkPair rerooted other) := incremental_test_request warm "missing.ouro" incremental_test_fuel files in
+  let reverse_files := reverse_lin (Pair (List Nat) (List Nat)) files in
+  let (MkPair moved reordered) := run warm reverse_files in
+  [assert_true "first request matches a fresh compilation" (incremental_test_hits cold 0 0 && agrees initial True files),
+   assert_true "repeated request reuses two modules in both phases"
+     (incremental_test_hits warm 2 2 && agrees repeated True files),
+   assert_true "a comment edit reuses the dependency and updates original byte spans"
+     (incremental_test_hits changed 1 1 && agrees edited True shifted &&
+      incremental_test_span initial "main.ouro" "item" 19 43 && incremental_test_span edited "main.ouro" "item" 23 47),
+   assert_true "an equal-width rename invalidates the dependent intern state"
+     (incremental_test_hits renamed 1 0 && agrees replacement True changed_name),
+   assert_true "parser fuel is part of the cache key"
+     (incremental_test_hits limited 2 0 && incremental_test_agrees exhausted False "main.ouro" 1 files),
+   assert_true "the root is resolved again after a complete cache hit"
+     (incremental_test_hits rerooted 2 2 && incremental_test_agrees other False "missing.ouro" incremental_test_fuel files),
+   assert_true "moved modules use the current registry and intern order"
+     (let (MkPair _ parsed_hits) := source_unit_cache_hits moved in
+      eqNat parsed_hits 0 && agrees reordered True reverse_files)];
+
+private def incremental_test_failures : List Test :=
+  let root := "import \"dep.ouro\"; def item : Token := Hit;" in
+  let valid := "inductive Token : Type := | Hit : Token; def hidden : Token := Hit;" in
+  let invalid := "inductive Token : Type := | Hit : Token; def hidden : Token := Type;" in
+  let files := incremental_test_files root valid in
+  let broken := incremental_test_files root invalid in
+  let run (cache : SourceUnitCache) := incremental_test_request cache "main.ouro" incremental_test_fuel in
+  let agrees (result : SourceOriginCompilation) (accepted : Bool) :=
+    incremental_test_agrees result accepted "main.ouro" incremental_test_fuel in
+  let (MkPair baseline _) := run empty_source_unit_cache files in
+  let (MkPair rejected error) := run baseline broken in
+  let (MkPair again same_error) := run rejected broken in
+  let (MkPair _ repaired) := run again files in
+  let malformed := incremental_test_files root "inductive Token : Type := | Hit : Token; def broken : Token := ;" in
+  let (MkPair parse_failed parse_error) := run baseline malformed in
+  let (MkPair _ after_syntax_error) := run parse_failed files in
+  let missing := [compiler_test_unit "main.ouro" root] in
+  let (MkPair _ missing_error) := run baseline missing in
+  let malformed_import := incremental_test_files "import \"dep.ouro\" exposing (;" valid in
+  let (MkPair prep_failed prep_error) := run baseline malformed_import in
+  let (MkPair _ after_bad_import) := run prep_failed files in
+  [assert_true "an invalid unused imported body is checked after an edit" (agrees error False broken),
+   assert_true "a complete cache hit still rejects an invalid imported body"
+     (incremental_test_hits again 2 2 && agrees same_error False broken),
+   assert_true "replacing a rejected dependency restores acceptance" (agrees repaired True files),
+   assert_true "syntax failure preserves the original error and allows a later repair"
+     (agrees parse_error False malformed && agrees after_syntax_error True files),
+   assert_true "an old dependency cannot satisfy a removed import" (agrees missing_error False missing),
+   assert_true "a malformed import preserves the original error and allows a later repair"
+     (agrees prep_error False malformed_import && agrees after_bad_import True files)];
+
+private def incremental_test_records : Bool :=
+  let root := "import \"dep.ouro\"; def get (x : Box) : Token := x.value;" in
+  let dependency := "inductive Token : Type := | Hit : Token; record Box : Type where value : Token; end;" in
+  let source := incremental_test_files root dependency in
+  let changed := incremental_test_files root
+    "inductive Token : Type := | Hit : Token; record Box : Type where other : Token; end;" in
+  let run (cache : SourceUnitCache) := incremental_test_request cache "main.ouro" incremental_test_fuel in
+  let (MkPair baseline accepted) := run empty_source_unit_cache source in
+  let (MkPair after rejected) := run baseline changed in
+  let (MkPair prep_hits _) := source_unit_cache_hits after in
+  let collector_order := reverse_lin (Pair (List Nat) (List Nat)) source in
+  let edited_order := reverse_lin (Pair (List Nat) (List Nat)) changed in
+  let (MkPair moved reordered) := run baseline collector_order in
+  let (MkPair _ invalidated) := run moved edited_order in
+  eqNat prep_hits 0 && incremental_test_agrees accepted True "main.ouro" incremental_test_fuel source &&
+    incremental_test_agrees rejected False "main.ouro" incremental_test_fuel changed &&
+    incremental_test_agrees reordered True "main.ouro" incremental_test_fuel collector_order &&
+    incremental_test_agrees invalidated False "main.ouro" incremental_test_fuel edited_order;
+
+private def incremental_test_packets : List Test :=
+  let path := b"main.ouro" in
+  let dependency := "inductive Token : Type := | Hit : Token;" in
+  let files := reverse_lin (Pair (List Nat) (List Nat)) (incremental_test_files
+    "import \"dep.ouro\"; def item : Token := Hit;" dependency) in
+  let changed := reverse_lin (Pair (List Nat) (List Nat)) (incremental_test_files
+    "import \"dep.ouro\"; def other : Token := Hit;" dependency) in
+  let run (cache : SourceUnitCache) := compile_source_packet_cached cache incremental_test_fuel path in
+  let (MkPair first _) := run empty_source_unit_cache files in
+  let (MkPair warm repeated) := run first files in
+  let (MkPair edited packet) := run warm changed in
+  let (MkPair mapped annotated) := compile_source_units_cached edited incremental_test_fuel path files in
+  let (MkPair switched plain) := run mapped files in
+  let agrees (result : Pair (SourceResult CheckedSourcePacket) InternState)
+      (input : List (Pair (List Nat) (List Nat))) : Bool :=
+    let (MkPair checked state) := result in
+    let (MkPair expected fresh) := compile_checked_units_with_source_packet incremental_test_fuel path input in
+    incremental_intern_state_equal state fresh && match checked with
+      | SourceErr _ => False
+      | SourceOk actual => match expected with
+        | SourceErr _ => False | SourceOk wanted => incremental_test_programs actual wanted end end in
+  [assert_true "packet checks reuse the prepared and parsed modules"
+      (incremental_test_hits warm 2 2 && agrees repeated files),
+   assert_true "a changed packet root keeps the checked dependency syntax"
+      (incremental_test_hits edited 1 1 && agrees packet changed),
+   assert_true "a source map request cannot reuse a parse without locations"
+      (incremental_test_hits mapped 0 0 && incremental_test_span annotated "main.ouro" "item" 19 43),
+   assert_true "packet checks can resume after mapping a source"
+      (incremental_test_hits switched 0 0 && agrees plain files)];
+
+private def incremental_session_rejection (saved : EditUnitCheck) (fuel : Nat)
+    (files : List (Pair (List Nat) (List Nat))) : Bool :=
+    let path := b"main.ouro" in
+    match check_units_in_session (Just EditUnitCheck saved) fuel path files with
+    | COk _ => False
+    | CErr error => match compile_checked_units fuel path files with
+      | COk _ => False
+      | CErr expected => let (ErrCode code detail) := error in let (ErrCode wanted position) := expected in
+          eqNat code wanted && eqNat detail position
+      end
+    end;
+
+private def incremental_test_session : List Test :=
+    let fuel := incremental_test_fuel in
+    let dependency := "inductive Token : Type := | Hit : Token | Miss : Token;" in
+    let root := "import \"dep.ouro\"; def prior : Token := Hit; def item : Token := Hit;" in
+    let changed := "import \"dep.ouro\"; def prior : Token := Miss; def item : Token := Hit;" in
+    let latest := "import \"dep.ouro\"; def prior : Token := Miss; def item : Token := Miss;" in
+    let shorter := "import \"dep.ouro\"; def prior : Token := Miss;" in
+    let inputs (source dep : String) : List (Pair (List Nat) (List Nat)) :=
+      [compiler_test_unit "dep.ouro" dep, compiler_test_unit "main.ouro" source] in
+    let run (before : Maybe EditUnitCheck) (limit : Nat) (source : String) : CompResult (Pair EditUnitCheck Nat) :=
+      check_units_in_session before limit b"main.ouro" (inputs source dependency) in
+    match run (Nothing EditUnitCheck) fuel root with
+    | CErr _ => [assert_true "the first snapshot must pass" False]
+    | COk initial => let (MkPair baseline cold) := initial in
+      match run (Just EditUnitCheck baseline) fuel changed with
+      | CErr _ => [assert_true "a valid edit must pass" False]
+      | COk edited => let (MkPair saved earlier) := edited in
+        let next := run (Just EditUnitCheck saved) fuel latest in
+        let new_budget := run (Just EditUnitCheck saved) (S fuel) changed in
+        let broken := inputs changed (str_concat dependency " def hidden : Token := Type;") in
+        let ordinary := str_concat changed " axiom opaque : Token; def sample : Token := opaque;" in
+        let staged := str_concat changed " axiom opaque : Token; static def sample : Token := opaque;" in
+        [assert_true "a new edit session starts with zero reused declarations" (eqNat cold 0),
+         assert_true "an edit after an unchanged dependency reuses its declarations" (ltb_nat 0 earlier),
+         assert_true "the next edit reuses a declaration checked after the first snapshot"
+           (match next with | CErr _ => False | COk checked => ltb_nat earlier (snd EditUnitCheck Nat checked) end),
+         assert_true "restoring a deleted tail reuses only the shorter snapshot"
+           (match run (Just EditUnitCheck saved) fuel shorter with | CErr _ => False
+            | COk removed => let (MkPair checkpoint count) := removed in
+                match run (Just EditUnitCheck checkpoint) fuel changed with | CErr _ => False
+                | COk restored => ltb_nat earlier count && eqNat count (snd EditUnitCheck Nat restored) end
+            end),
+         assert_true "a new fuel budget checks the snapshot again"
+           (match new_budget with | CErr _ => False | COk checked => eqNat (snd EditUnitCheck Nat checked) 0 end),
+         assert_true "an invalid unused import returns the fresh checker failure" (incremental_session_rejection saved fuel broken),
+         assert_true "an unchanged declaration plan still checks newly static values"
+           (match run (Just EditUnitCheck saved) fuel ordinary with | CErr _ => False
+            | COk checked => incremental_session_rejection (fst EditUnitCheck Nat checked) fuel (inputs staged dependency) end),
+         assert_true "an exhausted edit session reports the fresh resource failure"
+           (incremental_session_rejection saved 1 (inputs root dependency))]
+      end
+    end;
+
+private def incremental_test_io_edit : List Test :=
+  let dependency := "inductive Token : Type := | Hit : Token; axiom IO : Type -> Type; axiom io_bind : (A : Type) -> (B : Type) -> IO A -> (A -> IO B) -> IO B; axiom initial : IO Token; axiom keep : Token -> IO Token; def read_value : IO Token := initial;" in
+  let inputs (body : String) : List (Pair (List Nat) (List Nat)) :=
+    incremental_test_files (str_concat "import \"dep.ouro\"; def result : IO Token := " body) dependency in
+  let fuel := incremental_test_fuel in let path := b"main.ouro" in
+  match check_units_before_edit fuel path (inputs "read_value;") with
+  | CErr _ => [assert_true "the initial IO program must pass" False]
+  | COk saved =>
+      let accepted := inputs "do let! item := read_value; keep item;" in
+      let rejected := inputs "do let! item := read_value; keep Type;" in
+      [assert_true "an edited IO bind produces the same checked program as a cold check"
+         (match check_units_after_edit saved fuel path accepted, compile_checked_units fuel path accepted with
+          | COk actual, COk expected => incremental_test_checked_programs actual expected
+          | COk _, CErr _ => False | CErr _, COk _ => False | CErr _, CErr _ => False end),
+       assert_true "an invalid edited IO bind reports the cold failure and declaration"
+         (incremental_session_rejection saved fuel rejected)]
+  end;
+
+def main : IO Unit := test_run (flatten Test [incremental_test_reuse, incremental_test_failures,
+  incremental_test_packets, incremental_test_session, incremental_test_io_edit,
+  [assert_true "a changed record owner invalidates the importer's preprocessing" incremental_test_records]]);

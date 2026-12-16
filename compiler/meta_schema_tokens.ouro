@@ -1,0 +1,103 @@
+import "meta_model.ouro";
+
+def meta_schema_lex (src : List Nat) : Maybe (Pair InternState (List Token)) :=
+    if let LexOk tokens state := lex_all (add 512 (length Nat src)) src then
+      Just (Pair InternState (List Token)) (MkPair InternState (List Token) state (init Token tokens))
+    else Nothing (Pair InternState (List Token));
+
+-- The bootstrap compiler copies an if-let fallback into each unmatched branch.
+private def meta_nested_depth (t : Token) (depth : Nat) : Nat :=
+    match t with
+    | TLparen => S depth | TBraceL => S depth | TBracketL => S depth
+    | TRparen => sub depth 1 | TBraceR => sub depth 1 | TBracketR => sub depth 1
+    | TIdent _ => depth | TNat _ => depth | TKeyword _ => depth | TType _ => depth
+    | TColon => depth | TColonEq => depth | TArrow => depth | TFatArrow => depth | TBar => depth
+    | TSemi => depth | THole _ => depth | TString _ => depth | TComma => depth | TExclam => depth
+    | TEof => depth | TBind => depth | TPipe => depth | TDotDot => depth | TDotDotEq => depth
+    | TByteString _ => depth | TCoalesce => depth | TNumeric _ _ _ => depth
+    | TInterpolated _ _ _ => depth | TOperator _ _ => depth end;
+
+def meta_token_span (stop : Token -> Bool) (ts : List Token) : Pair (List Token) (List Token) :=
+    (fix scan (xs : List Token) (depth : Nat) (acc : List Token) : Pair (List Token) (List Token) :=
+      match xs with | Nil => MkPair (List Token) (List Token) (reverse_lin Token acc) []
+      | Cons t rest => let at_stop := if eqNat depth 0 then stop t else False in
+          if at_stop then MkPair (List Token) (List Token) (reverse_lin Token acc) xs
+          else scan rest (meta_nested_depth t depth) (Cons Token t acc)
+      end) ts 0 [];
+
+def meta_token_cut (stop : Token -> Bool) (ts : List Token) : Maybe (Pair (List Token) (List Token)) :=
+    let (MkPair front after) := meta_token_span stop ts in
+    match (after : List Token) with | Nil => Nothing (Pair (List Token) (List Token))
+    | Cons _ rest => Just (Pair (List Token) (List Token)) (MkPair (List Token) (List Token) front rest) end;
+
+def meta_token_colon (t : Token) : Bool := if let TColon := t then True else False;
+def meta_token_open (t : Token) : Bool := if let TLparen := t then True else False;
+def meta_token_close (t : Token) : Bool := if let TRparen := t then True else False;
+def meta_token_arrow (t : Token) : Bool := if let TArrow := t then True else False;
+def meta_token_bar (t : Token) : Bool := if let TBar := t then True else False;
+def meta_token_semi (t : Token) : Bool := if let TSemi := t then True else False;
+
+private def meta_token_word (state : InternState) (bound : List (List Nat)) (t : Token) : Maybe (List Nat) :=
+    let absent := Nothing (List Nat) in
+    match t with
+    | TType level => if eqNat level 0 then Just (List Nat) b"Type" else absent
+    | TIdent id => let word := lexer_intern_name_bytes state id in
+      if notb (meta_identifier word) then absent
+      else if name_in word bound then absent else Just (List Nat) word
+    | TNat _ => absent | TKeyword _ => absent | TColon => absent | TColonEq => absent
+    | TArrow => absent | TFatArrow => absent | TBar => absent | TLparen => absent | TRparen => absent
+    | TSemi => absent | THole _ => absent | TString _ => absent | TComma => absent
+    | TBraceL => absent | TBraceR => absent | TExclam => absent | TEof => absent | TBind => absent
+    | TPipe => absent | TBracketL => absent | TBracketR => absent | TDotDot => absent | TDotDotEq => absent
+    | TByteString _ => absent | TCoalesce => absent | TNumeric _ _ _ => absent
+    | TInterpolated _ _ _ => absent | TOperator _ _ => absent end;
+
+def meta_join_type (words : List (List Nat)) : List Nat := flatten Nat (intersperse (List Nat) [32] words);
+
+def meta_token_type (state : InternState) (bound : List (List Nat)) (ts : List Token) : Maybe (List Nat) :=
+    let words := (fix scan (fuel : Nat) (xs : List Token) (acc : List (List Nat)) : Maybe (List (List Nat)) :=
+      match xs with | Nil => if nullb (List Nat) acc then Nothing (List (List Nat)) else Just (List (List Nat)) acc
+      | Cons t rest => match fuel with | Z => Nothing (List (List Nat))
+        | S next => if meta_token_open t then match meta_token_cut meta_token_close rest with
+            | Nothing => Nothing (List (List Nat))
+            | Just group => let (MkPair inner after) := group in match scan next inner [] with
+              | Nothing => Nothing (List (List Nat))
+              | Just part => let fits := if nullb (List Nat) acc then True else eqNat (length (List Nat) part) 1 in
+                  if fits then scan next after (append (List Nat) part acc) else Nothing (List (List Nat)) end end
+          else match meta_token_word state bound t with | Nothing => Nothing (List (List Nat))
+            | Just word => scan next rest (Cons (List Nat) word acc) end
+        end end) 96 ts [] in
+    match (words : Maybe (List (List Nat))) with | Nothing => Nothing (List Nat)
+    | Just result => if nullb (List Nat) (drop (List Nat) 32 result) then
+        Just (List Nat) (meta_join_type (reverse_lin (List Nat) result)) else Nothing (List Nat) end;
+
+private def meta_group_names (state : InternState) (ts : List Token) : Maybe (List (List Nat)) :=
+    (fix scan (fuel : Nat) (xs : List Token) (acc : List (List Nat)) : Maybe (List (List Nat)) :=
+      match xs with | Nil => if nullb (List Nat) acc then Nothing (List (List Nat))
+          else Just (List (List Nat)) (reverse_lin (List Nat) acc)
+      | Cons t rest => match fuel with | Z => Nothing (List (List Nat))
+        | S next => if let TIdent id := (t : Token) then let word := lexer_intern_name_bytes state id in
+            if notb (meta_identifier word) then Nothing (List (List Nat))
+            else if name_in word acc then Nothing (List (List Nat)) else scan next rest (Cons (List Nat) word acc)
+          else Nothing (List (List Nat))
+        end end) 256 ts [];
+
+def meta_token_binder (state : InternState) (bound : List (List Nat)) (inner : List Token)
+    : Maybe (Pair (List (List Nat)) (List Nat)) :=
+    let absent := Nothing (Pair (List (List Nat)) (List Nat)) in
+    match meta_token_cut meta_token_colon inner with | Nothing => absent
+    | Just group => let (MkPair labels typ) := group in
+      match meta_group_names state labels with | Nothing => absent
+      | Just names => mapMaybe (List Nat) (Pair (List (List Nat)) (List Nat))
+          (MkPair (List (List Nat)) (List Nat) names) (meta_token_type state bound typ) end end;
+
+def meta_private_labels (state : InternState) (ts : List Token) : Maybe (List (List Nat)) :=
+    let names := (fix scan (xs : List Token) (depth : Nat) (acc : List (List Nat)) : List (List Nat) :=
+      match xs with | Nil => acc | Cons t rest =>
+        let more := if eqNat depth 0 then
+            if let TIdent id := (t : Token) then if let Cons following _ := (rest : List Token) then
+                if meta_token_colon following then Cons (List Nat) (lexer_intern_name_bytes state id) acc else acc
+              else acc else acc
+          else acc in
+        scan rest (meta_nested_depth t depth) more end) ts 0 [] in
+    if nullb (List Nat) (drop (List Nat) 256 names) then Just (List (List Nat)) names else Nothing (List (List Nat));

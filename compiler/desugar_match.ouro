@@ -1,6 +1,6 @@
 -- @entry desugar_file
 
-import "base.ouro", "../std/data.ouro", "../std/listx.ouro", "ast.ouro";
+import "base.ouro", "../std/data.ouro", "../std/listx.ouro", "ast.ouro", "expr_names.ouro", "match_rows.ouro";
 
 def hundred : Nat := mul ten ten;
 def bigFuel : Nat := mul hundred hundred;
@@ -187,45 +187,46 @@ def entryBody (e : Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr)) : E
     let (MkPair _ payload) := e in
     let (MkPair _ body) := payload in body;
 
-def pickCanonAt (i : Nat) (entries : List (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr))) : Nat :=
-    (fix go (es : List (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr))) : Nat :=
-        match es with
-        -- Every row discards this field. Keep the parser's anonymous binder.
-        | Nil => Z
-        | Cons e es' => if let S n' := compiler_nth_nat(i, entryVars e) then S n' else go es'
-        end) entries;
+private def match_field_is_named (column : Nat) (entries : List (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr)))
+    : Bool :=
+    any (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr))
+      (fun (entry : Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr)) =>
+        notb (eqNat (compiler_nth_nat column (entryVars entry)) Z)) entries;
 
-def tabulateCanon (n : Nat) (entries : List (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr))) : List Nat :=
-    (fix go (k : Nat) (i : Nat) : List Nat :=
-        if let S k' := k then Cons(Nat, pickCanonAt i entries, go(k', S i)) else Nil Nat) n Z;
+private def match_field_names (first : Nat) (entries : List (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr)))
+    : List Nat :=
+    match entries with | Nil => Nil Nat | Cons entry _ =>
+      (fix fields (variables : List Nat) (column fresh : Nat) : List Nat := match variables with
+        | Nil => Nil Nat
+        | Cons _ rest =>
+            let name : Nat := if match_field_is_named column entries then fresh else Z in
+            Cons Nat name (fields rest (S column) (S fresh))
+        end) (entryVars entry) Z first
+    end;
 
-def canonicalVars (entries : List (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr))) : List Nat :=
-    if let Cons e _ := entries then tabulateCanon(length(Nat, entryVars e), entries) else Nil Nat;
-
-def buildSubst : List Nat -> List Nat -> List (Pair Nat Nat) :=
-  fix buildSubst (vars : List Nat) (canon : List Nat) : List (Pair Nat Nat) :=
-    if let Cons v vs := vars then
-      if let Cons c cs := canon then
-        if eqNat v Z then buildSubst vs cs
-        else if eqNat v c then buildSubst vs cs
-        else Cons (Pair Nat Nat) (MkPair Nat Nat v c) (buildSubst vs cs)
-      else Nil (Pair Nat Nat)
-    else Nil (Pair Nat Nat);
+def buildSubst (variables canonical : List Nat) : List (Pair Nat Nat) :=
+    (fix collect (names fresh : List Nat) (scope : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
+      if let Cons name rest := names then if let Cons id ids := fresh then
+        let next := if eqNat name Z then scope else Cons (Pair Nat Nat) (MkPair Nat Nat name id) scope in
+        collect rest ids next
+      else scope else scope) variables canonical [];
 
 def entriesToRows (fuel : Nat) (canon : List Nat) (entries : List (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr))) : List (Pair (List (Pair Nat (List Nat))) Expr) :=
     (fix go (es : List (Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr)))
         : List (Pair (List (Pair Nat (List Nat))) Expr) :=
         if let Cons e es' := es then
-          let subst : List (Pair Nat Nat) := buildSubst (entryVars e) canon in
+          let patterns : List (Pair Nat (List Nat)) := entryRest e in
+          let subst : List (Pair Nat Nat) := removeMany (rowBound patterns) (buildSubst (entryVars e) canon) in
           let body : Expr := entryBody e in
           let renamed : Expr := if let Nil := subst then body else rename_expr fuel subst body in
           Cons (Pair(List (Pair(Nat, List Nat)), Expr))
-            (MkPair (List (Pair(Nat, List Nat))) Expr (entryRest e) renamed) (go es')
+            (MkPair (List (Pair(Nat, List Nat))) Expr patterns renamed) (go es')
         else Nil (Pair(List (Pair(Nat, List Nat)), Expr))) entries;
 
-def desugar_match :
-    Nat -> List Expr -> List (Pair (List (Pair Nat (List Nat))) Expr) -> Expr :=
-  fix desugar_match (fuel : Nat) (scruts : List Expr)
+-- Nested columns reserve disjoint field names. Sibling branches can reuse them.
+private def desugar_match_columns (rename_fuel : Nat) :
+    Nat -> Nat -> List Expr -> List (Pair (List (Pair Nat (List Nat))) Expr) -> Expr :=
+  fix columns (fuel first : Nat) (scruts : List Expr)
     (rows : List (Pair (List (Pair Nat (List Nat))) Expr)) : Expr := match fuel with
     | Z => EHole (Nothing Nat)
     | S fuel' => match scruts with
@@ -234,7 +235,8 @@ def desugar_match :
               let (MkPair pats body) := r in
               if let Nil := pats then body else EHole (Nothing Nat)
             else EHole (Nothing Nat)
-        | Cons s rest_sc => match rest_sc with | Nil => EMatch(s, build_branches rows)
+        | Cons s rest_sc => match rest_sc with | Nil => match build_branches rows with
+              | Nothing => EHole (Nothing Nat) | Just branches => EMatch s branches end
             | Cons _ _ =>
                 let groups : List (Pair Nat (List (Pair (List Nat)
                       (Pair (List (Pair Nat (List Nat))) Expr)))) :=
@@ -245,15 +247,22 @@ def desugar_match :
                       : Expr :=
                       if let Cons g gs' := gs then
                         let (MkPair ctor entries) := g in
-                        let canon : List Nat := canonicalVars entries in
+                        let canon : List Nat := match_field_names first entries in
                         let nested : List (Pair (List (Pair Nat (List Nat))) Expr) :=
-                          entriesToRows fuel' canon entries in
-                        let body : Expr := desugar_match fuel' rest_sc nested in
+                          entriesToRows rename_fuel canon entries in
+                        let body : Expr := columns fuel' (add (length Nat canon) first) rest_sc nested in
                         EBranch(Cons Nat ctor canon, body, go gs')
                       else ENoBranch) groups)
             end
         end
     end;
+
+def desugar_match (fuel : Nat) (scruts : List Expr) (rows : List (Pair (List (Pair Nat (List Nat))) Expr)) : Expr :=
+    if valid_match_rows (length Expr scruts) rows then match spread_max_expr (S fuel) (EMultiMatch scruts rows) with
+      | Nothing => EHole (Nothing Nat)
+      | Just maximum => desugar_match_columns fuel fuel (S maximum) scruts rows
+      end
+    else EHole (Nothing Nat);
 
 -- One arm per Expr constructor, so the branch count follows the surface AST.
 -- @bound(cyclo <= 64)

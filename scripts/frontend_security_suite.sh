@@ -123,6 +123,8 @@ expect_lex_reject preprocess-error "$FIXTURES/record-malformed.ouro" 999999 'OUR
 expect_lex_reject resolve-error "$FIXTURES/id.ouro" 999999 'CErr code=92' \
 	--unit "$FIXTURES/other.ouro"
 
+"$PYTHON" "$ROOT/scripts/frontend_directive_diagnostics.py" "$COMPILER" "$OUT/directive-diagnostics"
+
 # These inputs establish a false source-scanner accusation independently of
 # the typed transport. The public producer must retain raw refusal and owner.
 TRACE_INPUTS="$OUT/lower-owner"

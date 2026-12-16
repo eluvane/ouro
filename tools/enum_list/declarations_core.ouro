@@ -1,0 +1,147 @@
+import "inspect.ouro", "../../std/string.ouro";
+
+private def enum_decl_numeral (natural : Nat) : Nat -> CoreTerm :=
+    fix numeral (value : Nat) : CoreTerm := match value with
+    | Z => CConstruct natural 0 0
+    | S predecessor => CApp (CConstruct natural 1 0) (numeral predecessor)
+    end;
+
+-- Check the referenced list and length function before evaluating their result.
+private def enum_decl_total (fuel : Nat) (entries : List Entry) (family values counter count : Nat)
+    (target : Entry) : Either EnumListError Unit :=
+    let invalid := Left EnumListError Unit EnumListBody in
+    match primitive_role_ref PrimitiveNatRole (primitive_roles_environment entries) with
+    | Left _ => Left EnumListError Unit EnumListRole
+    | Right nat_type => if let CInd natural := (nat_type : CoreTerm) then
+        if let MkEntry _ typ optional := target then
+          if let Just body := (optional : Maybe CoreTerm) then
+            let expected := CApp (CApp (CConst counter) (CInd family)) (CConst values) in
+            if eqTerm 1 nat_type typ && eqTerm 3 expected body then
+              match conv_checked_limited_indexed (minNat fuel 200000) fuel (check_environment_from_entries entries)
+                  body (enum_decl_numeral natural count) with
+              | Normalized yes => if yes then Right EnumListError Unit MkUnit else invalid
+              | NormalizeExhausted => Left EnumListError Unit EnumListLimit
+              | NormalizeMalformed _ => invalid
+              end
+            else invalid
+          else invalid
+        else invalid
+      else Left EnumListError Unit EnumListRole
+    end;
+
+private def enum_decl_lookup (state : InternState) (name : List Nat) : Either EnumListError Nat :=
+    let (MkIntern names _ _ _) := state in
+    match source_lookup_id names name with | Nothing => Left EnumListError Nat EnumListOwner
+    | Just found => Right EnumListError Nat found end;
+
+private def enum_decl_length_id (packet : CheckedSourcePacket) (rows : List OwnedSourceOccurrence)
+    (state : InternState) : Either EnumListError Nat :=
+    match pipeline_literal_id state (str_codes "std/prelude.ouro") with
+    | Nothing => Left EnumListError Nat EnumListOwner
+    | Just prelude => let? (Left, Right) : Either EnumListError Nat do
+        let name : Nat := (enum_decl_lookup state (str_codes "length"))?;
+        let found : EnumListBinding := (enum_list_bind packet rows prelude 0 name)?;
+        let counter : Nat := (let (EnumListBindingOf _ entry _) := found in
+          if let MkEntry id _ body := (entry : Entry) then
+            if let Just _ := (body : Maybe CoreTerm) then Right EnumListError Nat id
+            else Left EnumListError Nat EnumListBody
+          else Left EnumListError Nat EnumListBody)?;
+        counter
+      end
+    end;
+
+private def enum_decl_resolution (A : Type) (result : ResolveResult A) : Either EnumListError A :=
+    match result with
+    | RErr _ _ => Left EnumListError A EnumListOwner
+    | ROk value => Right EnumListError A value
+    end;
+
+private def enum_decl_names_in_scope (units : List SrcUnit) (imports : List (Pair (List Nat) ImpReg))
+    (state : InternState) (root : Nat) (requested : List Nat) : Either EnumListError Unit :=
+    let? (Left, Right) : Either EnumListError Unit do
+      let reached : List Nat := (enum_decl_resolution (List Nat) (resolve_import_paths units root))?;
+      let aliases : List ModuleAliasUnit := (enum_decl_resolution (List ModuleAliasUnit) (module_alias_units state imports))?;
+      let seeds := module_seed_units units reached;
+      let isolate := module_has_reached_selection reached aliases || module_has_private reached units;
+      let built : Pair (List ModuleMember) InternState := (enum_decl_resolution (Pair (List ModuleMember) InternState)
+        (module_members state root reached (module_conflict_names seeds) seeds units isolate))?;
+      let members := fst (List ModuleMember) InternState built;
+      let exports : List ModuleExports := (enum_decl_resolution (List ModuleExports)
+        (module_export_cache units reached aliases members (snd (List ModuleMember) InternState built)))?;
+      (match module_exports_for root exports with
+       | Nothing => Left EnumListError Unit EnumListOwner
+       | Just visible => let free (name : Nat) : Bool := match module_scope_decision root name members visible with
+           | ModuleAbsent => True | ModuleFound _ | ModuleAmbiguous => False end in
+           if all Nat free requested then Right EnumListError Unit MkUnit else Left EnumListError Unit EnumListTarget
+       end)?
+    end;
+
+def enum_decl_check_names (fuel : Nat) (files : EnumListFiles) (path : List Nat) (requested : List (List Nat))
+    : Either EnumListError Unit :=
+    match preprocess_file_list_for path preprocess_imports_reg preprocess_records_reg files with
+    | FilesPrepErr _ _ => Left EnumListError Unit EnumListOwner
+    | FilesPrepOk sources imports => match parse_units lex_go_import intern_string driver_parse_file_visibility
+          fuel empty_intern sources with
+      | UsErr _ _ _ => Left EnumListError Unit EnumListOwner
+      | UsOk units state =>
+        let (MkPair root start) := intern_string state (canon_path [] path) in
+        let add_name (pair : Pair (List Nat) InternState) (name : List Nat) : Pair (List Nat) InternState :=
+          let (MkPair ids previous) := pair in
+          let (MkPair id next) := intern_ident previous name in
+          MkPair (List Nat) InternState (Cons Nat id ids) next in
+        let (MkPair ids final_state) := foldl (List Nat) (Pair (List Nat) InternState) add_name
+          (MkPair (List Nat) InternState [] start) requested in
+        enum_decl_names_in_scope units imports final_state root ids
+      end
+    end;
+
+def enum_decl_check_pair (fuel unit : Nat) (state : InternState) (packet : CheckedSourcePacket)
+    (rows : List OwnedSourceOccurrence) (family : EnumListBinding) (values total : List Nat)
+    (expected_first expected_last : Nat) : Either EnumListError Unit :=
+    let (EnumListBindingOf source family_entry _) := family in
+    let entries := checked_program_entries (checked_source_packet_program packet) in
+    let invalid := Left EnumListError Unit EnumListTarget in
+    let? (Left, Right) : Either EnumListError Unit do
+      let counter : Nat := (enum_decl_length_id packet rows state)?;
+      let list_name : Nat := (enum_decl_lookup state values)?;
+      let count_name : Nat := (enum_decl_lookup state total)?;
+      let first : EnumListBinding := (enum_list_bind packet rows unit 0 list_name)?;
+      let second : EnumListBinding := (enum_list_bind packet rows unit 0 count_name)?;
+      let checked : Unit := (let (EnumListBindingOf _ list_entry list_span) := first in
+        let (EnumListBindingOf _ count_entry count_span) := second in
+        let (MkPair start stop) := list_span in
+        let (MkPair next finish) := count_span in
+        if eqNat start expected_first && ltb_nat stop next && eqNat finish expected_last then
+          if let MkIndEntry type_id _ := (family_entry : Entry) then
+            if let MkEntry list_id _ _ := (list_entry : Entry) then
+              match enum_list_core entries family_entry list_entry source with
+              | Left error => Left EnumListError Unit error
+              | Right core => let (EnumListCoreOf names mismatch) := core in
+                match mismatch with
+                | Just position => Left EnumListError Unit (EnumListMismatch position)
+                | Nothing => enum_decl_total fuel entries type_id list_id counter (length Nat names) count_entry
+                end
+              end
+            else invalid
+          else invalid
+        else invalid)?;
+      checked
+    end;
+
+def enum_decl_check_functions (unit first past : Nat) (state : InternState) (packet : CheckedSourcePacket)
+    (rows : List OwnedSourceOccurrence) (requested : List (List Nat)) : Either EnumListError Unit :=
+    (fix check (names : List (List Nat)) (previous : Nat) : Either EnumListError Unit := match names with
+      | Nil => if eqNat previous past then Right EnumListError Unit MkUnit else Left EnumListError Unit EnumListSpan
+      | Cons name rest => let? (Left, Right) : Either EnumListError Unit do
+          let id : Nat := (enum_decl_lookup state name)?;
+          let binding : EnumListBinding := (enum_list_bind packet rows unit 0 id)?;
+          (let (EnumListBindingOf _ entry span) := binding in
+           let (MkPair start stop) := span in
+           if (if eqNat previous first then eqNat start first else ltb_nat previous start) &&
+               ltb_nat start stop && leb_nat stop past then
+             if let MkEntry _ _ body := (entry : Entry) then
+               if let Just _ := (body : Maybe CoreTerm) then check rest stop else Left EnumListError Unit EnumListBody
+             else Left EnumListError Unit EnumListTarget
+           else Left EnumListError Unit EnumListSpan)?
+        end
+      end) requested first;

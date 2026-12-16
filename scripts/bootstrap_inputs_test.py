@@ -7,11 +7,14 @@ import gzip
 import io
 import json
 from pathlib import Path
+import shutil
 import tarfile
 import tempfile
 import unittest
 
 import bootstrap_inputs as inputs
+import refresh_bridge2 as bridge2
+from repo_support import hash_json, sha256_bytes
 
 
 class BootstrapInputTests(unittest.TestCase):
@@ -66,6 +69,64 @@ class BootstrapInputTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             inputs.unpack(output)
         self.assertEqual((output / next(iter(self.contents))).read_bytes(), next(iter(self.contents.values())))
+
+    def test_second_bridge_provenance_replays_in_an_empty_directory(self):
+        work = self.root / "original"
+        destination = self.root / "retained"
+        units = self.manifest["ordered_roots"]
+        graph = {name: [name] for name in units}
+        sources = {name: sha256_bytes(name.encode()) for name in units}
+
+        def write(path, data):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        for name in units:
+            write(work / "o" / name, name.encode())
+        manifest_bytes = (inputs.ROOT / inputs.MANIFEST).read_bytes()
+        selected = {"kind": "test.bootstrap", "archive_sha256": self.manifest["archive_sha256"],
+                    "stage0": {name: row["sha256"] for name, row in self.manifest["stage0"].items()},
+                    "manifest_sha256": sha256_bytes(manifest_bytes), "source_form": "original",
+                    "roots": units, "unit_graph": graph, "sources": sources}
+        snapshot = {"selected": selected, "key": hash_json(selected), "roots": {"p2": "o"},
+                    "bridge_graph": self.manifest["ordered_unit_graph"], "inputs": {"o/" + name: value for name, value in sources.items()}}
+        frozen = json.dumps(snapshot).encode()
+        write(work / "inputs.json", frozen)
+        phases = []
+        prior = None
+        for phase, binary in zip(("c0", "bridge", "p1", "p2"), bridge2.PHASE_BINARIES, strict=True):
+            blob = phase.encode()
+            write(work / binary, blob)
+            digest = sha256_bytes(blob)
+            phases.append({"phase": phase, "pass": True, "binary": binary, "binary_sha256": digest,
+                           "producer_sha256": prior, "all_current_roots_strictly_checked_before_use": True})
+            prior = digest
+        comparison = {}
+        for name in bridge2.GENERATED_C:
+            for phase in ("p1", "p2"):
+                write(work / "out" / phase / name, name.encode())
+            comparison[name] = {phase + "_sha256": sha256_bytes(name.encode()) for phase in ("p1", "p2")}
+        report = {"pass": True, "kind": selected["kind"], "changed_inputs": [], "inputs_sha256": sha256_bytes(frozen),
+                  "key": snapshot["key"], "phases": phases, "complete_generated_c_comparison": comparison}
+        write(work / "report.json", json.dumps(report).encode())
+        write(work / "unrelated.log", b"private host log")
+
+        manifest, archive = bridge2.candidate(work, inputs.ROOT)
+        bridge2.export_provenance(destination, work, inputs.ROOT, manifest, archive)
+        shutil.rmtree(work)
+        self.assertFalse((destination / "work/unrelated.log").exists())
+        bridge2.verify_provenance(destination, manifest, archive)
+        with self.assertRaisesRegex(ValueError, "destination already exists"):
+            bridge2.export_provenance(destination, work, inputs.ROOT, manifest, archive)
+        with self.assertRaisesRegex(ValueError, "differs from the selected bridge"):
+            bridge2.verify_provenance(destination, manifest, archive + b"x")
+        image = destination / "work" / bridge2.PHASE_BINARIES[-1]
+        image.write_bytes(b"other image")
+        with self.assertRaisesRegex(ValueError, "compiler image changed"):
+            bridge2.verify_provenance(destination, manifest, archive)
+        image.unlink()
+        with self.assertRaisesRegex(ValueError, "provenance members"):
+            bridge2.verify_provenance(destination, manifest, archive)
 
     def test_bridge2_reproduces_separately_and_rejects_a_legacy_member(self):
         output = self.root / "next"

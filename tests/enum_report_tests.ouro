@@ -1,0 +1,44 @@
+import "../tools/enum_list/provenance.ouro", "../std/test.ouro";
+import "../tools/analyze/hash.ouro" as Analyzer exposing (fnv1a64_codes, hex64_show);
+import "../std/num.ouro" as Numbers exposing (nat_range_count);
+
+private def enum_report_reply (request expected : String) (process : ProcResult) : Bool :=
+    match enum_list_reply request process with
+    | Left _ => str_null expected
+    | Right actual => notb (str_null expected) && str_eq actual expected
+    end;
+
+def enum_report_tests : List Test :=
+    let request := "enum-list local.ouro Kind all" in
+    let header := str_concat request "\nformat=ouro.enum-list-preview.v2\n" in
+    let summary := str_join "\n" [str_concat header "rule=enum-list.v1",
+      str_concat "snapshot.sha256=" (sha256 "inputs"), str_concat "candidate.sha256=" (sha256 "root"),
+      "original.compiler=accepted", "constructors=A", "original.body.bytes=[31,34)"] in
+    let body := str_concat summary "\nstate=unchanged\noriginal.property=matches\ndiff=empty" in
+    let frame := enum_list_frame body in
+    let message (text : String) : ProcResult := MkProcResult 0 text "" in
+    let output := message frame in
+    let refuses := enum_report_reply request "" in
+    let inventory (dependency : String) := enum_list_inventory "build" [
+      MkPair String String "dep.ouro" dependency, MkPair String String "local.ouro" "abc"] "abc" in
+    let known := inventory "one" in
+    [ assert_true "machine fingerprints agree with the analyzer on every byte"
+        (let bytes := Numbers.nat_range_count 0 256 in str_eq (enum_list_fingerprint (str_of_codes bytes))
+          (Analyzer.hex64_show (Analyzer.fnv1a64_codes bytes)))
+    , assert_true "a complete worker frame belongs to the requested root" (enum_report_reply request body output)
+    , assert_true "valid framing cannot replace the compiler verdict" (refuses (message (enum_list_frame header)))
+    , assert_true "a missing candidate verdict cannot publish a stale edit"
+        (refuses (message (enum_list_frame (str_concat summary "\nstate=stale\n-[ ]\n+[ A ]"))))
+    , assert_true "a second outcome cannot override the verified one"
+        (refuses (message (enum_list_frame (str_concat body "\nstate=stale"))))
+    , assert_true "a worker exit suppresses even a complete frame" (refuses (MkProcResult 1 frame ""))
+    , assert_true "worker stderr suppresses a result" (refuses (MkProcResult 0 frame "unexpected"))
+    , assert_true "a truncated worker frame cannot publish an edit" (refuses (message (str_take frame (sub (str_len frame) 1))))
+    , assert_true "an altered worker reply is rejected" (refuses (message (str_replace frame "empty" "other")))
+    , assert_true "a reply for another root cannot publish an edit" (enum_report_reply "other.ouro" "" output)
+    , assert_true "an import-only change alters the inventory" (notb (str_eq known (inventory "two")))
+    , assert_true "the candidate digest covers the exact bytes" (str_ends known
+        "candidate.sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    , assert_true "a missing build identity fails" (match enum_list_build "{}" with
+        | Left _ => True | Right _ => False end)
+    ];

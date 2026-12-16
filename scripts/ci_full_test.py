@@ -18,6 +18,7 @@ import ci_policy_receipt
 from ci_results import REPORT_KIND
 from compiler_shards import fixture_plan
 import kernel_scale
+import quality_shadow
 from repo_support import hash_json, sha256_file, write_json_atomic
 
 
@@ -67,7 +68,16 @@ class FullAdmissionTests(unittest.TestCase):
                     report["runner_python"] = python
                     rows[gate]["command"] = [python, "scripts/kernel_scale.py", "--profile", profile, "--out", f"_build/kernel_scale/{profile}"]
                     rows[gate]["kernel_scale_scope"] = {"kind": kernel_scale.REPORT_KIND, "profile": profile, "scope": "full",
-                                                      "cases": [list(case) for case in kernel_scale.expected_cases(profile)], "report_sha256": "5" * 64}
+                                                      "cases": [list(case) for case in kernel_scale.expected_cases(profile)],
+                                                      "contract_cases": [list(case) for case in kernel_scale.expected_cases(profile, "contracts")],
+                                                      "report_sha256": "5" * 64}
+            if "lint-clippy" in rows:
+                rows["lint-clippy"]["quality_cases"] = {
+                    "kind": quality_shadow.REPORT_KIND, "suite": "lint", "profile": "clippy", "github_sha": cls.sha,
+                    "status": "passed", "cases": {name: {"status": "passed", "expected_exit_code": code,
+                                                         "actual_exit_code": code, "elapsed_ms": 1}
+                                                  for name, code in quality_shadow.EXPECTED["lint"].items()},
+                }
             children = rows.keys() & ci_policy_receipt.PROFILES.keys()
             if "host-bound-inventory" in rows and children:
                 parent = "5" * 64

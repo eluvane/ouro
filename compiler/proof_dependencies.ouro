@@ -153,12 +153,8 @@ private def strict_proof_batch (poll : Nat -> CheckDirective) (environment : Che
           end
       end end;
 
--- Use the exact, closed checked term and its accepted declaration environment.
--- Normalization could remove uses in types or unused let values. Success lists
--- resolved declaration IDs in discovery order. The poll receives the number
--- of completed work items before each visit.
-def check_strict_proof_dependencies_with (poll : Nat -> CheckDirective) (fuel : Nat)
-    (environment : CheckEnvironment) (proof : CoreTerm) : Either StrictProofFailure (List Nat) :=
+private def strict_dependencies_from (poll : Nat -> CheckDirective) (fuel : Nat)
+    (environment : CheckEnvironment) (roots : List StrictProofWork) : Either StrictProofFailure (List Nat) :=
     let budget : Nat := minNat fuel checker_input_work_limit in
     (fix batches (guard : Nat) (remaining : Nat) (ordinal : Nat) (state : StrictProofState)
         : Either StrictProofFailure (List Nat) :=
@@ -170,7 +166,20 @@ def check_strict_proof_dependencies_with (poll : Nat -> CheckDirective) (fuel : 
               | Z => Left StrictProofFailure (List Nat) (StrictProofCheckFailure CheckResourceLimit)
               | S next => batches next left processed updated end
           end
-      end) budget budget 0 (StrictProofStateOf [StrictProofTerm 0 proof] EntryIndexEmpty (Nil Nat));
+      end) budget budget 0 (StrictProofStateOf roots EntryIndexEmpty (Nil Nat));
+
+-- Use the exact, closed checked term and its accepted declaration environment.
+-- Normalization could remove uses in types or unused let values. Success lists
+-- resolved declaration IDs in discovery order. The poll receives the number
+-- of completed work items before each visit.
+def check_strict_proof_dependencies_with (poll : Nat -> CheckDirective) (fuel : Nat)
+    (environment : CheckEnvironment) (proof : CoreTerm) : Either StrictProofFailure (List Nat) :=
+    strict_dependencies_from poll fuel environment [StrictProofTerm 0 proof];
+
+def check_strict_definition_dependencies (fuel : Nat) (environment : CheckEnvironment)
+    (typ body : CoreTerm) : Either StrictProofFailure (List Nat) :=
+    strict_dependencies_from (fun (_ordinal : Nat) => CheckContinue) fuel environment
+      [StrictProofTerm 0 typ, StrictProofTerm 0 body];
 
 def check_strict_proof_dependencies (fuel : Nat) (environment : CheckEnvironment)
     (proof : CoreTerm) : Either StrictProofFailure (List Nat) :=

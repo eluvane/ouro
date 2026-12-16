@@ -29,7 +29,7 @@ from local_scheduler import bounded_jobs
 from repo_support import filename_fragment
 from repo_support import hash_json
 from repo_support import read_json_object_or_none
-from repo_support import bind_relative_path, decode_source_text, relative_path, sha256_bytes, sha256_file, write_json_atomic
+from repo_support import bind_relative_path, c_toolchain_environment, decode_source_text, relative_path, sha256_bytes, sha256_file, write_json_atomic
 
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=False)
@@ -246,8 +246,13 @@ def cc_invocation(cc: str) -> list[str]:
 def compiler_id(cc: str, *, location: str | None = None) -> str:
     if location is None:
         location = shutil.which(cc) or (str(Path(cc).resolve()) if Path(cc).is_file() else cc)
-    version = output_or_empty(cc_invocation(cc) + ["--version"]).splitlines()[:2]
-    return json.dumps({"cc": cc, "path": location, "version": version}, sort_keys=True)
+    command = cc_invocation(cc)
+    version = output_or_empty(command + ["--version"]).splitlines()[:2]
+    identity = {"cc": cc, "path": location, "version": version, "executable_sha256": sha256_file(Path(location)),
+                "environment": c_toolchain_environment()}
+    if len(command) > 1:
+        identity["interpreter_sha256"] = sha256_file(Path(command[0]))
+    return json.dumps(identity, sort_keys=True)
 
 
 def profile_cflags(cfg: ResolvedConfig) -> List[str]:
@@ -468,6 +473,7 @@ def compile_c_object(
     obj_dir: Path,
     *,
     reuse_object: tuple[str, str] | None = None,
+    reuse_stamps: bool = True,
     find_ccache: Callable[[], str | None] | None = None,
 ) -> Tuple[Path, dict]:
     t0 = time.perf_counter()
@@ -477,7 +483,8 @@ def compile_c_object(
         raise SystemExit(f"BOOTSTRAP: FAIL missing {source_path}")
     source_key = path_key(src)
     display = source_label or source_key
-    candidates = [(target_name, None)] if reuse_object is None else [reuse_object, (target_name, None)]
+    candidates = [reuse_object] if reuse_stamps and reuse_object is not None else []
+    candidates.append((target_name, None))
     for candidate, expected_object_hash in candidates:
         flags_key = hash_json({"flags": flags, "target": candidate, "source": source_key, "label": display})
         obj = obj_dir / safe_obj_name(candidate, display, flags_key)
@@ -485,8 +492,11 @@ def compile_c_object(
         stamp = obj.with_suffix(".cmdhash")
         desired_cmd = [cc, *flags, "-MMD", "-MP", "-MF", str(dep), "-c", source_key, "-o", str(obj)]
         expected = command_hash(desired_cmd, cc_id)
-        object_hash, reason = compile_stamp_digest(obj, dep, stamp, expected, src,
-                                                   expected_object_hash=expected_object_hash)
+        if reuse_stamps:
+            object_hash, reason = compile_stamp_digest(obj, dep, stamp, expected, src,
+                                                       expected_object_hash=expected_object_hash)
+        else:
+            object_hash, reason = None, "cache_disabled"
         if object_hash is not None:
             elapsed = round(time.perf_counter() - t0, 6)
             log(cfg, f"CC-HIT {source_key}", verbose_only=True)
@@ -599,6 +609,8 @@ def link_c_objects(
     output: Path,
     link_flags: Sequence[str],
     link_libraries: Sequence[str] = (),
+    *,
+    reuse_stamps: bool = True,
 ) -> dict:
     t0 = time.perf_counter()
     exe = output if output.is_absolute() else ROOT / output
@@ -609,7 +621,10 @@ def link_c_objects(
     expected = command_hash(desired_cmd, cc_id)
     stamp = Path(str(exe) + ".cmdhash")
     stamp_fields = link_stamp_fields(cfg, exe)
-    output_hash, reason = link_stamp_digest(exe, stamp, expected, objects, expected_stamp_fields=stamp_fields)
+    if reuse_stamps:
+        output_hash, reason = link_stamp_digest(exe, stamp, expected, objects, expected_stamp_fields=stamp_fields)
+    else:
+        output_hash, reason = None, "cache_disabled"
     if output_hash is not None:
         elapsed = round(time.perf_counter() - t0, 6)
         log(cfg, f"LINK-HIT {rel(exe)}", verbose_only=True)
@@ -681,6 +696,7 @@ def build_c_executable(
     extra_cflags: Sequence[str] = (),
     source_cflags: Optional[Mapping[str, Sequence[str]]] = None,
     object_reuse: Mapping[str, tuple[str, str]] | None = None,
+    reuse_stamps: bool = True,
     link_flags: Sequence[str] = (),
     link_libraries: Sequence[str] = (),
     jobs: Optional[int] = None,
@@ -737,6 +753,7 @@ def build_c_executable(
                 compile_flags.get(label, common_flags),
                 object_dir,
                 find_ccache=find_ccache,
+                reuse_stamps=reuse_stamps,
                 **({"reuse_object": reuse_by_source[label]} if label in reuse_by_source else {}),
             ): idx
             for idx, (label, path) in scheduled
@@ -748,7 +765,8 @@ def build_c_executable(
             source_reports[idx] = report
     ordered_objects = [objects[i] for i, _ in indexed]
     ordered_reports = [source_reports[i] for i, _ in indexed]
-    link_report = link_c_objects(cfg, cc, cc_id, name, ordered_objects, output, link_flags, link_libraries)
+    link_report = link_c_objects(cfg, cc, cc_id, name, ordered_objects, output, link_flags, link_libraries,
+                                 reuse_stamps=reuse_stamps)
     compile_hits = sum(1 for r in ordered_reports if r.get("cache") == "hit")
     compile_misses = sum(1 for r in ordered_reports if r.get("cache") == "miss")
     slowest = sorted(
@@ -931,7 +949,7 @@ def run_build(args: argparse.Namespace) -> None:
     try:
         cfg = load_config(args)
         try:
-            with cache_build_access(cfg):
+            with cache_build_access(cfg), compiler_publication_lock(cfg.path("c_build_dir") / "ouro1"):
                 bootstrap_compiler.ensure_current_compiler(cfg, sys.modules[__name__], ROOT,
                                                           compact_sources=getattr(args, "compact_sources", False), **options)
         except (OSError, RuntimeError, ValueError) as error:
@@ -1078,6 +1096,11 @@ def cache_build_access(cfg: ResolvedConfig):
     if cfg.get_bool("cache_enabled"):
         return cache_access(cfg.path("cache_dir"))
     return nullcontext()
+
+
+def compiler_publication_lock(output: Path, *, exclusive: bool = False):
+    # Promotion must exclude ordinary builds while it replaces the seed and receipt.
+    return cache_access(output, exclusive=exclusive, lock_suffix=".publication.lock", resolve_target=False)
 
 
 def cache_clean(args: argparse.Namespace) -> None:

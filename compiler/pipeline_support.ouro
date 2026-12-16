@@ -1060,7 +1060,7 @@ def finish_emitted_declarations (static_names : List Nat) (fuel : Nat) (st : Int
                 CheckedEmittedDeclarationError resolved name CheckDeclarationBody error
             | Nothing => let env : CheckEnvironment := check_environment_from_entries checked in
                 match checked_emitted_cores_in env cores with | CErr failure => CheckedEmittedError failure
-                | COk emitted => match first_repeated_work env emitted with
+                | COk emitted => match first_repeated_work fuel env emitted with
                     | Nothing => materialize_static_emissions static_names fuel st checked emitted resolved
                     | Just repeated => let (MkPair owner callee) := repeated in
                         CheckedRepeatedWork owner callee
@@ -1070,7 +1070,7 @@ def finish_emitted_declarations (static_names : List Nat) (fuel : Nat) (st : Int
         | DeclarationsErr name phase failure => CheckedEmittedDeclarationError resolved name phase failure
     end;
 
-private def check_emitted_plan_result (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
+def check_emitted_plan_result (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
   (selected static_names : List Nat) (fuel : Nat) (st : InternState)
   (cores : List (Pair Nat CoreTerm)) (plan : CheckPlan) : CheckedEmittedResult :=
     match plan with | CheckPlanErr detail => CheckedEmittedError (ErrCode 46 detail)
@@ -1096,28 +1096,34 @@ def check_emitted_decls (check_module : Nat -> List Nat -> List FileItem -> Decl
   checked_emitted_comp_result
     (check_emitted_decls_result check_module lower_expr_env2 elaborate selected fuel st env decls cores);
 
-def source_checked_definition_units (name : Nat) (sources : List SourceDecl)
-    (decls : List Decl) : List (Maybe Nat) :=
-  (fix collect (rest : List Decl) (origins : List SourceDecl) : List (Maybe Nat) := match rest with
+private def source_checked_definition_slots (name : Nat) (sources : List SourceDecl)
+    (decls : List Decl) : List (Maybe SourceDecl) :=
+  (fix collect (rest : List Decl) (origins : List SourceDecl) : List (Maybe SourceDecl) := match rest with
     | Nil => []
     | Cons decl tail =>
-        let slot : Pair (Maybe Nat) (List SourceDecl) := match origins with
-          | Nil => MkPair (Maybe Nat) (List SourceDecl) (Nothing Nat) (Nil SourceDecl)
-          | Cons original next => match original with | SourceDeclOf unit before =>
-              MkPair (Maybe Nat) (List SourceDecl)
+        let slot : Pair (Maybe SourceDecl) (List SourceDecl) := match origins with
+          | Nil => MkPair (Maybe SourceDecl) (List SourceDecl) (Nothing SourceDecl) (Nil SourceDecl)
+          | Cons original next => match original with | SourceDeclOf _ before =>
+              MkPair (Maybe SourceDecl) (List SourceDecl)
                 (match source_decl_same_slot before decl with
-                 | True => unit | False => Nothing Nat end) next
+                 | True => Just SourceDecl original | False => Nothing SourceDecl end) next
               end
           end in
-        let (MkPair unit next) := slot in
-        let remaining : List (Maybe Nat) := collect tail next in
+        let (MkPair source next) := slot in
+        let remaining : List (Maybe SourceDecl) := collect tail next in
         match decl with
-        | DDef current _ _ _ _ => if eqNat current name then Cons (Maybe Nat) unit remaining else remaining
+        | DDef current _ _ _ _ => if eqNat current name then Cons (Maybe SourceDecl) source remaining else remaining
         | DAxiom _ _ => remaining | DInductive _ _ _ _ _ => remaining
         | DEffect _ _ _ => remaining | DImport _ => remaining
         | DIntrinsic _ _ _ _ => remaining | DExtern _ _ _ => remaining | DRepresentation _ _ => remaining
         end
     end) decls sources;
+
+def source_checked_definition_units (name : Nat) (sources : List SourceDecl)
+    (decls : List Decl) : List (Maybe Nat) :=
+  map (Maybe SourceDecl) (Maybe Nat) (fun (slot : Maybe SourceDecl) => match slot with
+      | Nothing => Nothing Nat | Just source => let (SourceDeclOf unit _) := source in unit end)
+    (source_checked_definition_slots name sources decls);
 
 def source_checked_definition_owner (items : List FileItem) (name : Nat)
     (sources : List SourceDecl) (decls : List Decl) : Maybe SourceFailureOwner :=
@@ -1130,14 +1136,14 @@ def source_checked_definition_owner (items : List FileItem) (name : Nat)
   | Nil => Nothing SourceFailureOwner
   | Cons item rest => match rest with | Cons _ _ => Nothing SourceFailureOwner
       | Nil => match item with
-          | FDef _ _ _ => match source_checked_definition_units name sources decls with
+          | FDef _ _ _ => match source_checked_definition_slots name sources decls with
               | Nil => Nothing SourceFailureOwner
-              | Cons unit remaining => match remaining with | Cons _ _ => Nothing SourceFailureOwner
-                  | Nil => match unit with | Nothing => Nothing SourceFailureOwner
-                      | Just path => Just SourceFailureOwner
+              | Cons slot remaining => match remaining with | Cons _ _ => Nothing SourceFailureOwner
+                  | Nil => match slot with | Nothing => Nothing SourceFailureOwner
+                      | Just source => let (SourceDeclOf unit _) := source in Just SourceFailureOwner
                           (SourceFailureOwnerOf (MkPair Nat CompileProgramPhase name CompileCorePhase)
                             (MkPair (Maybe Nat) (Maybe (Pair Nat Nat))
-                              (Just Nat path) (Nothing (Pair Nat Nat))))
+                              unit (Nothing (Pair Nat Nat))))
                       end
                   end
               end
@@ -1397,7 +1403,9 @@ def prepare_source_check_plan
     | Nothing => let ds1 : List Decl := desugar_file ds in
         let base_env : LowerEnv := collect_lower_env_from st ds1 in
         let ds2 : List Decl := rewrite_declarations fuel base_env ds1 in
-        let env : LowerEnv := prepare_env lower_value base_env ds2 in
+        let bindings : LowerEnv := if decls_have_effect ds1 then pipeline_declared_lower_env (env_specialIds base_env) ds2
+          else base_env in
+        let env : LowerEnv := prepare_env lower_value bindings ds2 in
         -- The body needs the raw annotation. The plan rewrites it before elaboration.
         let prepared : List (Pair LoweredDecl Surface) := lower_definitions (Pair LoweredDecl Surface)
             (fun (name : Nat) (unit : Maybe Nat) (annotation : Surface) (body : LoweredSurface) =>

@@ -381,6 +381,172 @@ def prepare_firewall(prepared_dir: Path | None) -> Path:
     return prepare_entry(FIREWALL_ENTRY, FIREWALL_NAME)
 
 
+def shard_report_cases(out: Path) -> list[str]:
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import shed
+    from ourosmith.limits import RunResult
+
+    failures: list[str] = []
+    with TemporaryDirectory(prefix="shard-contract-", dir=out) as directory:
+        root = Path(directory).resolve()
+        (root / "src").mkdir()
+        files = [f"src/{name}.ouro" for name in "abcde"]
+        for path in [*files, "outside.ouro"]:
+            (root / path).write_text("inductive Value : Type := | MakeValue : Value;\n", encoding="utf-8")
+        requested = ["--profile", "project", "--source-root", "src", "--include-fixtures",
+                     "--scope", "src", "--scope", files[0]]
+        report = root / "report.json"
+        sarif = root / "report.sarif"
+        outputs = ["--report", str(report), "--sarif", str(sarif)]
+        assigned: list[list[str]] = []
+        mode = ""
+
+        def native(_exe, argv, **_kw):
+            args = list(argv)
+            scopes = [args[i + 1] for i, flag in enumerate(args) if flag == "--scope"]
+            common = {"profile": "project", "source_root": "src", "scopes": scopes,
+                      "family_count": 1, "rule_count": 2, "warn_only": "--warn-only" in args}
+            if "--inventory-files" in args:
+                body = {**common, "kind": "ouro.shed-inputs.v1", "files": files}
+                return RunResult("ok", 0, json.dumps(body), "", 0, 0)
+            chunk = files if "src" in scopes else scopes
+            assigned.append(chunk)
+            if "--lint-companion" in args:
+                return RunResult("ok", 1, "native diagnostic\n", "", 0, 0)
+            part = Path(args[args.index("--report") + 1])
+            companion = Path(args[args.index("--sarif") + 1])
+            rows, results = [], []
+            if files[0] in chunk:
+                level = {"deny": "deny", "fatal": "fatal", "marked-fatal": "fatal"}.get(mode, "warn")
+                mark = "marker" if mode == "marked-fatal" else None
+                rows.append({"rule_id": "RULE", "family": "test", "title": "Title", "message": "Message",
+                             "fix": "Fix", "path": files[0], "severity": level, "suppressed_by": mark,
+                             "line": 2, "column": 3, "witness": ""})
+                if mark is None:
+                    results.append({"ruleId": "RULE", "level": "warning" if level == "warn" else "error",
+                                    "message": {"text": "Message Fix: Fix"}, "locations": [{"physicalLocation": {
+                                        "artifactLocation": {"uri": files[0]}, "region": {"startLine": 2, "startColumn": 3}}}]})
+            blocking = int(bool(rows) and mode in {"fatal", "marked-fatal", "deny"})
+            code = int(bool(blocking) and (mode != "deny" or not common["warn_only"]))
+            body = {**common, "kind": "ouro.clippy-grade-firewall-report.v1", "files": chunk,
+                    "files_scanned": len(chunk), "pass": not blocking, "validation_issues": [],
+                    "diagnostics_total": len(results), "diagnostics_blocking": blocking, "findings": rows}
+            source_sarif = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": FIREWALL_NAME}},
+                            "properties": {"sourceRoot": "src"}, "results": results}]}
+            status = "ok"
+            if files[-1] in chunk:
+                replacements = {"missing-file": {"files": chunk[:-1]}, "duplicate": {"files": [chunk[0], *chunk]},
+                                "profile": {"profile": "release"}, "verdict": {"pass": False},
+                                "counts": {"diagnostics_blocking": False}, "registry": {"rule_count": 3},
+                                "malformed-row": {"findings": [False]}, "foreign-file": {"files": ["outside.ouro"]}}
+                body.update(replacements.get(mode, {}))
+                if mode == "empty":
+                    body, code = {}, 1
+                if mode == "exit":
+                    code = 1
+                if mode == "memory":
+                    status = "memory"
+                if mode == "sarif":
+                    source_sarif = {}
+            if files[0] in chunk and mode == "unknown-severity":
+                rows[0]["severity"] = "warning"
+            if files[0] in chunk and mode == "sarif-coordinate":
+                results[0]["locations"][0]["physicalLocation"]["region"]["startLine"] = 2.0
+            write_json_atomic(part, body)
+            if files[-1] not in chunk or mode != "missing-sarif":
+                write_json_atomic(companion, source_sarif)
+            return RunResult(status, code, "", "", 0, 0)
+
+        def run(args: list[str]) -> int:
+            assigned.clear()
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                return shed.main(args)
+
+        with patch.object(shed, "ROOT", root), patch.object(shed, "_firewall_executable", return_value=root / "reporter"), \
+                patch.object(shed, "_run_native", side_effect=native), patch("local_scheduler.bounded_jobs", side_effect=int), \
+                patch("local_scheduler.available_memory_mib", return_value=100_000):
+            baseline = {}
+            for jobs in (1, 2, 3, 4):
+                with patch.dict(os.environ, {"OURO_CLIPPY_JOBS": str(jobs)}):
+                    for mode, advisory, expected in (("normal", False, 0), ("deny", False, 1), ("deny", True, 0),
+                                                     ("fatal", True, 1), ("marked-fatal", True, 1)):
+                        args = [*requested, *outputs, *(["--warn-only"] if advisory else [])]
+                        report.unlink(missing_ok=True)
+                        sarif.unlink(missing_ok=True)
+                        code = run(args)
+                        if (code != expected or len(assigned) != jobs or sorted(p for part in assigned for p in part) != files
+                                or not report.is_file() or not sarif.is_file()):
+                            failures.append(f"invalid assigned work, artifacts or exit for {jobs} workers ({mode})")
+                            continue
+                        actual = (load_report(report), load_report(sarif))
+                        if (actual != baseline.setdefault((mode, advisory), actual) or actual[0]["files"] != files
+                                or actual[0]["files_scanned"] != len(files) or actual[0]["pass"] != (mode == "normal")):
+                            failures.append(f"report differed with {jobs} workers ({mode})")
+                    for mode in ("empty", "missing-file", "duplicate", "profile", "verdict", "counts", "registry", "exit",
+                                 "memory", "sarif", "sarif-coordinate", "missing-sarif", "malformed-row",
+                                 "unknown-severity", "foreign-file"):
+                        report.unlink(missing_ok=True)
+                        sarif.unlink(missing_ok=True)
+                        if run([*requested, *outputs]) != 1 or report.exists() or sarif.exists():
+                            failures.append(f"invalid shard was accepted with {jobs} workers ({mode})")
+                    if run([*requested, "--scope", "outside.ouro", *outputs]) != 1 or assigned:
+                        failures.append(f"out-of-root scope reached workers with jobs={jobs}")
+                    if run(["--lint-companion", "--profile", "release", "--scope", files[0], "--scope", files[1]]) != 1 \
+                            or assigned != [files[:2]]:
+                        failures.append(f"lint companion did not preserve its worker mode with jobs={jobs}")
+    return failures
+
+
+def native_shard_cases(out: Path, executable: Path) -> list[str]:
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    import shed
+
+    failures: list[str] = []
+    with TemporaryDirectory(prefix="native-shards-", dir=out) as directory:
+        root = Path(directory).resolve()
+        (root / "quality").mkdir()
+        shutil.copyfile(ROOT / "quality/clippy_grade_rules.json", root / "quality/clippy_grade_rules.json")
+        (root / "src").mkdir()
+        files = [f"src/{name}.ouro" for name in "abcd"]
+        for path in [*files, "outside.ouro"]:
+            (root / path).write_text("inductive Value : Type := | MakeValue : Value;\n", encoding="utf-8")
+        with (root / files[0]).open("a", encoding="utf-8") as source:
+            source.write("def retain (value : Value) : Value := let alias := value in alias;\n")
+        selection = ["--source-root", "src", "--include-fixtures", "--scope", "src"]
+        companion = ["--lint-companion", "--profile", "release", "--scope", files[1], "--scope", files[2]]
+        first_report = None
+        with patch.object(shed, "ROOT", root), patch.object(shed, "_firewall_executable", return_value=executable):
+            for jobs in (1, 2, 4):
+                report, sarif = root / f"{jobs}.json", root / f"{jobs}.sarif"
+                outputs = ["--report", str(report), "--sarif", str(sarif)]
+                with patch.dict(os.environ, {"OURO_CLIPPY_JOBS": str(jobs)}), \
+                        redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                    code = shed.main(["--profile", "release", *selection, "--scope", "outside.ouro", *outputs])
+                    if code != 1 or "outside.ouro" not in stderr.getvalue() or report.exists() or sarif.exists():
+                        failures.append(f"native inventory accepted a file outside the source root with jobs={jobs}")
+                    if shed.main(["--profile", "project", *selection, *outputs]) != 0 or not report.is_file() or not sarif.is_file():
+                        failures.append(f"native scan with jobs={jobs}: {stdout.getvalue()} {stderr.getvalue()}")
+                    else:
+                        actual = (load_report(report), load_report(sarif))
+                        if first_report is None:
+                            first_report = actual
+                        if (actual != first_report or actual[0]["files"] != files
+                                or actual[0]["files_scanned"] != len(files) or actual[0]["pass"] is not True
+                                or "OURO-CLIPPY-REDUNDANT-001" not in codes_by_path(report).get(files[0], set())):
+                            failures.append(f"native Shed results differ with jobs={jobs}")
+                    if shed.main(companion) != 0:
+                        failures.append(f"native lint companion rejected two clean files with jobs={jobs}")
+    return failures
+
+
 def fail_closed_cases(out: Path, executable: Optional[Path] = None) -> list[str]:
     """Black-box native boundary tests; Python does not decide source semantics."""
     from shed import _native_env
@@ -392,7 +558,7 @@ def fail_closed_cases(out: Path, executable: Optional[Path] = None) -> list[str]
         executable = prepare_entry(FIREWALL_ENTRY, FIREWALL_NAME)
     work = out / "fail-closed"
     work.mkdir(parents=True, exist_ok=True)
-    failures: list[str] = []
+    failures = native_shard_cases(out, executable)
 
     def invoke(label: str, args: list[str], root: Path = ROOT):
         env = _native_env()
@@ -427,6 +593,20 @@ def fail_closed_cases(out: Path, executable: Optional[Path] = None) -> list[str]
         control = invoke("registry-control-" + mode[2:], [mode], registry_root)
         if control.returncode != 0 or control.stderr:
             failures.append("valid isolated native registry failed: " + mode)
+
+    for invalid in ("--report", "--sarif"):
+        directory = work / ("invalid-" + invalid[2:])
+        directory.mkdir(exist_ok=True)
+        outputs = {"--report": directory / "report.json", "--sarif": directory / "report.sarif"}
+        outputs[invalid] = directory
+        args = ["--profile", "project", "--warn-only", "--include-fixtures", "--scope", "probe.ouro"]
+        for flag, dest in outputs.items():
+            args.extend((flag, dest.as_posix()))
+        result = invoke("output-" + invalid[2:], args, registry_root)
+        if (result.returncode != 73 or directory.as_posix() not in result.stderr
+                or "CLIPPY_GRADE_FIREWALL: PASS" in result.stdout
+                or "OURO-CLIPPY-REDUNDANT-001" not in result.stdout):
+            failures.append("native reporter lost its finding or accepted a directory for " + invalid)
 
     variants: dict[str, str] = {"invalid-json": "{", "wrong-root": "[]"}
     for name in ("dropped-row", "duplicate-id", "invalid-level", "missing-level", "unknown-profile", "empty-message",
@@ -723,6 +903,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     bad_root, good_root, expected_bad = timings.run("materialize-fixtures", materialize_fixtures, manifest, out / "fixtures")
     failures, laws = timings.run("structural-facts", structural_fact_cases, out, timings)
+    failures.extend(timings.run("shard-reports", shard_report_cases, out))
     failures.extend(timings.run("semantic-laws", semantic_law_cases, out, timings, laws))
     worker = None
     fail_closed_failures = None

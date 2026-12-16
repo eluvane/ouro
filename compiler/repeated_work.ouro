@@ -1,4 +1,4 @@
-import "file_check_environment.ouro", "primitive_contracts.ouro", "source_name_index.ouro",
+import "file_check_environment.ouro", "execution_erasure.ouro", "primitive_contracts.ouro", "source_name_index.ouro",
   "../std/natx.ouro";
 
 private def work_scalar_type (env : CheckEnvironment) (name : Nat) : Bool :=
@@ -130,7 +130,34 @@ private def work_binding (next : Nat) (bindings : List (List Nat)) (value : Core
 private def work_deferred (outer : WorkState) (inner : WorkState) : WorkState :=
   match inner with | WorkRepeated _ => inner | WorkSeen _ _ => outer end;
 
-private def work_visit (env : CheckEnvironment)
+private def work_named_operand_erased (fuel : Nat) (env : CheckEnvironment) (name index : Nat) : Bool :=
+    match execution_erasure_named_telescope env fuel name with
+    | CheckErr _ => False
+    | CheckOk found => match found with | Nothing => False
+        | Just telescope => let (ExecutionErasureTelescopeOf parameters _) := telescope in
+            match compiler_nth ExecutionErasureParameter parameters index with
+            | Nothing => False | Just parameter => match parameter with
+                | ExecutionErasedParameter _ _ => True | ExecutionKeptParameter _ => False end
+            end
+        end
+    end;
+
+private def work_erased_operand (fuel : Nat) (env : CheckEnvironment) (applies functions : List Nat)
+    (term : CoreTerm) : Bool :=
+    let is_apply (name : Nat) : Bool := memNat name applies in
+    if let Just _ := (execution_erasure_site is_apply term : Maybe ExecutionErasedCall) then True
+    else match app_spine_checked fuel term with
+      | NormalizeExhausted => False | NormalizeMalformed _ => False
+      | Normalized spine => let (MkSpine head args) := spine in
+          if let CConst name := (head : CoreTerm) then
+            if let S index := length CoreTerm args then
+              if orb (is_apply name) (memNat name functions) then ltb_nat index 2
+              else if nullb Nat functions then False else work_named_operand_erased fuel env name index
+            else False
+          else False
+      end;
+
+private def work_visit (env : CheckEnvironment) (erased_operand : CoreTerm -> Bool)
     : CoreTerm -> List (List Nat) -> WorkState -> Bool -> WorkState :=
   fix go (term : CoreTerm) (bindings : List (List Nat)) (state : WorkState) (complete : Bool) : WorkState :=
     match state with | WorkRepeated _ => state
@@ -141,7 +168,8 @@ private def work_visit (env : CheckEnvironment)
             match candidate with
             | Just call => match work_target env 8 call with
                 | Just target => work_register next calls target | Nothing => state end
-            | Nothing => go arg bindings (go fn bindings state False) True end
+            | Nothing => let prefix := go fn bindings state False in
+                if erased_operand term then prefix else go arg bindings prefix True end
         | CLetIn value _ inner => match go value bindings state True with
             | WorkRepeated name => WorkRepeated name
             | WorkSeen fresh known => let key : List Nat := work_binding fresh bindings value in
@@ -166,14 +194,30 @@ private def work_visit (env : CheckEnvironment)
         end
     end;
 
-private def work_in_body (env : CheckEnvironment) (body : CoreTerm) : Maybe Nat :=
-  match work_visit env body [] (WorkSeen Z SourceNameIndexEmpty) True with
+private def work_in_body (env : CheckEnvironment) (erased_operand : CoreTerm -> Bool) (body : CoreTerm) : Maybe Nat :=
+  match work_visit env erased_operand body [] (WorkSeen Z SourceNameIndexEmpty) True with
   | WorkRepeated name => Just Nat name | WorkSeen _ _ => Nothing Nat end;
 
-def first_repeated_work (env : CheckEnvironment) : List (Pair Nat CoreTerm) -> Maybe (Pair Nat Nat) :=
+private def work_scan (inspect : CoreTerm -> Maybe Nat) : List (Pair Nat CoreTerm) -> Maybe (Pair Nat Nat) :=
   fix scan (definitions : List (Pair Nat CoreTerm)) : Maybe (Pair Nat Nat) :=
     match definitions with | Nil => Nothing (Pair Nat Nat)
     | Cons definition rest => let (MkPair owner body) := definition in
-        match work_in_body env body with | Nothing => scan rest
+        match inspect body with | Nothing => scan rest
         | Just callee => Just (Pair Nat Nat) (MkPair Nat Nat owner callee) end
+    end;
+
+def first_repeated_work (fuel : Nat) (env : CheckEnvironment)
+    (definitions : List (Pair Nat CoreTerm)) : Maybe (Pair Nat Nat) :=
+    let plain := work_in_body env (fun (_ : CoreTerm) => False) in
+    let candidate := work_scan plain definitions in
+    match candidate with
+    | Nothing => candidate
+    | Just _ =>
+        let entries := check_environment_entries env in
+        let applies := execution_erasure_markers PrimitiveErasedApply entries in
+        let functions := execution_erasure_markers PrimitiveErasedFunction entries in
+        if andb (nullb Nat applies) (nullb Nat functions) then candidate
+        else let confirm := work_in_body env (work_erased_operand fuel env applies functions) in
+          work_scan (fun (body : CoreTerm) => match plain body with
+            | Nothing => Nothing Nat | Just _ => confirm body end) definitions
     end;

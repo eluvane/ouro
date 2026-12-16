@@ -25,37 +25,95 @@ def iflet_pi (term : Surface) : IfLetPi := match term with
   | SFix _ _ _ _ _ => IfLetNoPi | SHole _ => IfLetNoPi
   | SEffectRow _ => IfLetNoPi | SPerform _ _ => IfLetNoPi | SStr _ _ => IfLetNoPi end;
 
-def iflet_instantiate_params (typ : Surface) (params : List Surface) : Maybe Surface :=
-  (fix go (remaining : List Surface) (current : Surface) : Maybe Surface := match remaining with
-    | Nil => Just Surface current
-    | Cons value rest => match iflet_pi current with | IfLetNoPi => Nothing Surface
-        | IfLetHasPi binder _ codomain => go rest (surface_subst_name binder value codomain) end
-    end) params typ;
-
 def iflet_unique_names (names : List Nat) : Bool :=
   (fix go (remaining : List Nat) : Bool := match remaining with | Nil => True
     | Cons name rest => andb (orb (eqNat name Z) (notb (memNat(name, rest)))) (go rest)
     end) names;
-
-def iflet_bindings (names : List Nat) (typ : Surface) (fresh : Nat) : Maybe (List (Pair Nat Surface)) :=
-  (fix go (remaining : List Nat) (current : Surface) (next : Nat) : Maybe (List (Pair Nat Surface)) :=
-    match remaining with | Nil => Just (List (Pair Nat Surface)) (Nil (Pair Nat Surface))
-    | Cons source_name rest => match iflet_pi current with | IfLetNoPi => Nothing (List (Pair Nat Surface))
-        | IfLetHasPi binder domain codomain =>
-            let name : Nat := if eqNat source_name Z then next else source_name in
-            match go rest (surface_subst_name binder (SVar name) codomain) (S next) with
-            | Nothing => Nothing (List (Pair Nat Surface))
-            | Just tail => Just (List (Pair Nat Surface))
-                  (Cons (Pair Nat Surface) (MkPair Nat Surface name domain) tail)
-            end
-        end
-    end) names typ fresh;
 
 def iflet_wrap (binders : List (Pair Nat Surface)) (body : Surface) : Surface :=
   (fix go (remaining : List (Pair Nat Surface)) : Surface := match remaining with
     | Nil => body
     | Cons binding rest => let (MkPair name domain) := binding in SLam name domain (go rest)
     end) binders;
+
+-- Apply the constructor scope simultaneously. An argument can have the same
+-- name as a later parameter or a binder inside the field type.
+private def match_field_type (bindings : List (Pair Nat Surface)) (fresh : Nat) (typ : Surface) : Surface :=
+    (fix visit (remaining : Nat) (scope : List (Pair Nat Surface)) (next : Nat) (part : Surface) : Surface :=
+      match scope with | Nil => part | Cons _ _ => match remaining with
+      | Z => SInd Z
+      | S budget =>
+        let outside (term : Surface) : Surface := visit budget scope next term in
+        let rename (binder : Nat) : Nat := if eqNat binder Z then Z else next in
+        let under (binder : Nat) (body : Surface) : Surface :=
+          if eqNat binder Z then outside body else visit budget (cons_local binder (SVar next) scope) (S next) body in
+        match part with
+        | SVar name => fromMaybe Surface part (lookup_local name scope)
+        | SPi binder domain codomain => SPi (rename binder) (outside domain) (under binder codomain)
+        | SLam binder domain body => SLam (rename binder) (outside domain) (under binder body)
+        | SLet binder value domain body => SLet (rename binder) (outside value) (outside domain) (under binder body)
+        | SApp function argument => SApp (outside function) (outside argument)
+        | SCase info motive subject branches =>
+            SCase info (outside motive) (outside subject) (map Surface Surface outside branches)
+        | SFix binder rec_pos arity domain body => SFix (rename binder) rec_pos arity (outside domain) (under binder body)
+        | SEffectRow domain => SEffectRow (outside domain)
+        | SPerform operation arguments => SPerform operation (map Surface Surface outside arguments)
+        | SInd _ => part | SConst _ => part | SSort _ => part | SConstruct _ _ _ => part
+        | SHole _ => part | SStr _ _ => part end
+      end end) fuel1k bindings fresh typ;
+
+private def match_bind_name (binder : Nat) (value : Surface) (scope : List (Pair Nat Surface))
+    : List (Pair Nat Surface) :=
+    if eqNat binder Z then scope else cons_local binder value scope;
+
+private inductive MatchTelescope : Type :=
+  | MissingMatchTelescope : MatchTelescope
+  | MatchFields : Surface -> List (Pair Nat Surface) -> MatchTelescope;
+
+private def match_open_params (nparams : Nat) (params : List Surface) (signature : Surface) : MatchTelescope :=
+    (fix open_params (count : Nat) (values : List Surface) (current : Surface) (scope : List (Pair Nat Surface))
+        : MatchTelescope := match count with
+      | Z => MatchFields current scope
+      | S n => match iflet_pi current with
+        | IfLetNoPi => MissingMatchTelescope
+        | IfLetHasPi binder _ codomain => match values with
+          | Nil => open_params n (Nil Surface) codomain (match_bind_name binder (SInd Z) scope)
+          | Cons value rest => open_params n rest codomain (match_bind_name binder value scope)
+          end end end) nparams params signature (Nil (Pair Nat Surface));
+
+private def match_bind_fields (names : List Nat) (typ : Surface) (known : List (Pair Nat Surface))
+    (fresh : Nat) : Maybe (List (Pair Nat Surface)) :=
+    (fix go (rest : List Nat) (current : Surface) (scope : List (Pair Nat Surface)) : Maybe (List (Pair Nat Surface)) :=
+      match rest with | Nil => Just (List (Pair Nat Surface)) (Nil (Pair Nat Surface))
+      | Cons name tail => match iflet_pi current with | IfLetNoPi => Nothing (List (Pair Nat Surface))
+          | IfLetHasPi binder domain codomain => match go tail codomain (match_bind_name binder (SVar name) scope) with
+              | Nothing => Nothing (List (Pair Nat Surface))
+              | Just fields => Just (List (Pair Nat Surface)) (cons_local name (match_field_type scope fresh domain) fields)
+              end end end) names typ known;
+
+def match_field_bindings (ctor : CtorInfo) (signature : Surface) (params : List Surface) (names : List Nat)
+    : List (Pair Nat Surface) :=
+    let fields := match match_open_params (ctor_nparams ctor) params signature with
+      | MissingMatchTelescope => Nothing (List (Pair Nat Surface))
+      | MatchFields typ scope =>
+          let fresh := S (maxNat (fallible_max_var signature) (maxNat (spread_max_names names) (spread_max_surfaces params))) in
+          match_bind_fields names typ scope fresh end in
+    match fields with | Just bindings => bindings
+      | Nothing => branch_binder_pairs names (Nil Surface) (SInd Z) end;
+
+def iflet_instantiate_params (typ : Surface) (params : List Surface) : Maybe Surface :=
+    match params with | Nil => Just Surface typ
+    | Cons _ _ => match match_open_params (length Surface params) params typ with
+        | MissingMatchTelescope => Nothing Surface
+        | MatchFields fields scope =>
+            Just Surface (match_field_type scope (S (maxNat (fallible_max_var typ) (spread_max_surfaces params))) fields)
+        end end;
+
+def iflet_bindings (names : List Nat) (typ : Surface) (fresh : Nat) : Maybe (List (Pair Nat Surface)) :=
+    let used : List Nat :=
+      (fix fill (rest : List Nat) (next : Nat) : List Nat := match rest with | Nil => Nil Nat
+        | Cons name tail => Cons Nat (if eqNat name Z then next else name) (fill tail (S next)) end) names fresh in
+    match_bind_fields used typ (Nil (Pair Nat Surface)) (S (maxNat (spread_max_names used) (fallible_max_var typ)));
 
 def iflet_binding_types_valid (locals : List (Pair Nat Surface)) (binders : List (Pair Nat Surface)) : Bool :=
   (fix go (remaining : List (Pair Nat Surface)) (scope : List (Pair Nat Surface)) : Bool :=
@@ -137,35 +195,34 @@ def iflet_finish
         if orb (surface_hint_has_placeholder branch_locals fuel1k result_type)
             (notb (iflet_binding_types_valid locals binders)) then VSurf hole0
         else
-          match lower_run fuel env (Just Surface result_type) fixSelf branch_locals (LExpr yes) with
-          | VSurf success =>
-              if iflet_is_hole success then VSurf hole0
-              else
-                let family : Nat := ctor_indId ctor in
-                let nparams : Nat := ctor_nparams ctor in
-                match iflet_motive env family nparams result_type fresh,
-                    iflet_branches env family params (ctor_idx ctor)
-                      (iflet_wrap binders success) fallback fresh with
-                | Just motive, Just branches =>
-                    let selected : Surface :=
-                      SCase (MkCaseInfo family nparams (arities_in_ctor_order env family))
-                        motive input branches in
-                    let single_branch : Bool := match branches with
-                      | Nil => False
-                      | Cons _ rest => match rest with | Nil => True | Cons _ _ => False end
-                      end in
-                    if single_branch then
-                      -- A one-constructor case has no fallback branch;
-                      -- a dead thunk keeps its source else checked.
-                      let unused : Nat :=
-                        S (maxNat (fallible_max_var selected) (fallible_max_var fallback)) in
-                      let arg : Nat := S unused in
-                      VSurf (SLet unused (SLam arg (SSort Z) fallback)
-                        (SPi arg (SSort Z) result_type) selected)
-                    else VSurf selected
-                | Nothing, Just _ => VSurf hole0 | Just _, Nothing => VSurf hole0
-                | Nothing, Nothing => VSurf hole0 end
-          | VBranchPairs _ => VSurf hole0 | VBinderPairs _ => VSurf hole0 | VSurfList _ => VSurf hole0 end
+          let success : Surface := vsurf_or_hole
+            (lower_run fuel env (Just Surface result_type) fixSelf branch_locals (LExpr yes)) in
+          if iflet_is_hole success then VSurf hole0
+          else
+            let family : Nat := ctor_indId ctor in
+            let nparams : Nat := ctor_nparams ctor in
+            match iflet_motive env family nparams result_type fresh,
+                iflet_branches env family params (ctor_idx ctor)
+                  (iflet_wrap binders success) fallback fresh with
+            | Just motive, Just branches =>
+                let selected : Surface :=
+                  SCase (MkCaseInfo family nparams (arities_in_ctor_order env family))
+                    motive input branches in
+                let single_branch : Bool := match branches with
+                  | Nil => False
+                  | Cons _ rest => match rest with | Nil => True | Cons _ _ => False end
+                  end in
+                if single_branch then
+                  -- A one-constructor case has no fallback branch;
+                  -- a dead thunk keeps its source else checked.
+                  let unused : Nat :=
+                    S (maxNat (fallible_max_var selected) (fallible_max_var fallback)) in
+                  let arg : Nat := S unused in
+                  VSurf (SLet unused (SLam arg (SSort Z) fallback)
+                    (SPi arg (SSort Z) result_type) selected)
+                else VSurf selected
+            | Nothing, Just _ => VSurf hole0 | Just _, Nothing => VSurf hole0
+            | Nothing, Nothing => VSurf hole0 end
     end;
 
 def iflet_lower_typed

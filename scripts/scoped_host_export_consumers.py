@@ -1,3 +1,4 @@
+from pack_frontend import hook_prelude_arithmetic
 from scoped_host_export_routes import (
     BACKEND_EXPORT_ROUTES, FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES, PACKED_ONLY_FRONTEND_EXPORT_ROUTES,
 )
@@ -37,6 +38,8 @@ FHS_REQUIRED = frozenset((
     "check_indexed_declaration",
     "check_indexed_module_with",
     "check_module",
+    "check_prefix_declaration",
+    "check_prefix_module_with",
     "checked_program_entries",
     "checked_program_intern",
     "checked_program_type_globals_indexed",
@@ -133,6 +136,7 @@ FLAT_FRONTEND_REQUIRED = frozenset(
     "codegen_clear_planned_roots",
     "codegen_live_instructions",
     "lower_recheck_program_with",
+    "lower_recheck_prefix_with",
     "mir_check_declared_flow_with",
     "mir_check_function_with",
     "mir_check_indexed_flow_with",
@@ -181,8 +185,16 @@ def current_backend_scoped_aliases(text, units, canonical_units, sources, *, ins
     optional = frozenset(("extract_term_with_bindings",))
     required = frozenset(alias for alias, _name, _owners in BACKEND_EXPORT_ROUTES) - optional
     _require_consumers(BACKEND_EXPORT_ROUTES, required, units)
-    return scoped_host_export_aliases(text, units, canonical_units, BACKEND_ROOT, sources,
-                                      BACKEND_EXPORT_ROUTES, "_be", installed=installed, optional=optional)
+    if installed:
+        original = scoped_host_export_original(text, units, canonical_units, BACKEND_ROOT, sources,
+                                              BACKEND_EXPORT_ROUTES, "_be", optional=optional)
+        hook_prelude_arithmetic(original, units, canonical_units, BACKEND_ROOT, sources, "_be", installed=True)
+        return text
+    # Archived producers supply bound getters. Current producers emit checked bodies.
+    bound = hook_prelude_arithmetic(text, units, canonical_units, BACKEND_ROOT, sources, "_be",
+                                   installed='=ouro_fast("' in text)
+    return scoped_host_export_aliases(bound, units, canonical_units, BACKEND_ROOT, sources,
+                                      BACKEND_EXPORT_ROUTES, "_be", optional=optional)
 
 
 def current_native_scoped_aliases(text, units, canonical_units, entry, sources, *, installed=False,

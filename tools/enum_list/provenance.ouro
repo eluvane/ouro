@@ -1,0 +1,40 @@
+import "transport.ouro", "snapshot_limits.ouro", "fingerprint.ouro";
+import "../native_release_model.ouro" as Receipt exposing (native_release_digest_valid);
+
+private def enum_receipt_hash (receipt field : String) : Maybe String :=
+    let prefix := str_cat3 "\"" field "\": \"" in
+    if let Just offset := str_index receipt prefix then
+      let start := add offset (str_len prefix) in
+      let digest := str_slice receipt start 64 in
+      if Receipt.native_release_digest_valid digest &&
+          str_eq (str_slice receipt (add start 64) 1) "\"" then Just String digest
+      else Nothing String
+    else Nothing String;
+
+def enum_list_build (receipt : String) : Either String String :=
+    let failure := Left String String "missing native tool identity. Rebuild tools/enum_list.ouro with native_tool_build.py." in
+    if str_contains receipt "\"entry\": \"tools/enum_list.ouro\"" &&
+        str_contains receipt "\"kind\": \"ouro.native-tool-build.v1\"" then
+      if let Just tool := enum_receipt_hash receipt "binary_sha256" then
+        if let Just compiler := enum_receipt_hash receipt "compiler_sha256" then
+          Right String String (str_cat4 "build.binary.sha256=" tool "\nbuild.compiler.sha256=" compiler)
+        else failure
+      else failure
+    else failure;
+
+private def enum_list_source_row (item : Pair String String) : String :=
+    let (MkPair path source) := item in
+    str_join "" ["source.fnv1a64=", enum_list_fingerprint source, "\t", str_of_nat (str_len source), "\t", path];
+
+def enum_list_inventory (build : String) (files : List (Pair String String)) (candidate : String) : String :=
+    let rows := str_join "\n" (map (Pair String String) String enum_list_source_row files) in
+    str_join "\n" [build,
+      str_concat "fuel=" (str_of_nat enum_list_fuel),
+      str_concat "limit.files=" (str_of_nat enum_list_file_limit),
+      str_concat "limit.source.bytes=" (str_of_nat enum_list_byte_limit),
+      str_concat "limit.memory.mib=" (str_of_nat enum_list_memory_mib),
+      str_concat "limit.timeout.ms=" (str_of_nat enum_list_deadline_ms),
+      str_concat "limit.stdout.bytes=" (str_of_nat enum_list_output_cap),
+      str_concat "limit.stderr.bytes=" (str_of_nat enum_list_error_cap),
+      str_concat "input.files=" (str_of_nat (length (Pair String String) files)),
+      rows, str_concat "snapshot.sha256=" (sha256 rows), str_concat "candidate.sha256=" (sha256 candidate)];

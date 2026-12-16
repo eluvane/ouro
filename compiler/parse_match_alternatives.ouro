@@ -1,4 +1,4 @@
-import "parser_min.ouro", "source_name_index.ouro", "../std/listx.ouro";
+import "parser_min.ouro", "match_rows.ouro", "../std/listx.ouro";
 
 private def match_body_unspan : Expr -> Expr :=
   fix peel (expr : Expr) : Expr := if let ESpan _ _ child := expr then peel child else expr;
@@ -87,41 +87,42 @@ private def match_names_unique (names : List Nat) : Bool :=
 def parse_match_branch_rows (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (tokens : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
     if is_bar (peek tokens) then
-      -- A single subject carries prior names until the first group checks all rows.
-      -- Flag 1 marks its suffix. Flag 0 marks a match with several subjects.
-      let earlier : Maybe (List Nat) := asListNat extra in
-      let single : Bool := match earlier with | Just _ => True
-        | Nothing => match asNat extra with | Nothing => False | Just flag => eqNat flag 1 end end in
-      let rhs (shared : Bool) (heads : List (Pair Nat (List Nat))) (arrow : List Token) (at : Nat) : ParseResult Value :=
-        bindParseResult Unit Value (expect_fat_arrow arrow at) (fun (_ : Unit) (start : List Token) (rhs_pos : Nat) =>
-          bindValue Expr asExpr (parse fuel MExpr start rhs_pos extra) (fun (body : Expr) (rest : List Token) (next : Nat) =>
-            let finish (tail : List (Pair (List (Pair Nat (List Nat))) Expr)) (after : List Token) (past : Nat)
-                : ParseResult Value :=
-              let push (columns : List (Pair Nat (List Nat))) : List (Pair (List (Pair Nat (List Nat))) Expr) ->
-                  List (Pair (List (Pair Nat (List Nat))) Expr) :=
-                Cons (Pair (List (Pair Nat (List Nat))) Expr) (MkPair (List (Pair Nat (List Nat))) Expr columns body) in
-              if shared then
-                let rows : List (Pair (List (Pair Nat (List Nat))) Expr) :=
-                  foldr (Pair Nat (List Nat)) (List (Pair (List (Pair Nat (List Nat))) Expr))
-                    (fun (head : Pair Nat (List Nat)) => push [head]) tail heads in
-                match earlier with | Nothing => okListRow rows after past
-                | Just names =>
-                    let all_names : List Nat := foldr (Pair (List (Pair Nat (List Nat))) Expr) (List Nat)
-                      (fun (row : Pair (List (Pair Nat (List Nat))) Expr) (more : List Nat) =>
-                        let (MkPair patterns _) := row in Cons Nat (match_row_name patterns) more) names rows in
-                    if match_names_unique all_names then okListRow rows after past else PErr Value at
-                end
-              else okListRow (push heads tail) after past in
-            let more (context : Value) : ParseResult Value :=
-              bindValue (List (Pair (List (Pair Nat (List Nat))) Expr)) asListRow
-                (parse fuel MMultiBranches rest next context) finish in
-            if shared then
-              if match_body_fits (div_nat fuel (length (Pair Nat (List Nat)) heads)) body then more (VNat 1)
-              else PErr Value rhs_pos
-            else match earlier with | Nothing => more extra
-              | Just names => more (VListNat (Cons Nat (match_row_name heads) names)) end)) in
-      bindParseResult Unit Value (expect_bar tokens pos) (fun (_ : Unit) (after_bar : List Token) (name_pos : Nat) =>
-        bindValue (List (Pair Nat (List Nat))) asListPairNatListNat (parse fuel MPatterns after_bar name_pos extra)
-          (fun (pats : List (Pair Nat (List Nat))) (after : List Token) (past : Nat) =>
-            match_row_heads parse fuel single pats after past extra rhs))
+      if let VMatchRows width arities earlier := extra then
+        let single := eqNat width 1 in
+        let rhs (shared : Bool) (heads : List (Pair Nat (List Nat))) (arrow : List Token) (at : Nat) : ParseResult Value :=
+          let checked := if single then Just SourceNameIndex arities else match_record_arities heads arities in
+          match checked with | Nothing => PErr Value pos | Just updated =>
+            bindParseResult Unit Value (expect_fat_arrow arrow at) (fun (_ : Unit) (start : List Token) (rhs_pos : Nat) =>
+              bindValue Expr asExpr (parse fuel MExpr start rhs_pos extra) (fun (body : Expr) (rest : List Token) (next : Nat) =>
+                let finish (tail : List (Pair (List (Pair Nat (List Nat))) Expr)) (after : List Token) (past : Nat)
+                    : ParseResult Value :=
+                  let push (columns : List (Pair Nat (List Nat))) : List (Pair (List (Pair Nat (List Nat))) Expr) ->
+                      List (Pair (List (Pair Nat (List Nat))) Expr) :=
+                    Cons (Pair (List (Pair Nat (List Nat))) Expr) (MkPair (List (Pair Nat (List Nat))) Expr columns body) in
+                  if shared then
+                    let rows := foldr (Pair Nat (List Nat)) (List (Pair (List (Pair Nat (List Nat))) Expr))
+                      (fun (head : Pair Nat (List Nat)) => push [head]) tail heads in
+                    match earlier with | Nothing => okListRow rows after past
+                    | Just names =>
+                        let all_names := foldr (Pair (List (Pair Nat (List Nat))) Expr) (List Nat)
+                          (fun (row : Pair (List (Pair Nat (List Nat))) Expr) (more : List Nat) =>
+                            let (MkPair patterns _) := row in Cons Nat (match_row_name patterns) more) names rows in
+                        if match_names_unique all_names then okListRow rows after past else PErr Value at
+                    end
+                  else okListRow (push heads tail) after past in
+                let more (prior : Maybe (List Nat)) : ParseResult Value :=
+                  bindValue (List (Pair (List (Pair Nat (List Nat))) Expr)) asListRow
+                    (parse fuel MMultiBranches rest next (VMatchRows width updated prior)) finish in
+                if shared then
+                  if match_body_fits (div_nat fuel (length (Pair Nat (List Nat)) heads)) body then more (Nothing (List Nat))
+                  else PErr Value rhs_pos
+                else match earlier with | Nothing => more (Nothing (List Nat))
+                  | Just names => more (Just (List Nat) (Cons Nat (match_row_name heads) names)) end))
+          end in
+        bindParseResult Unit Value (expect_bar tokens pos) (fun (_ : Unit) (after_bar : List Token) (name_pos : Nat) =>
+          bindValue (List (Pair Nat (List Nat))) asListPairNatListNat (parse fuel MPatterns after_bar name_pos extra)
+            (fun (pats : List (Pair Nat (List Nat))) (after : List Token) (past : Nat) =>
+              if eqNat (length (Pair Nat (List Nat)) pats) width
+              then match_row_heads parse fuel single pats after past extra rhs else PErr Value name_pos))
+      else PErr Value pos
     else okListRow (Nil (Pair (List (Pair Nat (List Nat))) Expr)) tokens pos;

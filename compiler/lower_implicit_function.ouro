@@ -99,34 +99,32 @@ def implicit_match_def_type (fuel : Nat) (env : LowerEnv)
         | SStr _ _ => Nothing (List (Pair Nat Surface)) end
     end) fuel known template actual;
 
-def implicit_collect_def_hints (env : LowerEnv) (locals : List (Pair Nat Surface)) (names : List Nat)
-    (fields : Surface) (hints : List (Maybe Surface))
-    (expected : Maybe Surface) : Maybe (List (Pair Nat Surface)) :=
+private inductive DefArgumentHints : Type :=
+  | DefArgumentHintsOf : List (Pair Nat Surface) -> Surface -> DefArgumentHints;
+
+private def implicit_def_arguments (env : LowerEnv) (locals : List (Pair Nat Surface)) (names : List Nat)
+    (fields : Surface) (hints : List (Maybe Surface)) : Maybe DefArgumentHints :=
   (fix go (rest : List (Maybe Surface)) (signature : Surface)
-      (known : List (Pair Nat Surface)) (seen : List Nat) (first : Bool) : Maybe (List (Pair Nat Surface)) :=
+      (known : List (Pair Nat Surface)) (seen : List Nat) (first : Bool) : Maybe DefArgumentHints :=
     match rest with
-    | Nil => match expected with | Nothing => Just (List (Pair Nat Surface)) known
-        | Just result => match implicit_candidate_reliable env locals result with
-            | False => Nothing (List (Pair Nat Surface))
-            | True => implicit_match_def_type fuel1k env locals names known signature result end
-        end
+    | Nil => Just DefArgumentHints (DefArgumentHintsOf known signature)
     | Cons hint tail => match implicit_pi_view signature with
-        | NoImplicitPi => Nothing (List (Pair Nat Surface))
+        | NoImplicitPi => Nothing DefArgumentHints
         | ImplicitPi binder domain codomain =>
             match orb(andb(notb(eqNat binder Z), orb(memNat(binder, names), memNat(binder, seen))),
                 implicit_pi_mentions_binder binder codomain) with
-            | True => Nothing (List (Pair Nat Surface))
+            | True => Nothing DefArgumentHints
             | False => match hint with
                 | Nothing =>
-                    if first then Nothing (List (Pair Nat Surface))
+                    if first then Nothing DefArgumentHints
                     else go tail codomain known (Cons Nat binder seen) False
                 | Just candidate => match implicit_candidate_reliable env locals candidate with
                     | False =>
-                        if first then Nothing (List (Pair Nat Surface))
+                        if first then Nothing DefArgumentHints
                         else go tail codomain known (Cons Nat binder seen) False
                     | True =>
                         match implicit_match_def_type fuel1k env locals names known domain candidate with
-                        | Nothing => Nothing (List (Pair Nat Surface))
+                        | Nothing => Nothing DefArgumentHints
                         | Just updated => go tail codomain updated (Cons Nat binder seen) False end
                     end
                 end
@@ -134,25 +132,84 @@ def implicit_collect_def_hints (env : LowerEnv) (locals : List (Pair Nat Surface
         end
     end) hints fields (Nil (Pair Nat Surface)) (Nil Nat) True;
 
+private def implicit_def_result (env : LowerEnv) (locals : List (Pair Nat Surface)) (names : List Nat)
+    (arguments : DefArgumentHints) (expected : Maybe Surface) : Maybe (List (Pair Nat Surface)) :=
+  let (DefArgumentHintsOf known result) := arguments in
+  match expected with
+  | Nothing => Just (List (Pair Nat Surface)) known
+  | Just target => if implicit_candidate_reliable env locals target then
+      implicit_match_def_type fuel1k env locals names known result target
+    else Nothing (List (Pair Nat Surface))
+  end;
+
+def implicit_collect_def_hints (env : LowerEnv) (locals : List (Pair Nat Surface)) (names : List Nat)
+    (fields : Surface) (hints : List (Maybe Surface)) (expected : Maybe Surface) : Maybe (List (Pair Nat Surface)) :=
+  match implicit_def_arguments env locals names fields hints with
+  | Nothing => Nothing (List (Pair Nat Surface))
+  | Just args => implicit_def_result env locals names args expected end;
+
+private def implicit_def_fields (env : LowerEnv) (info : DefInfo) (args : List Expr)
+    : Maybe (Pair (List Nat) Surface) :=
+  let marked : Nat := def_info_prefix info in
+  let declared : Nat := def_info_declared info in
+  match orb(eqNat marked Z, ltb_nat declared marked) with | True => Nothing (Pair (List Nat) Surface)
+  | False => match eqNat(length Expr args, sub declared marked) with | False => Nothing (Pair (List Nat) Surface)
+      | True => match lookup_decl_type env (def_info_name info) with | Nothing => Nothing (Pair (List Nat) Surface)
+          | Just signature => implicit_marked_binders marked signature
+          end
+      end
+  end;
+
+private inductive ImplicitDefProbe : Type :=
+  | ImplicitDefProbeOf : List (Pair Expr LowerVal) -> (Maybe Surface -> Maybe (List Surface)) -> ImplicitDefProbe;
+
+private def implicit_prepare_def
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
+      List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
+    (info : DefInfo) (args : List Expr) : Maybe ImplicitDefProbe :=
+  match implicit_def_fields env info args with
+  | Nothing => Nothing ImplicitDefProbe
+  | Just split => let (MkPair names fields) := split in
+      let probes := implicit_probe_args lower_run fuel env fixSelf locals args in
+      match implicit_def_arguments env locals names fields (implicit_probe_hints env locals probes) with
+      | Nothing => Nothing ImplicitDefProbe
+      | Just arguments =>
+          let solve (expected : Maybe Surface) : Maybe (List Surface) :=
+            match implicit_def_result env locals names arguments expected with
+            | Nothing => Nothing (List Surface)
+            | Just known => implicit_prefix_from_known names known end in
+          Just ImplicitDefProbe (ImplicitDefProbeOf probes solve)
+      end
+  end;
+
 def implicit_def_prefix
     (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
       List (Pair Nat Surface) -> LowerMode -> LowerVal)
     (fuel : Nat) (env : LowerEnv) (er : Maybe Surface)
     (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
     (info : DefInfo) (args : List Expr) : Maybe (List Surface) :=
-  let marked : Nat := def_info_prefix info in
-  let declared : Nat := def_info_declared info in
-  match orb(eqNat marked Z, ltb_nat declared marked) with | True => Nothing (List Surface)
-  | False => match eqNat(length Expr args, sub declared marked) with | False => Nothing (List Surface)
-      | True => match lookup_decl_type env (def_info_name info) with | Nothing => Nothing (List Surface)
-          | Just signature => match implicit_marked_binders marked signature with
-              | Nothing => Nothing (List Surface)
-              | Just split => let (MkPair names fields) := split in
-                  match implicit_collect_def_hints env locals names fields
-                      (implicit_arg_hints lower_run fuel env fixSelf locals args) er with
-                  | Nothing => Nothing (List Surface)
-                  | Just known => implicit_prefix_from_known names known end
-              end
+  match implicit_prepare_def lower_run fuel env fixSelf locals info args with
+  | Nothing => Nothing (List Surface)
+  | Just probe => let (ImplicitDefProbeOf _ solve) := probe in solve er end;
+
+def implicit_def_application
+    (lower_run : Nat -> LowerEnv -> Maybe Surface -> Maybe Nat ->
+      List (Pair Nat Surface) -> LowerMode -> LowerVal)
+    (fuel : Nat) (env : LowerEnv) (er : Maybe Surface)
+    (fixSelf : Maybe Nat) (locals : List (Pair Nat Surface))
+    (info : DefInfo) (args : List Expr) : Maybe LowerVal :=
+  match implicit_prepare_def lower_run fuel env fixSelf locals info args with
+  | Nothing => Nothing LowerVal
+  | Just probe => let (ImplicitDefProbeOf probes solve) := probe in
+      match solve er with | Nothing => Nothing LowerVal
+      | Just prefix =>
+          let start := implicit_apply_surfaces (SConst (def_info_name info)) prefix in
+          let term := implicit_apply_probes lower_run fuel env fixSelf locals start probes in
+          match er with | Just _ => Just LowerVal (VSurf term)
+          -- All marked parameters are bound. A compatible result preserves that prefix.
+          | Nothing => Just LowerVal (VSynthesized term (fun (target : Surface) =>
+              match solve (Just Surface target) with | Nothing => False | Just _ => True end))
           end
       end
   end;
@@ -165,11 +222,9 @@ def lower_implicit_function_head
     (candidate : Maybe (Pair DefInfo (List Expr))) : ImplicitDefResult :=
   match candidate with | Nothing => NoMarkedDef
   | Just head => let (MkPair info args) := head in
-      match implicit_def_prefix lower_run fuel env er fixSelf locals info args with
+      match implicit_def_application lower_run fuel env er fixSelf locals info args with
       | Nothing => MarkedDefWithoutHint
-      | Just prefix => InferredDef (implicit_apply_exprs lower_run fuel env fixSelf locals
-            (implicit_apply_surfaces (SConst (def_info_name info)) prefix) args)
-      end
+      | Just value => InferredDef (vsurf_or_hole value) end
   end;
 
 def lower_implicit_function

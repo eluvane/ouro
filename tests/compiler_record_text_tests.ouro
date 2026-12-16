@@ -82,6 +82,34 @@ def record_test_registry : RecReg := MkRecReg(0,
   [record_test_info(Nil Nat, str_codes "Point", str_codes "MkPoint", record_test_fields)],
   [], []);
 
+private def record_test_homonyms : Bool :=
+  let first : List Nat := b"a.ouro" in
+  let second : List Nat := b"b.ouro" in
+  let state : List Nat := b"State" in
+  let info (owner : List Nat) : RecInfo := record_test_info owner state b"MkState" record_test_fields in
+  let reg : RecReg := MkRecReg 0 [info first, info second] [] [] in
+  let imports (rules : List ImpRule) : ImpReg :=
+    MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat))) [] []) rules in
+  let selected : ImpRule := ImpSelected second [MkImportSelector state b"LocalState"] in
+  let resolve (name : List Nat) (rules : List ImpRule) : Maybe Nat :=
+    type_to_rec reg b"root.ouro" (imports rules) name in
+  let second_index := maybe Nat Bool False (eqNat 1) in
+  second_index (resolve b"LocalState" [selected]) && second_index (resolve state [ImpPlain second]) &&
+    maybe Nat Bool True (fun (_ : Nat) => False) (resolve state [ImpPlain first, ImpPlain second]);
+
+private def record_test_wide_accessors (width : Nat) : Bool :=
+  let fields := (fix fill (remaining : Nat) (acc : List RecField) : List RecField :=
+    match remaining with | Z => acc | S index =>
+      let label := Cons Nat 120 (str_codes (str_of_nat index)) in
+      fill index (Cons RecField (MkRecField label b"p") acc)
+    end) width (Nil RecField) in
+  all RecField (fun (field : RecField) =>
+    let (MkRecField label _) := field in
+    let emitted := emit_accessors b"Wide" b"MkWide" fields False [] [field] in
+    let header := append Nat b"def Wide_" (append Nat label b" (_p : Wide) : p := match _p with | MkWide ") in
+    let ending := append Nat b" => " (append Nat label b" end;\n") in
+    source_starts (reverse_lin Nat ending) emitted && source_starts header (reverse_lin Nat emitted)) fields;
+
 def record_test_nested_registry : RecReg := MkRecReg(0,
   [ record_test_info(Nil Nat, str_codes "Address", str_codes "MkAddress",
       [MkRecField(str_codes "city", str_codes "Nat"),
@@ -455,6 +483,17 @@ def record_test_scanners : List Test :=
         "r#\"address.city := Z, address.zip := Z\"#|, next"
     , assert_eq "assignment scan keeps a final single byte"
         (record_test_split (take_until_coloneq (str_codes ":"))) ":|"
+    , assert_true "a body matching a name or binder keeps the complete definition header"
+        (let (MkPair reg _) := record_test_preprocess empty_rec_reg
+           b"record Tiny : Type where value : Nat; end;" in
+         let source := b"def value_copy : Nat := value;\ndef same (x : Nat -- := x\n) : Nat := x;" in
+         record_test_output reg source (source_bytes_equal source))
+    , assert_true "an inferred result keeps its assignment and the next declaration"
+        (let source := b"def first := Z; def second : Nat := S first;" in
+         match rewrite_defs empty_rec_reg [] record_test_no_imports [] source with
+         | MkPair _ result => match result with
+           | PrepErr _ _ => False
+           | PrepOk output => source_bytes_equal source output end end)
     , assert_true "record expansion preserves nested headers and a truncated final binder"
         (let broken : List Nat := str_codes "def broken (arg : Nat" in
          let suffix : List Nat := append Nat (str_codes
@@ -799,7 +838,15 @@ def record_test_scanners : List Test :=
     ];
 
 def record_test_emission : List Test :=
-    [ assert_eq "field types retain declaration order"
+    [ assert_true "direct record imports and selections resolve their owners and ambiguous types fail"
+        record_test_homonyms
+    , assert_eq "accessor signatures avoid every name used by the field type"
+        (str_of_codes (record_accessor_header (str_codes "Box") (str_codes "MkBox")
+          (str_codes "run") (str_codes "p -> _p")))
+        "def Box_run (__p : Box) : p -> _p"
+    , assert_true "accessors select their field in records with eight and sixty-four fields"
+        (record_test_wide_accessors 8 && record_test_wide_accessors 64)
+    , assert_eq "field types retain declaration order"
         (str_of_codes (reverse(Nat, emit_fields_ty [] record_test_fields)))
         "Nat -> Bool"
     , assert_eq "empty field list preserves an existing output prefix"

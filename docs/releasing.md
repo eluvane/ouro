@@ -28,7 +28,9 @@ Keep the extracted directory together. The `bin/ouro` wrapper sets
 `bin/ouro1.exe`. It dispatches through the packaged `scripts/ouro1.sh`.
 Windows also includes `bin/ouro.cmd`. Without Bash on `PATH`, the command
 file invokes the compiler directly, so shell commands such as `eval` are
-unavailable. The wrapper can build additional tools on first use. Keep the
+unavailable. On first use the wrapper builds additional tools, including
+the import collector, with the packaged compiler. It sets
+`OURO_BUILD_TOOL_COMPILER` to the same executable. Keep the
 [host build prerequisites](getting_started.md#requirements) available.
 
 The experimental [WebAssembly library target](tooling.md#browser-library-build)
@@ -155,10 +157,19 @@ jobs. Assembly requires Full to succeed with `complete=true`, the same
 Each toolchain job [verifies](../scripts/release_admission.py) its
 compact-source bootstrap receipt and the
 contents of both archives against its checkout, compiler and wrappers. From
-the extracted ZIP prefix it runs the packaged compiler on positive and negative
-inputs, emits C through the packaged CLI, links against the packaged runtime
-and checks the executable's output. Its `platform-admission.json` records the
-source SHA, bootstrap key, compiler digest and both archive digests.
+the extracted ZIP prefix it reproduces the [historical lower bridge](build.md#pinned-recovery-inputs)
+from the included sources. It checks valid and invalid inputs with the packaged
+compiler. The first CLI invocation builds the collector from a cold installation.
+A second check imports a module with a type error and must fail. The job checks
+for a redundant bootstrap, emits C, links against the packaged runtime and checks
+the executable's output. Its `platform-admission.json` records the source SHA,
+bootstrap key, compiler digest and both archive digests.
+
+For the quarterly recovery check, start in a fresh source export without
+Git history or build caches. [Regenerate the lower bridge and verify the
+retained bridge2 inputs](build.md#pinned-recovery-inputs). Record both archive
+and manifest digests with the release evidence. If the original bridge2 input
+kit is unavailable, record its missing input digest and the incomplete result.
 
 Assembly checks all five platform reports and rehashes the ten archives.
 It writes `ouro-<version>-release-manifest.json` with the Full result in

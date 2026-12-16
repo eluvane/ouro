@@ -1,0 +1,42 @@
+import "../../compiler/systems/ranges.ouro", "../../runtime/systems_buffer.ouro",
+  "../../runtime/managed.ouro", "../../std/collections.ouro";
+
+private def packet_byte (value : Nat) : SystemsBufferScalar := SystemsBufferByte (u8_literal value);
+
+private def packet_matches (left right : SystemsBufferScalar) : Bool :=
+    match left, right with
+    | SystemsBufferByte a, SystemsBufferByte b => u8_equal a b
+    | SystemsBufferByte _, SystemsBufferWord _ => False
+    | SystemsBufferWord _, SystemsBufferByte _ => False
+    | SystemsBufferWord _, SystemsBufferWord _ => False
+    end;
+
+private def packet_destination (payload : List SystemsBufferScalar) : Runtime U32 :=
+    let whole := MkSystemsBufferRange 0 6 in
+    match systems_buffer_subrange whole (MkSystemsBufferRange 1 4) with
+    | Left _ => runtime_pure U32 (u32_literal 30)
+    | Right body => match systems_buffer_check_ranges SystemsBufferU8 6
+        [BufferRangeFill whole (packet_byte 46), BufferRangeCopyIn body payload, BufferRangeRead whole] with
+      | Left _ => runtime_pure U32 (u32_literal 31)
+      | Right program => runtime_bind SystemsResult U32 (systems_run_windows program) (fun (result : SystemsResult) =>
+        runtime_pure U32 (match result with
+          | Left _ => u32_literal 32
+          | Right output =>
+            if list_eq SystemsBufferScalar packet_matches output
+                (map Nat SystemsBufferScalar packet_byte [46, 80, 69, 0, 0, 46]) then u32_literal 42
+            else u32_literal 33
+          end))
+      end
+    end;
+
+def main : Runtime U32 :=
+    let input := map Nat SystemsBufferScalar packet_byte [255, 80, 69, 0, 0, 170] in
+    match systems_buffer_check_ranges SystemsBufferU8 6
+        [BufferRangeCopyIn (MkSystemsBufferRange 0 6) input, BufferRangeRead (MkSystemsBufferRange 1 4)] with
+    | Left _ => runtime_pure U32 (u32_literal 28)
+    | Right program => runtime_bind SystemsResult U32 (systems_run_windows program) (fun (result : SystemsResult) =>
+      match result with
+      | Left _ => runtime_pure U32 (u32_literal 29)
+      | Right payload => packet_destination payload
+      end)
+    end;

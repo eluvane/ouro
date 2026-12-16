@@ -1,0 +1,312 @@
+import "preprocess_record_text.ouro", "meta_model.ouro";
+
+private def macro_invalid : Nat := 43;
+private def macro_limit : Nat := 44;
+private def macro_budget : Nat := mul 128 256;
+private def macro_depth : Nat := 16;
+
+private inductive MacroPart : Type :=
+  | MacroText : List Nat -> MacroPart
+  | MacroParameter : List Nat -> MacroPart;
+
+private inductive MacroDefinition : Type :=
+  | MacroDefinitionOf : List Nat -> List (List Nat) -> List MacroPart -> MacroDefinition;
+
+private inductive MacroFields : Type :=
+  | MacroFieldsError : Nat -> MacroFields
+  | MacroFieldsOf : List (List Nat) -> List Nat -> MacroFields;
+
+private inductive MacroExpansion : Type :=
+  | MacroError : Nat -> MacroExpansion
+  | MacroExpanded : List Nat -> List Nat -> Nat -> MacroExpansion;
+
+private inductive MacroDeclaration : Type :=
+  | MacroDeclarationError : Nat -> MacroDeclaration
+  | MacroDeclared : MacroDefinition -> List Nat -> Nat -> MacroDeclaration;
+
+private def macro_directive (name : List Nat) : Bool :=
+    name_in name [b"reflect", b"derive", b"assert", b"eval"];
+
+private def macro_name (name : List Nat) : Bool :=
+    if notb (meta_identifier name) then False
+    else if macro_directive name then False else notb (source_bytes_equal name b"macro");
+
+private def macro_lookup (defs : List MacroDefinition) (name : List Nat) : Maybe MacroDefinition :=
+    find MacroDefinition (fun (item : MacroDefinition) =>
+      let (MacroDefinitionOf key _ _) := item in source_bytes_equal key name) defs;
+
+private def macro_fields (input : List Nat) : MacroFields :=
+  let bad : MacroFields := MacroFieldsError macro_invalid in
+  match source_skip_ws input with | Nil => bad
+  | Cons opening rest => if notb (eqNat opening ch_lparen_p) then bad else
+    (fix scan (fuel : Nat) (xs : List Nat) (closers : List Nat) (fields : List (List Nat))
+        (acc : List Nat) (prior : Bool) : MacroFields := match fuel with
+      | Z => MacroFieldsError macro_limit
+      | S next => match xs with | Nil => bad
+        | Cons c tail => match source_copy_comment_or_literal_at prior acc xs with
+          | Just copied => let (MkPair out after) := copied in scan next after closers fields out False
+          | Nothing =>
+              let push (stack : List Nat) : MacroFields :=
+                scan next tail stack fields (Cons Nat c acc) (source_is_ident_char c) in
+              let separator : Bool := if let Nil := closers then
+                orb (eqNat c ch_rparen_p) (eqNat c ch_comma_p) else False in
+              if separator then
+                let part : List Nat := source_skip_ws (reverse_lin Nat acc) in
+                match part with
+                | Nil => if let Nil := fields then
+                    if eqNat c ch_rparen_p then MacroFieldsOf [] tail else bad
+                  else bad
+                | Cons _ _ =>
+                    let added : List (List Nat) := Cons (List Nat) part fields in
+                    if ltb_nat 16 (length (List Nat) added) then MacroFieldsError macro_limit
+                    else if eqNat c ch_rparen_p then MacroFieldsOf (reverse_lin (List Nat) added) tail
+                    else scan next tail [] added [] False
+                end
+              else if eqNat c ch_semi_p then bad
+              else if eqNat c ch_lparen_p then push (Cons Nat ch_rparen_p closers)
+              else if eqNat c ch_lbrack_p then push (Cons Nat ch_rbrack_p closers)
+              else if eqNat c ch_lbrace_p then push (Cons Nat ch_rbrace_p closers)
+              else if memNat c [ch_rparen_p, ch_rbrack_p, ch_rbrace_p] then match closers with
+                | Nil => bad | Cons wanted more => if eqNat c wanted then push more else bad end
+              else push closers
+          end
+        end
+      end) macro_budget rest [] [] [] False
+  end;
+
+private def macro_parameters (fields : List (List Nat)) : Maybe (List (List Nat)) :=
+  (fix collect (items : List (List Nat)) (seen : List (List Nat)) : Maybe (List (List Nat)) :=
+    match items with
+    | Nil => Just (List (List Nat)) (reverse_lin (List Nat) seen)
+    | Cons field rest =>
+        let (MkPair name tail) := source_take_ident field in
+        if let Nil := source_skip_ws tail then
+          if andb (macro_name name) (notb (name_in name seen)) then
+            collect rest (Cons (List Nat) name seen)
+          else Nothing (List (List Nat))
+        else Nothing (List (List Nat))
+    end) fields [];
+
+private def macro_literal_valid (fuel : Nat) (src : List Nat) : Bool :=
+    if source_is_raw_start src then
+      if let Just _ := source_take_raw src then True else False
+    else if source_is_multiline_start src then
+      if let Just _ := source_take_multiline src then True else False
+    else match src with | Nil => False
+      | Cons first rest => if eqNat first source_ch_quote then
+          if let Just _ := source_take_character fuel src then True else False
+        else if let Just _ := source_take_string fuel rest [] then True else False
+      end;
+
+private def macro_operators : List (List Nat) :=
+    [b"==", b"<=", b">=", b"&&", b"||", b"<", b">", b"+", b"-", b"*", b"/", b"%"];
+
+private def macro_signed_argument (input digits : List Nat) : Bool :=
+    match digits with | Nil => False
+    | Cons first _ => if source_is_digit first then notb (source_starts [source_ch_dash, first] input) else False
+    end;
+
+-- A template cannot introduce a binder or a free identifier. Every argument
+-- must reach the ordinary parser, even when its value would be discarded.
+private def macro_template (params : List (List Nat)) (body : List Nat) : Maybe (List MacroPart) :=
+  let bad : Maybe (List MacroPart) := Nothing (List MacroPart) in
+  (fix scan (fuel : Nat) (input : List Nat) (parts : List MacroPart) (used : List (List Nat))
+      (ready compared : Bool) (outer : List Bool) : Maybe (List MacroPart) := match fuel with
+    | Z => bad
+    | S next => let xs : List Nat := source_skip_ws input in
+      match xs with
+      | Nil => if let Nil := outer then
+          if andb ready (all (List Nat) (fun (p : List Nat) => name_in p used) params) then
+            Just (List MacroPart) (reverse_lin MacroPart parts)
+          else bad
+        else bad
+      | Cons c tail =>
+          let text (token : List Nat) : List MacroPart := Cons MacroPart (MacroText token) parts in
+          if source_is_literal_start False xs then
+            if macro_literal_valid fuel xs then
+              if let Just spelling := source_copy_literal_at False [] xs then
+                let (MkPair reversed after) := spelling in
+                scan next after (text (reverse_lin Nat reversed)) used True compared outer
+              else bad
+            else bad
+          else if source_is_byte_start xs then
+            let content := source_drop_prefix source_byte_prefix xs in
+            match take_byte_string fuel content [] with
+            | StrErr => bad
+            | StrOk _ after =>
+                let (MkPair reversed _) := source_emit_quoted_body (reverse_lin Nat source_byte_prefix) content in
+                scan next after (text (reverse_lin Nat reversed)) used True compared outer
+            end
+          else if source_starts b"f\"" xs then bad
+          else if source_is_ident_start c then
+            let (MkPair name after) := source_take_ident xs in
+            if name_in name params then
+              scan next after (Cons MacroPart (MacroParameter name) parts)
+                (Cons (List Nat) name used) True compared outer
+            else bad
+          else if source_is_digit c then
+            let (MkPair number after) := source_take_ident xs in
+            if all_digits number then scan next after (text number) used True compared outer
+            else bad
+          else if eqNat c ch_lparen_p then scan next tail (text [c]) used False False (Cons Bool compared outer)
+          else if notb ready then bad
+          else if (if eqNat c source_ch_dash then macro_signed_argument input tail else False) then bad
+          else if eqNat c ch_rparen_p then match outer with
+            | Nil => bad | Cons prior rest => scan next tail (text [c]) used True prior rest end
+          else match find (List Nat) (fun (op : List Nat) => source_starts op xs) macro_operators with
+            | Nothing => bad
+            | Just op => let comparison : Bool := name_in op [b"==", b"<=", b">=", b"<", b">"] in
+                if andb compared comparison then bad
+                else scan next (source_drop_prefix op xs) (text op) used False
+                  (if name_in op [b"&&", b"||"] then False else orb compared comparison) outer
+            end
+      end
+    end) (S (length Nat body)) body [] [] False False [];
+
+private def macro_render (parts : List MacroPart) (args : List (Pair (List Nat) (List Nat)))
+    (tail : List Nat) (budget : Nat) : MacroExpansion :=
+  let exhausted : MacroExpansion := MacroError macro_limit in
+  if ltb_nat budget 2 then exhausted else
+  (fix render (rest : List MacroPart) (out : List Nat) (first : Bool) (left : Nat) : MacroExpansion :=
+    match rest with
+    | Nil => MacroExpanded (reverse_lin Nat (Cons Nat ch_rparen_p out)) tail left
+    | Cons part more =>
+        let write (bytes : List Nat) (group : Bool) : MacroExpansion :=
+          let size := add (length Nat bytes) (if group then 2 else 0) in
+          let cost := if first then size else S size in
+          if ltb_nat left cost then exhausted else
+            let acc := if first then out else Cons Nat ch_space_p out in
+            let next := if group then Cons Nat ch_rparen_p (emit (Cons Nat ch_lparen_p acc) bytes)
+                        else emit acc bytes in
+            render more next False (sub left cost) in
+        match part with
+        | MacroText bytes => write bytes False
+        | MacroParameter key => match lookup (List Nat) (List Nat) source_bytes_equal key args with
+            | Nothing => MacroError macro_invalid
+            | Just arg => write arg True
+            end
+        end
+    end) parts [ch_lparen_p] True (sub budget 2);
+
+private def macro_call (expand : List Nat -> Nat -> MacroExpansion) (defs : List MacroDefinition)
+    (name input : List Nat) (budget : Nat) : MacroExpansion :=
+  let bad : MacroExpansion := MacroError macro_invalid in
+  match macro_lookup defs name with | Nothing => bad
+  | Just item => let (MacroDefinitionOf _ params parts) := item in
+    match macro_fields input with
+    | MacroFieldsError code => MacroError code
+    | MacroFieldsOf fields after =>
+        if notb (eqNat (length (List Nat) fields) (length (List Nat) params)) then bad else
+        (fix bind_args (remaining : List (List Nat)) (rev : List (List Nat)) (left : Nat) : MacroExpansion :=
+          match remaining with
+          | Nil => macro_render parts (zip (List Nat) (List Nat) params (reverse_lin (List Nat) rev)) after left
+          | Cons field rest => match expand field left with
+              | MacroError code => MacroError code
+              | MacroExpanded arg _ next => bind_args rest (Cons (List Nat) arg rev) next
+              end
+          end) fields [] budget
+    end
+  end;
+
+private def macro_expand (defs : List MacroDefinition) : Nat -> List Nat -> Nat -> MacroExpansion :=
+  fix expand (depth : Nat) (src : List Nat) (budget : Nat) : MacroExpansion :=
+    if notb (memNat source_ch_hash src) then MacroExpanded src [] budget else
+    (fix scan (fuel : Nat) (xs acc : List Nat) (prior : Bool) (left : Nat) : MacroExpansion := match fuel with
+      | Z => MacroError macro_limit
+      | S next => match xs with
+        | Nil => MacroExpanded (reverse_lin Nat acc) [] left
+        | Cons c tail => match source_copy_comment_or_literal_at prior acc xs with
+          | Just copied => let (MkPair out after) := copied in scan next after out False left
+          | Nothing =>
+              if eqNat c source_ch_hash then
+                if prior then MacroError macro_invalid else match depth with
+                | Z => MacroError macro_limit
+                | S smaller =>
+                    let (MkPair name rest) := source_take_ident tail in
+                    match macro_call (fun (arg : List Nat) (n : Nat) => expand smaller arg n) defs name rest left with
+                    | MacroError code => MacroError code
+                    | MacroExpanded bytes after available => scan next after (emit acc bytes) False available
+                    end
+                end
+              else scan next tail (Cons Nat c acc) (source_is_ident_char c) left
+          end
+        end
+      end) (S (length Nat src)) src [] False budget;
+
+private def macro_declare (defs : List MacroDefinition) (src : List Nat) (budget : Nat) : MacroDeclaration :=
+  let bad : MacroDeclaration := MacroDeclarationError macro_invalid in
+  let (MkPair name input) := source_take_ident (source_skip_ws src) in
+  if notb (macro_name name) then bad
+  else if let Just _ := macro_lookup defs name then bad
+  else if leb_nat 64 (length MacroDefinition defs) then MacroDeclarationError macro_limit
+  else match macro_fields input with
+  | MacroFieldsError code => MacroDeclarationError code
+  | MacroFieldsOf fields rest => match macro_parameters fields with
+    | Nothing => bad
+    | Just params =>
+        let start := source_skip_ws rest in
+        if notb (source_starts b":=" start) then bad else
+        let (MkPair body suffix) := record_take_until (fun (_ : Bool) (c : Nat) (_ : List Nat) =>
+          eqNat c ch_semi_p) (S budget) (source_drop_prefix b":=" start) in
+        let size := length Nat body in
+        if ltb_nat budget size then MacroDeclarationError macro_limit else
+        match suffix with | Nil => bad
+        | Cons _ after => match macro_expand defs macro_depth body (sub budget size) with
+          | MacroError code => MacroDeclarationError code
+          | MacroExpanded bytes _ left => match macro_template params bytes with
+            | Nothing => bad
+            | Just parts => MacroDeclared (MacroDefinitionOf name params parts) after left
+            end
+          end
+        end
+    end
+  end;
+
+def meta_macros (retain : Bool) (reg : RecReg) (src : List Nat)
+    : Pair (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap)) :=
+  let size := length Nat src in
+  record_origin_finish src
+    ((fix scan (fuel : Nat) (xs acc : List Nat) (prior header : Bool) (defs : List MacroDefinition)
+        (budget edits : Nat) (capture : OriginalCapture) : Pair (Pair RecReg PrepResult) OriginalCapture :=
+      match fuel with
+      | Z => record_origin_result reg (PrepErr macro_limit (sub size (length Nat xs))) capture
+      | S next => match xs with
+        | Nil => record_origin_result reg (PrepOk (reverse_lin Nat acc)) capture
+        | Cons c rest => match source_copy_comment_or_literal_at prior acc xs with
+          | Just copied => let (MkPair out after) := copied in
+              scan next after out False (andb header (source_is_comment xs)) defs budget edits capture
+          | Nothing =>
+              if eqNat c source_ch_hash then
+                let fail (code : Nat) := record_origin_result reg (PrepErr code (sub size (length Nat xs))) capture in
+                let (MkPair name tail) := source_take_ident rest in
+                if macro_directive name then
+                  scan next tail (emit (Cons Nat c acc) name) True False defs budget edits capture
+                else if eqNat edits 0 then fail macro_limit
+                else if prior then fail macro_invalid
+                else if source_bytes_equal name b"macro" then
+                  if notb header then fail macro_invalid else match macro_declare defs tail budget with
+                  | MacroDeclarationError code => fail code
+                  | MacroDeclared item after left =>
+                      let out := Cons Nat ch_space_p acc in
+                      scan next after out False True (Cons MacroDefinition item defs) left (pred edits)
+                        (original_capture_change capture xs after acc out True)
+                  end
+                else match macro_call (macro_expand defs (pred macro_depth)) defs name tail budget with
+                  | MacroError code => fail code
+                  | MacroExpanded bytes after left =>
+                      let out := emit acc bytes in
+                      scan next after out False False defs left (pred edits)
+                        (original_capture_change capture xs after acc out True)
+                  end
+              else if (if header then source_word_at token_kw_chars_import xs else False) then
+                let (MkPair clause suffix) := record_take_until
+                  (fun (_ : Bool) (byte : Nat) (_ : List Nat) => eqNat byte ch_semi_p) next xs in
+                match suffix with
+                | Nil => record_origin_result reg (PrepOk (reverse_lin Nat (emit acc xs))) capture
+                | Cons semi after => scan next after (Cons Nat semi (emit acc clause)) False True defs budget edits capture
+                end
+              else scan next rest (Cons Nat c acc) (source_is_ident_char c)
+                (andb header (source_is_ws c)) defs budget edits capture
+          end
+        end
+      end) (S size) src [] False True [] macro_budget 256 (original_capture_start retain));

@@ -98,6 +98,14 @@ def {name} : Nat := (Full Nat {number}) ?? True;
         Mutation("record-unknown", prefix + "record Point : Type where x : Nat; end;\ndef p : Point := { x := Z, y := Z };", ("OURO-REC-005",)),
         Mutation("record-collision", prefix + "def Point_x : Nat := Z;\nrecord Point : Type where x : Nat; end;", ("OURO-REC-006",)),
         Mutation("record-projection", prefix + "record Point : Type where x : Nat; end;\ndef p : Point := { x := Z };\ndef bad : Nat := p.y;", ("OURO-REC-007",)),
+        Mutation("reflect-unknown-target", 'import "subject.ouro";', ("OURO-META-001",),
+                 dependencies=(("subject.ouro", "#reflect Missing as info;"),)),
+        Mutation("derive-unknown-target", prefix + "#derive Missing as derived;", ("OURO-META-002",)),
+        Mutation("macro-missing-name", prefix + "#macro ;", ("OURO-META-003",)),
+        Mutation("directive-count-limit", prefix + "inductive Shade : Type := | Light : Shade;\n"
+                 + "\n".join(f"#reflect Shade as shade{i};" for i in range(65)), ("OURO-META-004",)),
+        Mutation("assert-empty-expression", prefix + "#assert ;", ("OURO-META-005",)),
+        Mutation("eval-empty-expression", prefix + f"def {name} : Nat := #eval();", ("OURO-META-005",)),
     ]
     for kind, target, abi in (("target", "unsupported-host", "win64"),
                               ("abi", "windows-x86_64", "unsupported-abi")):

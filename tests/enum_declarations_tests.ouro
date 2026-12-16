@@ -1,0 +1,159 @@
+import "../tools/enum_list/declarations.ouro", "compiler_program_lookup.ouro", "../std/test.ouro";
+
+private def ed_test_types : String := str_join "\n"
+    [ "inductive Nat : Type := | Z : Nat | S : Nat -> Nat;"
+    , "representation Nat := \"ouro.nat\";"
+    , "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;"
+    , "representation List := \"ouro.list\";" ];
+
+private def ed_test_prelude : String := str_cat3 ed_test_types "\n"
+    "def length (A : Type) : List A -> Nat := fix size (xs : List A) : Nat := match xs with | Nil => Z | Cons _ rest => S (size rest) end;";
+
+private def ed_test_family : String :=
+    "inductive Rule : Type := | Zed : Rule | Able : Rule; -- π";
+
+private def ed_test_tail : String := "\r\ndef sample : Rule := Able;\r\n";
+
+private def ed_test_block : String := str_cat3
+    "\r\n\r\ndef rule_values : List Rule := [ Zed, Able ];"
+    "\r\n\r\n" "def rule_total : Nat := length Rule rule_values;";
+
+private def ed_test_root (prelude family tail : String) : String :=
+    str_join "" ["import \"", prelude, "\";\r\n", family, tail];
+
+private def ed_test_run (prelude contents root values total : String) : Either EnumListError EnumListPreview :=
+    let files : List (Pair (List Nat) (List Nat)) :=
+      [compiler_test_unit "main.ouro" root, compiler_test_unit prelude contents] in
+    enum_declarations_preview 6000 (str_codes "main.ouro") (str_codes "Rule") (str_codes values) (str_codes total) files;
+
+private def ed_test_standard (root : String) : Either EnumListError EnumListPreview :=
+    ed_test_run "std/prelude.ouro" ed_test_prelude root "rule_values" "rule_total";
+
+private def ed_test_check (already : Bool) : Bool :=
+    let prefix := ed_test_root "std/prelude.ouro" ed_test_family "" in
+    let expected := str_cat3 prefix ed_test_block ed_test_tail in
+    let original := if already then expected else str_concat prefix ed_test_tail in
+    match ed_test_standard original with
+    | Left _ => False
+    | Right preview => let (EnumListPreviewOf bytes before after) := preview in
+      let (EnumListSpecOf _ _ _ old_span mismatch) := before in
+      let (EnumListSpecOf _ _ _ new_span current) := after in
+      let first := str_len prefix in
+      let past := add first (str_len ed_test_block) in
+      source_bytes_equal bytes (str_codes expected) &&
+        source_slot_equal old_span (MkPair Nat Nat first (if already then past else first)) &&
+        source_slot_equal new_span (MkPair Nat Nat first past) &&
+        (match mismatch with | Just index => notb already && eqNat index 1 | Nothing => already end) &&
+        (match current with | Nothing => True | Just _ => False end)
+    end;
+
+private def ed_test_conflict (suffix : String) : Bool :=
+    match ed_test_standard (ed_test_root "std/prelude.ouro" ed_test_family (str_concat "\r\n" suffix)) with
+    | Right _ => False
+    | Left reason => if let EnumListTarget := (reason : EnumListError) then True else False
+    end;
+
+private def ed_test_original_rejected (suffix : String) : Bool :=
+    match ed_test_standard (ed_test_root "std/prelude.ouro" ed_test_family (str_concat "\r\n" suffix)) with
+    | Right _ => False
+    | Left reason => if let EnumListRejected _ _ := (reason : EnumListError) then True else False
+    end;
+
+private def ed_test_private : Bool :=
+    let root := ed_test_root "std/prelude.ouro" (str_concat "private " ed_test_family) "\r\n" in
+    match ed_test_standard root with
+    | Right _ => False
+    | Left reason => if let EnumListSyntax := (reason : EnumListError) then True else False
+    end;
+
+private def ed_test_lookup (canonical : Bool) : Bool :=
+    let prelude := if canonical then "std/prelude.ouro" else "other.ouro" in
+    let source := if canonical then str_cat3 ed_test_types "\n" "def length (A : Type) (xs : List A) : Nat := Z;"
+      else ed_test_prelude in
+    let root := ed_test_root prelude ed_test_family ed_test_tail in
+    match ed_test_run prelude source root "rule_values" "rule_total" with
+    | Right _ => False
+    | Left reason => if let EnumListCandidate cause := (reason : EnumListError) then
+        if canonical then (if let EnumListBody := (cause : EnumListError) then True else False)
+        else (if let EnumListOwner := (cause : EnumListError) then True else False)
+      else False
+    end;
+
+private def ed_test_name (values total : String) : Bool :=
+    match ed_test_run "std/prelude.ouro" ed_test_prelude
+        (ed_test_root "std/prelude.ouro" ed_test_family ed_test_tail) values total with
+    | Left reason => if let EnumListTarget := (reason : EnumListError) then True else False
+    | Right _ => False
+    end;
+
+private def ed_test_import_scope (clause definition : String) (fresh : Bool) : Bool :=
+    let prefix := ed_test_root "std/prelude.ouro" (str_join "" ["import \"dep.ouro\"", clause, ";\r\n", ed_test_family]) "" in
+    let root := str_concat prefix ed_test_tail in
+    let files : List (Pair (List Nat) (List Nat)) := [compiler_test_unit "main.ouro" root, compiler_test_unit "std/prelude.ouro" ed_test_prelude,
+      compiler_test_unit "dep.ouro" (str_concat "import \"std/prelude.ouro\"; " definition)] in
+    match enum_declarations_preview 6000 (str_codes "main.ouro") (str_codes "Rule")
+        (str_codes "rule_values") (str_codes "rule_total") files with
+    | Right preview => let (EnumListPreviewOf bytes _ _) := preview in
+        fresh && source_bytes_equal bytes (str_codes (str_cat3 prefix ed_test_block ed_test_tail))
+    | Left reason => if let EnumListTarget := (reason : EnumListError) then notb fresh else False
+    end;
+
+private def ed_test_codec_library : String := str_join "\n"
+    [ ed_test_prelude
+    , "inductive Bool : Type := | True : Bool | False : Bool; representation Bool := \"ouro.bool\";"
+    , "inductive Maybe (A : Type) : Type := | Nothing : Maybe A | Just : A -> Maybe A; representation Maybe := \"ouro.maybe\";"
+    , "intrinsic String : Type := \"ouro.string\"; intrinsic prim_string_eq : String -> String -> Bool := \"ouro.string.eq\";"
+    , "def foldr (A B : Type) (step : A -> B -> B) (initial : B) : List A -> B :="
+    , "fix visit (xs : List A) : B := match xs with | Nil => initial | Cons x rest => step x (visit rest) end;" ];
+
+private def ed_test_codec_upgrade : Bool :=
+    let family := "inductive Rule : Type := | wire : Rule | derive0_value : Rule;" in
+    let pair := str_join "\r\n\r\n" [ed_test_root "std/prelude.ouro" family "",
+      "def rule_values : List Rule := [ wire, derive0_value ];", "def rule_count : Nat := length Rule rule_values; -- count"] in
+    let tail := "\r\ndef sample : Rule := wire;\r\n" in
+    let files := [compiler_test_unit "main.ouro" (str_concat pair tail), compiler_test_unit "std/prelude.ouro" ed_test_codec_library] in
+    match enum_codec_preview 10000 b"main.ouro" b"Rule" b"rule_values" b"rule_count" b"rule" files with
+    | Left _ => False
+    | Right preview => let (EnumListPreviewOf bytes before _) := preview in
+        let (EnumListSpecOf _ _ _ span _) := before in
+        let source := str_of_codes bytes in
+        let insertion : Nat := str_len pair in
+        source_slot_equal span (MkPair Nat Nat insertion insertion) &&
+          str_starts source (str_concat pair "\r\n\r\ndef rule_serialize (derive1_value : Rule)") &&
+          str_contains source "prim_string_eq derive1_wire \"wire\" then Just Rule wire else\r\n" &&
+          str_ends source (str_concat "foldr Rule derive1_A derive1_step derive1_initial rule_values;" tail)
+    end;
+
+private def ed_test_codec_name (values prefix : List Nat) : Bool :=
+    match enum_codec_preview 6000 b"main.ouro" b"Rule" values b"rule_count" prefix
+        (Nil (Pair (List Nat) (List Nat))) with
+    | Right _ => False
+    | Left reason => if let EnumListTarget := (reason : EnumListError) then True else False
+    end;
+
+def enum_declarations_tests : List Test :=
+    [ assert_true "generated list and cardinality follow the enum and preserve its inline comment" (ed_test_check False)
+    , assert_true "both generated declarations pass again with their original CRLF bytes" (ed_test_check True)
+    , assert_true "an existing value conflicts with the generated list" (ed_test_conflict "def rule_values : List Rule := [Able];")
+    , assert_true "an existing count conflicts even if its value is correct" (ed_test_conflict "def rule_total : Nat := S (S Z);")
+    , assert_true "an imported constructor conflicts with an output name" (ed_test_name "Z" "rule_total")
+    , assert_true "a private import leaves the output name available to the root"
+        (ed_test_import_scope "" "private def rule_total : Nat := Z;" True)
+    , assert_true "a qualified import with no exposed names leaves the output name available"
+        (ed_test_import_scope " as P exposing ()" "def rule_total : Nat := Z;" True)
+    , assert_true "an import renamed to the output name conflicts in the root"
+        (ed_test_import_scope " as P exposing (size as rule_total)" "def size : Nat := Z;" False)
+    , assert_true "output names must be distinct" (ed_test_name "rule_values" "rule_values")
+    , assert_true "adding a codec preserves the count comment and avoids constructor capture" ed_test_codec_upgrade
+    , assert_true "a list cannot also name the generated parser" (ed_test_codec_name b"rule_parse" b"rule")
+    , assert_true "a codec requires a nonempty prefix" (ed_test_codec_name b"rule_values" [])
+    , assert_true "an output name cannot introduce another declaration" (ed_test_name "x; axiom Bad" "rule_total")
+    , assert_true "the selected type must be public" ed_test_private
+    , assert_true "the checked length reference must name the prelude definition" (ed_test_lookup False)
+    , assert_true "the count normalizes to the number of source constructors" (ed_test_lookup True)
+    , assert_true "a consumer cannot refer to an output before generation"
+        (ed_test_original_rejected "def early : Nat := rule_total;")
+    , assert_true "cyclic declarations are rejected during original checking" (ed_test_original_rejected
+        (str_join " " ["def picked (n : Nat) : List Rule := [Zed];", "def rule_values : List Rule := picked rule_total;",
+          "def rule_total : Nat := length Rule rule_values;"]))
+    ];

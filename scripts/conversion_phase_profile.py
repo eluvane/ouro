@@ -16,8 +16,10 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 import conversion_trace as trace
-from conversion_trace_build import PHASE_HOOKS_V1, PHASE_HOOKS_V2, PHASE_PROFILE_V1, PHASE_PROFILE_V2
-from conversion_trace_build import GETTER, PHASE_WRAPPER_PREFIX
+from conversion_trace_build import (
+    GETTER, PHASE_HOOKS_V1, PHASE_HOOKS_V2, PHASE_HOOKS_V3, PHASE_HOOKS_V4,
+    PHASE_PROFILE_V1, PHASE_PROFILE_V2, PHASE_PROFILE_V3, PHASE_PROFILE_V4, PHASE_WRAPPER_PREFIX,
+)
 from conversion_trace_e2e import measurement_host
 from redundant_work_support import run_bounded
 from repo_support import sha256_bytes, write_json_atomic
@@ -37,6 +39,8 @@ TOP_DECLARATIONS = 10
 SIDECAR_HOOKS = {
     PHASE_PROFILE_V1: PHASE_HOOKS_V1,
     PHASE_PROFILE_V2: PHASE_HOOKS_V2,
+    PHASE_PROFILE_V3: PHASE_HOOKS_V3,
+    PHASE_PROFILE_V4: PHASE_HOOKS_V4,
 }
 PHASE_FIELDS = {"calls", "applications", "nested_applications", "inclusive_ns", "inclusive_allocated_bytes"}
 PHASE_FIELDS_V2 = PHASE_FIELDS | {"arity", "max_depth", "exclusive_ns", "exclusive_allocated_bytes"}
@@ -97,7 +101,7 @@ def phase_bindings(build: dict) -> tuple[str, dict]:
     trace.require(isinstance(hooks, dict), "build receipt lacks installed hooks")
     bindings = {}
     fields = {"owner", "getter", "wrapper"}
-    if kind == PHASE_PROFILE_V2:
+    if kind != PHASE_PROFILE_V1:
         fields.add("arity")
     for name, (owner, arity) in SIDECAR_HOOKS[kind].items():
         hook = hooks.get(name)
@@ -123,7 +127,7 @@ def parse_phase_sidecar(data: bytes, *, expected_kind: str | None = None) -> dic
                   and isinstance(kind, str) and kind in SIDECAR_HOOKS and row["complete"] is True,
                   "invalid or incomplete phase sidecar")
     trace.require(expected_kind is None or kind == expected_kind, "phase sidecar kind differs from the build receipt")
-    version_two = kind == PHASE_PROFILE_V2
+    version_two = kind != PHASE_PROFILE_V1
     nesting = "inclusive-exclusive" if version_two else "inclusive"
     trace.require(row["nesting"] == nesting, "phase sidecar nesting differs")
     specs = SIDECAR_HOOKS[kind]
@@ -282,7 +286,7 @@ def profile(root: Path, baseline: Path, instrumented: Path, output: Path, *, tim
         report["build"] = build
         kind, report["installed_hooks"] = phase_bindings(build)
         sidecar_limit = MAX_SIDECAR_BYTES
-        if kind == PHASE_PROFILE_V2:
+        if kind != PHASE_PROFILE_V1:
             sidecar_limit = MAX_SIDECAR_V2_BYTES
             report["kind"] = REPORT_KIND_V2
             report["limits"]["sidecar_bytes"] = sidecar_limit
@@ -353,11 +357,11 @@ def profile(root: Path, baseline: Path, instrumented: Path, output: Path, *, tim
             reached = {row["label"] for row in markers}
             if "frontend-after-parse-units" in reached:
                 expected_hooks = ["module_resolve_units"]
-                if kind == PHASE_PROFILE_V2:
+                if kind != PHASE_PROFILE_V1:
                     expected_hooks.append("module_validate_private")
                 if "frontend-after-module-resolve-error" not in reached:
                     expected_hooks.extend(("unit_decl_names", "resolve_imports_with_sources"))
-                    if kind == PHASE_PROFILE_V2:
+                    if kind != PHASE_PROFILE_V1:
                         expected_hooks.append("module_parallel_worker_resolve")
                 for name in expected_hooks:
                     trace.require(report["scoped_phases"][name]["calls"] > 0, f"missing calls for reached phase {name}")

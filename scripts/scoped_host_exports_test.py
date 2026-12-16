@@ -48,10 +48,14 @@ def fixture_scope_closure(units, sources, *, entry=None):
     return collect
 
 
-def source(rows, module="", arities=None, default=False):
+def source(rows, module="", arities=None, default=False, *, fast=None):
     arities = arities or {}
     parts = ['#include "ouro_rt.h"\n']
     for gid in dict.fromkeys(gid for _name, gid in rows):
+        if fast and gid in fast:
+            parts.append(f'static ouro_v *ouro_c{gid};\nstatic ouro_v *ouro_g{gid}(void){{if(ouro_c{gid}==0)'
+                         f'ouro_c{gid}=ouro_fast("{fast[gid]}");return ouro_c{gid};}}\n')
+            continue
         for step in reversed(range(arities.get(gid, 1))):
             suffix = "0_" * step + f"{gid}_"
             result = f"ouro_clos(ouro_f0_{suffix},env)" if step + 1 < arities.get(gid, 1) else "arg"
@@ -95,7 +99,15 @@ def bootstrap_backend_fixture(units, *, scoped):
     rows = [(f"_ouro_m_{units.index(owner)}_{name}" if scoped else name, index)
             for index, (name, owner) in enumerate(bootstrap_backend_lookups(), 1)]
     rows.append(("pieces_to_c", len(rows) + 1))
-    return source(rows, "_be")
+    fast = {}
+    for owner, names in (("std/prelude.ouro", ("add", "sub", "mul", "append", "length")),
+                         ("std/data.ouro", ("compareNat", "reverse")), ("compiler/base.ouro", ("eqNat", "memNat"))):
+        if owner in units:
+            for name in names:
+                gid = len(rows) + 1
+                fast[gid] = name
+                rows.append((f"_ouro_m_{units.index(owner)}_{name}" if scoped else name, gid))
+    return source(rows, "_be", fast=fast)
 
 
 def normalize(text, *, units=UNITS, canonical=UNITS, sources=SOURCES,
@@ -430,6 +442,28 @@ class ScopedHostExports(unittest.TestCase):
         with (
             patch.object(native.frontend, "collect_units_many", side_effect=fixture_scope_closure(units, definitions)),
             self.assertRaisesRegex(RuntimeError, "^missing or non-private source declaration sha_compress_words"),
+        ):
+            native.hook_emission_scopes(original, units)
+
+    def test_synthesis_scope_only_wraps_the_private_worker(self):
+        owner, entry = "tools/lsp_synthesis.ouro", "tools/entry.ouro"
+        units = [owner, entry]
+        name = "synthesis_cached_packet"
+        function = f"def {name} (a b c : Nat) : Nat := add a (add b c);\n"
+        definitions = {owner: "private " + function, entry: function}
+        original = source(((f"_ouro_m_0_{name}", 7), (name, 8)), arities={7: 3, 8: 3})
+        closure = fixture_scope_closure(units, definitions)
+        with patch.object(native.frontend, "collect_units_many", side_effect=closure):
+            installed = native.hook_emission_scopes(original, units)
+            self.assertIn("ouro_c7=ouro_wrap_settled3(ouro_clos(ouro_f7_,env));", installed)
+            self.assertIn("ouro_c8=ouro_clos(ouro_f8_,env);", installed)
+            self.assertEqual(native.hook_emission_scopes(installed, units, installed=True), installed)
+            with self.assertRaisesRegex(RuntimeError, f"installed {name} getter"):
+                native.hook_emission_scopes(original, units, installed=True)
+        definitions[owner] = function
+        with (
+            patch.object(native.frontend, "collect_units_many", side_effect=fixture_scope_closure(units, definitions)),
+            self.assertRaisesRegex(RuntimeError, f"non-private source declaration {name}"),
         ):
             native.hook_emission_scopes(original, units)
 
@@ -819,6 +853,15 @@ class ScopedHostExports(unittest.TestCase):
             with self.subTest(label=bad), self.assertRaisesRegex(RuntimeError, "NUL in export label"):
                 _cstring(bad)
 
+    def test_long_escaped_export_survives_alias_round_trip(self):
+        label = "long" * 4096 + r'\"middle\\end'
+        original = source((("_ouro_m_0_target", 7), (label, 2)))
+        installed = normalize(original)
+        self.assertEqual(scoped_host_export_original(installed, UNITS, UNITS, UNITS[-1], SOURCES, ROUTES),
+                         original)
+        with self.assertRaises(RuntimeError):
+            normalize(original.replace(label, label + "\\"))
+
     def test_multiple_getter_declarations_keep_exact_output(self):
         names = ("target_zero", "target_short", "target_prefix", "target_long")
         gids = (0, 7, 71, 713)
@@ -897,6 +940,12 @@ class ScopedHostExports(unittest.TestCase):
             for low, high, replacement in sorted(edits, reverse=True):
                 expected = expected[:low] + replacement + expected[high:]
             self.assertEqual(_edit_export_table_spans(text, edits), expected)
+
+    def test_export_tail_edits_leave_earlier_identical_text_intact(self):
+        for prefix in ("body" * 100, "table" + "body" * 100):
+            start = len(prefix)
+            edits = [(start, start + 1, "T"), (start + 5, start + 5, "!")]
+            self.assertEqual(_edit_export_table_spans(prefix + "table", edits), prefix + "Table!")
 
     def test_original_projection_keeps_installed_refusals_and_error_order(self):
         original = source((("_ouro_m_0_target", 7), ("main", 2)))
@@ -1071,8 +1120,10 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 205)
-        self.assertEqual(len(set(aliases)), 205)
+        self.assertEqual(len(aliases), 209)
+        self.assertEqual(len(set(aliases)), 209)
+        self.assertTrue({"check_prefix_declaration", "check_prefix_module_with", "lower_recheck_prefix_with",
+                         "checked_program_eval_is_nat"} <= set(aliases))
         for name, wrapper in (("managed_rechecked_types", "ouro_wrap_settled3"),
                               ("managed_prepare_indexed", "ouro_wrap_managed_prepare_rechecked")):
             self.assertIn(name, N1_HOST_REQUIRED)
@@ -1089,7 +1140,7 @@ class ScopedHostExports(unittest.TestCase):
         indexed_flow = "mir_check_indexed_flow_with"
         self.assertIn(indexed_flow, FLAT_FRONTEND_REQUIRED)
         self.assertIn((indexed_flow, indexed_flow, ("compiler/native/mir_flow.ouro",)), FLAT_HOST_EXPORT_ROUTES)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 66)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 69)
         self.assertEqual([route for route in PACKED_FRONTEND_EXPORT_ROUTES if route[1] == "env_defInfos"],
                          [("_lo", "env_defInfos", "env_defInfos", ("compiler/lower_env.ouro",))])
         plan = "checked_program_c_emission_plan_indexed"

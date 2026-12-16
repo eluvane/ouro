@@ -97,6 +97,14 @@ def module_name_global_rewrite : Bool :=
         [MkPair Nat Nat 10 110] [MkPair Nat Nat 10 110]
         [] [] [] [DDef 10 (EVar 10) (EVar 10) 0 []]);
 
+def module_name_identity_maps : Bool :=
+    let unchanged : Pair Nat Nat := MkPair Nat Nat 10 10 in
+    let decls : List Decl := [DDef 10 (EVar 10) (EVar 20) 0 []] in
+    andb (module_name_single (module_name_def 10 10 30)
+        (module_rewrite_decls 80 [unchanged] [unchanged, MkPair Nat Nat 20 30] [] [] [] decls))
+      (module_name_error (List Decl) 8 10
+        (module_rewrite_decls 80 [] [unchanged] [MkPair Nat Nat 10 5] [] [] decls));
+
 def module_name_marked_def_metadata : Bool :=
     module_name_single
       (fun (decl : Decl) => if let DDef name _ _ marked declared := (decl : Decl) then
@@ -739,6 +747,7 @@ def module_name_laws : List Test :=
          module_members_table_equal (module_marker_ids (module_members_test_state ids 8))
            [module_members_test_entry "a@@" 4, module_members_test_entry "a@b@c" 5,
             module_members_test_entry "a@@" 6])
+    , assert_true "identity mappings preserve names and retain malformed map errors" module_name_identity_maps
     , assert_true "marked definition metadata survives head remap"
         module_name_marked_def_metadata
     , assert_true "duplicate declarations remain for checker" module_name_duplicate_declarations
@@ -1196,6 +1205,45 @@ private def module_field_owner_law : Bool :=
                 (module_collision_equal (module_lookup 12 errors) (Just Nat 5))))
         end else False
     end;
+
+private def module_record_grant_import_case (imports : List Decl) (reexports : List (Pair Nat Nat))
+    (rules : List ModuleRule) (owner_public accepted : Bool) : Bool :=
+  let name := b"Point_x" in
+  let marker := b"_ouro_r_0_0@Point_x" in
+  let state := MkIntern [MkPair (List Nat) Nat name 4] 5 [] 0 in
+  let units := [mk_src_unit 1 imports [], mk_src_unit 2 [] [], mk_src_unit 3 [DImport 2] []] in
+  let members := [MkModuleMember 1 4 10 True, MkModuleMember 2 4 20 owner_public,
+    MkModuleMember 3 4 30 True] in
+  let cache := [MkModuleExports 3 reexports, MkModuleExports 2 [MkPair Nat Nat 4 20]] in
+  let (MkModuleMaps _ refs errors) := module_marker_maps units cache [] state 1 [2, 3, 1] []
+    (Cons ModuleRule (ModuleGrant marker 2 name) rules) members [MkPair Nat Nat 4 10] True
+    [MkPair (List Nat) Nat marker 15] (MkModuleMaps [] [] []) in
+  let resolved := module_lookup 15 refs in
+  let rejected := module_lookup 15 errors in
+  if accepted then andb (module_collision_equal resolved (Just Nat 20))
+    (module_collision_equal rejected (Nothing Nat))
+  else andb (module_collision_equal resolved (Nothing Nat))
+    (module_collision_equal rejected (Just Nat 5));
+
+private def module_record_grant_import_laws : List Test :=
+  let published := [MkPair Nat Nat 4 20] in
+  [ assert_true "record grant reaches the original symbol under a local shadow"
+      (module_record_grant_import_case [DImport 2] [] [] True True)
+  , assert_true "record grant follows a public re-export under a local shadow"
+      (module_record_grant_import_case [DImport 3] published [] True True)
+  , assert_true "record grant accepts an explicitly renamed accessor"
+      (module_record_grant_import_case [DImport 2] [] [ModuleSelected 2 [MkImportSelector b"Point_x" b"Alias"]] True True)
+  , assert_true "record grant rejects an unselected accessor"
+      (module_record_grant_import_case [DImport 2] [] [ModuleSelected 2 []] True False)
+  , assert_true "record grant rejects a hidden transitive accessor"
+      (module_record_grant_import_case [DImport 3] [] [] True False)
+  , assert_true "record grant rejects an accessor replaced by the re-exporter"
+      (module_record_grant_import_case [DImport 3] [MkPair Nat Nat 4 30] [] True False)
+  , assert_true "record grant requires an import in the using module"
+      (module_record_grant_import_case [] published [] True False)
+  , assert_true "record grant rejects a private owner member"
+      (module_record_grant_import_case [DImport 2] [] [] False False)
+  ];
 
 def module_export_dedup_wide_case (wide : Nat) (equivalent : Nat) (next : Nat) : Bool :=
   module_export_dedup_equal
@@ -2506,7 +2554,8 @@ def module_private_validation_laws : List Test :=
 
 def main : IO Unit := test_run (append Test (append Test (append Test (append Test
   (append Test (append Test (append Test
-  (append Test module_name_laws (append Test module_export_dedup_laws module_shadow_exports_laws))
+  (append Test module_name_laws (append Test module_record_grant_import_laws
+    (append Test module_export_dedup_laws module_shadow_exports_laws)))
   module_scope_maps_laws)
   module_bare_ctors_laws) module_invalid_maps_laws)
   module_bare_demand_laws) module_rewrite_batch_laws) module_name_dedup_index_laws)

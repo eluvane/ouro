@@ -1,0 +1,28 @@
+import "../win64_layout_pointer.ouro", "windows_fs.ouro", "windows_file_metadata_abi.ouro";
+
+inductive WindowsFileMetadataError : Type :=
+  | WindowsFileMetadataLayout : Win64LayoutError -> WindowsFileMetadataError
+  | WindowsFileMetadataStatus : U32 -> WindowsFileMetadataError;
+
+def windows_file_metadata_layout : Either Win64LayoutError Win64Layout :=
+    let word := win64_scalar_layout Win64U32 in
+    match win64_struct_layout [word, word] with
+    | Left error => Left Win64LayoutError Win64Layout error
+    | Right filetime => win64_struct_layout (win64_file_metadata_fields Win64Layout word filetime) end;
+
+def windows_file_metadata_into (path : RawPtr U8) (units : USize) (base : RawPtr U8) (capacity : USize)
+    : Runtime (Either WindowsFileMetadataError Win64Location) :=
+    let result := Either WindowsFileMetadataError Win64Location in
+    let refused (error : Win64LayoutError) := runtime_pure result
+      (Left WindowsFileMetadataError Win64Location (WindowsFileMetadataLayout error)) in
+    match windows_file_metadata_layout with
+    | Left error => refused error
+    | Right layout => let root := win64_root layout in
+        runtime_bind (Either Win64LayoutError (RawPtr U8)) result (win64_address base capacity root)
+          (fun (checked : Either Win64LayoutError (RawPtr U8)) => match checked with
+            | Left error => refused error
+            | Right buffer => runtime_bind U32 result (raw_windows_file_metadata path units buffer) (fun (status : U32) =>
+                runtime_pure result (if u32_equal status (u32_literal 0) then Right WindowsFileMetadataError Win64Location root
+                  else Left WindowsFileMetadataError Win64Location (WindowsFileMetadataStatus status)))
+            end)
+    end;

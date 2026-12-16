@@ -1,10 +1,12 @@
 
 import unittest
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import conversion_lower_binding as binding
+from repo_support import write_source_fixture
 from scoped_host_export_consumers import current_native_scoped_aliases
 from scoped_host_exports_test import source as export_source
 
@@ -39,6 +41,7 @@ class LowerCtorBindingTests(unittest.TestCase):
         directory = TemporaryDirectory(prefix="ouro-conversion-lower-binding-")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self.write = partial(write_source_fixture, self.root)
         self.enterContext(patch.object(binding.frontend, "ROOT", self.root))
         self.sources = {
             TYPES: "",
@@ -55,11 +58,6 @@ class LowerCtorBindingTests(unittest.TestCase):
             self.write(path, text)
         self.write(binding.RUNTIME, (REPO / binding.RUNTIME).read_text(encoding="utf-8"))
         self.c = fixture_c(self.sources)
-
-    def write(self, name, text):
-        path = self.root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
 
     def apply(self, text=None, units=UNITS):
         return binding.lower_ctor_treatment(self.c if text is None else text, units, ENTRY, self.sources)

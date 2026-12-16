@@ -1,0 +1,197 @@
+-- @entry main
+import "../tools/enum_list/preview.ouro", "compiler_program_lookup.ouro", "../std/test.ouro";
+import "enum_declarations_tests.ouro", "enum_snapshot_tests.ouro", "enum_witness_tests.ouro", "enum_report_tests.ouro";
+
+private def enum_test_list : String :=
+    str_concat "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;"
+      " representation List := \"ouro.list\";";
+
+private def enum_test_files (root dependency : String) : List (Pair (List Nat) (List Nat)) :=
+    [compiler_test_unit "main.ouro" root, compiler_test_unit "dep.ouro" dependency];
+
+private def enum_test_open : String :=
+    "import \"dep.ouro\";\r\n-- π😀\r\n";
+
+private def enum_test_family : String :=
+    "inductive LintFamily : Type := | LintFamLanguage : LintFamily | LintFamStyle : LintFamily | LintFamSemantic : LintFamily;\r\n";
+
+private def enum_test_omission : String := "[LintFamLanguage, LintFamSemantic]";
+
+private def enum_test_prefix : String :=
+    str_cat4 enum_test_open enum_test_family
+      "def subset : List LintFamily := [LintFamLanguage, LintFamSemantic];\r\n"
+      "def lint_all_families : List LintFamily := ";
+
+private def enum_test_root (body : String) : String :=
+    str_cat3 enum_test_prefix body "; -- keep this comment\r\n";
+
+private def enum_test_expected : String := "[ LintFamLanguage, LintFamStyle, LintFamSemantic ]";
+
+private def enum_test_analyze (root dependency : String) : Either EnumListError EnumListSpec :=
+    enum_list_analyze 5000 (str_codes "main.ouro") (str_codes "LintFamily")
+      (str_codes "lint_all_families") (enum_test_files root dependency);
+
+private def enum_test_preview (root : String) : Either EnumListError EnumListPreview :=
+    enum_list_preview 5000 (str_codes "main.ouro") (str_codes "LintFamily")
+      (str_codes "lint_all_families") (enum_test_files root enum_test_list);
+
+private def enum_test_edit : Bool :=
+    match enum_test_preview (enum_test_root enum_test_omission) with
+    | Left _ => False
+    | Right result => let (EnumListPreviewOf bytes before after) := result in
+      let (EnumListSpecOf _ _ _ old_span _) := before in
+      let (EnumListSpecOf _ _ _ new_span _) := after in
+      let start : Nat := str_len enum_test_prefix in
+      andb (source_bytes_equal bytes (str_codes (enum_test_root enum_test_expected)))
+        (andb (source_slot_equal old_span (MkPair Nat Nat start (add start (str_len enum_test_omission))))
+          (source_slot_equal new_span (MkPair Nat Nat start (add start (str_len enum_test_expected)))))
+    end;
+
+private def enum_test_unchanged (body : String) : Bool :=
+    let source : String := enum_test_root body in
+    match enum_test_preview source with
+    | Left _ => False
+    | Right result => let (EnumListPreviewOf bytes _ _) := result in
+      source_bytes_equal bytes (str_codes source)
+    end;
+
+private def enum_test_mutation (expected : EnumListSpec) (body : String) (position : Nat) : Bool :=
+    match enum_test_analyze (enum_test_root body) enum_test_list with
+    | Left _ => False
+    | Right actual => match enum_list_verify expected actual with
+      | Right _ => False
+      | Left error => if let EnumListMismatch at := (error : EnumListError) then eqNat at position else False
+      end
+    end;
+
+private def enum_test_different_owner (expected : EnumListSpec) : Bool :=
+    let files : List (Pair (List Nat) (List Nat)) :=
+      [compiler_test_unit "other.ouro" (enum_test_root enum_test_expected), compiler_test_unit "dep.ouro" enum_test_list] in
+    match enum_list_analyze 5000 (str_codes "other.ouro") (str_codes "LintFamily")
+        (str_codes "lint_all_families") files with
+    | Left _ => False
+    | Right actual => match enum_list_verify expected actual with
+      | Right _ => False
+      | Left error => if let EnumListOwner := (error : EnumListError) then True else False
+      end
+    end;
+
+private def enum_test_mutations : List Test :=
+    match enum_test_analyze (enum_test_root enum_test_expected) enum_test_list with
+    | Left _ => [test_fail "independent constructor order" "compiler rejected the valid reference"]
+    | Right expected =>
+      [ assert_true "identical names in another root do not identify the selected family"
+          (enum_test_different_owner expected)
+      , assert_true "type-correct omission fails at element 2" (enum_test_mutation expected enum_test_omission 2)
+      , assert_true "type-correct duplicate fails at element 3"
+          (enum_test_mutation expected "[LintFamLanguage, LintFamStyle, LintFamStyle]" 3)
+      , assert_true "type-correct permutation fails at element 1"
+          (enum_test_mutation expected "[LintFamSemantic, LintFamStyle, LintFamLanguage]" 1)
+      , assert_true "a correct prefix still lacks its final constructor"
+          (enum_test_mutation expected "[LintFamLanguage, LintFamStyle]" 3)
+      , assert_true "a complete list with an extra constructor fails at its end"
+          (enum_test_mutation expected "[LintFamLanguage, LintFamStyle, LintFamSemantic, LintFamStyle]" 4)
+      ]
+    end;
+
+private def enum_test_bad_import : Bool :=
+    let dependency : String := str_concat enum_test_list " axiom A : Type; def unused : A := Type;" in
+    match enum_test_analyze (enum_test_root enum_test_expected) dependency with
+    | Right _ => False
+    | Left error => if let EnumListRejected failure state := (error : EnumListError) then
+        let (SourceFailureOf cause location) := failure in
+        let (ErrCode code _) := cause in
+        let (MkPair owner _) := location in
+        match owner with | Nothing => False
+        | Just located =>
+            let (SourceFailureOwnerOf _ origin) := located in
+            let (MkPair unit _) := origin in
+            match unit with | Nothing => False
+            | Just path => match pipeline_literal_id state (str_codes "dep.ouro") with
+              | Nothing => False | Just wanted => andb (eqNat code 41) (eqNat path wanted)
+              end
+            end
+        end
+      else False
+    end;
+
+private def enum_test_fields : Bool :=
+    let root : String := str_cat3 enum_test_open
+      "inductive LintFamily : Type := | Empty : LintFamily | More : LintFamily -> LintFamily; "
+      "def lint_all_families : List LintFamily := [Empty];" in
+    match enum_test_analyze root enum_test_list with
+    | Right _ => False
+    | Left error => if let EnumListFamily := (error : EnumListError) then True else False
+    end;
+
+private def enum_test_comment : Bool :=
+    match enum_test_preview (enum_test_root "[LintFamLanguage, -- user note\r\n LintFamSemantic]") with
+    | Right _ => False
+    | Left error => if let EnumListComment := (error : EnumListError) then True else False
+    end;
+
+private def enum_test_unregistered_list : Bool :=
+    let dependency := "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;" in
+    match enum_test_analyze (enum_test_root enum_test_expected) dependency with
+    | Right _ => False
+    | Left error => if let EnumListRole := (error : EnumListError) then True else False
+    end;
+
+private def enum_test_computed : Bool :=
+    match enum_test_analyze (enum_test_root "subset") enum_test_list with
+    | Right _ => False
+    | Left error => if let EnumListSyntax := (error : EnumListError) then True else False
+    end;
+
+private def enum_test_extended : Bool :=
+    let prefix : String := str_cat4 enum_test_open
+      "inductive LintFamily : Type := | LintFamLanguage : LintFamily | LintFamStyle : LintFamily "
+      "| LintFamSemantic : LintFamily | LintFamImports : LintFamily;\n"
+      "def lint_all_families : List LintFamily := " in
+    let current := str_cat3 prefix enum_test_expected ";" in
+    let wanted := str_concat prefix "[ LintFamLanguage, LintFamStyle, LintFamSemantic, LintFamImports ];" in
+    match enum_test_preview current with
+    | Left _ => False
+    | Right result => let (EnumListPreviewOf bytes _ _) := result in source_bytes_equal bytes (str_codes wanted)
+    end;
+
+private def enum_test_private : Bool :=
+    let source := str_cat4 enum_test_open enum_test_family
+      "private def lint_all_families : List LintFamily := " "[LintFamLanguage];" in
+    match enum_test_preview source with
+    | Right _ => False
+    | Left error => if let EnumListSyntax := (error : EnumListError) then True else False
+    end;
+
+private def enum_test_same_names : Bool :=
+    let another : String := "import \"other.ouro\" as Other exposing ();\r\n" in
+    let source : String := str_concat another (enum_test_root enum_test_omission) in
+    let files : EnumListFiles := Cons (Pair (List Nat) (List Nat))
+      (compiler_test_unit "other.ouro" (str_concat "import \"dep.ouro\"; "
+        "inductive LintFamily : Type := | Foreign : LintFamily; def lint_all_families : List LintFamily := [Foreign];"))
+      (enum_test_files source enum_test_list) in
+    match enum_list_preview 5000 (str_codes "main.ouro") (str_codes "LintFamily") (str_codes "lint_all_families") files with
+    | Left _ => False
+    | Right result => let (EnumListPreviewOf bytes _ _) := result in
+        source_bytes_equal bytes (str_codes (str_concat another (enum_test_root enum_test_expected)))
+    end;
+
+private def enum_list_tests : List Test := append Test
+    [ assert_true "edit replaces only the selected literal in the UTF-8 CRLF root" enum_test_edit
+    , assert_true "rerun preserves the repaired root" (enum_test_unchanged enum_test_expected)
+    , assert_true "correct explicit order retains original spacing and CRLF"
+        (enum_test_unchanged "[LintFamLanguage ,\r\n  LintFamStyle,  LintFamSemantic]")
+    , assert_true "unused invalid import retains its compiler error and owner" enum_test_bad_import
+    , assert_true "family with a constructor field is rejected" enum_test_fields
+    , assert_true "a comment inside the selected literal prevents the edit" enum_test_comment
+    , assert_true "List spelling alone cannot supply the checked list role" enum_test_unregistered_list
+    , assert_true "a computed list with the right type is rejected as a source form" enum_test_computed
+    , assert_true "a new constructor extends the literal in declaration order" enum_test_extended
+    , assert_true "a private definition cannot be selected for editing" enum_test_private
+    , assert_true "same names in another module cannot select its constructor or target" enum_test_same_names
+    ] enum_test_mutations;
+
+def main : IO Unit :=
+    do let! snapshot := enum_snapshot_tests;
+       let! witness := enum_witness_tests;
+       test_run (flatten Test [enum_list_tests, snapshot, enum_report_tests, enum_declarations_tests, witness])

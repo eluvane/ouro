@@ -1,106 +1,95 @@
-import "file_elab.ouro", "driver.ouro", "pipeline.ouro", "pipeline_support.ouro",
+import "file_elab.ouro", "driver.ouro", "incremental_units.ouro", "pipeline.ouro", "pipeline_support.ouro",
   "pipeline_abi.ouro", "pipeline_check.ouro", "core_literals.ouro", "static_eval.ouro",
   "checked_program.ouro", "file_check_model.ouro", "core.ouro", "ast.ouro",
-  "lexer.ouro", "parser.ouro", "desugar_match.ouro", "lower_rewrite.ouro", "lower.ouro",
-  "compile_file.ouro", "import_resolve.ouro", "surface_elaboration.ouro", "preprocess_import.ouro",
-  "preprocess_record.ouro", "compiler.ouro", "source_text.ouro";
-
-private inductive EditImport : Type :=
-  | EditImportOf : List Nat -> List Nat -> Pair ImpReg ImpPrep -> EditImport;
+  "desugar_match.ouro", "lower_rewrite.ouro", "lower.ouro",
+  "compile_file.ouro", "import_resolve.ouro", "surface_elaboration.ouro", "compiler.ouro";
 
 private inductive EditHistory : Type :=
-  | EditHistoryOf : EditDeclarationCheck -> List EditImport -> EditHistory;
+  | EditHistoryOf : EditDeclarationCheck -> SourceUnitCache -> EditHistory;
 
 def EditUnitCheck : Type := EditHistory;
 
--- Each import pass starts with an empty registry. Record expansion must use
--- the registry from the current traversal, even when the file is unchanged.
-private def edit_import (saved : List EditImport) (path src : List Nat) : Pair ImpReg ImpPrep :=
-    if let Cons old _ := saved then
-      let (EditImportOf name bytes result) := old in
-      if source_bytes_equal path name && source_bytes_equal src bytes then result
-      else preprocess_imports_reg empty_imp_reg_pl src
-    else preprocess_imports_reg empty_imp_reg_pl src;
-
-private def edit_files (retain : Bool) (previous : List EditImport)
-    (files : List (Pair (List Nat) (List Nat))) : Pair FilesPrep (List EditImport) :=
-    (fix go (rest : List (Pair (List Nat) (List Nat))) (reg : RecReg) (saved : List EditImport)
-        (prepared : List (Pair (List Nat) (List Nat))) (aliases : List (Pair (List Nat) ImpReg))
-        (history : List EditImport) : Pair FilesPrep (List EditImport) := match rest with
-      | Nil => MkPair FilesPrep (List EditImport) (FilesPrepOk prepared aliases) (reverse_lin EditImport history)
-      | Cons item tail =>
-          let (MkPair path src) := item in
-          let imported := edit_import saved path src in
-          match preprocess_src (fun (_ : ImpReg) (_ : List Nat) => imported) preprocess_records_reg path reg src with
-          | SrcPrepErr code detail => MkPair FilesPrep (List EditImport) (FilesPrepErr code detail) []
-          | SrcPrepOk next names expanded =>
-              go tail next (match saved with | Nil => [] | Cons _ more => more end)
-                (Cons (Pair (List Nat) (List Nat)) (MkPair (List Nat) (List Nat) path expanded) prepared)
-                (Cons (Pair (List Nat) ImpReg) (MkPair (List Nat) ImpReg path names) aliases)
-                (if retain then Cons EditImport (EditImportOf path src imported) history else history)
-          end
-      end) (reverse_lin (Pair (List Nat) (List Nat)) files) empty_rec_reg_pl previous [] [] [];
-
-private def record_edit_plan (selected : List Nat) (fuel : Nat) (state : InternState)
+private def record_edit_plan (previous : Maybe EditDeclarationCheck) (selected : List Nat) (fuel : Nat) (state : InternState)
     (sources : List SourceDecl) (rewritten : List Decl) (cores : List (Pair Nat CoreTerm))
-    (plan : CheckPlan) : SourceResult EditDeclarationCheck :=
-    let reject (error : CompError) : SourceResult EditDeclarationCheck :=
-      SourceErr EditDeclarationCheck (source_failure_unknown error) in
+    (plan : CheckPlan) : SourceResult (Pair EditDeclarationCheck Nat) :=
+    let reject (error : CompError) : SourceResult (Pair EditDeclarationCheck Nat) :=
+      SourceErr (Pair EditDeclarationCheck Nat) (source_failure_unknown error) in
     match plan with | CheckPlanErr detail => reject (ErrCode 46 detail)
     | CheckPlanOk items => match resolve_literal_plan fuel state items with | CErr error => reject error
-      | COk resolved => let (MkPair result again) := check_module_for_edit fuel selected resolved in
+      | COk resolved => let (MkPair reused checked) := recheck_module_for_edit previous fuel selected resolved in
+        let (MkPair result again) := checked in
         match checked_emitted_source_result sources rewritten
             (finish_emitted_declarations (static_decl_names rewritten) fuel state cores resolved result) with
-        | SourceErr failure => SourceErr EditDeclarationCheck failure
-        | SourceOk _ => SourceOk EditDeclarationCheck again
+        | SourceErr failure => SourceErr (Pair EditDeclarationCheck Nat) failure
+        | SourceOk _ => SourceOk (Pair EditDeclarationCheck Nat) (MkPair EditDeclarationCheck Nat again reused)
         end
       end
     end;
 
-private def prepare_edit_units (prepared : List (Pair (List Nat) (List Nat))) (selected : List Nat)
-    (fuel : Nat) (state : InternState) (sources : List SourceDecl) : CompResult EditDeclarationCheck :=
-    remap_comp_files_for EditDeclarationCheck False prepared (source_result_comp EditDeclarationCheck
-      (prepare_source_check_plan EditDeclarationCheck (record_edit_plan selected fuel state) populate_io_payloads
+private def prepare_edit_plan (A : Type)
+    (finish : List SourceDecl -> List Decl -> List (Pair Nat CoreTerm) -> CheckPlan -> SourceResult A)
+    (fuel : Nat) (state : InternState) (sources : List SourceDecl) : SourceResult A :=
+      prepare_source_check_plan A finish populate_decl_types
         desugar_file rewrite_declarations
         (fun (env : LowerEnv) (expected : Maybe Surface) (expr : Expr) =>
           LoweredSurfaceOf (lower_expr_env2 env expected expr) (Nothing LowerRootCause))
         (fun (items : List (Pair Nat Surface)) =>
           MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
             (compile_program items) (Nothing CompileProgramLocation))
-        driver_elaborate_surfaces elaborate fuel state sources));
+        driver_elaborate_surfaces elaborate fuel state sources;
 
-private def stitch_edit (A : Type) (fuel : Nat) (root : List Nat) (prepared : FilesPrep)
+private def prepare_edit_units (previous : Maybe EditDeclarationCheck) (prepared : List (Pair (List Nat) (List Nat)))
+    (selected : List Nat) (fuel : Nat) (state : InternState) (sources : List SourceDecl) : CompResult (Pair EditDeclarationCheck Nat) :=
+    remap_comp_files_for (Pair EditDeclarationCheck Nat) False prepared (source_result_comp (Pair EditDeclarationCheck Nat)
+      (prepare_edit_plan (Pair EditDeclarationCheck Nat) (record_edit_plan previous selected fuel state) fuel state sources));
+
+private def stitch_edit (A : Type) (cache : SourceUnitCache) (fuel : Nat) (root : List Nat)
+    (files : List (Pair (List Nat) (List Nat)))
     (compile : List (Pair (List Nat) (List Nat)) -> List Nat -> Nat -> InternState -> List SourceDecl -> CompResult A)
-    : CompResult A :=
-    let (MkPair pair _) := stitch_prepared_units False False (CompResult A)
-      (pipeline_lex_unobserved lex_go_import) intern_string (pipeline_parse_unobserved driver_parse_file_visibility)
+    : Pair SourceUnitCache (CompResult A) :=
+    let (MkPair next observed) := stitch_units_cached False False (CompResult A)
       (fun (units : List SrcUnit) (entry : Nat) => match resolve_imports units entry with
         | RErr code detail => RErr (List SourceDecl) code detail
         | ROk decls => ROk (List SourceDecl) (source_decls_without_unit decls) end)
       (fun (expanded : List (Pair (List Nat) (List Nat))) (selected : List Nat)
           (budget : Nat) (state : InternState) (sources : List SourceDecl) (_slots : List SourceModuleSlot) =>
         compile expanded selected budget state sources)
-      (fun (error : CompError) => CErr A error) fuel root prepared [] in
-    fst (CompResult A) InternState pair;
+      (fun (error : CompError) => CErr A error) cache fuel root files in
+    let (MkPair pair _) := observed in
+    MkPair SourceUnitCache (CompResult A) next (fst (CompResult A) InternState pair);
+
+def check_units_in_session (previous : Maybe EditUnitCheck) (fuel : Nat) (root : List Nat)
+    (files : List (Pair (List Nat) (List Nat))) : CompResult (Pair EditUnitCheck Nat) :=
+    let run (cache : SourceUnitCache) (prior : Maybe EditDeclarationCheck) : CompResult (Pair EditUnitCheck Nat) :=
+      let (MkPair next result) := stitch_edit (Pair EditDeclarationCheck Nat) cache fuel root files (prepare_edit_units prior) in
+      match result with
+      | CErr error => CErr (Pair EditUnitCheck Nat) error
+      | COk checked => let (MkPair again reused) := checked in
+          COk (Pair EditUnitCheck Nat) (MkPair EditUnitCheck Nat (EditHistoryOf again next) reused)
+      end in
+    match previous with
+    | Nothing => run empty_source_unit_cache (Nothing EditDeclarationCheck)
+    | Just saved => let (EditHistoryOf prior cache) := saved in run cache (Just EditDeclarationCheck prior)
+    end;
 
 def check_units_before_edit (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat)))
     : CompResult EditUnitCheck :=
-    let (MkPair prepared history) := edit_files True [] files in
-    match stitch_edit EditDeclarationCheck fuel root prepared prepare_edit_units with
+    match check_units_in_session (Nothing EditUnitCheck) fuel root files with
     | CErr error => CErr EditUnitCheck error
-    | COk again => COk EditUnitCheck (EditHistoryOf again history)
+    | COk checked => COk EditUnitCheck (fst EditUnitCheck Nat checked)
     end;
 
 def check_units_after_edit (saved : EditUnitCheck) (fuel : Nat) (root : List Nat)
     (files : List (Pair (List Nat) (List Nat))) : CompResult CheckedProgram :=
     let (EditHistoryOf again history) := saved in
-    let (MkPair prepared _) := edit_files False history files in
-    stitch_edit CheckedProgram fuel root prepared
+    snd SourceUnitCache (CompResult CheckedProgram) (stitch_edit CheckedProgram history fuel root files
       (fun (expanded : List (Pair (List Nat) (List Nat))) (selected : List Nat)
           (budget : Nat) (state : InternState) (sources : List SourceDecl) =>
-        remap_comp_files_for CheckedProgram False expanded
-          (compile_checked_from_decls desugar_file rewrite_declarations lower_expr_env2
-            compile_program driver_elaborate_surfaces elaborate
-            (fun (limit : Nat) (required : List Nat) (items : List FileItem) =>
-              snd Nat DeclarationResult (recheck_declarations again limit required items))
-            selected budget state (source_decl_values sources)));
+        let recheck (limit : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
+          snd Nat DeclarationResult (recheck_declarations again limit required items) in
+        let finish (original : List SourceDecl) (rewritten : List Decl)
+            (cores : List (Pair Nat CoreTerm)) (plan : CheckPlan) : SourceResult CheckedProgram :=
+          checked_emitted_source_result original rewritten
+            (check_emitted_plan_result recheck selected (static_decl_names rewritten) budget state cores plan) in
+        remap_comp_files_for CheckedProgram False expanded (source_result_comp CheckedProgram
+          (prepare_edit_plan CheckedProgram finish budget state sources))));

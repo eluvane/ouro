@@ -795,6 +795,35 @@ static void check_list_append(void)
 	}
 }
 
+static void check_list_reverse(void)
+{
+	static const unsigned char codes[] = {0, 128, 255};
+	static const unsigned char reversed_codes[] = {255, 128, 0};
+	static const char *const names[] = {"beta", "alpha"};
+	static const unsigned long captures[] = {11, 7};
+	ouro_v *reverse = ouro_fast("reverse");
+	ouro_v *nil = ouro_ctor(0, 0, 0), *list = nil;
+	unsigned long count = 320, i;
+	require_list_append_size(ouro_apply(reverse, nil), 0, "reverse empty");
+	require_list_append_codes(ouro_apply(reverse, ouro_packed(codes, sizeof codes)),
+	                          reversed_codes, sizeof reversed_codes, "reverse packed");
+	require_list_append_payloads(ouro_apply(reverse, list_append_pair()), names, captures, 2, "reverse payloads");
+	for (i = 0; i < count; ++i) {
+		ouro_v *fields[] = {ouro_nat(i), nil};
+		list = append_list(list, ouro_ctor(1, 2, fields));
+	}
+	list = ouro_apply(reverse, list);
+	for (i = count; i > 0; --i) {
+		if (!list || list->tag != 1 || list->n != 2) {
+			fputs("rt_selftest: missing reversed list element\n", stderr);
+			exit(1);
+		}
+		require_nat_equal(OURO_F(list, 0), ouro_nat(i - 1), "reverse concatenation order");
+		list = OURO_F(list, 1);
+	}
+	require_list_append_size(list, 0, "reverse tail");
+}
+
 static void check_list_length(void)
 {
 	static const unsigned char codes[] = {0, 128, 255};
@@ -941,6 +970,34 @@ static void check_u64_nat_decimal(void)
 			fprintf(stderr, "rt_selftest: decimal text or allocation for %s\n", expected);
 			exit(1);
 		}
+	}
+}
+
+static void check_wide_word_shifts(void)
+{
+	static const unsigned counts[] = {0, 1, 31, 32, 33};
+	static const uint64_t inputs[] = {UINT32_MAX, UINT64_C(1) << 32, (UINT64_C(1) << 32) + 1};
+	size_t i, j;
+	for (i = 0; i <= sizeof inputs / sizeof inputs[0]; i++) {
+		int power64 = i == sizeof inputs / sizeof inputs[0];
+		uint64_t bits = power64 ? 0 : inputs[i];
+		ouro_v *input = power64 ? nat_power_two(64) : ouro_nat_u64(bits);
+		for (j = 0; j < sizeof counts / sizeof counts[0]; j++) {
+			unsigned k = counts[j] % 32;
+			ouro_v *count = ouro_nat(counts[j]);
+			uint64_t right = power64 && k ? UINT64_C(1) << (64 - k) : bits >> k;
+			uint32_t left = (uint32_t)bits << k;
+			uint32_t rotate = (uint32_t)right | ((uint32_t)bits << ((32 - k) % 32));
+			require_nat_equal(nat_binary("shl32", input, count), k ? ouro_nat_u64(left) : input, "shl32 wide operand");
+			require_nat_equal(nat_binary("shr32", input, count), k ? ouro_nat_u64(right) : input, "shr32 wide operand");
+			require_nat_equal(nat_binary("rotr32", input, count), ouro_nat_u64(rotate), "rotr32 wide operand");
+		}
+	}
+	{
+		ouro_v *count = nat_binary("add", nat_power_two(80), ouro_nat(1));
+		ouro_v *value = nat_binary("add", nat_power_two(100), ouro_nat(10));
+		ouro_v *expected = nat_binary("add", nat_power_two(99), ouro_nat(5));
+		require_nat_equal(nat_binary("shr32", value, count), expected, "shr32 multiple limbs");
 	}
 }
 
@@ -1554,6 +1611,7 @@ int main(int argc, char **argv)
 	check_list_lookup();
 	check_packed_membership();
 	check_list_append();
+	check_list_reverse();
 	check_list_length();
 	check_list_drop();
 	check_packed_clone_lifetime(ouro_clone_perm);
@@ -1563,6 +1621,7 @@ int main(int argc, char **argv)
 	check_stack_clone_table_growth();
 	check_clone_since_mark();
 	check_u64_nat_decimal();
+	check_wide_word_shifts();
 	check_wide_naturals();
 	check_nat_subtraction();
 	check_case_arm_release();

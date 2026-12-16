@@ -1,0 +1,138 @@
+-- @entry main
+import "../compiler/systems/ranges.ouro", "../std/collections.ouro", "../std/test.ouro";
+
+private def ranges_byte : SystemsBufferScalar := SystemsBufferByte (u8_literal 17);
+private def ranges_word : SystemsBufferScalar := SystemsBufferWord (u32_literal 73);
+
+private def ranges_accepted (extent : Nat) (operations : List SystemsRangeOp) : Bool :=
+    match systems_buffer_check_ranges SystemsBufferU8 extent operations with | Right _ => True | Left _ => False end;
+
+private def ranges_outside (range : SystemsBufferRange) : Bool :=
+    match systems_buffer_check_ranges SystemsBufferU8 4 [BufferRangeRead range] with
+    | Right _ => False
+    | Left error => if let BufferRangeAt position issue := (error : SystemsRangeError) then
+        if let BufferRangeOutside extent reported := (issue : SystemsRangeIssue) then
+          eq_nat position 1 && eq_nat extent 4 &&
+            eq_nat (SystemsBufferRange_start range) (SystemsBufferRange_start reported) &&
+            eq_nat (SystemsBufferRange_count range) (SystemsBufferRange_count reported)
+        else False
+      else False
+    end;
+
+private def ranges_bad_length (count : Nat) (source : List SystemsBufferScalar) : Bool :=
+    match systems_buffer_check_ranges SystemsBufferU8 4 [BufferRangeCopyIn (MkSystemsBufferRange 0 count) source] with
+    | Right _ => False
+    | Left error => if let BufferRangeAt position issue := (error : SystemsRangeError) then
+        if let BufferRangeSourceLength expected := (issue : SystemsRangeIssue) then eq_nat position 1 && eq_nat expected count
+        else False
+      else False
+    end;
+
+private def ranges_invalid_access (operations : List SystemsRangeOp) (expected : Nat)
+    (matches : SystemsBufferIssue -> Bool) : Bool :=
+    match systems_buffer_check_ranges SystemsBufferU8 4 operations with
+    | Right _ => False
+    | Left error => if let BufferRangeRejected diagnostic := (error : SystemsRangeError) then
+        let (SystemsDiagnosticAt index problem) := diagnostic in
+        if let SysInvalidAccess _ issue := (problem : SystemsIssue) then eq_nat index expected && matches issue else False
+      else False
+    end;
+
+private def ranges_budget (extent : Nat) (operations : List SystemsRangeOp) (expected : Nat) : Bool :=
+    match systems_buffer_check_ranges SystemsBufferU8 extent operations with
+    | Right _ => False
+    | Left error => if let BufferRangeAt index problem := (error : SystemsRangeError) then
+        if let BufferRangeOperationLimit := (problem : SystemsRangeIssue) then eq_nat index expected else False
+      else False
+    end;
+
+private def ranges_subrange : Bool :=
+    match systems_buffer_subrange (MkSystemsBufferRange 5 4) (MkSystemsBufferRange 1 3) with
+    | Left _ => False
+    | Right absolute => eq_nat (SystemsBufferRange_start absolute) 6 && eq_nat (SystemsBufferRange_count absolute) 3
+    end;
+
+private def ranges_subrange_refused : Bool :=
+    match systems_buffer_subrange (MkSystemsBufferRange 5 4) (MkSystemsBufferRange 3 2) with
+    | Right _ => False
+    | Left issue => if let BufferRangeOutside extent _ := (issue : SystemsRangeIssue) then eq_nat extent 4 else False
+    end;
+
+private def ranges_offset (step : SystemsInstruction) : Maybe Nat :=
+    match step with
+    | SysExecuteAccess _ access => match access with
+      | SystemsBufferLoadAt offset => Just Nat offset
+      | SystemsBufferStoreAt _ _ => Nothing Nat
+      end
+    | SysAllocate _ _ _ | SysRelease _ | SysFail _ => Nothing Nat
+    end;
+
+private def ranges_word_offsets : Bool :=
+    match systems_buffer_check_ranges SystemsBufferU32 3
+        [BufferRangeFill (MkSystemsBufferRange 0 3) ranges_word, BufferRangeRead (MkSystemsBufferRange 1 2)] with
+    | Left _ => False
+    | Right program => list_eq Nat eq_nat [4, 8]
+        (filter_map SystemsInstruction Nat ranges_offset (systems_checked_code program))
+    end;
+
+private def ranges_composed_rejection (owner : Nat) (setup : SysOp -> List SysOp)
+    (matches : SystemsIssue -> Bool) : Bool :=
+    match systems_buffer_range_loan 4 owner 2 (BufferRangeFill (MkSystemsBufferRange 0 1) ranges_byte) with
+    | Left _ => False
+    | Right loan => match systems_check [SysWithBuffer 0 SystemsBufferU8 4 (setup loan)] with
+      | Right _ => False
+      | Left diagnostic => let (SystemsDiagnosticAt index problem) := diagnostic in eq_nat index 3 && matches problem
+      end
+    end;
+
+private def ranges_capacity : Bool :=
+    match systems_buffer_check_ranges SystemsBufferU32 (S (div_nat systems_buffer_max_bytes 4)) [] with
+    | Right _ => False
+    | Left error => if let BufferRangeExtent issue := (error : SystemsRangeError) then
+        if let SystemsBufferExtentLimit := (issue : SystemsBufferIssue) then True else False
+      else False
+    end;
+
+def main : IO Unit :=
+    let maximum := sub systems_buffer_max_operations 2 in
+    let full := BufferRangeFill (MkSystemsBufferRange 0 maximum) ranges_byte in
+    let empty := MkSystemsBufferRange 4 0 in
+    let wrong_width (issue : SystemsBufferIssue) : Bool :=
+      if let SystemsBufferLayoutMismatch := issue then True else False in
+    test_run
+      [ assert_true "subrange offsets are relative to the parent" ranges_subrange
+      , assert_true "subrange cannot escape its parent" ranges_subrange_refused
+      , assert_true "empty range at the end needs no initialized element"
+          (ranges_accepted 4 [BufferRangeRead empty, BufferRangeFill empty ranges_byte, BufferRangeCopyIn empty []])
+      , assert_true "empty range beyond the end is rejected" (ranges_outside (MkSystemsBufferRange 5 0))
+      , assert_true "range straddling the last element is rejected" (ranges_outside (MkSystemsBufferRange 3 2))
+      , assert_true "short copy input is rejected" (ranges_bad_length 2 [ranges_byte])
+      , assert_true "long copy input is rejected" (ranges_bad_length 1 [ranges_byte, ranges_byte])
+      , assert_true "empty copy range still requires an empty input" (ranges_bad_length 0 [ranges_byte])
+      , assert_true "U32 ranges use element offsets" ranges_word_offsets
+      , assert_true "fill rejects a scalar of the wrong width"
+          (ranges_invalid_access [BufferRangeFill (MkSystemsBufferRange 0 1) ranges_word] 3 wrong_width)
+      , assert_true "copy rejects a wrong-width element after a valid one"
+          (ranges_invalid_access [BufferRangeCopyIn (MkSystemsBufferRange 0 2) [ranges_byte, ranges_word]] 4 wrong_width)
+      , assert_true "fill cannot leave an uninitialized gap"
+          (ranges_invalid_access [BufferRangeFill (MkSystemsBufferRange 1 1) ranges_byte] 3
+            (fun (issue : SystemsBufferIssue) => if let SystemsBufferInitializationGap limit attempted := issue then
+              eq_nat limit 0 && eq_nat attempted 1 else False))
+      , assert_true "read rejects a partly initialized range"
+          (ranges_invalid_access [BufferRangeFill (MkSystemsBufferRange 0 2) ranges_byte,
+            BufferRangeRead (MkSystemsBufferRange 1 2)] 7 (fun (issue : SystemsBufferIssue) =>
+              if let SystemsBufferUninitializedRead index := issue then eq_nat index 2 else False))
+      , assert_true "range loan rejects the former owner after a move"
+          (ranges_composed_rejection 0 (fun (loan : SysOp) => [SysMove 0 1, loan])
+            (fun (issue : SystemsIssue) => if let SysOwnerUnavailable name := issue then eq_nat name 0 else False))
+      , assert_true "range write cannot acquire an exclusive loan inside a shared loan"
+          (ranges_composed_rejection 0 (fun (loan : SysOp) => [SysWithLoan SysShared 0 1 [loan]])
+            (fun (issue : SystemsIssue) => if let SysLoanConflict owner name := issue then
+              eq_nat owner 0 && eq_nat name 1 else False))
+      , assert_true "U32 capacity checks live bytes before expanding ranges" ranges_capacity
+      , assert_true "one range fits the exact operation budget" (ranges_accepted maximum [full])
+      , assert_true "an empty read reserves a loan in the same budget"
+          (ranges_budget maximum [full, BufferRangeRead (MkSystemsBufferRange 0 0)] 2)
+      , assert_true "an oversized fill fails before expansion"
+          (ranges_budget systems_buffer_max_bytes [BufferRangeFill (MkSystemsBufferRange 0 systems_buffer_max_bytes) ranges_byte] 1)
+      ];

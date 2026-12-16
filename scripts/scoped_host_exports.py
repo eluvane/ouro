@@ -135,6 +135,10 @@ class _ExportTables:
         return ordinals
 
 
+# Match plain runs so the table regex does not retain a repeat frame per character.
+_EXPORT_LABEL = r'[^"\\]*(?:\\.[^"\\]*)*'
+
+
 def _read_export_tables(text: str, module: str) -> _ExportTables:
     _unique(rf"\bouro_export_count{re.escape(module)}\s*\(void\)\s*\{{",
             text, "count table declaration", prefix="ouro_export_count" + module)
@@ -144,7 +148,7 @@ def _read_export_tables(text: str, module: str) -> _ExportTables:
     count = int(count_match.group(1))
     tables = []
     for kind, result, item, zero in (
-        ("name", "const char *", r'"(?:[^"\\]|\\.)*"', '""'),
+        ("name", "const char *", rf'"{_EXPORT_LABEL}"', '""'),
         ("value", "ouro_v *", r"ouro_g(?:0|[1-9][0-9]*)\(\)", "0"),
     ):
         header = f"{result}ouro_export_{kind}{module}(int i){{switch(i){{"
@@ -154,7 +158,7 @@ def _read_export_tables(text: str, module: str) -> _ExportTables:
         tail = rf"(?:\}}\s*return {re.escape(zero)};\s*\}}|default:\s*return {re.escape(zero)};\s*\}}\s*\}})"
         tables.append(_unique(re.escape(header) + rows + tail, text, f"{kind} table"))
     names = [(int(index), _cstring(label)) for index, label in re.findall(
-        r'case (0|[1-9][0-9]*):\s*return "((?:[^"\\]|\\.)*)";', tables[0].group("rows"))]
+        rf'case (0|[1-9][0-9]*):\s*return "({_EXPORT_LABEL})";', tables[0].group("rows"))]
     values = [(int(index), getter) for index, getter in re.findall(
         r"case (0|[1-9][0-9]*):\s*return (ouro_g(?:0|[1-9][0-9]*))\(\);", tables[1].group("rows"))]
     if (count != len(names) or count != len(values)
@@ -301,6 +305,12 @@ def _edit_export_table_spans(text: str, edits: list[tuple[int, int, str]]) -> st
             return text
         parts.extend((text[high:cursor], replacement))
         cursor = low
+    # Two short tails cost less than copying the unchanged C prefix before the join.
+    if cursor > 2 * (len(text) - cursor):
+        tail = text[cursor:]
+        if text.find(tail) == cursor:
+            return text.replace(tail, "".join(reversed(parts)), 1)
+        del tail
     parts.append(text[:cursor])
     return "".join(reversed(parts))
 
@@ -358,10 +368,11 @@ def scoped_host_export_aliases(
 
 
 def scoped_host_export_original(text, units, canonical_units, entry, sources, routes, module="", *,
-                                export_index: ScopedExportIndex | None = None):
+                                export_index: ScopedExportIndex | None = None,
+                                optional: frozenset[str] = frozenset()):
     """Project original exports after checking the closed installed alias extension."""
     plan = _scoped_host_export_plan(text, units, canonical_units, entry, sources, routes, module,
-                                    export_index=export_index)
+                                    export_index=export_index, optional=optional)
     _apply_scoped_host_export_plan(text, plan, installed=True)
     planned, count_match, tables, labels, _values = plan
     aliases = {labels[alias] for alias, target in planned.items() if alias != target[2]}
@@ -369,7 +380,7 @@ def scoped_host_export_original(text, units, canonical_units, entry, sources, ro
         return text
     base = int(count_match.group(1)) - len(aliases)
     edits = [(count_match.start(1), count_match.end(1), str(base))]
-    for table, item in zip(tables, (r'"(?:[^"\\]|\\.)*"',
+    for table, item in zip(tables, (rf'"{_EXPORT_LABEL}"',
                                    r"ouro_g(?:0|[1-9][0-9]*)\(\)"), strict=True):
         for row in re.finditer(rf"case (0|[1-9][0-9]*):\s*return {item};", table.group("rows")):
             if int(row.group(1)) in aliases:

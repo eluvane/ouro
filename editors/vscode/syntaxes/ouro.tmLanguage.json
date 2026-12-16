@@ -4,9 +4,13 @@
 	"scopeName": "source.ouro",
 	"patterns": [
 		{ "include": "#comment" },
+		{ "include": "#raw-string" },
+		{ "include": "#multiline-string" },
+		{ "include": "#byte-string" },
 		{ "include": "#string" },
 		{ "include": "#character" },
 		{ "include": "#import" },
+		{ "include": "#source-directives" },
 		{ "include": "#declaration" },
 		{ "include": "#keyword" },
 		{ "include": "#universe" },
@@ -32,13 +36,35 @@
 				}
 			]
 		},
-		"string": {
-			"begin": "\"",
+		"raw-string": {
+			"begin": "(?<![A-Za-z0-9_'])r#\"",
+			"end": "\"#",
+			"name": "string.quoted.double.ouro"
+		},
+		"multiline-string": {
+			"begin": "\"\"\"(?=\\r?$)",
+			"end": "^[ \\t]*\"\"\"",
+			"name": "string.quoted.double.ouro"
+		},
+		"unicode-escape": {
+			"patterns": [
+				{
+					"match": "\\\\u\\{(?=[0-9A-Fa-f]{1,6}\\})(?!0*[dD][89A-Fa-f][0-9A-Fa-f]{2}\\})(?:0*[0-9A-Fa-f]{1,5}|10[0-9A-Fa-f]{4})\\}",
+					"name": "constant.character.escape.ouro"
+				},
+				{
+					"match": "\\\\u\\{[^}\"'\\\\\\r\\n]*\\}?",
+					"name": "invalid.illegal.unicode-escape.ouro"
+				}
+			]
+		},
+		"byte-string": {
+			"begin": "(?<![A-Za-z0-9_'])b\"",
 			"end": "\"",
 			"name": "string.quoted.double.ouro",
 			"patterns": [
 				{
-					"match": "\\\\([\\\\\"nrt0]|x[0-9A-Fa-f]{2})",
+					"match": "\\\\(?:[\\\\\"nrt]|x[0-9A-Fa-f]{2})",
 					"name": "constant.character.escape.ouro"
 				},
 				{
@@ -47,17 +73,64 @@
 				}
 			]
 		},
+		"string": {
+			"begin": "\"",
+			"end": "\"",
+			"name": "string.quoted.double.ouro",
+			"patterns": [
+				{ "include": "#unicode-escape" },
+				{ "match": "\\\\[\\\\\"nrt]", "name": "constant.character.escape.ouro" },
+				{ "match": "\\\\." }
+			]
+		},
 		"import": {
 			"comments": "import \"path\"; — the path is what the compiler and the language server resolve.",
-			"match": "\\b(import)\\s+(\"[^\"]*\")",
+			"match": "\\b(import)\\s+(\"(?:\\\\.|[^\"\\\\])*\")",
 			"captures": {
 				"1": { "name": "keyword.control.import.ouro" },
 				"2": { "name": "string.quoted.double.ouro" }
 			}
 		},
 		"character": {
-			"match": "(?<![A-Za-z0-9_'])'(?:\\\\(?:x[0-9A-Fa-f]{2}|.)|[^'\\\\\\r\\n])'",
-			"name": "constant.character.ouro"
+			"match": "(?<![A-Za-z0-9_'])'(\\\\(?:u\\{[^}'\\\\\\r\\n]*\\}?|.)|[^'\\\\\\r\\n])'",
+			"name": "constant.character.ouro",
+			"captures": {
+				"1": {
+					"patterns": [
+						{ "include": "#unicode-escape" },
+						{ "match": "\\\\[\\\\'\"nrt]", "name": "constant.character.escape.ouro" },
+						{ "match": "\\\\.", "name": "invalid.illegal.unknown-escape.ouro" }
+					]
+				}
+			}
+		},
+		"source-directives": {
+			"patterns": [
+				{
+					"match": "(?<![A-Za-z0-9_'.?#])(#(?:reflect|derive))(?![A-Za-z0-9_'])(?:[ \\t]+([A-Za-z_][A-Za-z0-9_']*)[ \\t]+(as)[ \\t]+([A-Za-z_][A-Za-z0-9_']*))?",
+					"captures": {
+						"1": { "name": "keyword.control.directive.ouro" },
+						"2": { "patterns": [{ "include": "#universe" }, { "include": "#constructor" }] },
+						"3": { "name": "keyword.control.ouro" },
+						"4": { "name": "entity.name.function.ouro" }
+					}
+				},
+				{
+					"match": "(?<![A-Za-z0-9_'.?#])(#macro)(?![A-Za-z0-9_'])(?:[ \\t]+([A-Za-z_][A-Za-z0-9_']*))?",
+					"captures": {
+						"1": { "name": "keyword.control.directive.ouro" },
+						"2": { "name": "entity.name.function.ouro" }
+					}
+				},
+				{
+					"match": "(?<![A-Za-z0-9_'.?#])#(?:assert|eval)(?![A-Za-z0-9_'])",
+					"name": "keyword.control.directive.ouro"
+				},
+				{
+					"match": "(?<![A-Za-z0-9_'.?#])#[A-Za-z_][A-Za-z0-9_']*(?=[ \\t]*(?:\\(|--|$))",
+					"name": "support.function.macro.ouro"
+				}
+			]
 		},
 		"declaration": {
 			"match": "^\\s*(def|axiom|inductive|record|effect)\\s+([A-Za-z_][A-Za-z0-9_']*)",

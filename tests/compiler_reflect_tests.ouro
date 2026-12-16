@@ -1,0 +1,87 @@
+-- @entry main
+import "../compiler/driver.ouro", "../compiler/meta_reflect.ouro", "../std/test.ouro";
+
+private def reflect_fixture_types : List Nat := flatten Nat
+    [b"inductive Nat : Type := | Z : Nat | S : Nat -> Nat; representation Nat := \"ouro.nat\";\n",
+     b"inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;\n",
+     b"representation List := \"ouro.list\";\n",
+     b"inductive Pair (A : Type) (B : Type) : Type := | MkPair : A -> B -> Pair A B;\n",
+     b"representation Pair := \"ouro.pair\";\n",
+     b"inductive Same (A : Type) (x : A) : A -> Type := | Refl : Same A x x;\n"];
+
+private def reflect_fixture_check (title : String) (expected : Maybe Nat) (parts : List (List Nat)) : Test :=
+    match compile_checked_source 10000 (flatten Nat (Cons (List Nat) reflect_fixture_types parts)) with
+    | COk _ => match expected with | Nothing => test_ok title
+        | Just code => test_fail title (str_concat "expected compiler error " (str_of_nat code)) end
+    | CErr failure => let (ErrCode actual detail) := failure in
+        let matches := if let Just code := (expected : Maybe Nat) then eqNat code actual else False in
+        if matches then test_ok title else test_fail title (str_cat4 "CErr " (str_of_nat actual) "/" (str_of_nat detail))
+    end;
+
+private def reflect_fixture_enum : Test :=
+  reflect_fixture_check "reflection preserves nullary constructor order" (Nothing Nat)
+    [b"inductive E : Type := | Y : E | X : E;\n#reflect E as tags;\n",
+     b"def names : Same (List Nat) tags_name b\"E\" := Refl (List Nat) tags_name;\n",
+     b"def category : Same (List Nat) tags_kind b\"enum\" := Refl (List Nat) tags_kind;\n",
+     b"def Rows : Type := List (Pair (List Nat) (List (List Nat)));\n",
+     b"def expected : List (Pair (List Nat) (List (List Nat))) := [MkPair (List Nat) (List (List Nat)) b\"Y\" [], ",
+     b"MkPair (List Nat) (List (List Nat)) b\"X\" []];\n",
+     b"def order : Same Rows tags expected := Refl Rows tags;\n"];
+
+private def reflect_fixture_inductive : Test :=
+  reflect_fixture_check "reflection preserves constructor argument types" (Nothing Nat)
+    [b"inductive Tree : Type := | Leaf : Nat -> Tree | Fork : Tree -> Tree -> Tree;\n",
+     b"#reflect Tree as tree_info;\n",
+     b"def Rows : Type := List (Pair (List Nat) (List (List Nat)));\n",
+     b"def expected : List (Pair (List Nat) (List (List Nat))) := [MkPair (List Nat) (List (List Nat)) b\"Leaf\" [b\"Nat\"], ",
+     b"MkPair (List Nat) (List (List Nat)) b\"Fork\" [b\"Tree\", b\"Tree\"]];\n",
+     b"def category : Same (List Nat) tree_info_kind b\"inductive\" := Refl (List Nat) tree_info_kind;\n",
+     b"def payload : Same Rows tree_info expected := Refl Rows tree_info;\n"];
+
+private def reflect_fixture_parameterized : Test :=
+  reflect_fixture_check "reflection preserves type parameters in constructor types" (Nothing Nat)
+    [b"inductive Boxed (A : Type) (B : Type) : Type := | Pack : List B -> A -> Boxed A B;\n",
+     b"#reflect Boxed as boxes;\n",
+     b"def arity : Same Nat boxes_parameter_count 2 := Refl Nat boxes_parameter_count;\n",
+     b"def vars : Same (List (List Nat)) boxes_parameters [b\"A\", b\"B\"] := Refl (List (List Nat)) boxes_parameters;\n",
+     b"def Rows : Type := List (Pair (List Nat) (List (List Nat)));\n",
+     b"def expected : List (Pair (List Nat) (List (List Nat))) := [MkPair (List Nat) (List (List Nat)) b\"Pack\" [b\"List B\", b\"A\"]];\n",
+     b"def payload : Same Rows boxes expected := Refl Rows boxes;\n"];
+
+private def reflect_fixture_record : Test :=
+  reflect_fixture_check "reflection reads the explicit constructor and ordered fields" (Nothing Nat)
+    [b"record Frame : Type where constructor Pack; bytes : List Nat; tag : Nat; end;\n",
+     b"#reflect Frame as fields;\n",
+     b"def Rows : Type := List (Pair (List Nat) (List Nat));\n",
+     b"def expected : List (Pair (List Nat) (List Nat)) := [MkPair (List Nat) (List Nat) b\"bytes\" b\"List Nat\", ",
+     b"MkPair (List Nat) (List Nat) b\"tag\" b\"Nat\"];\n",
+     b"def ctor : Same (List Nat) fields_constructor b\"Pack\" := Refl (List Nat) fields_constructor;\n",
+     b"def payload : Same Rows fields expected := Refl Rows fields;\n"];
+
+private def reflect_fixture_function : Test :=
+  reflect_fixture_check "reflection returns the ordered inputs and result" (Nothing Nat)
+    [b"def keep (n : Nat) (items : List Nat) : List Nat := items;\n#reflect keep as sig;\n",
+     b"def Sig : Type := Pair (List (List Nat)) (List Nat);\n",
+     b"def expected : Sig := MkPair (List (List Nat)) (List Nat) [b\"Nat\", b\"List Nat\"] b\"List Nat\";\n",
+     b"def payload : Same Sig sig expected := Refl Sig sig;\n"];
+
+private def reflect_fixture_invalid_names : Bool :=
+    let fails (candidate : Maybe (List Nat)) : Bool := if let Nothing := candidate then True else False in
+    fails (meta_reflect b"E" b"bad;def" (MetaEnum [b"X"])) &&
+      fails (meta_reflect b"E" b"tag" (MetaEnum [b"X\""])) &&
+      fails (meta_reflect b"R" b"fields" (MetaRecord b"MkR" [MkRecField b"field" b"Nat; axioms"]));
+
+def main : IO Unit := test_run
+    [reflect_fixture_enum, reflect_fixture_inductive, reflect_fixture_parameterized,
+     reflect_fixture_record, reflect_fixture_function,
+     assert_true "reflection rejects text outside the supported metadata grammar" reflect_fixture_invalid_names,
+     reflect_fixture_check "reflection rejects a forward request" (Just Nat 111)
+       [b"#reflect Future as shape;\ninductive Future : Type := | K : Future;\n"],
+     reflect_fixture_check "reflection rejects a private declaration" (Just Nat 111)
+       [b"private inductive Hidden : Type := | K : Hidden;\n#reflect Hidden as shape;\n"],
+     reflect_fixture_check "an ordinary declaration cannot reuse a generated name" (Just Nat 45)
+       [b"inductive Flag : Type := | Ready : Flag;\n#reflect Flag as tag;\n",
+        b"def tag_name : List Nat := b\"conflict\";\n"],
+     reflect_fixture_check "a public constructor cannot expose a private type" (Just Nat 111)
+       [b"private inductive Hidden : Type := | K : Hidden;\n",
+        b"inductive Visible : Type := | Wrap : Hidden -> Visible;\n#reflect Visible as shapes;\n"]];

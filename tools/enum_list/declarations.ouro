@@ -1,0 +1,157 @@
+import "declarations_core.ouro", "preview.ouro", "codec.ouro";
+
+private inductive EnumDeclarationRequest : Type :=
+  | EnumDeclarationRequestOf : List Nat -> List Nat -> List Nat -> List Nat -> List Nat -> EnumDeclarationRequest;
+
+private inductive EnumDeclarationPlan : Type :=
+  | EnumDeclarationPlanOf : EnumListSpec -> List Nat -> EnumDeclarationPlan;
+
+private def enum_decl_identifier (name : List Nat) : Bool :=
+    if notb (nullb Nat (drop Nat 256 name)) then False
+    else match lex_spanned_result (lex_spanned_import 512 name empty_intern) with
+      | LexMalformed _ | LexExhausted _ => False
+      | LexOk tokens state => if let TIdent id := (peek tokens : Token) then
+          source_bytes_equal (name_of_id state id) name
+        else False
+      end;
+
+-- Keep a trailing comment attached to the declaration before the insertion.
+private def enum_decl_anchor (bytes : List Nat) (past : Nat) : Nat :=
+    let tail := drop Nat past bytes in
+    let space (byte : Nat) : Bool := eqNat byte 32 || eqNat byte 9 in
+    if source_is_comment (drop_while Nat space tail) then
+      add past (length Nat (take_while Nat (fun (b : Nat) => notb (eqNat b 10 || eqNat b 13)) tail))
+    else past;
+
+private def enum_decl_render (ending family values total : List Nat) (names : List (List Nat))
+    : Either EnumListError (List Nat) :=
+    match enum_list_literal names with
+    | Left error => Left EnumListError (List Nat) error
+    | Right literal =>
+        let parts : List (List Nat) := [ending, ending, str_codes "def ", values, str_codes " : List ", family,
+          str_codes " := ", literal, [59], ending, ending, str_codes "def ", total, str_codes " : Nat := length ",
+          family, [32], values, [59]] in
+        let size := foldl (List Nat) Nat (fun (n : Nat) (part : List Nat) => add n (length Nat part)) 0 parts in
+        if ltb_nat (mul 256 256) size then Left EnumListError (List Nat) EnumListLimit
+        else Right EnumListError (List Nat) (flatten Nat parts)
+    end;
+
+private def enum_decl_project (fuel unit : Nat) (files : EnumListFiles) (bytes : List Nat) (state : InternState)
+    (packet : CheckedSourcePacket) (rows : List OwnedSourceOccurrence)
+    (request : EnumDeclarationRequest) (selected : EnumListBinding) : Either EnumListError EnumDeclarationPlan :=
+    let (EnumDeclarationRequestOf path family values total prefix) := request in
+    let (EnumListBindingOf source accepted interval) := selected in
+    let subject := EnumListSubjectOf path family values interval in
+    let past := snd Nat Nat interval in
+    let at := enum_decl_anchor bytes past in
+    let suffix := drop Nat at bytes in
+    let ending : List Nat := if source_starts [13, 10] suffix then [13, 10] else [10] in
+    let? (Left, Right) : Either EnumListError EnumDeclarationPlan do
+      (enum_list_family_source fuel state bytes interval source)?;
+      let ids : List Nat := (if let MkIndEntry id decl := (accepted : Entry) then enum_list_schema id decl source
+        else Left EnumListError (List Nat) EnumListFamily)?;
+      let names : List (List Nat) := (let labels := map Nat (List Nat) (name_of_id state) ids in
+        if all (List Nat) enum_decl_identifier labels then Right EnumListError (List (List Nat)) labels
+        else Left EnumListError (List (List Nat)) EnumListFamily)?;
+      let pair : List Nat := (enum_decl_render ending family values total names)?;
+      let has_pair := source_starts pair suffix;
+      let pair_end := add at (length Nat pair);
+      let first := add at (mul 2 (length Nat ending));
+      (if has_pair then enum_decl_check_pair fuel unit state packet rows selected values total first pair_end
+       else Right EnumListError Unit MkUnit)?;
+      let extra_at := if has_pair && notb (nullb Nat prefix) then enum_decl_anchor bytes pair_end else pair_end;
+      let extra_suffix := if has_pair then drop Nat extra_at bytes else suffix;
+      let extra_ending : List Nat := if source_starts [13, 10] extra_suffix then [13, 10]
+        else if source_starts [10] extra_suffix then [10] else ending;
+      let helpers := enum_codec_names prefix;
+      let extra : List Nat := (enum_codec_render extra_ending family values prefix names)?;
+      (if ltb_nat (mul 256 256) (add (length Nat pair) (length Nat extra))
+        then Left EnumListError Unit EnumListLimit else Right EnumListError Unit MkUnit)?;
+      let end_pos := add extra_at (length Nat extra);
+      let plan : EnumDeclarationPlan := (if has_pair && source_starts extra extra_suffix then
+          let present := EnumListSpecOf subject names (MkPair Nat Nat first end_pos) (MkPair Nat Nat at end_pos) (Nothing Nat) in
+          let checked := if nullb Nat prefix then Right EnumListError Unit MkUnit
+            else enum_decl_check_functions unit (add extra_at (mul 2 (length Nat extra_ending))) end_pos state packet rows helpers in
+          match checked with
+          | Left error => Left EnumListError EnumDeclarationPlan error
+          | Right _ => Right EnumListError EnumDeclarationPlan (EnumDeclarationPlanOf present [])
+          end
+        else let fresh := if has_pair then helpers else Cons (List Nat) values (Cons (List Nat) total helpers) in
+          match enum_decl_check_names fuel files path fresh with
+          | Left error => Left EnumListError EnumDeclarationPlan error
+          | Right _ => let start := if has_pair then extra_at else at in
+              let missing := EnumListSpecOf subject names interval (MkPair Nat Nat start start) (Just Nat 1) in
+              Right EnumListError EnumDeclarationPlan (EnumDeclarationPlanOf missing (if has_pair then extra else append Nat pair extra))
+          end)?;
+      plan
+    end;
+
+private def enum_decl_analyze (compiled : SourceOriginCompilation) (fuel : Nat) (files : EnumListFiles) (request : EnumDeclarationRequest)
+    (bytes : List Nat) : Either EnumListError EnumDeclarationPlan :=
+    let (EnumDeclarationRequestOf path family _ _ _) := request in
+    let (MkPair result state) := source_origin_compilation_original compiled in
+    match result with
+    | SourceErr failure => Left EnumListError EnumDeclarationPlan (EnumListRejected failure state)
+    | SourceOk packet => match source_origin_compilation_metadata compiled with
+      | Left error => Left EnumListError EnumDeclarationPlan (EnumListOrigin error)
+      | Right metadata => let (SourceOriginMetadataOf locations _) := metadata in
+        let (MkPair _ rows) := locations in
+        let (MkIntern names _ _ _) := state in
+        if let Just unit := pipeline_literal_id state path then
+          if let Just id := source_lookup_id names family then
+            match enum_list_bind packet rows unit 2 id with
+            | Left error => Left EnumListError EnumDeclarationPlan error
+            | Right selected => enum_decl_project fuel unit files bytes state packet rows request selected
+            end
+          else Left EnumListError EnumDeclarationPlan EnumListFamily
+        else Left EnumListError EnumDeclarationPlan EnumListOwner
+      end
+    end;
+
+private def enum_decl_finish (cache : SourceUnitCache) (fuel : Nat) (files : EnumListFiles) (request : EnumDeclarationRequest)
+    (bytes : List Nat) (plan : EnumDeclarationPlan) : Either EnumListError EnumListPreview :=
+    let (EnumDeclarationPlanOf original block) := plan in
+    let (EnumListSpecOf _ _ _ span mismatch) := original in
+    match mismatch with
+    | Nothing => Right EnumListError EnumListPreview (EnumListPreviewOf bytes original original)
+    | Just _ => let (EnumDeclarationRequestOf path _ _ _ _) := request in
+      let at := fst Nat Nat span in
+      let candidate := append Nat (take Nat at bytes) (append Nat block (drop Nat at bytes)) in
+      let updated := map (Pair (List Nat) (List Nat)) (Pair (List Nat) (List Nat))
+        (fun (file : Pair (List Nat) (List Nat)) => let (MkPair name _) := file in
+          if source_bytes_equal path name then MkPair (List Nat) (List Nat) name candidate else file) files in
+      let (MkPair _ compiled) := compile_source_units_cached cache fuel path updated in
+      match enum_decl_analyze compiled fuel updated request candidate with
+      | Left error => Left EnumListError EnumListPreview (EnumListCandidate error)
+      | Right analyzed => let (EnumDeclarationPlanOf actual _) := analyzed in
+          match enum_list_verify original actual with
+          | Left error => Left EnumListError EnumListPreview (EnumListCandidate error)
+          | Right _ => Right EnumListError EnumListPreview (EnumListPreviewOf candidate original actual)
+          end
+      end
+    end;
+
+private def enum_decl_preview (fuel : Nat) (path family values total prefix : List Nat) (files : EnumListFiles)
+    : Either EnumListError EnumListPreview :=
+    let request := EnumDeclarationRequestOf path family values total prefix in
+    let outputs := Cons (List Nat) values (Cons (List Nat) total (enum_codec_names prefix)) in
+    if notb (all (List Nat) enum_decl_identifier (Cons (List Nat) family outputs)) || notb (derive_distinct outputs) then
+      Left EnumListError EnumListPreview EnumListTarget
+    else let? (Left, Right) : Either EnumListError EnumListPreview do
+      let bytes : List Nat := (enum_list_source path files)?;
+      let checked := compile_source_units_cached empty_source_unit_cache fuel path files;
+      let plan : EnumDeclarationPlan := (enum_decl_analyze (snd SourceUnitCache SourceOriginCompilation checked)
+        fuel files request bytes)?;
+      let answer : EnumListPreview := (enum_decl_finish (fst SourceUnitCache SourceOriginCompilation checked)
+        fuel files request bytes plan)?;
+      answer
+    end;
+
+def enum_declarations_preview (fuel : Nat) (path family values total : List Nat) (files : EnumListFiles)
+    : Either EnumListError EnumListPreview :=
+    enum_decl_preview fuel path family values total [] files;
+
+def enum_codec_preview (fuel : Nat) (path family values total prefix : List Nat) (files : EnumListFiles)
+    : Either EnumListError EnumListPreview :=
+    if enum_decl_identifier prefix then enum_decl_preview fuel path family values total prefix files
+    else Left EnumListError EnumListPreview EnumListTarget;

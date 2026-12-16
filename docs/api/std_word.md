@@ -1,6 +1,6 @@
 # std/word.ouro
 
-Word32 bit ops. Standalone emit binds the same names through ouro_fast. The bodies also run in tools emitted without these bindings.
+Word32 bit operations on natural numbers.
 
 [Module index](README.md) · 15 declarations
 

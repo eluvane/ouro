@@ -9,6 +9,7 @@ type annotation, see [shorthand and type inference](language/ergonomic_syntax.md
 | Bring names into scope | [Imports and visibility](#modules-and-imports) |
 | Define a function or supply its arguments | [Dependent functions](#definitions-and-dependent-functions) · [Application and pipes](#application-and-the-pipe-operator) |
 | Represent and inspect data | [Inductives and matching](#inductive-data-and-pattern-matching) · [Lists](#lists) · [Records](#records) |
+| Generate definitions or compute a value at build time | [Source directives](#source-directives) · [Packed static arrays](#packed-static-arrays) |
 | Check a recursive or type-level definition | [Structural recursion](#structural-recursion) · [Universes, axioms, and holes](#universes-axioms-and-holes) |
 | Work with literals and host operations | [Numbers and strings](#numbers-and-strings) · [IO](#io-and-do) · [Native declarations](#experimental-native-declarations) |
 
@@ -165,11 +166,246 @@ static def widths := Cons Nat row_size (Nil Nat);
 ```
 
 Static results can contain constructor data and checked string literals.
-The compiler rejects function results and dependencies on axioms, externs
-or runtime actions, including dependencies in unused bindings. Evaluation
+The compiler rejects function results. Before normalization it checks both
+the type and the body for dependencies on axioms, externs or runtime actions.
+This includes type aliases and unused bindings. Evaluation
 uses the [checker resource limits](kernel_design.md#resource-limits).
 Exhaustion is a compile error. Backends receive the computed value in the
 ordinary representation for its type.
+
+### Source directives
+
+The experimental directives expand in the module that contains them.
+Keep imports first. End each import and top-level directive with `;`.
+The compiler parses and checks the expanded declarations along with their
+imports.
+
+```ouro
+import "std/crypto.ouro";
+
+#macro twice(x) := x + x;
+inductive Signal : Type := | Wait : Signal | Ready : Signal;
+#reflect Signal as signal_info;
+#derive Signal as signal;
+
+def slots : Nat := #eval(#twice(3));
+#assert eq_nat slots 6;
+```
+
+Both `#reflect` and `#derive` take an earlier public declaration in the
+same file. Terminate it with `;` and choose a prefix that gives every
+generated definition a fresh name. The two directives share a limit of 64
+requests and 256 KiB of generated declarations per file. Each request can
+inspect up to 64 KiB and 1,024 declarations preceding it after macro
+expansion.
+
+#### Expression macros
+
+Define a macro after the imports and before the first ordinary declaration.
+Its name is local to the file.
+
+```ouro
+import "std/natx.ouro";
+
+#macro twice(x) := x + x;
+#macro four_times(x) := #twice(#twice(x));
+#macro apply_twice(f, x) := f (f x);
+
+def double_next (n : Nat) : Nat := #twice(n + 1);
+def dozen : Nat := #four_times(3);
+def two_more (n : Nat) : Nat := #apply_twice(S, n);
+```
+
+`#twice(n + 1)` expands to `((n + 1) + (n + 1))`. The preprocessor
+groups each argument and the complete result. Each occurrence of a parameter
+copies its argument. Use a `let` at the call site for an argument that must
+be evaluated only once.
+
+A template can contain parameters, decimal natural numbers, character
+literals, ordinary, raw, byte and multiline strings, parentheses, function
+application and [numeric and Boolean operators](#arithmetic-and-comparisons).
+All template operators are binary. Write `x-1` or `x - 1` for subtraction.
+The spelling `x -1` passes a negative literal, which templates reject.
+A template or call argument can call an earlier macro. A macro with zero
+parameters still requires parentheses, as in `#macro answer() := 42;`
+and `#answer()`.
+
+Every parameter must have a distinct name and occur in the template. The
+preprocessor checks unused macro definitions too. It rejects free identifiers,
+binding forms, interpolated strings, declarations, recursive calls and forward
+references in a template. Pass any function or constructor as an argument,
+as with `S` above. Names resolve at the call site.
+
+Arguments use ordinary expression syntax. Commas inside balanced parentheses,
+brackets or braces belong to the argument. Expansion preserves comments and
+quoted literals. The preprocessor rejects empty arguments, trailing commas
+and semicolons outside literals or comments. Use `#eval(#twice(3))` to
+expand a macro before static evaluation. Templates and arguments cannot
+introduce directives.
+
+Expansion runs after import processing and before record expansion. The
+preprocessor reads only its source input. Name resolution and typechecking
+can report errors at a call site even when the template passes its syntax
+checks.
+
+A file can define up to 64 macros. Definitions and outermost calls together
+are limited to 256 per file. Each macro takes at most 16 parameters, and
+calls can nest up to 16 levels. Template bodies and rendered calls, including
+intermediate expansions, share a 32,768-byte budget per file. Scanning
+arguments allows 32,768 steps per call.
+
+Compiler error `113` reports invalid macro syntax, a duplicate or unknown
+name, or a call with the wrong number of arguments. Error `114` reports a
+resource limit. The detail is the zero-based byte offset of the enclosing
+`#macro` or call. When the compiler retains source origins, the expansion
+maps to that call.
+
+#### Declaration reflection
+
+`#reflect` exposes declaration metadata as ordinary Ouro data. Import
+`std/types.ouro` or a module that provides its `Nat`, `List` and `Pair`.
+
+```ouro
+import "std/listx.ouro";
+
+record BuildOptions : Type where
+  jobs : Nat;
+  verbose : Bool;
+end;
+
+#reflect BuildOptions as options;
+
+def build_option_type (label : List Nat) : Maybe (List Nat) :=
+    lookup (List Nat) (List Nat) eq_nat_list label options;
+```
+
+`build_option_type b"verbose"` yields `Just (List Nat) b"Bool"`. An unknown
+label yields `Nothing (List Nat)`. The example also counts the fields.
+[Runnable module](../samples/examples/reflection.ouro)
+
+```sh
+sh scripts/ouro1.sh eval samples/examples/reflection.ouro --print build_option_count
+```
+
+The expected output is `S (S Z) : Nat`.
+
+`#reflect Source as info;` defines `info_name : List Nat` with the source
+spelling and `info_kind : List Nat` with one of the byte strings below.
+The declaration determines the type of `info`.
+
+| Kind | Type of `info` | Contents |
+| --- | --- | --- |
+| `b"enum"` | `List (Pair (List Nat) (List (List Nat)))` | One row per constructor with an empty argument list. |
+| `b"inductive"` | `List (Pair (List Nat) (List (List Nat)))` | Each constructor name and its ordered argument types. |
+| `b"parameterized"` | `List (Pair (List Nat) (List (List Nat)))` | Constructor rows for a family with named `Type` parameters. `info_parameters : List (List Nat)` gives the ordered parameter names and `info_parameter_count : Nat` gives their count. |
+| `b"record"` | `List (Pair (List Nat) (List Nat))` | Each field name and its type. `info_constructor : List Nat` gives the constructor name. |
+| `b"function"` | `Pair (List (List Nat)) (List Nat)` | The parameter types in declaration order and the result type. |
+
+Names and types are byte lists, for example `b"jobs"` and `b"List Nat"`.
+Constructor and field rows follow declaration order. The generator accepts
+simple type names and applications written as a type name followed by bare
+arguments. It normalizes spaces in these spellings and omits function
+parameter names and implementation bodies. Unsupported shapes cause a
+compile error.
+
+#### Deriving operations
+
+Use `#derive TypeName as prefix;` on an enumeration with nullary constructors
+or a record with the field types listed below. Import `std/crypto.ouro` for
+the standard hash, string, byte and collection functions that the generated
+definitions call. Parameterized declarations and other field types cause a
+compile error.
+
+```ouro
+import "std/crypto.ouro";
+
+inductive Level : Type := | Normal : Level | High : Level;
+#derive Level as level;
+
+record Label : Type where text : String; end;
+#derive Label as label;
+```
+
+| Generated definition | Type | Behavior |
+| --- | --- | --- |
+| `prefix_eq` | `T -> T -> Bool` | Compares constructors or record fields. |
+| `prefix_serialize` | `T -> String` | Encodes one value in its canonical form. |
+| `prefix_parse` | `String -> Maybe T` | Decodes one complete canonical value. |
+| `prefix_hash` | `T -> String` | Returns the SHA-256 digest of the canonical bytes as 64 lowercase hex digits. |
+| `prefix_values` | `List T` | Lists all constructors of an enumeration in declaration order. |
+
+`level_serialize High` returns `"High"`. The parser uses exact constructor
+spellings. Records encode the type name followed by each field value in
+declaration order, with a colon between components. A record with no fields
+encodes its type name alone.
+
+| Record field type | Encoding |
+| --- | --- |
+| `Nat` | Unsigned decimal, with `0` for zero and no leading zeros. |
+| `Bool` | `true` or `false`. |
+| `String` | `s` followed by lowercase hexadecimal pairs for the original bytes. An empty string encodes as `s`. |
+| `Unit` | `unit`. |
+
+A label containing `a:b` encodes as `Label:s613a62`. A string field can
+contain a separator, a zero byte or UTF-8 text. Unknown constructors, wrong
+tags, missing fields, extra fields and noncanonical spellings return
+`Nothing`. Changing the record name, field order or field types can change
+the encoding. Keep an explicit version if you store it outside the program.
+
+The example checks a record round trip and prints these lines.
+[Runnable module](../samples/examples/derive.ouro)
+
+```text
+Quiet
+Urgent
+Notice:2:s613a62
+```
+
+#### Compile-time expressions and assertions
+
+Use `#eval(expression)` inside a definition body to compute a closed value
+during compilation. The expression can call pure functions from declarations
+that precede the containing definition. It can produce the same constructor
+data and strings as a [static definition](#definitions-and-dependent-functions).
+
+```ouro
+import "std/types.ouro";
+
+def invert (value : Bool) : Bool := if value then False else True;
+def configured (enabled : Bool) : Bool :=
+  if enabled then #eval(invert False) else False;
+
+#assert configured True;
+```
+
+`#assert condition;` checks a condition at file scope. Start it at the
+beginning of a file or after a declaration ending in `;`. The condition
+must compute to the true constructor of the registered Boolean
+representation. Each assertion adds a private proof whose type depends on
+the Boolean result. False fails proof checking, including when later code
+has no reference to the assertion.
+
+The compiler infers the type inside `#eval` independently of its use, so a
+decimal literal has type `Nat`. To produce a primitive machine value,
+convert the computed natural number. With `runtime/native_types.ouro` in
+scope, write `def byte : U8 := u8_literal (#eval(S Z));`.
+
+Function parameters and enclosing local bindings are outside the scope of
+`#eval`. The preprocessor rejects a name that an earlier binding pattern
+in the same definition could bind. Place an expression that refers to named
+values before an enclosing `open`, or put it in a named `static def` before
+the function. Quoted strings, raw strings, byte strings and comments retain
+their contents. Interpolated fields count as references to their named values.
+
+Each directive accepts one expression. Nested directives and semicolons
+inside the expression cause a compile error. A file can contain up to 64
+evaluation and assertion directives and generate up to 256 KiB of helper
+code. Exhausting the [normalization budget](kernel_design.md#resource-limits)
+also fails compilation. The compiler emits private static definitions and
+checks their dependencies, including unused bindings. An axiom, foreign
+function or runtime action causes rejection. The checked result is ordinary
+Ouro data. [Evaluator](../compiler/static_eval.ouro) ·
+[Runnable module](../samples/examples/comptime.ouro)
 
 ### Packed static arrays
 
@@ -368,7 +604,11 @@ def both (a b : Bool) : Bool :=
 
 See [`multimatch.ouro`](../samples/examples/multimatch.ouro) for a recursive
 case and a three-subject match. A field wildcard `_` ignores one field.
+A named field is in scope only in that row's result. Each subject uses the enclosing scope.
 Matches with several subjects do not support grouped alternatives or a catch-all row.
+Each row must cover every subject. Repeating the same sequence of constructors
+is an error, even when the fields have different names. A branchless match
+eliminates a single subject of a known empty inductive type.
 
 ### Destructuring and conditionals
 
@@ -644,6 +884,12 @@ point cannot require erased arguments from the host.
 ## Numbers and strings
 
 An unsigned integer literal defaults to `Nat` when no machine type is expected.
+The `ouro.nat` representation selects the family for integer and character
+literals, including the `Nat` input of a machine literal. A module without
+that role can use a single family with a nullary zero and unary successor.
+If several families have those arities, exactly one must have constructors
+of types `N` and `N -> N` for its own family `N`. Assign the representation
+explicitly when two families match or a type alias hides the successor domain.
 
 ```ouro
 def two : Nat := 2;
@@ -987,7 +1233,11 @@ def originY : Nat := let { y } : Point := origin in y;
 ```
 
 The default constructor is `MkPoint`; generated accessor names use
-`Point_x`, `Point_y`, and so on. Record literals require a known record type,
+`Point_x`, `Point_y`, and so on. A record may declare its constructor once.
+Generated constructors and accessors belong to the declaring module. Two
+modules can each declare `State` with a field `x` and export `A.State_x`
+and `B.State_x` through their respective import aliases.
+Record literals require a known record type,
 and every field must appear exactly once. A bare field name such as `x` means
 `x := x`; the value resolves in the ordinary lexical scope. Punned and explicit
 fields may be mixed, with comments and a trailing comma. Field order in the
@@ -1014,6 +1264,12 @@ file. If `A` declares a value whose record type comes from another file, call
 the accessor from the file that declares the record. An unqualified local value
 or bare record type backed by an imported record also uses that record's alias
 when available.
+
+When a plain import re-exports `State` and another reachable module declares a
+second `State`, record sugar can report `OURO-REC-003` for the bare type even
+if a selector hides the second declaration. Import the declaring module
+directly with an alias and annotate the literal as `A.State`. Explicit
+constructor and accessor calls follow ordinary name resolution.
 
 Without an alias, record sugar retains the existing short
 name when unambiguous. If a local binder or explicit use has the same short

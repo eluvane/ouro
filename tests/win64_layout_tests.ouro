@@ -1,0 +1,173 @@
+-- @entry main
+import "../runtime/platform/windows_file_layout.ouro", "../std/test.ouro";
+
+private def layout_test_schema : Either Win64LayoutError Win64Layout :=
+    let word := win64_scalar_layout Win64U32 in
+    let? (Left, Right) : Either Win64LayoutError Win64Layout do
+      let stamp : Win64Layout := (win64_struct_layout [word, word])?;
+      let values : Win64Layout := (win64_array_layout (win64_scalar_layout Win64F64) (usize_literal 2))?;
+      let schema : Win64Layout := (win64_struct_layout [win64_scalar_layout Win64U8, stamp,
+        win64_scalar_layout Win64Pointer, values, win64_scalar_layout Win64U16])?;
+      schema
+    end;
+
+private def layout_test_offset (location : Either Win64LayoutError Win64Location) (expected : USize) : Bool :=
+    match location with | Left _ => False | Right field => usize_equal (win64_offset field) expected end;
+
+private def layout_test_error (A : Type) (result : Either Win64LayoutError A) (matches : Win64LayoutError -> Bool) : Bool :=
+    match result with | Left error => matches error | Right _ => False end;
+
+private def layout_test_width (size : USize) (kinds : List Win64Scalar) : Bool :=
+    all Win64Scalar (fun (kind : Win64Scalar) => let layout := win64_scalar_layout kind in
+      usize_equal (win64_layout_size layout) size && usize_equal (win64_layout_alignment layout) size) kinds;
+
+private def layout_test_scalars : Bool :=
+    layout_test_width (usize_literal 1) [Win64I8, Win64U8] &&
+    layout_test_width (usize_literal 2) [Win64I16, Win64U16] &&
+    layout_test_width (usize_literal 4) [Win64I32, Win64U32, Win64F32] &&
+    layout_test_width (usize_literal 8) [Win64I64, Win64U64, Win64F64, Win64USize, Win64Pointer];
+
+private def layout_test_metadata_operands : Bool :=
+    match windows_file_metadata_layout with
+    | Left _ => False
+    | Right layout => match win64_field (win64_root layout) 0 with
+      | Left _ => False
+      | Right attributes =>
+        usize_equal (win64_layout_size layout) (usize_literal win64_file_metadata_size) &&
+          usize_equal (win64_offset attributes) (usize_literal win64_file_metadata_attributes_offset) &&
+          win64_layout_is_scalar Win64U32 (win64_member_layout attributes)
+      end end;
+
+private def layout_test_padding (schema : Win64Layout) : Bool :=
+    let root := win64_root schema in
+    usize_equal (win64_layout_size schema) (usize_literal 48) &&
+      usize_equal (win64_layout_alignment schema) (usize_literal 8) &&
+      layout_test_offset (win64_field root 0) (usize_literal 0) &&
+      layout_test_offset (win64_field root 1) (usize_literal 4) &&
+      layout_test_offset (win64_field root 2) (usize_literal 16) &&
+      layout_test_offset (win64_field root 3) (usize_literal 24) &&
+      layout_test_offset (win64_field root 4) (usize_literal 40);
+
+private def layout_test_nested (schema : Win64Layout) : Bool :=
+    let root := win64_root schema in
+    if let Right stamp := win64_field root 1 then
+      if let Right array := win64_field root 3 then
+        layout_test_offset (win64_field stamp 1) (usize_literal 8) &&
+          layout_test_offset (win64_element array (usize_literal 1)) (usize_literal 32) &&
+          layout_test_error Win64Location (win64_element array (usize_literal 2))
+            (fun (error : Win64LayoutError) => if let Win64IndexOutOfBounds := error then True else False)
+      else False
+    else False;
+
+private def layout_test_overflow : Bool :=
+    let maximum := usize_sub (usize_literal 0) (usize_literal 1) in
+    let byte := win64_scalar_layout Win64U8 in
+    let word := win64_scalar_layout Win64U64 in
+    let overflow := layout_test_error Win64Layout in
+    let wrapped (error : Win64LayoutError) := if let Win64SizeOverflow := error then True else False in
+    if let Right last := win64_array_layout byte maximum then
+      if let Right almost := win64_array_layout byte (usize_sub maximum (usize_literal 8)) then
+        usize_equal (win64_layout_size last) maximum &&
+          overflow (win64_array_layout word maximum) wrapped &&
+          overflow (win64_struct_layout [last, word]) wrapped &&
+          overflow (win64_struct_layout [last, byte]) wrapped &&
+          overflow (win64_struct_layout [word, almost]) wrapped
+      else False
+    else False;
+
+private def layout_test_invalid (schema : Win64Layout) : Bool :=
+    let root := win64_root schema in
+    let byte := win64_scalar_layout Win64U8 in
+    let invalid := layout_test_error Win64Location in
+    layout_test_error Win64Layout (win64_struct_layout [])
+      (fun (error : Win64LayoutError) => if let Win64EmptyRecord := error then True else False) &&
+    layout_test_error Win64Layout (win64_array_layout byte (usize_literal 0))
+      (fun (error : Win64LayoutError) => if let Win64EmptyArray := error then True else False) &&
+    invalid (win64_field root 5) (fun (error : Win64LayoutError) => if let Win64MissingField := error then True else False) &&
+    invalid (win64_element root (usize_literal 0))
+      (fun (error : Win64LayoutError) => if let Win64ExpectedArray := error then True else False) &&
+    invalid (win64_field (win64_root byte) 0)
+      (fun (error : Win64LayoutError) => if let Win64ExpectedRecord := error then True else False);
+
+private def layout_test_raw_bounds (schema : Win64Layout) (base : RawPtr U8) (field : Win64Location) : IO Bool :=
+    let size := win64_layout_size schema in
+    let failed := layout_test_error (RawPtr U8) in
+    do let! odd := raw_add U8 base (usize_literal 1);
+       let! top := raw_from_bits U8 (usize_sub (usize_literal 0) (usize_literal 8));
+       let! short := win64_address base (usize_sub size (usize_literal 1)) field;
+       let! absent := win64_address (raw_null U8) size field;
+       let! unaligned := win64_address odd size field;
+       let! wrapped := win64_address top size field;
+       io_pure Bool (failed short (fun (e : Win64LayoutError) => if let Win64BufferTooSmall := e then True else False) &&
+         failed absent (fun (e : Win64LayoutError) => if let Win64NullAddress := e then True else False) &&
+         failed unaligned (fun (e : Win64LayoutError) => if let Win64MisalignedAddress := e then True else False) &&
+         failed wrapped (fun (e : Win64LayoutError) => if let Win64AddressOverflow := e then True else False));
+
+private intrinsic layout_test_load_pointer : RawPtr (RawPtr U8) -> Runtime (RawPtr U8) := "ouro.raw.load" (RawPtr U8);
+private intrinsic layout_test_store_pointer : RawPtr (RawPtr U8) -> RawPtr U8 -> Runtime Unit := "ouro.raw.store" (RawPtr U8);
+
+private def layout_test_short_status (result : Either WindowsFileMetadataError Win64Location) : Bool :=
+    match result with
+    | Right _ => False
+    | Left error => match (error : WindowsFileMetadataError) with
+      | WindowsFileMetadataStatus _ => False
+      | WindowsFileMetadataLayout issue => if let Win64BufferTooSmall := (issue : Win64LayoutError) then True else False
+      end end;
+
+private def layout_test_short_output (base : RawPtr U8) : IO Bool :=
+    let marker := u32_literal 73 in
+    do let! cell := raw_cast U8 U32 base;
+       raw_store_u32 cell marker;
+       let! observed := windows_file_metadata_into (raw_null U8) (usize_literal 0) base (usize_literal 35);
+       let! after := raw_load_u32 cell;
+       io_pure Bool (u32_equal after marker && layout_test_short_status observed);
+
+private def layout_test_typed (schema : Win64Layout) (base : RawPtr U8) (flags pointer : Win64Location) : IO Bool :=
+    let size := win64_layout_size schema in
+    do let! denied := win64_scalar_pointer Win64I16 base size flags;
+       let! flags_cell := win64_scalar_pointer Win64U16 base size flags;
+       let! owner_cell := win64_scalar_pointer Win64Pointer base size pointer;
+       match flags_cell, owner_cell with
+       | Right flag, Right owner =>
+           do raw_store_u16 flag (u16_literal 4660);
+              layout_test_store_pointer owner base;
+              let! number := raw_load_u16 flag;
+              let! restored := layout_test_load_pointer owner;
+              let! address := raw_to_bits U8 base;
+              let! saved := raw_to_bits U8 restored;
+              io_pure Bool (u16_equal number (u16_literal 4660) && usize_equal address saved &&
+                layout_test_error (RawPtr I16) denied (fun (e : Win64LayoutError) =>
+                  if let Win64WrongScalar := e then True else False))
+       | Left _, Left _ => io_pure Bool False
+       | Left _, Right _ => io_pure Bool False | Right _, Left _ => io_pure Bool False end;
+
+private def layout_test_storage (schema : Win64Layout) : IO (List Test) :=
+    let root := win64_root schema in
+    match win64_field root 4, win64_field root 2 with
+    | Right flags, Right pointer =>
+      do let! base := raw_pages_allocate (win64_layout_size schema) (win64_layout_alignment schema);
+         let! address := raw_to_bits U8 base;
+         if usize_equal address (usize_literal 0) then io_pure (List Test) [test_fail "layout allocation" "VirtualAlloc failed"]
+         else do let! bounds := layout_test_raw_bounds schema base flags;
+                 let! typed := layout_test_typed schema base flags pointer;
+                 let! refused := layout_test_short_output base;
+                 let! freed := raw_pages_release base;
+                 io_pure (List Test) [assert_true "address, alignment and allocation range" bounds,
+                   assert_true "typed U16 and pointer fields round trip" typed,
+                   assert_true "short FFI output preserves the caller's bytes" refused, assert_true "released test storage" freed]
+    | Left _, Left _ => io_pure (List Test) [test_fail "flags and pointer fields" "invalid schema"]
+    | Left _, Right _ => io_pure (List Test) [test_fail "flags field" "invalid schema"]
+    | Right _, Left _ => io_pure (List Test) [test_fail "pointer field" "invalid schema"] end;
+
+def main : IO Unit := match layout_test_schema with
+    | Left _ => test_run [test_fail "Win64 struct schema" "layout construction failed"]
+    | Right schema => do let! memory := layout_test_storage schema;
+                         test_run (append Test [
+                           assert_true "scalar sizes and natural alignments" layout_test_scalars,
+                           assert_true "Win32 metadata buffer size and attribute load agree with MIR" layout_test_metadata_operands,
+                           assert_true "C field offsets, size, alignment and tail padding" (layout_test_padding schema),
+                           assert_true "nested record offsets and array strides" (layout_test_nested schema),
+                           assert_true "overflow in field placement, stride and final padding" layout_test_overflow,
+                           assert_true "empty shapes, wrong indices and wrong containers" (layout_test_invalid schema)
+                         ] memory)
+    end;

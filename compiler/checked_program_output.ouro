@@ -3,7 +3,7 @@
 -- local binders use de Bruijn indices, so local renaming does not change it.
 -- Every list is length-prefixed and every natural ends with an ASCII space.
 -- The dump includes complete declarations, bindings, roles and emitted cores.
-import "checked_program.ouro", "execution_erasure.ouro", "file_check_environment.ouro", "core_literals.ouro",
+import "checked_program.ouro", "execution_erasure.ouro", "erasure_domain.ouro", "file_check_environment.ouro", "core_literals.ouro",
   "primitive_contracts.ouro", "source_text.ouro", "../std/natx.ouro", "primitive_model.ouro",
   "file_check_model.ouro";
 
@@ -207,19 +207,13 @@ def checked_program_dump (fuel : Nat) (program : CheckedProgram) : CompResult (L
 -- particular, an opaque String -> String value is never a type former.
 -- The caller supplies the canonical normalizer; output adds no typing rules.
 def checked_type_former_using
-    (normalize : Nat -> CoreTerm -> NormalizeResult CoreTerm) : Nat -> CoreTerm -> CompResult Bool :=
-  fix classify (fuel : Nat) (typ : CoreTerm) : CompResult Bool := match fuel with
-    | Z => CErr(Bool, ErrCode 44 0)
-    | S next => match normalize next typ with
-        | NormalizeExhausted => CErr(Bool, ErrCode 44 0) | NormalizeMalformed _ => CErr(Bool, ErrCode 49 0)
-        | Normalized head => match head with
-            | CSort _ => COk Bool True | CPi _ body => classify next body
-            | CRel _ => COk Bool False | CConst _ => COk Bool False | CInd _ => COk Bool False
-            | CLam _ _ => COk Bool False | CApp _ _ => COk Bool False | CLetIn _ _ _ => COk Bool False
-            | CConstruct _ _ _ => COk Bool False | CCase _ _ _ _ => COk Bool False
-            | CFix _ _ _ _ _ => COk Bool False | CStrLit _ _ => COk Bool False | CStrBytes _ _ => COk Bool False
-            end
-        end
+    (normalize : Nat -> CoreTerm -> NormalizeResult CoreTerm) (fuel : Nat) (typ : CoreTerm) : CompResult Bool :=
+    match erasure_type_former Unit (fun (_ : Unit) (_ : CoreTerm) => MkUnit)
+        (fun (budget : Nat) (_ : Unit) (term : CoreTerm) => check_from_normalize CoreTerm (normalize budget term))
+        fuel MkUnit typ with
+    | CheckOk erased => COk Bool erased
+    | CheckErr failure => if let CheckResourceLimit := (failure : CheckFailure) then CErr(Bool, ErrCode 44 0)
+        else CErr(Bool, ErrCode 49 0)
     end;
 
 def checked_program_type_globals_using (normalize : Nat -> CoreTerm -> NormalizeResult CoreTerm)
@@ -259,6 +253,55 @@ def checked_program_type_globals_indexed
     let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
     checked_program_type_globals_in_environment normalize fuel program environment;
 
+private def checked_eval_nat_ctors (named : Nat -> List Nat -> Bool) (family : Nat) (decl : IndDecl) : Bool :=
+    let (MkIndDecl _ _ _ _ ctors) := decl in
+    let ind : CoreTerm := CInd family in
+    let same (typ : CoreTerm) (expected : CoreTerm) : Bool := match primitive_shape_equal 3 typ expected with
+      | Right equal => equal | Left _ => False end in
+    match ctors with | Nil => False | Cons zero rest =>
+      match rest with | Nil => False | Cons step tail =>
+        let (MkCtor z first) := zero in
+        let (MkCtor s second) := step in
+        if nullb Ctor tail then
+          if andb (named z b"Z") (named s b"S") then andb (same first ind) (same second (CPi ind ind))
+          else False
+        else False
+      end
+    end;
+
+private def checked_eval_nat_family (program : CheckedProgram) (env : CheckEnvironment) (family : Nat) : Bool :=
+    let registered : Bool := any Entry (fun (entry : Entry) =>
+        if let MkRoleEntry binding := entry then
+          andb (primitive_role_equal (primitive_role_kind binding) PrimitiveNatRole)
+            (eqNat family (primitive_role_id binding))
+        else False) (checked_program_entries program) in
+    if registered then True else
+      let (MkIntern names _ _ _) := checked_program_intern program in
+      let named (id : Nat) (bytes : List Nat) : Bool :=
+        match literal_lookup names id with
+        | COk actual => primitive_bytes_equal actual bytes | CErr _ => False end in
+      if named family b"Nat" then match check_environment_lookup family env with
+        | Nothing => False
+        | Just entry => if let MkIndEntry _ decl := (entry : Entry) then checked_eval_nat_ctors named family decl
+            else False end
+      else False;
+
+def checked_program_eval_is_nat
+    (normalize : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm)
+    (fuel : Nat) (program : CheckedProgram) : Bool :=
+    let env : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+    (fix walk (cores : List (Pair Nat CoreTerm)) : Bool :=
+      match cores with | Nil => False | Cons item tail =>
+        match tail with | Cons _ _ => walk tail
+        | Nil => let (MkPair name _) := item in
+          match check_environment_type name env with | Nothing => False
+          | Just typ => match normalize fuel env typ with
+            | Normalized value => if let CInd family := (value : CoreTerm) then checked_eval_nat_family program env family else False
+            | NormalizeExhausted => False | NormalizeMalformed _ => False end
+          end
+        end
+      end) (checked_program_cores program);
+
 -- The C host reads program and eval entries without a checked call site.
 private def checked_c_erasure_entry (fuel : Nat) (environment : CheckEnvironment)
     (names : List (Pair (List Nat) Nat)) (entry_name : List Nat) : CompResult Unit :=
@@ -289,8 +332,9 @@ private def checked_c_emission_cores_using
           match rest with | Nil => COk(List (Pair Nat CoreTerm), Nil (Pair Nat CoreTerm))
           | Cons pair tail => match pair with | MkPair name body =>
               match prepare_body body with
-              | CheckErr failure => CErr(List (Pair Nat CoreTerm),
-                  ErrCode(add 40 (check_failure_code 1 failure), name))
+              | CheckErr failure => match erasure_mismatch_position failure with
+                  | Just position => CErr(List (Pair Nat CoreTerm), ErrCode 50 position)
+                  | Nothing => CErr(List (Pair Nat CoreTerm), ErrCode(add 40 (check_failure_code 1 failure), name)) end
               | CheckOk prepared => literal_map (List (Pair Nat CoreTerm)) (List (Pair Nat CoreTerm))
                   (fun (remaining : List (Pair Nat CoreTerm)) =>
                     Cons (Pair Nat CoreTerm) (MkPair Nat CoreTerm name prepared) remaining)

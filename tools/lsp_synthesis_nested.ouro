@@ -1,0 +1,172 @@
+import "lsp_synthesis_context.ouro";
+import "../compiler/file_refine_scope.ouro" as LocalTypes exposing (RefineScope, refine_scope_assume,
+    refine_scope_context, refine_scope_define_expanded, refine_scope_expand, refine_scope_from_context);
+
+-- The projection follows the same path in a freshly checked body. The probe
+-- and the replacement can assign different IDs to the same global name.
+inductive LspSynthesisFocus : Type :=
+  | SynthesisFocusOf : List String -> RefineScope -> CoreTerm -> (CoreTerm -> Maybe CoreTerm) -> LspSynthesisFocus;
+
+def lsp_synthesis_focus_context (outer : LspSynthesisContext) (focus : LspSynthesisFocus) : LspSynthesisContext :=
+    let (SynthesisContextOf environment _ _) := outer in
+    let (SynthesisFocusOf _ scope expected _) := focus in
+    SynthesisContextOf environment (LocalTypes.refine_scope_context scope) expected;
+
+private def synthesis_input (parsed : InternState) (resolve : String -> Maybe CoreTerm)
+    : Nat -> Expr -> Either LspSynthesisResult CoreTerm :=
+  fix convert (fuel : Nat) (expr : Expr) : Either LspSynthesisResult CoreTerm :=
+    let invalid := Left LspSynthesisResult CoreTerm SynthesisUnsupported in
+    match fuel with
+    | Z => Left LspSynthesisResult CoreTerm SynthesisBudget
+    | S next => match lower_unspan expr with
+      | EVar id =>
+        match resolve (str_of_codes (name_of_id parsed id)) with
+        | Nothing => invalid | Just term => Right LspSynthesisResult CoreTerm term end
+      | ESort universe => Right LspSynthesisResult CoreTerm (CSort universe)
+      | EApp fn arg =>
+        let? (Left, Right) : Either LspSynthesisResult CoreTerm do
+          let head : CoreTerm := (convert next fn)?;
+          let value : CoreTerm := (convert next arg)?;
+          CApp head value
+        end
+      | EPi name domain result =>
+        if eqNat name 0 then
+          let? (Left, Right) : Either LspSynthesisResult CoreTerm do
+            let argument : CoreTerm := (convert next domain)?;
+            let output : CoreTerm := (convert next result)?;
+            CPi argument (lift 1 output)
+          end
+        else invalid
+      | EHole _ | ENat _ | ELam _ _ _ | ELet _ _ _ _ | EAscribe _ _ | EMatch _ _ | EFix _ _ _ _
+      | EEffectRow _ _ | EPerform _ _ | EDo _ | EHandle _ _ | EBranch _ _ _ | ENoBranch
+      | EBinder _ _ _ | ENoBinder | EMultiMatch _ _ | EStr _ | EDoBind _ _ | EList _ | ESpan _ _ _
+      | EFallible _ _ _ _ | EOpen _ _ | EListSpread _ _ | ENamedCall _ _ | ERange _ _ _
+      | EIf _ _ _ | EIfLet _ _ _ _ | ECoalesce _ _ | ENumeric _ _ _ | EInterpolate _ _ _ | EOperator _ _ => invalid
+      end
+    end;
+
+private def synthesis_branch_body (ordinal arity : Nat) (term : CoreTerm) : Maybe CoreTerm :=
+    if let CCase _ _ _ branches := term then
+      match compiler_nth CoreTerm branches ordinal with
+      | Nothing => Nothing CoreTerm
+      | Just branch =>
+        (fix peel (count : Nat) (value : CoreTerm) : Maybe CoreTerm := match count with
+          | Z => Just CoreTerm value
+          | S rest => if let CLam _ inner := value then peel rest inner else Nothing CoreTerm
+          end) arity branch
+      end
+    else Nothing CoreTerm;
+
+private def synthesis_arm (environment : CheckEnvironment) (focus : LspSynthesisFocus) (ctor subject_type : CoreTerm) (fields : List String)
+    : Either LspSynthesisResult LspSynthesisFocus :=
+    let (SynthesisFocusOf names scope expected locate) := focus in
+    let ctx := LocalTypes.refine_scope_context scope in
+    let bad := Left LspSynthesisResult LspSynthesisFocus SynthesisUnsupported in
+    let fuel := lsp_synthesis_check_fuel in
+    if let CConstruct family ordinal parameters := ctor then
+      match lsp_synthesis_checked Spine (check_bind CoreTerm Spine
+          (check_from_normalize CoreTerm (whnf_checked_indexed fuel environment subject_type))
+          (fun (typ : CoreTerm) => check_from_normalize Spine (app_spine_checked fuel typ))) with
+      | Left error => Left LspSynthesisResult LspSynthesisFocus error
+      | Right spine => let (MkSpine head args) := spine in
+        -- Additional arguments are indices. Their branch result can depend on the pattern.
+        if notb (eqTerm 1 (CInd family) head && eqNat parameters (length CoreTerm args)) then bad
+        else match lsp_synthesis_checked PiList (check_bind CoreTerm PiList
+            (infer_checked_indexed fuel environment ctx (IGTerm (mk_app ctor args)))
+            (peel_pis_checked_indexed environment fuel)) with
+        | Left error => Left LspSynthesisResult LspSynthesisFocus error
+        | Right telescope => let (MkPiList domains _) := telescope in
+          let count := length String fields in
+          if notb (eqNat count (length CoreTerm domains)) then bad
+          else let locals := append String (reverse_lin String fields) names in
+            let extended := foldl CoreTerm RefineScope LocalTypes.refine_scope_assume scope domains in
+            let project (term : CoreTerm) : Maybe CoreTerm := match locate term with
+              | Nothing => Nothing CoreTerm | Just inner => synthesis_branch_body ordinal count inner end in
+            Right LspSynthesisResult LspSynthesisFocus (SynthesisFocusOf locals extended (lift count expected) project)
+        end
+      end
+    else bad;
+
+private def synthesis_descend (environment : CheckEnvironment) (focus : LspSynthesisFocus) (step : LspSynthesisStep)
+    (resolve : String -> Maybe CoreTerm) (input : Expr -> Either LspSynthesisResult CoreTerm)
+    : Either LspSynthesisResult LspSynthesisFocus :=
+    let (SynthesisFocusOf names scope expected locate) := focus in
+    let ctx := LocalTypes.refine_scope_context scope in
+    let bad := Left LspSynthesisResult LspSynthesisFocus SynthesisUnsupported in
+    let fuel := lsp_synthesis_check_fuel in
+    let infer (expr : Expr) : Either LspSynthesisResult CoreTerm :=
+      let? (Left, Right) : Either LspSynthesisResult CoreTerm do
+        let term : CoreTerm := (input expr)?;
+        (lsp_synthesis_checked CoreTerm (infer_checked_indexed fuel environment ctx (IGTerm term)))?
+      end in
+    let project (value : CoreTerm) : Maybe CoreTerm :=
+      if let Just current := (locate value : Maybe CoreTerm) then match step with
+        | SynthesisFunction => if let CApp head _ := current then Just CoreTerm head else Nothing CoreTerm
+        | SynthesisArgument _ => if let CApp _ arg := current then Just CoreTerm arg else Nothing CoreTerm
+        | SynthesisLambda _ => if let CLam _ body := current then Just CoreTerm body else Nothing CoreTerm
+        | SynthesisBinding _ _ _ => if let CLetIn _ _ body := current then Just CoreTerm body else Nothing CoreTerm
+        | SynthesisInitializer _ => if let CLetIn init _ _ := current then Just CoreTerm init else Nothing CoreTerm
+        | SynthesisArm _ _ _ => Nothing CoreTerm
+        end
+      else Nothing CoreTerm in
+    let goal (typ : CoreTerm) := SynthesisFocusOf names scope typ project in
+    let bind (name : String) (inner : RefineScope) (result : CoreTerm) :=
+      SynthesisFocusOf (Cons String name names) inner result project in
+    match step with
+    | SynthesisFunction => Right LspSynthesisResult LspSynthesisFocus (goal expected)
+    | SynthesisArgument fn =>
+        let? (Left, Right) : Either LspSynthesisResult LspSynthesisFocus do
+          let typ : CoreTerm := (infer fn)?;
+          let parts : PiParts := (lsp_synthesis_checked PiParts (pi_view_checked_indexed fuel environment typ))?;
+          (let (MkPi domain _) := parts in goal domain)
+        end
+    | SynthesisLambda name =>
+        let? (Left, Right) : Either LspSynthesisResult LspSynthesisFocus do
+          let parts : PiParts := (lsp_synthesis_checked PiParts (pi_view_checked_indexed fuel environment expected))?;
+          (let (MkPi domain codomain) := parts in bind name (LocalTypes.refine_scope_assume scope domain) codomain)
+        end
+    | SynthesisBinding name annotation value =>
+        let? (Left, Right) : Either LspSynthesisResult LspSynthesisFocus do
+          let term : CoreTerm := (input value)?;
+          let typ : CoreTerm := (match annotation with | Just ann => input ann
+            | Nothing => lsp_synthesis_checked CoreTerm (infer_checked_indexed fuel environment ctx (IGTerm term)) end)?;
+          bind name (LocalTypes.refine_scope_define_expanded scope typ term) (lift 1 expected)
+        end
+    | SynthesisInitializer annotation =>
+        let? (Left, Right) : Either LspSynthesisResult LspSynthesisFocus do
+          let typ : CoreTerm := (input annotation)?;
+          goal typ
+        end
+    | SynthesisArm subject name fields => match resolve name with
+        | Nothing => bad
+        | Just ctor => match infer subject with
+          | Left error => Left LspSynthesisResult LspSynthesisFocus error
+          | Right typ => synthesis_arm environment focus ctor typ fields end
+        end
+    end;
+
+def lsp_synthesis_focus (root : String) (state : InternState) (packet : CheckedSourcePacket)
+    (parsed : InternState) (path : List LspSynthesisStep) (goal : LspSynthesisGoal)
+    (context : LspSynthesisContext) : Either LspSynthesisResult LspSynthesisFocus :=
+    let (LspSynthesisGoalOf _ binders _ scope _) := goal in
+    let (SynthesisContextOf environment ctx expected) := context in
+    (fix walk (steps : List LspSynthesisStep) (focus : LspSynthesisFocus)
+        : Either LspSynthesisResult LspSynthesisFocus :=
+      let (SynthesisFocusOf names local_types _ _) := focus in
+      if ltb_nat lsp_synthesis_width (length String names) then Left LspSynthesisResult LspSynthesisFocus SynthesisBudget
+      else match steps with
+      | Nil => Right LspSynthesisResult LspSynthesisFocus focus
+      | Cons step rest =>
+        let locals := lsp_synthesis_parameters names 0 in
+        let refs := match scope with | Just globals => append LspSynthesisReference locals globals | Nothing => locals end in
+        let resolve (name : String) : Maybe CoreTerm :=
+          match find LspSynthesisReference (fun (ref : LspSynthesisReference) => str_eq (lsp_synthesis_name ref) name) refs with
+          | Nothing => Nothing CoreTerm | Just ref => mapMaybe CoreTerm CoreTerm (LocalTypes.refine_scope_expand local_types)
+              (lsp_synthesis_reference_core root state packet ref) end in
+        match synthesis_descend environment focus step resolve (synthesis_input parsed resolve 16) with
+        | Left error => match scope with
+            | Nothing => Left LspSynthesisResult LspSynthesisFocus SynthesisBudget
+            | Just _ => Left LspSynthesisResult LspSynthesisFocus error end
+        | Right child => walk rest child
+        end
+      end) path (SynthesisFocusOf binders (LocalTypes.refine_scope_from_context ctx) expected (Just CoreTerm));

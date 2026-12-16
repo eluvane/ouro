@@ -1,0 +1,118 @@
+import "meta_schema_shapes.ouro";
+
+private inductive MetaDeclaration : Type :=
+  | MetaDeclarationOf : List Nat -> List (List Nat) -> Maybe MetaShape -> List Nat -> MetaDeclaration;
+
+private def meta_decl_keyword (word : List Nat) : Bool :=
+    name_in word [w_inductive, w_record, w_def, w_axiom, w_effect, w_intrinsic_p, w_extern_p,
+      w_private_p, b"import", b"representation"];
+
+private def meta_boundary (xs : List Nat) : Bool :=
+    match xs with | Nil => True | Cons byte _ =>
+      if eqNat byte 35 then True else if source_is_ident_start byte then
+        let (MkPair word tail) := source_take_ident xs in
+        if meta_decl_keyword word then True
+        else if source_bytes_equal word b"static" then source_word_at w_def (source_skip_ws tail) else False
+      else False end;
+
+private def meta_split_body (fuel : Nat) (body : List Nat) : Pair (List Nat) (List Nat) :=
+    let (MkPair text rest) := record_take_until
+      (fun (prior : Bool) (byte : Nat) (xs : List Nat) =>
+        if eqNat byte ch_semi_p then match xs with | Nil => False
+          | Cons _ tail => meta_boundary (source_skip_ws tail) end
+        else if prior then False else meta_boundary xs) fuel body in
+    match (rest : List Nat) with | Nil => MkPair (List Nat) (List Nat) text []
+    | Cons h next => if eqNat h ch_semi_p then MkPair (List Nat) (List Nat) (append Nat text [h]) next
+        else MkPair (List Nat) (List Nat) text rest end;
+
+private def meta_record_decl (src wanted : List Nat) (hidden : Bool) : Maybe MetaDeclaration :=
+    match parse_record src with | RecPErr _ => Nothing MetaDeclaration
+    | RecPOk info sort tail => let (MkRecInfo _ name ctor fields _) := info in
+      let private_names := if hidden then Cons (List Nat) name (Cons (List Nat) ctor
+        (map RecField (List Nat) (fun (field : RecField) => let (MkRecField label _) := field in acc_name name label) fields))
+        else Nil (List Nat) in
+      let shape := if hidden then Nothing MetaShape
+        else if source_bytes_equal name wanted then meta_shape_record info sort else Nothing MetaShape in
+      Just MetaDeclaration (MetaDeclarationOf name private_names shape tail)
+    end;
+
+private def meta_named_decl (fuel : Nat) (keyword name after_name wanted : List Nat) (hidden ordinary : Bool)
+    : Maybe MetaDeclaration :=
+    let (MkPair body rest) := meta_split_body fuel after_name in
+    let ignored (names : List (List Nat)) := Just MetaDeclaration (MetaDeclarationOf name names (Nothing MetaShape) rest) in
+    let public_input := if ordinary then source_bytes_equal name wanted else False in
+    let private_group := if hidden then name_in keyword [w_inductive, w_effect] else False in
+    if private_group then match meta_private_group_names keyword name body with | Nothing => Nothing MetaDeclaration
+      | Just names => ignored names end
+    else if andb (notb hidden) public_input then
+      Just MetaDeclaration (MetaDeclarationOf name [] (meta_shape_source keyword name body) rest)
+    else ignored (if hidden then [name] else []);
+
+private def meta_read_decl (fuel : Nat) (src wanted : List Nat) : Maybe MetaDeclaration :=
+    if source_starts [35] src then
+      let (MkPair directive body) := source_take_ident (source_drop_prefix [35] src) in
+      if name_in directive [b"reflect", b"derive", b"assert", b"eval"] then
+        let (MkPair _ end_bytes) := take_until_char ch_semi_p body in
+        if let Cons _ rest := (end_bytes : List Nat) then Just MetaDeclaration (MetaDeclarationOf [] [] (Nothing MetaShape) rest)
+        else Nothing MetaDeclaration
+      else Nothing MetaDeclaration
+    else let hidden := source_word_at w_private_p src in
+      let start := if hidden then source_skip_ws (source_drop_prefix w_private_p src) else src in
+      if source_word_at w_record start then meta_record_decl start wanted hidden
+      else let (MkPair first tail) := source_take_ident start in
+        let initial := source_skip_ws tail in
+        let static := source_bytes_equal first b"static" in
+        let keyword := if static then w_def else first in
+        let invalid_static := if static then notb (source_word_at w_def initial) else False in
+        if invalid_static then Nothing MetaDeclaration
+        else if orb (notb (meta_decl_keyword keyword)) (source_bytes_equal keyword w_private_p) then Nothing MetaDeclaration
+        else let after := if static then source_skip_ws (source_drop_prefix w_def initial) else initial in
+          let refers := name_in first [b"import", b"representation"] in
+          if refers then
+            let (MkPair _ rest) := meta_split_body fuel after in
+            if hidden then Nothing MetaDeclaration else Just MetaDeclaration (MetaDeclarationOf [] [] (Nothing MetaShape) rest)
+          else let (MkPair name following) := source_take_ident after in
+            if nullb Nat name then Nothing MetaDeclaration
+            else meta_named_decl fuel keyword name following wanted hidden
+              (if static then False else name_in keyword [w_def, w_inductive]);
+
+private def meta_visible_type (hidden : List (List Nat)) (text : List Nat) : Bool :=
+    (fix scan (fuel : Nat) (input : List Nat) : Bool := match fuel with | Z => False
+      | S next => let (MkPair word rest) := source_take_ident input in
+          if name_in word hidden then False else match rest with | Nil => True
+            | Cons separator tail => if eqNat separator 32 then scan next tail else False end
+      end) 32 text;
+
+private def meta_visible_rows (hidden : List (List Nat)) : List (Pair (List Nat) (List (List Nat))) -> Bool :=
+    all (Pair (List Nat) (List (List Nat))) (fun (row : Pair (List Nat) (List (List Nat))) =>
+      let (MkPair _ args) := row in all (List Nat) (meta_visible_type hidden) args);
+
+private def meta_visible_shape (hidden : List (List Nat)) (shape : MetaShape) : Bool := match shape with
+    | MetaEnum _ => True
+    | MetaRecord _ fields => all RecField (fun (field : RecField) => let (MkRecField _ typ) := field in
+        meta_visible_type hidden typ) fields
+    | MetaFunction args result => if meta_visible_type hidden result then all (List Nat) (meta_visible_type hidden) args else False
+    | MetaInductive rows => meta_visible_rows hidden rows
+    | MetaParameterized params rows => meta_visible_rows (filter (List Nat)
+        (fun (name : List Nat) => notb (name_in name params)) hidden) rows
+    end;
+
+def meta_lookup (before name : List Nat) : Maybe MetaShape :=
+    if notb (meta_identifier name) then Nothing MetaShape
+    else if notb (nullb Nat (drop Nat 65536 before)) then Nothing MetaShape
+    else let budget := add 512 (length Nat before) in
+      (fix seek (fuel : Nat) (xs : List Nat) (hidden : List (List Nat)) (found : Maybe MetaShape) : Maybe MetaShape :=
+        let src := source_skip_ws xs in match src with
+        | Nil => match found with | Nothing => Nothing MetaShape
+          | Just shape => if meta_visible_shape hidden shape then found else Nothing MetaShape end
+        | Cons _ _ => match fuel with | Z => Nothing MetaShape
+          | S next => match meta_read_decl budget src name with | Nothing => Nothing MetaShape
+            | Just entry => let (MetaDeclarationOf declared private_names shape rest) := entry in
+              let names := append (List Nat) private_names hidden in
+              if source_bytes_equal declared name then match found with | Just _ => Nothing MetaShape
+                | Nothing => match shape with | Nothing => Nothing MetaShape
+                  | Just _ => seek next rest names shape end end
+              else seek next rest names found
+            end
+          end
+        end) 1024 before [] (Nothing MetaShape);

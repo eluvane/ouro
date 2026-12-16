@@ -28,6 +28,7 @@ enum { OBSERVATION_FAILURE = 125 };
 	X(unit_decl_names, 2) \
 	X(resolve_imports_with_sources, 2) \
 	X(positive_environment_checked, 2) \
+	X(positive_functor_checked_indexed, 4) \
 	X(module_validate_private, 1) \
 	X(resolve_import_paths, 2) \
 	X(module_seed_units, 2) \
@@ -45,7 +46,7 @@ enum { OBSERVATION_FAILURE = 125 };
 	X(module_invalid_maps, 3) \
 	X(module_scope_maps, 4) \
 	X(module_heads, 3) \
-	X(module_marker_maps, 13) \
+	X(module_marker_maps, 14) \
 	X(module_bare_ctors, 5) \
 	X(module_qualified_ctors, 4) \
 	X(module_import_exports, 5) \
@@ -226,7 +227,7 @@ static int phase_write_report(FILE *file)
 {
 	int index;
 
-	if (fprintf(file, "{\"kind\":\"ouro.conversion-phase-report.v2\",\"complete\":%s,"
+	if (fprintf(file, "{\"kind\":\"ouro.conversion-phase-report.v4\",\"complete\":%s,"
 	    "\"nesting\":\"inclusive-exclusive\",\"phases\":{", observer.active == NULL ? "true" : "false") < 0)
 		return 0;
 	for (index = 0; index < PHASE_COUNT; ++index) {

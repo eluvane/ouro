@@ -2,7 +2,7 @@
 
 -- @export parse_min_ok; @doc docs/tcb.md
 
-import "../std/data.ouro", "token.ouro", "ast.ouro", "pipeline_abi.ouro";
+import "../std/data.ouro", "token.ouro", "ast.ouro", "pipeline_abi.ouro", "source_name_index.ouro";
 
 -- Mode-tagged single fix (no mutual recursion).
 inductive Mode : Type :=
@@ -58,7 +58,8 @@ inductive Value : Type :=
   | VRow : Pair (List (Pair Nat (List Nat))) Expr -> Value
   | VListRow : List (Pair (List (Pair Nat (List Nat))) Expr) -> Value
   | VHandleClause : Pair Nat (Pair (List Nat) Expr) -> Value
-  | VListHandleClause : List (Pair Nat (Pair (List Nat) Expr)) -> Value;
+  | VListHandleClause : List (Pair Nat (Pair (List Nat) Expr)) -> Value
+  | VMatchRows : Nat -> SourceNameIndex -> Maybe (List Nat) -> Value;
 
 def peek (toks : List Token) : Token := if let Cons t _ := toks then t else TEof;
 
@@ -362,23 +363,15 @@ def bindValue (A : Type) (f : Value -> Maybe A) (r : ParseResult Value) (cont : 
     | POk v toks pos => if let Just a := f v then cont a toks pos else PErr Value pos
     | PErr pos => PErr Value pos end;
 
--- 1 scrut → EMatch; multi / multi-col patterns → EMultiMatch.
--- Distinct names let parser-time and fuel-driven desugaring coexist in merged units.
 def desugar_match_rows (scruts : List Expr) (rows : List (Pair (List (Pair Nat (List Nat))) Expr)) (toks : List Token) (pos : Nat) : ParseResult Expr :=
     match scruts with | Nil => PErr Expr pos
     | Cons scrut rest_scruts =>
-        if let Cons _ _ := rest_scruts then
-          if let Nil := rows then POk Expr (EMatch scrut ENoBranch) toks pos
-          else POk Expr (EMultiMatch scruts rows) toks pos
-        else match rows with | Nil => POk Expr (EMatch scrut ENoBranch) toks pos
-          | Cons r rest => let (MkPair pats body) := r in
-              match pats with | Nil => PErr Expr pos
-              | Cons p patsrest => match patsrest with
-                  | Nil => let (MkPair ctor vars) := p in
-                      POk Expr (EMatch scrut (EBranch (Cons Nat ctor vars) body (build_branches rest))) toks pos
-                  | Cons _p2 _p2s => POk Expr (EMultiMatch scruts rows) toks pos end
-              end
-          end
+        match rest_scruts with
+        | Nil => match build_branches rows with | Nothing => PErr Expr pos
+          | Just branches => POk Expr (EMatch scrut branches) toks pos end
+        | Cons _ _ => match rows with | Nil => PErr Expr pos
+          | Cons _ _ => POk Expr (EMultiMatch scruts rows) toks pos end
+        end
     end;
 
 def parse_min_ok : Nat := Z;

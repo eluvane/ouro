@@ -1,0 +1,96 @@
+import "model.ouro";
+
+-- Module renaming preserves constructor order. The checked term refers to an
+-- ordinal in its family. The matching source row supplies the local spelling.
+private def enum_list_constructor_names (source_name family : Nat)
+    (source : List (Pair Nat Expr)) (constructors : List Ctor) : Either EnumListError (List Nat) :=
+    let invalid : Either EnumListError (List Nat) := Left EnumListError (List Nat) EnumListFamily in
+    (fix collect (fuel : Nat) (decls : List (Pair Nat Expr)) (checked : List Ctor)
+        (names : List Nat) : Either EnumListError (List Nat) := match decls, checked with
+      | Nil, Nil => if nullb Nat names then invalid
+          else Right EnumListError (List Nat) (reverse_lin Nat names)
+      | Cons row rows, Cons ctor rest => match fuel with
+          | Z => Left EnumListError (List Nat) EnumListLimit
+          | S next =>
+              let (MkPair name annotation) := row in
+              let (MkCtor _ typ) := ctor in
+              if let EVar owner := lower_unspan annotation then
+                if andb (eqNat owner source_name) (eqTerm 1 (CInd family) typ) then
+                  collect next rows rest (Cons Nat name names)
+                else invalid
+              else invalid
+          end
+      | Nil, Cons _ _ => invalid
+      | Cons _ _, Nil => invalid
+      end) enum_list_item_limit source constructors [];
+
+def enum_list_schema (family : Nat) (decl : IndDecl) (source : Decl)
+    : Either EnumListError (List Nat) :=
+    let invalid : Either EnumListError (List Nat) := Left EnumListError (List Nat) EnumListFamily in
+    let (MkIndDecl checked_name params indices level constructors) := decl in
+    if let DInductive name binders sort members marked := source then
+      if let ESort source_level := lower_unspan sort then
+        if andb (eqNat family checked_name) (andb (eqNat source_level level)
+            (andb (eqNat marked 0) (andb (nullb (Pair Nat Expr) binders)
+              (andb (nullb Param params) (nullb CoreTerm indices))))) then
+          enum_list_constructor_names name family members constructors
+        else invalid
+      else invalid
+    else invalid;
+
+private def enum_list_cons_item (prefix : CoreTerm) (family : Nat) (term : CoreTerm)
+    : Maybe (Pair Nat CoreTerm) :=
+    let invalid : Maybe (Pair Nat CoreTerm) := Nothing (Pair Nat CoreTerm) in
+    if let CApp applied tail := term then
+      if let CApp head item := (applied : CoreTerm) then
+        if let CConstruct owner ordinal params := (item : CoreTerm) then
+          if andb (eqTerm 2 prefix head) (andb (eqNat owner family) (eqNat params 0)) then
+            Just (Pair Nat CoreTerm) (MkPair Nat CoreTerm ordinal tail)
+          else invalid
+        else invalid
+      else invalid
+    else invalid;
+
+private def enum_list_compare (list family count : Nat) (body : CoreTerm)
+    : Either EnumListError (Maybe Nat) :=
+    let nil_term : CoreTerm := CApp (CConstruct list 0 1) (CInd family) in
+    let cons_prefix : CoreTerm := CApp (CConstruct list 1 1) (CInd family) in
+    let mismatch (found : Maybe Nat) (position : Nat) (expected : Nat) : Maybe Nat :=
+      match found with | Just _ => found
+      | Nothing => if eqNat position expected then Nothing Nat else Just Nat (S position) end in
+    (fix scan (fuel position : Nat) (term : CoreTerm) (found : Maybe Nat) : Either EnumListError (Maybe Nat) :=
+      if eqTerm 2 nil_term term then Right EnumListError (Maybe Nat) (mismatch found position count)
+      else match fuel with
+        | Z => Left EnumListError (Maybe Nat) EnumListLimit
+        | S next => match enum_list_cons_item cons_prefix family term with
+            | Nothing => Left EnumListError (Maybe Nat) EnumListBody
+            | Just cell => let (MkPair ordinal tail) := cell in
+                if ltb_nat ordinal count then scan next (S position) tail (mismatch found position ordinal)
+                else Left EnumListError (Maybe Nat) EnumListBody
+            end
+        end) enum_list_item_limit 0 body (Nothing Nat);
+
+private def enum_list_checked_target (entries : List Entry) (family : Nat) (names : List Nat) (target : Entry)
+    : Either EnumListError EnumListCore :=
+    match primitive_role_ref PrimitiveListRole (primitive_roles_environment entries) with
+    | Left _ => Left EnumListError EnumListCore EnumListRole
+    | Right role => if let CInd list := (role : CoreTerm) then
+        let invalid : Either EnumListError EnumListCore := Left EnumListError EnumListCore EnumListTarget in
+        if let MkEntry _ typ value := target then
+          if eqTerm 2 (CApp role (CInd family)) typ then
+            if let Just body := (value : Maybe CoreTerm) then
+              mapRight EnumListError (Maybe Nat) EnumListCore (EnumListCoreOf names)
+                (enum_list_compare list family (length Nat names) body)
+            else invalid
+          else invalid
+        else invalid
+      else Left EnumListError EnumListCore EnumListRole
+    end;
+
+def enum_list_core (entries : List Entry) (family target : Entry) (source : Decl) : Either EnumListError EnumListCore :=
+    if let MkIndEntry name decl := family then
+      match enum_list_schema name decl source with
+      | Left error => Left EnumListError EnumListCore error
+      | Right names => enum_list_checked_target entries name names target
+      end
+    else Left EnumListError EnumListCore EnumListFamily;

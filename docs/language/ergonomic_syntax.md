@@ -418,11 +418,17 @@ The bounded matcher recognizes direct marked type variables, known inductive
 or constant heads, their applications, and nondependent function types.
 For example, a callback of type `Nat -> Bool` and a `List Nat` argument can
 determine `A = Nat` and `B = Bool` in a marked map-like definition. Different
-names for unused callback binders are accepted. Dependent callback types,
-unknown or shadowed hints, holes, conflicting constraints, and partially
-supplied value arguments need explicit type arguments or an annotation. This
-does not infer omitted parameters of unmarked definitions or invent a type
-parameter from an unknown name.
+names for callback binders agree when they bind the same occurrences.
+In a constructor branch, a field can supply a value hint from the constructor's
+declared field type, using the subject's known parameters and earlier fields.
+Dependent callback templates, unknown or shadowed hints, holes, conflicting
+constraints, and partially supplied value arguments need explicit type
+arguments or an annotation. Unmarked definitions use explicit type
+parameters. An unknown name cannot determine a type parameter.
+
+When a nested marked call determines all its type parameters from the arguments,
+lowering reuses the call if the enclosing argument type agrees with its result.
+Context-dependent arguments still receive their expected type.
 
 Lowering inserts ordinary applications in source argument order. The compiler
 checker validates the resulting function call and every source argument;
@@ -710,9 +716,11 @@ compatibility, see [Design](../design.md#language-direction) and
 Lint, strict quality, and analyzer import inventories read every operand,
 including multiline groups. Malformed import scans return an input error.
 The [bootstrap bridge](../build.md#c-bootstrap) supports grouped imports,
-calls, and helpers without rewriting the current source snapshot. Compiler
-bootstrap inputs omit trailing commas and spreads in lists. The resulting
-parser accepts both forms.
+calls, and helpers without rewriting the current source snapshot. In the
+compiler modules that `bridge2` checks, write a separate branch for each
+`match` alternative. Use `andb`, `orb`, or an explicit `if` instead of `&&`
+and `||`. Omit trailing commas and spreads in lists. The resulting compiler
+accepts all these forms.
 
 Verify live LSP ranges and navigation separately from parser behavior. The
 dedicated parser, formatter, frontend/security, Shed, bootstrap, and PR gates

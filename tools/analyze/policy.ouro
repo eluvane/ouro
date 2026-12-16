@@ -131,7 +131,8 @@ def arch_edges (edges : List AEdge) : List ArchEdge :=
     | Nil => Nil ArchEdge
     | Cons e rest => if eq_nat(AEdge_dst e, no_idx) then go(rest, S i)
         else
-          Cons ArchEdge (MkArchEdge i (AEdge_src e) (AEdge_dst e) (AEdge_allow_layer e) (AEdge_allow_trust e))
+          Cons ArchEdge (MkArchEdge i (AEdge_src e) (AEdge_dst e) (AEdge_allow_layer e)
+            (orb (AEdge_allow_trust e) (checker_boundary_member (AEdge_target e))))
             (go(rest, S i))
     end) edges Z;
 
@@ -179,22 +180,25 @@ def arch_diags (files : List AFile) (edges : List AEdge) : List ADiag :=
   map ArchIssue ADiag (arch_diag files edges)
     (analyze_architecture (S (S (length AFile files))) (arch_nodes files) (arch_edges edges));
 
--- Trust facts share the import edges; TRUST002-TRUST004 need per-definition
--- effect and taint facts that only the structured drive has, so this runner
--- feeds the core edges only.
+-- A client import cannot construct a checked result. An outgoing checker
+-- dependency must stay in the pure closure even when its target was not scanned.
 def trust_edges (files : List AFile) (edges : List AEdge) : List TrustEdge :=
   (fix go (xs : List AEdge) (i : Nat) : List TrustEdge := match xs with
     | Nil => Nil TrustEdge
-    | Cons e rest => if eq_nat(AEdge_dst e, no_idx) then go(rest, S i)
-        else Cons TrustEdge (MkTrustEdge i (AFile_trusted (file_at(AEdge_src e, files)))
-              (AFile_trusted (file_at(AEdge_dst e, files))) (AEdge_allow_trust e))
-            (go(rest, S i))
+    | Cons e rest =>
+        let src : AFile := file_at(AEdge_src e, files) in
+        let listed : Bool := checker_boundary_member (AEdge_target e) in
+        let tail : List TrustEdge := go(rest, S i) in
+        if checker_boundary_member (AFile_path src) then Cons TrustEdge (CheckerDependency i listed) tail
+        else if orb(listed, eq_nat(AEdge_dst e, no_idx)) then tail
+        else Cons TrustEdge (MkTrustEdge i (AFile_trusted src) (AFile_trusted (file_at(AEdge_dst e, files)))
+              (AEdge_allow_trust e)) tail
     end) edges Z;
 
 def trust_diag (files : List AFile) (edges : List AEdge) (issue : TrustIssue) : List ADiag :=
   let e : AEdge := edge_at(trust_issue_span issue, edges) in
   let src : String := AFile_path (file_at(AEdge_src e, files)) in
-  let dst : String := AFile_path (file_at(AEdge_dst e, files)) in
+  let dst : String := AEdge_target e in
   match issue with
   | ITrustInfluencesKernel _ => [edge_diag "trust" e "OURO-TRUST001" "influences-kernel"
           "untrusted definition influences a kernel/checking path"
@@ -202,7 +206,8 @@ def trust_diag (files : List AFile) (edges : List AEdge) (issue : TrustIssue) : 
           (str_cat4 "trust-path: untrusted " src " -> trusted " dst)]
   | ITrustPolicyViolation _ => [edge_diag "trust" e "OURO-TRUST005" "tcb-policy-violation"
           "trusted source depends on a source outside the declared TCB policy"
-          "Move the dependency into the trusted set or mark the import as a reviewed TCB dependency with ouro-analyze:allow-trust-import."
+          (if checker_boundary_member src then "Move IO and other dependencies outside the pure checker."
+           else "Move the dependency into the trusted set or mark the import as a reviewed TCB dependency with ouro-analyze:allow-trust-import.")
           (str_cat4 "trust-path: trusted " src " -> untrusted " dst)]
   | ITrustEffectBoundary _ _ | ITrustPrimitiveReach _ _ | ITrustTaintedProofPath _ _ => Nil ADiag
   end;
@@ -286,10 +291,32 @@ def api_diag (files : List AFile) (decls : List ADecl) (base : List ABase)
   | Nothing => Nil ADiag | Just d => api_decl_diag files decls base base_path d issue
   end;
 
+private def api_missing_in_file (decls : List ADecl) (base : List ABase) (base_path : String)
+    (file : Pair Nat AFile) : List ADiag :=
+  let (MkPair index owner) := file in
+  let path := AFile_path owner in
+  let expected := filter ABase (fun (b : ABase) => str_eq (ABase_path b) path) base in
+  match expected with
+  | Nil => Nil ADiag
+  | Cons _ _ =>
+      let names := map ADecl String ADecl_name (filter ADecl
+        (fun (d : ADecl) => andb (ADecl_is_api_checked d) (eq_nat (ADecl_file d) index)) decls) in
+      let missing (b : ABase) : Maybe ADiag :=
+        let name := ABase_name b in
+        if analyze_name_in name names then Nothing ADiag
+        else Just ADiag (mk_diag "OURO-API003" "error" "api_surface" "api-signature-drift" index 1 1
+          "recorded public definition is missing"
+          "Restore the public definition or record its intentional removal in the baseline."
+          (str_cat4 path " " name (str_concat " is recorded in " base_path))) in
+      filter_map ABase ADiag missing expected
+  end;
+
 def api_diags (files : List AFile) (decls : List ADecl)
     (base : List ABase) (base_path : String) : List ADiag :=
-  concat_map ApiIssue ADiag (api_diag files decls base base_path)
-    (analyze_api_surface (api_facts files decls base));
+  append ADiag
+    (concat_map ApiIssue ADiag (api_diag files decls base base_path)
+      (analyze_api_surface (api_facts files decls base)))
+    (concat_map (Pair Nat AFile) ADiag (api_missing_in_file decls base base_path) (indexed AFile files));
 
 -- Dead-code facts: a declaration is a node keyed by its index, a reference an
 -- edge between indices. Roots are entries and public API (std paths,

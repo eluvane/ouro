@@ -1,0 +1,148 @@
+import "../tools/collect_core.ouro", "../tools/enum_list/inspect.ouro",
+    "../compiler/proof_dependencies.ouro", "compiler_program_lookup.ouro", "../std/test.ouro";
+
+private def EnumWitnessFiles : Type := List (Pair String String);
+private def enum_witness_root : String := "tests/enum_list/witness.ouro";
+private def enum_witness_family_file : String := "tests/enum_list/families.ouro";
+private def enum_witness_budget : Nat := 10000;
+
+private def enum_witness_units (files : EnumWitnessFiles) : EnumListFiles :=
+    map (Pair String String) (Pair (List Nat) (List Nat))
+      (fun (item : Pair String String) => let (MkPair path source) := item in compiler_test_unit path source) files;
+
+private def enum_witness_compile (files : EnumWitnessFiles) : Pair (SourceResult CheckedProgram) InternState :=
+    compile_checked_units_with_origin enum_witness_budget (str_codes enum_witness_root) (enum_witness_units files);
+
+private def enum_witness_edit (files : EnumWitnessFiles) (path original replacement : String)
+    (check : EnumWitnessFiles -> Bool) : Bool :=
+    match lookup String String str_eq path files with
+    | Nothing => False
+    | Just source => eqNat (str_count source original) 1 &&
+        check (map (Pair String String) (Pair String String)
+          (fun (item : Pair String String) => let (MkPair name bytes) := item in
+            if str_eq name path then MkPair String String name (str_replace bytes original replacement) else item) files)
+    end;
+
+private def enum_witness_dependencies (program : CheckedProgram) (name : String)
+    : Maybe (Either StrictProofFailure (List Nat)) :=
+    mapMaybe Nat (Either StrictProofFailure (List Nat)) (fun (id : Nat) =>
+      check_strict_proof_dependencies enum_witness_budget
+        (check_environment_from_entries (checked_program_entries program)) (CConst id))
+      (compiler_test_name program name);
+
+-- The dependency walk returns scoped symbols. Recover each name in its source module.
+private def enum_witness_member (packet : CheckedSourcePacket) (dependencies : List Nat)
+    (path : String) (kind : Nat) (name : String) : Bool :=
+    let program := checked_source_packet_program packet in
+    let slots := checked_source_packet_slots packet in
+    match pipeline_literal_id (checked_program_intern program) (str_codes path) with
+    | Nothing => False
+    | Just owner => match compiler_test_name program name with
+      | Nothing => False
+      | Just source => let wanted := MkPair Nat Nat kind source in
+        let matches := filter Nat (fun (symbol : Nat) =>
+          match source_module_original_slot owner (MkPair Nat Nat kind symbol) slots with
+          | Nothing => False | Just original => source_slot_equal original wanted end) dependencies in
+        eqNat (length Nat matches) 1
+      end
+    end;
+
+private def enum_witness_clean (packet : CheckedSourcePacket) (name local_definition : String) : Bool :=
+    match enum_witness_dependencies (checked_source_packet_program packet) name with
+    | Nothing => False
+    | Just result => match result with
+      | Left _ => False
+      | Right dependencies => let member := enum_witness_member packet dependencies in
+        member enum_witness_root 0 name && member enum_witness_root 0 local_definition &&
+          member enum_witness_family_file 0 "lint_all_families" && member enum_witness_family_file 2 "LintFamily"
+      end
+    end;
+
+private def enum_witness_rejects_body (owner : String) (files : EnumWitnessFiles) : Bool :=
+    let (MkPair result state) := enum_witness_compile files in
+    match result with
+    | SourceOk _ => False
+    | SourceErr failure => let (SourceFailureOf error metadata) := failure in
+      let (ErrCode code _) := error in
+      let (MkPair selection _) := metadata in
+      match selection with | Nothing => False
+      | Just item => let (SourceFailureOwnerOf declaration origin) := item in
+        let (MkPair name phase) := declaration in
+        let (MkPair unit _) := origin in
+        if let CompileCorePhase := (phase : CompileProgramPhase) then
+          eqNat code 41 && source_bytes_equal (name_of_id state name) (str_codes owner) &&
+            (match unit with | Nothing => False
+             | Just path => source_bytes_equal (str_of_id state path) (str_codes enum_witness_root) end)
+        else False
+      end
+    end;
+
+private def enum_witness_rejects_assumption (files : EnumWitnessFiles) : Bool :=
+    let (MkPair checked _) := enum_witness_compile files in
+    match checked with
+    | SourceErr _ => False
+    | SourceOk program => match enum_witness_dependencies program "enum_witness_order" with
+      | Nothing => False
+      | Just result => match result with | Right _ => False
+        | Left reason => if let StrictProofAxiom name := (reason : StrictProofFailure) then
+            match compiler_test_name program "witness_assumption" with | Nothing => False | Just id => eqNat name id end
+          else False
+        end
+      end
+    end;
+
+-- Swapping both lists preserves their equality. The declaration fixes the order.
+private def enum_witness_changed_schema (files : EnumWitnessFiles) : Bool :=
+    let (MkPair checked _) := enum_witness_compile files in
+    match checked with
+    | SourceErr _ => False
+    | SourceOk _ => match enum_list_analyze enum_witness_budget (str_codes enum_witness_family_file)
+        (str_codes "LintFamily") (str_codes "lint_all_families") (enum_witness_units files) with
+      | Left _ => False
+      | Right spec => let (EnumListSpecOf _ _ _ _ mismatch) := spec in
+        match mismatch with | Nothing => False | Just position => eqNat position 1 end
+      end
+    end;
+
+private def enum_witness_mutations (files : EnumWitnessFiles) : List Test :=
+    let original := "[ LintFamLanguage, LintFamStyle, LintFamSemantic ]" in
+    let permutation := "[ LintFamStyle, LintFamLanguage, LintFamSemantic ]" in
+    let omission := "[ LintFamLanguage, LintFamSemantic ]" in
+    let duplicate := "[ LintFamLanguage, LintFamStyle, LintFamSemantic, LintFamStyle ]" in
+    let change_both (body : String) (check : EnumWitnessFiles -> Bool) : Bool :=
+      enum_witness_edit files enum_witness_family_file original body
+        (fun (changed : EnumWitnessFiles) => enum_witness_edit changed enum_witness_root original body check) in
+    let theorem := "def enum_witness_order :" in
+    let assumption := "axiom witness_assumption : EnumWitnessEqual (List LintFamily) lint_all_families enum_witness_declared_order;" in
+    [ assert_true "permuting the imported list invalidates its order witness"
+        (enum_witness_edit files enum_witness_family_file original permutation (enum_witness_rejects_body "enum_witness_order"))
+    , assert_true "changing the independent order invalidates the order witness"
+        (enum_witness_edit files enum_witness_root original permutation (enum_witness_rejects_body "enum_witness_order"))
+    , assert_true "an omission in both lists invalidates the occurrence witness"
+        (change_both omission (enum_witness_rejects_body "enum_witness_once"))
+    , assert_true "a duplicate in both lists invalidates the occurrence witness"
+        (change_both duplicate (enum_witness_rejects_body "enum_witness_once"))
+    , assert_true "constructor metadata detects the same permutation in both lists"
+        (change_both permutation enum_witness_changed_schema)
+    , assert_true "a type-correct witness that uses an axiom fails the strict dependency check"
+        (enum_witness_edit files enum_witness_root theorem (str_cat3 assumption "\n" theorem)
+          (fun (changed : EnumWitnessFiles) => enum_witness_edit changed enum_witness_root
+            "EnumWitnessRefl (List LintFamily) lint_all_families;" "witness_assumption;" enum_witness_rejects_assumption))
+    ];
+
+def enum_witness_tests : IO (List Test) := match! collect_snapshot_with_reader collect_read_checked collect_fuel enum_witness_root with
+    | Left reason => io_pure (List Test) [test_fail enum_witness_root reason]
+    | Right snapshot => let files := collect_snapshot_files snapshot in
+      let (MkPair checked _) := compile_checked_units_with_source_packet enum_witness_budget
+        (str_codes enum_witness_root) (enum_witness_units files) in
+      match checked with
+      | SourceErr failure => let (SourceFailureOf error _) := failure in let (ErrCode code _) := error in
+          io_pure (List Test) [test_fail enum_witness_root (str_concat "compiler error " (str_of_nat code))]
+      | SourceOk packet => io_pure (List Test) (append Test
+          [ assert_true "order witness depends on the checked list and independent order"
+              (enum_witness_clean packet "enum_witness_order" "enum_witness_declared_order")
+          , assert_true "occurrence witness counts the checked list for every member"
+              (enum_witness_clean packet "enum_witness_once" "enum_witness_count")
+          ] (enum_witness_mutations files))
+      end
+    end

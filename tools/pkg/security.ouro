@@ -1,4 +1,5 @@
-import "model.ouro", "../../std/fs_walk.ouro", "../../std/pathx.ouro";
+import "model.ouro", "../../std/fs_walk.ouro", "../../std/pathx.ouro", "../../std/stringx.ouro";
+import "../quality/order.ouro" as PkgOrder exposing (quality_sort);
 
 def pkg_path_error (what : String) (path : String) : String := str_cat3 what ": " path;
 
@@ -70,25 +71,26 @@ def pkg_vendor_walk_ok (dest : String) (root_real : String)
     else io_pure (Either String PkgVendorInventory)
       (Left String PkgVendorInventory (pkg_path_error "vendor directory escapes _ouro_pkgs" dest));
 
--- An unavailable kind can mean access failed. Check the parent for the entry.
--- The host checks access and lists entries separately. It cannot report a partial list.
-private def pkg_vendor_absent (parent : String) (name : String) : IO (Either String (Maybe String)) :=
+private def pkg_vendor_children (parent : String) : IO (Either String (List String)) :=
     do let! readable := prim_fs_listable parent;
        if readable then match! fs_list_checked parent with
-         | Left error => io_pure (Either String (Maybe String))
-             (Left String (Maybe String) (fs_error_message error))
+         | Left error => io_pure (Either String (List String)) (Left String (List String) (fs_error_message error))
          | Right names => if ltb_nat fs_walk_fuel (length String names) then
-             io_pure (Either String (Maybe String))
-               (Left String (Maybe String) (fs_walk_message (FsWalkTruncated parent)))
-           else
-             let folded : String := str_lower name in
-             if any String (fun (entry : String) => str_eq folded (str_lower entry)) names then
-               io_pure (Either String (Maybe String)) (Left String (Maybe String)
-                   (pkg_path_error "could not inspect vendor directory" (fs_child parent name)))
-             else io_pure (Either String (Maybe String)) (Right String (Maybe String) (Nothing String))
+             io_pure (Either String (List String)) (Left String (List String) (fs_walk_message (FsWalkTruncated parent)))
+           else io_pure (Either String (List String)) (Right String (List String) names)
          end
-       else io_pure (Either String (Maybe String))
-         (Left String (Maybe String) (fs_walk_message (FsWalkUnreadable parent)));
+       else io_pure (Either String (List String)) (Left String (List String) (fs_walk_message (FsWalkUnreadable parent)));
+
+-- An unavailable kind can also mean access failed. Confirm absence in the parent.
+private def pkg_vendor_absent (parent : String) (name : String) : IO (Either String (Maybe String)) :=
+    match! pkg_vendor_children parent with
+    | Left error => io_pure (Either String (Maybe String)) (Left String (Maybe String) error)
+    | Right names => let folded : String := str_lower name in
+      if any String (fun (entry : String) => str_eq folded (str_lower entry)) names then
+        io_pure (Either String (Maybe String)) (Left String (Maybe String)
+          (pkg_path_error "could not inspect vendor directory" (fs_child parent name)))
+      else io_pure (Either String (Maybe String)) (Right String (Maybe String) (Nothing String))
+    end;
 
 private def pkg_vendor_dir_existing (parent : String) (name : String) : IO (Either String (Maybe String)) :=
     let path : String := fs_child parent name in
@@ -109,6 +111,41 @@ private def pkg_vendor_dir_existing (parent : String) (name : String) : IO (Eith
                 (Left String (Maybe String) (pkg_path_error "vendor directory escapes its parent" path))
             end
         end
+    end;
+
+def pkg_unlisted_vendor (name : String) : String :=
+    str_cat3 "unlisted vendor entry: " (pkg_vendor_path name) ". Move it to a backup outside _ouro_pkgs and retry.";
+
+def pkg_vendor_names : IO (Either String (List String)) :=
+    match! pkg_existing_dir_real "." with
+    | Left error => io_pure (Either String (List String)) (Left String (List String) error)
+    | Right project => match! pkg_vendor_dir_existing project "_ouro_pkgs" with
+        | Left error => io_pure (Either String (List String)) (Left String (List String) error)
+        | Right dir => match dir with
+            | Nothing => io_pure (Either String (List String)) (Right String (List String) (Nil String))
+            | Just root => pkg_vendor_children root
+            end
+        end
+    end;
+
+private def pkg_compare_vendor_names : List String -> List String -> Either String Unit :=
+  fix compare (locked : List String) (installed : List String) : Either String Unit :=
+    let missing (name : String) : Either String Unit := Left String Unit
+      (pkg_path_error "missing vendored package" (pkg_vendor_path name)) in
+    match locked, installed with
+    | Nil, Nil => Right String Unit MkUnit
+    | Nil, Cons extra _ => Left String Unit (pkg_unlisted_vendor extra)
+    | Cons name _, Nil => missing name
+    | Cons name rest, Cons live more =>
+        if str_eq name live then compare rest more
+        else if str_le name live then missing name else Left String Unit (pkg_unlisted_vendor live)
+    end;
+
+def pkg_verify_vendor_names (expected : List String) : IO (Either String Unit) :=
+    match! pkg_vendor_names with
+    | Left error => io_pure (Either String Unit) (Left String Unit error)
+    | Right names => io_pure (Either String Unit) (pkg_compare_vendor_names
+        (PkgOrder.quality_sort String str_le expected) (PkgOrder.quality_sort String str_le names))
     end;
 
 private def pkg_vendor_existing_at (root : String) (name : String) : IO (Either String (List String)) :=

@@ -283,6 +283,12 @@ private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
        let! absolute := native_build_workspace_capture root entry
          (native_collect_workspace_packet [native_collect_workspace_document entry
            (JStr (str_cat3 "import " (gate_json_print (JStr dependency)) ";")), second]);
+       let! later_edge := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [native_collect_workspace_document entry
+           (JStr "import \"does-not-exist.ouro\", \"C:outside.ouro\";")]);
+       let! broken_dependency := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [first,
+           native_collect_workspace_document dependency (JStr "import \"unfinished.ouro")]);
        let! missing_entry_text := native_build_workspace_capture root entry
          (native_collect_workspace_packet [unavailable_entry, second]);
        let! missing_dependency_text := native_build_workspace_capture root entry
@@ -320,6 +326,14 @@ private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
               end)
          , MkPair String Bool "workspace-snapshot-refuses-absolute-import-in-root"
              (native_collect_workspace_rejected absolute "unauthorized workspace import")
+         , MkPair String Bool "workspace-snapshot-checks-every-spelling-before-following-the-first-import"
+             (native_collect_workspace_rejected later_edge "unauthorized workspace import \"C:outside.ouro\"")
+         , MkPair String Bool "workspace-snapshot-keeps-import-syntax-errors-at-their-owner"
+             (match broken_dependency with
+              | Left error => str_eq error (str_cat4 "collect_units: could not read " dependency ": "
+                  (fs_error_message (FsOperationFailed "collect_units: malformed import string" dependency)))
+              | Right _ => False
+              end)
          , MkPair String Bool "workspace-snapshot-refuses-unavailable-root"
              (native_collect_workspace_rejected missing_entry_text "workspace entry is unavailable")
          , MkPair String Bool "workspace-snapshot-refuses-unavailable-import-before-disk"
@@ -370,8 +384,11 @@ def native_collect_laws : IO (List (Pair String Bool)) :=
        let! seeded := collect_walk collect_fuel seed [] native_collect_root;
        let! normalized := collect_walk collect_fuel [] []
          "./tests/native_build_collection/positive path/./main.ouro";
-       let! backslashes := collect_walk collect_fuel [] []
-         (str_replace native_collect_root "/" "\\");
+       let backslash_root : String := str_replace native_collect_root "/" "\\";
+       let! host_backslashes := prim_fs_realpath backslash_root;
+       let! backslashes := collect_walk collect_fuel [] [] backslash_root;
+       let! newline := collect_walk collect_fuel [] [] "split\nroot.ouro";
+       let! carriage := collect_walk collect_fuel [] [] "split\rroot.ouro";
        let! missing := collect_walk collect_fuel [] [] native_collect_missing;
        let! read_kinds := native_collect_read_kinds;
        let! cycle := collect_walk collect_fuel [] [] native_collect_cycle;
@@ -387,8 +404,14 @@ def native_collect_laws : IO (List (Pair String Bool)) :=
                 | ColErr _ => False
                 | ColOk units => precision_strings units (append String seed (drop String 1 native_collect_expected))
                 end))
-         , MkPair String Bool "collector-normalized-root" (native_collect_units_match normalized)
-         , MkPair String Bool "collector-backslash-root" (native_collect_units_match backslashes)
+         , MkPair String Bool "collector-normalized-root"
+             (native_collect_units_match normalized &&
+              native_collect_error_match newline "collect_units: unsupported character in source path" &&
+              native_collect_error_match carriage "collect_units: unsupported character in source path")
+         , MkPair String Bool "collector-backslash-root"
+             (if str_null host_backslashes then
+                native_collect_error_match backslashes (str_concat "collect_units: missing " backslash_root)
+              else native_collect_units_match backslashes)
          , MkPair String Bool "missing-import-ColErr"
              (andb (native_collect_error_match missing native_collect_missing_error) read_kinds)
          , MkPair String Bool "cycle-ColErr" (native_collect_error_match cycle native_collect_cycle_error)

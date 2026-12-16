@@ -133,6 +133,7 @@ class Symbol:
     classifications: list[dict] = field(default_factory=list)
     bindings: tuple[str, ...] = ()
     token_lines: tuple[int, ...] = ()
+    module_private: bool = False
 
     @property
     def key(self):
@@ -502,7 +503,9 @@ def lexical_symbols(path, source):
                 body = body[1:]
             if len(body) == 2 and IDENT.fullmatch(body[0]) and body[1] == '"$@"':
                 wrapper = body[0]
-        public = path.startswith("std/") or name == "main" or kind in {"axiom", "effect"}
+        module_private = language == "ouro" and (values[max(0, start - 1):start] == ["private"]
+                                                 or values[max(0, start - 2):start] == ["private", "static"])
+        public = (path.startswith("std/") or name == "main" or kind in {"axiom", "effect"}) and not module_private
         if language in {"c", "h"}:
             public = "static" not in ts[:ts.index("{")] if "{" in ts else True
         if language in {"ml", "mli"}:
@@ -516,7 +519,8 @@ def lexical_symbols(path, source):
                               language, kind, ts, normalize(ts, name, bound), refs,
                               call_names(body, bound), public, wrapper,
                               tuple(x for x in body if x in CONTROL), classifications=marks,
-                              bindings=tuple(bound), token_lines=tuple(t.line for t in tokens[start:end])))
+                              bindings=tuple(bound), token_lines=tuple(t.line for t in tokens[start:end]),
+                              module_private=module_private))
         if language in {'c', 'h'}:
             # Declarations and argument names are not call operations.
             symbols[-1].calls = tuple(value for i, value in enumerate(body[:-1])
@@ -583,12 +587,14 @@ def python_symbols(path, source):
                 return (type(value).__name__, tuple((key, mapping.get(item, item) if key in {"id", "arg", "name"} and isinstance(item, str) else canonical(item))
                         for key, item in ast.iter_fields(value) if key not in {"type_comment"}))
 
-            normalized = (canonical(node.args), canonical(node.returns), canonical(node.body), canonical(node.decorator_list))
+            normalized = (type(node).__name__, canonical(node.args), canonical(node.returns),
+                          canonical(node.body), canonical(node.decorator_list))
             refs = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)} - set(local) - {node.name}
             calls = tuple(ast_name(n.func) for n in nodes if isinstance(n, ast.Call))
             body = [n for n in node.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))]
             wrapper = ""
-            if len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Call):
+            if (isinstance(node, ast.FunctionDef) and len(body) == 1
+                    and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Call)):
                 call = body[0].value
                 if not call.keywords and [ast_name(x) for x in call.args] == local:
                     wrapper = ast_name(call.func)
@@ -687,14 +693,29 @@ def _python_owner_bindings(path, body):
     return bindings
 
 
+def _ouro_member_names(symbol):
+    if symbol.kind == "inductive":
+        for marker, name in pairwise(symbol.tokens):
+            if marker == "|":
+                yield name
+    elif symbol.kind == "record":
+        constructor = "Mk" + symbol.name
+        for i, marker in enumerate(symbol.tokens):
+            if marker == "end":
+                break
+            if marker == "constructor" and i + 1 < len(symbol.tokens):
+                constructor = symbol.tokens[i + 1]
+            elif marker in {"where", ";"} and i + 2 < len(symbol.tokens) and symbol.tokens[i + 2] == ":":
+                yield symbol.name + "_" + symbol.tokens[i + 1]
+        yield constructor
+
+
 def _ouro_scope_bindings(symbols):
     for symbol in symbols:
         key = symbol.key
-        yield symbol.name, key
-        if symbol.kind in {"inductive", "record"}:
-            for marker, name in pairwise(symbol.tokens):
-                if marker == "|":
-                    yield name, key + "/" + name
+        yield symbol.name, key, symbol.module_private
+        for name in _ouro_member_names(symbol):
+            yield name, key + "/" + name, symbol.module_private
 
 
 def owned_fingerprints(symbols, sources, *, python_bindings=None):
@@ -732,8 +753,9 @@ def owned_fingerprints(symbols, sources, *, python_bindings=None):
         for p in sorted(seen):
             if p not in module_bindings:
                 module_bindings[p] = list(_ouro_scope_bindings(by_path.get(p, {}).values()))
-            for name, owner in module_bindings[p]:
-                scope[name].add(owner)
+            for name, owner, module_private in module_bindings[p]:
+                if p == path or not module_private:
+                    scope[name].add(owner)
         scopes[path] = scope
     symbol_keys = [symbol.key for symbol in symbols]
     representatives = {key: key for key in symbol_keys}
@@ -799,14 +821,20 @@ def owned_fingerprints(symbols, sources, *, python_bindings=None):
     return fingerprints
 
 
+def _clone_candidate(s):
+    # Tiny adapters belong to the wrapper rules. Literal data tables do not
+    # establish shared algorithms. The stdlib requires a substantial body.
+    if s.kind != "def" or s.wrapper:
+        return False
+    limit = 60 if s.path.startswith("std/") else 16 if s.language == 'py' else 24
+    algorithm = (set(s.controls) - {'return', 'raise'}) or len(s.calls) >= (1 if s.language == 'py' else 2 if s.language in {'c', 'h'} else 6)
+    return bool(algorithm) and (len(s.tokens) >= limit or (s.language == 'py' and len(s.calls) >= 2))
+
+
 def clone_findings(symbols, fingerprints):
     buckets = collections.defaultdict(list)
     for s in symbols:
-        # Tiny adapters belong to the wrapper rules. Literal data tables do not
-        # establish shared algorithms; stdlib requires a substantial body.
-        limit = 60 if s.path.startswith("std/") else 16 if s.language == 'py' else 24
-        algorithm = (set(s.controls) - {'return', 'raise'}) or len(s.calls) >= (1 if s.language == 'py' else 2 if s.language in {'c', 'h'} else 6)
-        if s.kind == "def" and (len(s.tokens) >= limit or (s.language == 'py' and len(s.calls) >= 2)) and algorithm and not s.wrapper:
+        if _clone_candidate(s):
             buckets[(s.language, fingerprints[s.key])].append(s)
     findings = []
     for (_, fingerprint), group in sorted(buckets.items()):
@@ -832,12 +860,16 @@ def clone_findings(symbols, fingerprints):
 
 
 def near_findings(symbols, fingerprints):
-    """Index equal operation shapes with changed literals; never assert equivalence."""
+    """Index operation shapes for advisory comparisons."""
     groups = collections.defaultdict(list)
     for s in symbols:
-        if s.kind != 'def' or len(s.tokens) < 24 or not s.controls:
+        if s.kind != 'def':
             continue
-        if s.language == 'ouro':
+        if len(s.tokens) < 24 or not s.controls:
+            if s.language != 'py' or not _clone_candidate(s):
+                continue
+            shape = s.normalized[1:]
+        elif s.language == 'ouro':
             shape = tuple('$literal' if t[:1] == '"' or t[:1].isdigit() else t for t in s.normalized)
         elif s.language == 'py':
             def loosen(value):
@@ -846,14 +878,14 @@ def near_findings(symbols, fingerprints):
                         return ('Constant',)
                     return tuple(loosen(x) for x in value)
                 return value
-            shape = loosen(s.normalized)
+            shape = loosen(s.normalized[1:])
         else:
             continue
         groups[(s.language, digest(shape))].append(s)
     return [make_finding('STRUCT_PARSER_DRIFT' if any('parser' in purposes(s) for s in group)
                          else 'STRUCT_PARALLEL_SEMANTICS', group,
-                {'similarity': 'same operation shape', 'structural_differences': 'literal values or global ownership'},
-                'Operation shapes agree, but differing constants or owners may change the contract.',
+                {'similarity': 'same operation shape', 'structural_differences': 'call kind, literal values or global ownership'},
+                'Operation shapes agree. Call kinds, constants or owners may change the contract.',
                 'Compare the concrete constants, helper owners and callers before sharing implementation.', 'medium', False)
             for _, group in sorted(groups.items()) if len(group) > 1 and len({fingerprints[s.key] for s in group}) > 1
             and len({digest(s.normalized) for s in group}) > 1]
@@ -891,7 +923,8 @@ def symbol_index(symbols):
     by_name = collections.defaultdict(list)
     by_path = collections.defaultdict(dict)
     for s in symbols:
-        by_name[s.name].append(s)
+        if not s.module_private:
+            by_name[s.name].append(s)
         by_path[s.path][s.name] = s
     return by_name, by_path
 
@@ -1132,8 +1165,15 @@ def dead_findings(symbols, source_refs):
         for ref in s.refs:
             referrers[ref].add(s.key)
     by_name, by_path = symbol_index(symbols)
+    private_members = {}
+    for symbol in symbols:
+        if symbol.module_private and symbol.kind in {"inductive", "record"}:
+            members = tuple(_ouro_member_names(symbol))
+            private_members[symbol.key] = members
+            for name in members:
+                by_path[symbol.path].setdefault(name, symbol)
     reachable = set()
-    pending = [s for s in symbols if s.public or source_refs.get(s.name, set()) - {s.path}]
+    pending = [s for s in symbols if s.public or (not s.module_private and source_refs.get(s.name, set()) - {s.path})]
     while pending:
         current = pending.pop()
         if current.key in reachable:
@@ -1154,7 +1194,9 @@ def dead_findings(symbols, source_refs):
         internal = s.language != "ouro" or s.path.startswith(("compiler/", "runtime/", "tools/")) or s.name.startswith("_")
         if not internal:
             continue  # externally checkable examples do not declare privacy
-        findings.append(make_finding(rule, [s], {"incoming_references": sorted(referrers.get(s.name, set())), "visibility": "internal", "self_recursion_is_not_a_root": True},
+        incoming = sorted({key for name in (s.name, *private_members.get(s.key, ())) for key in referrers.get(name, ())
+                           if key != s.key and (not s.module_private or key.rsplit("#", 1)[0] == s.path)})
+        findings.append(make_finding(rule, [s], {"incoming_references": incoming, "visibility": "internal", "self_recursion_is_not_a_root": True},
             "No public, protocol, top-level or external repository reference reaches this internal declaration.",
             "Confirm no external protocol root is missing, then remove the definition and its private dependency tail.",
             "high" if internal else "candidate", internal))
@@ -1334,6 +1376,16 @@ def encoded_symbol_names(tokens):
     return names
 
 
+def _managed_runtime_lookups(symbols, source, path):
+    if any(s.name == "managed_runtime_symbol" for s in symbols):
+        return set()
+    uses = [s for s in symbols if "managed_runtime_symbol" in s.refs]
+    if not uses or "compiler/native/managed_runtime_symbols.ouro" not in quoted_import_targets(source, path):
+        return set()
+    return {arg[1:-1] for symbol in uses for name, arg in pairwise(symbol.tokens)
+            if name == "managed_runtime_symbol" and arg.startswith('"') and arg.endswith('"') and IDENT.fullmatch(arg[1:-1])}
+
+
 def _top_level_symbol_references(symbols, tokens):
     pending = {symbol.name for symbol in symbols}
     exposed = set()
@@ -1363,6 +1415,7 @@ def analyze(root, *, supplied=None):
     bounds = {} if supplied is not None else boundaries(root, paths)
     symbols, file_rows, source_refs, issues, sources = [], [], collections.defaultdict(set), [], {}
     python_bindings = {}
+    runtime_lookups = set()
     work_findings = []
     for path in paths:
         suffix = Path(path).suffix
@@ -1405,6 +1458,8 @@ def analyze(root, *, supplied=None):
                 refs = set(t.value for t in tokens if IDENT.fullmatch(t.value))
                 if suffix == '.ouro':
                     refs.update(encoded_symbol_names(tokens))
+                    if path.startswith("compiler/native/") and "managed_runtime_symbol" in refs and not boundary:
+                        runtime_lookups.update(_managed_runtime_lookups(found, source, path))
                 # Macro tables and top-level dispatch glue are references too;
                 # their identifiers must not be confused with declarations.
                 exposed = _top_level_symbol_references(found, tokens)
@@ -1417,7 +1472,7 @@ def analyze(root, *, supplied=None):
                 issues.append(f'{path}: every structural classification must attach to exactly one declaration')
             literal_words = set(WORD.findall("\n".join(strings)))
             for s in found:
-                if s.name in literal_words:
+                if s.name in literal_words and not s.module_private:
                     s.public = True
             for word in refs | literal_words:
                 source_refs[word].add(path)
@@ -1433,6 +1488,9 @@ def analyze(root, *, supplied=None):
                                   "boundary": boundary})
             else:
                 issues.append(f"{path}: incomplete structural extraction: {exc}")
+    for symbol in symbols:
+        if symbol.path.startswith("runtime/") and symbol.language == "ouro" and symbol.name in runtime_lookups:
+            symbol.public = True
     fingerprints = owned_fingerprints(symbols, sources, python_bindings=python_bindings)
     clones = clone_findings(symbols, fingerprints)
     by_name, by_path = symbol_index(symbols)

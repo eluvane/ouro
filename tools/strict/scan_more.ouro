@@ -79,30 +79,35 @@ def st_scan_suppress (mp : List (Pair String QrDiag)) (profile : String)
         end
       end) (add(length String lines, 1)) lines 1 acc;
 
+private inductive StLiteralRow : Type :=
+  | StLiteralRowAt : Nat -> Nat -> List String -> StLiteralRow;
+
+-- Literal spans arrive in byte order. The cursor counts LF bytes between starts.
+private def st_advance_literal_row (text : String) : Nat -> Nat -> StLiteralRow -> StLiteralRow :=
+  fix advance (distance pos : Nat) (row : StLiteralRow) : StLiteralRow := match distance with
+    | Z => row
+    | S remaining =>
+        if eq_nat (prim_string_byte_at text pos) 10 then
+          let (StLiteralRowAt number _ lines) := row in
+          advance remaining (S pos) (StLiteralRowAt (S number) (S pos) (tail String lines))
+        else advance remaining (S pos) row
+    end;
+
 def st_scan_literals (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (text : String) (lines : List String) (acc : List QrFinding) : List QrFinding :=
-    let spans : List (Pair Nat Nat) := st_closed_literal_spans text in
-    let line_count : Nat := length String lines in
-    (fix go (fuel : Nat) (xs : List (Pair Nat Nat)) (out : List QrFinding) : List QrFinding :=
-      match fuel with
-      | Z => out
-      | S fuel2 => match xs with
+    (fix go (xs : List (Pair Nat Nat)) (pos : Nat) (row : StLiteralRow) (out : List QrFinding)
+        : List QrFinding := match xs with
         | Nil => out
-        | Cons span rest => match span with
-          | MkPair byte_start _ => let loc : Pair Nat Nat := qt_line_col text byte_start in
-              match loc with | MkPair line_no col =>
-                  let witness : String :=
-                    if andb (ltb_nat 0 line_no) (leb_nat line_no line_count) then
-                      qt_strip (nth String "" (sub line_no 1) lines)
-                    else "" in
-                  go fuel2 rest (st_add out
-                    (qr_mk_finding mp profile "OURO-LINT029" (st_place path line_no col)
-                      "verbose literal-style list construction is legacy where list literals are available"
-                      witness))
-              end
-          end
-        end
-      end) (add(length(Pair Nat Nat, spans), 1)) spans acc;
+        | Cons span rest =>
+            let (MkPair offset _) := span in
+            let current : StLiteralRow := st_advance_literal_row text (sub offset pos) pos row in
+            let (StLiteralRowAt number start raw) := current in
+            let finding : QrFinding := qr_mk_finding mp profile "OURO-LINT029"
+              (st_place path number (S (sub offset start)))
+              "verbose literal-style list construction is legacy where list literals are available"
+              (qt_strip (head String "" raw)) in
+            go rest offset current (st_add out finding)
+        end) (st_closed_literal_spans text) 0 (StLiteralRowAt 1 0 lines) acc;
 
 def st_scan_source (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (text : String) : Either ImportScanError (List QrFinding) :=

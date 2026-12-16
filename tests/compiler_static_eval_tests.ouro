@@ -48,6 +48,9 @@ private def static_test_budget : Bool :=
     | CheckOk _ => False
     | CheckErr failure => if let CheckResourceLimit := (failure : CheckFailure) then True else False end;
 
+private def static_type_program (suffix : String) : String :=
+    str_concat "inductive Bit : Type := | On : Bit; axiom opaque : Bit; def family (_x : Bit) : Type := Bit; " suffix;
+
 def main : IO Unit := test_run [
     assert_true "Static definitions replace calls in checked and emitted constructor data" static_test_tables,
     assert_true "Static strings preserve their exact bytes" static_test_string,
@@ -60,6 +63,15 @@ def main : IO Unit := test_run [
       (static_test_rejection "inductive Bit : Type := | On : Bit; inductive Box : Type := | Wrap : Bit -> Box; axiom field : Bit; static def sample : Box := Wrap field;" 47),
     assert_true "An unused binding cannot hide an opaque dependency"
       (static_test_rejection "inductive Bit : Type := | On : Bit; axiom read : Bit; static def sample : Bit := let unused : Bit := read in On;" 47),
+    assert_true "A static type cannot erase an opaque family argument"
+      (static_test_rejection (static_type_program "static def sample : family opaque := On;") 47),
+    assert_true "An unused binding in a static type cannot hide an opaque dependency"
+      (static_test_rejection (static_type_program "static def sample : (let unused : Bit := opaque in Bit) := On;") 47),
+    assert_true "A static type alias cannot hide an opaque dependency"
+      (static_test_rejection (static_type_program "def alias : Type := family opaque; static def sample : alias := On;") 47),
+    assert_true "An unrelated axiom does not prevent static evaluation"
+      (match static_test_compile (static_type_program "static def sample : family On := On;") with
+       | COk _ => True | CErr _ => False end),
     assert_true "An unused runtime action cannot enter static evaluation"
       (static_test_rejection "inductive Flag : Type := | On : Flag; intrinsic String : Type := \"ouro.string\"; intrinsic Runtime : Type -> Type := \"ouro.runtime\"; intrinsic now : Runtime String := \"ouro.time.now\"; static def flag : Flag := let unused : Runtime String := now in On;" 47),
     assert_true "A function value cannot enter static data"

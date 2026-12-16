@@ -12,11 +12,32 @@ from __future__ import annotations
 import json
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Optional, Sequence
 
+from repo_support import write_json_atomic
+from syntax_quality_fix import native_report_fields
+
 ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_SCOPES = ["std", "compiler", "tools/analyze", "tools", "samples"]
+_VALUE_FLAGS = {"--scope", "--profile", "--source-root", "--report", "--sarif"}
+_SWITCHES = {"--lint-companion", "--list-rules", "--validate-rules", "--print-files", "--include-fixtures", "--warn-only"}
+_REPORT_KIND = "ouro.clippy-grade-firewall-report.v1"
+
+
+@dataclass(frozen=True)
+class ScanPlan:
+    files: list[str]
+    scopes: list[str]
+    source_root: str
+    profile: str
+    warn_only: bool
+    rule_count: int
+    family_count: int
 
 
 def _native_env() -> dict[str, str]:
@@ -36,264 +57,164 @@ def _int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
     return value
 
 
-def _flag_values(argv: Sequence[str], name: str) -> list[str]:
-    values: list[str] = []
-    pending = False
-    for item in argv:
-        if pending:
-            values.append(item)
-            pending = False
-            continue
-        if item == name:
-            pending = True
-            continue
-        prefix = name + "="
-        if item.startswith(prefix):
-            values.append(item[len(prefix):])
-    return values
+def _options(argv: Sequence[str]) -> list[tuple[str, str | None]]:
+    options = []
+    words = iter(argv)
+    for word in words:
+        flag, equal, value = word.partition("=")
+        if flag in _SWITCHES and not equal:
+            options.append((flag, None))
+        elif flag in _VALUE_FLAGS:
+            if not equal:
+                value = next(words, "")
+            if not value:
+                raise ValueError(f"{flag} needs a value")
+            options.append((flag, value))
+        else:
+            raise ValueError(f"unknown Shed option {word!r}")
+    return options
 
 
-def _has_flag(argv: Sequence[str], name: str) -> bool:
-    return name in argv
+def _argv(options: list[tuple[str, str | None]]) -> list[str]:
+    return [word for flag, value in options for word in ([flag] if value is None else [flag, value])]
 
 
-def _scope_looks_like_tree(argv: Sequence[str]) -> bool:
-    scopes = _flag_values(argv, "--scope")
-    if len(scopes) != 1:
-        return True
-    path = Path(scopes[0])
-    if not path.is_absolute():
-        path = ROOT / path
-    return path.is_dir()
+def _process_exit(result) -> int:
+    if result.status == "ok" and result.returncode is not None:
+        return int(result.returncode)
+    sys.stderr.write(f"CLIPPY_GRADE_FIREWALL: FAIL process {result.status} exit={result.returncode}\n")
+    return int(result.returncode or 1)
 
 
-def _query_mode(argv: Sequence[str]) -> bool:
-    return any(_has_flag(argv, name) for name in
-               ("--list-rules", "--validate-rules"))
+def _scan_plan(executable: Path, args: list[str], options: list[tuple[str, str | None]], *, timeout_s: float,
+               memory_mb: int) -> ScanPlan:
+    result = _run_native(executable, ["--inventory-files", *args], timeout_s=timeout_s, memory_mb=memory_mb)
+    if not result.ok or result.stderr:
+        raise ValueError(f"native inventory {result.status} exit={result.returncode}: {result.stderr.strip()}")
+    data = json.loads(result.stdout, object_pairs_hook=native_report_fields)
+    scopes = [value for key, value in options if key == "--scope"] or _DEFAULT_SCOPES
+    values = dict(options)
+    profile = values.get("--profile", "project")
+    warn_only = "--warn-only" in values
+    if (not isinstance(data, dict) or data.get("kind") != "ouro.shed-inputs.v1" or data.get("scopes") != scopes
+            or data.get("profile") != profile or data.get("warn_only") is not warn_only
+            or not isinstance(data.get("source_root"), str) or not data["source_root"]):
+        raise ValueError("native inventory differs from the requested scan")
+    source_root = (ROOT / values.get("--source-root", ".")).resolve(strict=True)
+    if (not source_root.is_relative_to(ROOT) or not source_root.is_dir()
+            or (ROOT / data["source_root"]).resolve(strict=True) != source_root):
+        raise ValueError("native inventory source root differs from the requested root")
+    if (any(type(data.get(k)) is not int or data[k] <= 0 for k in ("rule_count", "family_count"))
+            or data["family_count"] > data["rule_count"]):
+        raise ValueError("native inventory has invalid rule or family counts")
+    files = data.get("files")
+    if (not isinstance(files, list) or not files or any(not isinstance(p, str) for p in files)
+            or files != sorted(set(files))):
+        raise ValueError("native inventory has missing, duplicated or unordered files")
+    requested = [(ROOT / scope).resolve(strict=True) for scope in scopes]
+    assigned = set(files)
+    for path in requested:
+        if path.is_file() and (not path.is_relative_to(source_root)
+                or ("--include-fixtures" in values and path.suffix == ".ouro"
+                    and path.relative_to(ROOT).as_posix() not in assigned)):
+            raise ValueError(f"requested file is outside or absent from the native inventory: {path}")
+    for name in files:
+        path = (ROOT / name).resolve(strict=True)
+        if (not path.is_relative_to(source_root) or name != path.relative_to(ROOT).as_posix()
+                or not path.is_file() or path.suffix != ".ouro"
+                or not any(path.is_relative_to(scope) for scope in requested)):
+            raise ValueError(f"unexpected file in native inventory: {name}")
+    return ScanPlan(files, scopes, data["source_root"], profile, warn_only, data["rule_count"], data["family_count"])
 
 
-# Mirrors tools/strict/walk.ouro clippy keep/skip. Explicit files still pass
-# through inventory; directory names are not an extra exclusion list.
-_CLIPPY_SEMANTIC_FIXTURES = frozenset((
-    "samples/bench/synthesis/s01_id.ouro",
-    "samples/bench/synthesis/s02_const.ouro",
-    "samples/bench/synthesis/s03_const_body.ouro",
-    "samples/bench/synthesis/s04_bool.ouro",
-    "samples/bench/synthesis/s05_nat.ouro",
-    "samples/bench/synthesis/s06_nil.ouro",
-    "samples/bench/synthesis/s07_cons.ouro",
-    "samples/bench/synthesis/s08_apply.ouro",
-    "samples/bench/synthesis/s09_intro3.ouro",
-    "samples/bench/synthesis/s10_pair.ouro",
-    "samples/bench/synthesis/s11_deep_assumption.ouro",
-    "samples/bench/synthesis/s12_global.ouro",
-    "samples/bench/synthesis/s13_flip.ouro",
-    "samples/bench/synthesis/s14_maybe.ouro",
-    "samples/bench/synthesis/s15_intro_ctor.ouro",
-    "samples/bench/synthesis/s16_impossible.ouro",
-    "samples/bench/synthesis/s17_need_arg.ouro",
-    "samples/bench/synthesis/s18_poly2.ouro",
-    "samples/bench/synthesis/s19_ho_impossible.ouro",
-    "samples/bench/synthesis/s20_mixed.ouro",
-    "samples/demo/04_pure_handler.ouro",
-    "samples/demo/05_effect_handler.ouro",
-    "samples/examples/effect_ask_handler.ouro",
-    "samples/examples/effect_ask_io.ouro",
-    "samples/examples/effect_demo.ouro",
-    "samples/examples/effect_nested_ask.ouro",
-    "samples/examples/future/holes_demo.ouro",
-    "samples/examples/future/metaprog.ouro",
-    "samples/examples/future/synthesis.ouro",
-    "samples/examples/handler_demo.ouro",
-    "samples/examples/io_handler_do_bind.ouro",
-    "samples/tutorial/04_holes.ouro",
-    "samples/tutorial/06_effects.ouro",
-))
-_CLIPPY_EXCLUDE_MARKERS = ("_build/", "quality/fixtures/", "/bad/", "/good/")
-_DEFAULT_SCOPES = ["std", "compiler", "tools/analyze", "tools", "samples"]
+def _findings(report: dict, chunk: list[str]) -> tuple[list[dict], list[str]]:
+    findings = report.get("findings")
+    issues = report.get("validation_issues")
+    if not isinstance(findings, list) or not isinstance(issues, list) or not all(isinstance(s, str) for s in issues):
+        raise ValueError("invalid findings or validation issues")
+    paths = set(chunk)
+    levels = {"allow", "info", "warn", "deny", "fatal"}
+    fields = ("family", "fix", "message", "path", "rule_id", "title", "witness", "severity")
+    for row in findings:
+        if (not isinstance(row, dict) or any(not isinstance(row.get(k), str) for k in fields)
+                or row["path"] not in paths or row["severity"] not in levels
+                or any(type(row.get(k)) is not int or row[k] < 1 for k in ("line", "column"))
+                or "suppressed_by" not in row
+                or (row["suppressed_by"] is not None and
+                    (not isinstance(row["suppressed_by"], str) or not row["suppressed_by"]))):
+            raise ValueError("invalid or unassigned finding in Shed report")
+    return findings, issues
 
 
-def _posix_rel(root: Path, path: Path) -> str:
-    return path.resolve().relative_to(root.resolve()).as_posix()
-
-
-def _clippy_keep(rel: str, fixtures: bool) -> bool:
-    posix = rel.replace("\\", "/")
-    if fixtures:
-        return True
-    if any(marker in posix for marker in _CLIPPY_EXCLUDE_MARKERS):
-        return False
-    return posix not in _CLIPPY_SEMANTIC_FIXTURES
-
-
-def _collect_scope(root: Path, scope: Path, fixtures: bool) -> list[str]:
-    scope = scope.resolve()
-    if scope.is_file():
-        if scope.suffix != ".ouro":
-            return []
-        rel = _posix_rel(root, scope)
-        return [rel] if _clippy_keep(rel, fixtures) else []
-    if not scope.is_dir():
-        raise ValueError(f"scope is not a file or directory: {scope}")
-    found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(scope):
-        dirnames[:] = sorted(name for name in dirnames if name not in {".", ".."})
-        for name in sorted(filenames):
-            if not name.endswith(".ouro"):
-                continue
-            rel = _posix_rel(root, Path(dirpath) / name)
-            if _clippy_keep(rel, fixtures):
-                found.append(rel)
-    return found
-
-
-def _collect_clippy_files(argv: Sequence[str]) -> list[str]:
-    fixtures = _has_flag(argv, "--include-fixtures")
-    scopes = _flag_values(argv, "--scope") or list(_DEFAULT_SCOPES)
-    source_root = _option_or(argv, "--source-root", ".")
-    root = ROOT.resolve()
-    source = Path(source_root)
-    if not source.is_absolute():
-        source = (root / source).resolve()
-    files: list[str] = []
-    for scope in scopes:
-        path = Path(scope)
-        if not path.is_absolute():
-            path = root / path
-        files.extend(_collect_scope(root, path, fixtures))
-    unique = sorted(dict.fromkeys(files))
-    kept = [item for item in unique if (root / item).resolve().is_relative_to(source)]
-    if not kept:
-        raise ValueError("native quality inventory failed: selected no source files")
-    return kept
-
-
-def _option_or(argv: Sequence[str], name: str, fallback: str) -> str:
-    values = _flag_values(argv, name)
-    return values[-1] if values else fallback
-
-
-def _without_outputs(argv: Sequence[str]) -> list[str]:
-    skip = {"--report", "--sarif"}
-    out: list[str] = []
-    pending = False
-    for item in argv:
-        if pending:
-            pending = False
-            continue
-        if item in skip:
-            pending = True
-            continue
-        if item.startswith("--report=") or item.startswith("--sarif="):
-            continue
-        out.append(item)
-    return out
-
-
-def _finding_sort_key(finding: dict[str, Any]) -> tuple[str, int, int, str]:
-    return (str(finding.get("path", "")), int(finding.get("line", 1) or 1),
-            int(finding.get("column", 1) or 1), str(finding.get("rule_id", "")))
-
-
-def _merge_reports(parts: list[dict[str, Any]], *, report: Path, sarif: Path,
-                   profile: str, warn_only: bool, source_root: str,
-                   scopes: list[str]) -> tuple[dict[str, Any], int]:
-    findings: list[dict[str, Any]] = []
-    issues: list[str] = []
-    files = 0
-    family_count = 0
-    rule_count = 0
-    for part in parts:
-        part_findings = part.get("findings", [])
-        part_issues = part.get("validation_issues", [])
-        if not isinstance(part_findings, list) or not isinstance(part_issues, list):
-            raise ValueError("shard report is missing findings or validation_issues")
-        findings.extend(item for item in part_findings if isinstance(item, dict))
-        issues.extend(str(item) for item in part_issues)
-        files += int(part.get("files_scanned", 0) or 0)
-        family_count = max(family_count, int(part.get("family_count", 0) or 0))
-        rule_count = max(rule_count, int(part.get("rule_count", 0) or 0))
-    findings.sort(key=_finding_sort_key)
-    visible = [item for item in findings if not item.get("suppressed_by")]
-    blocking = [item for item in findings
-                if str(item.get("severity", "")) in {"deny", "fatal"}
-                and not item.get("suppressed_by")]
-    fatal = any(str(item.get("severity", "")) == "fatal"
-                or str(item.get("severity", "")) not in
-                {"allow", "info", "warn", "deny", "fatal"}
-                for item in findings)
+def _verdict(findings: list[dict], issues: list[str], warn_only: bool) -> tuple[int, int, bool, int]:
+    visible = [row for row in findings if row["suppressed_by"] is None]
+    blocking = sum(row["severity"] == "fatal" or (row["severity"] == "deny" and row["suppressed_by"] is None)
+                   for row in findings)
+    fatal = any(row["severity"] == "fatal" for row in findings)
     passed = not blocking and not issues
-    advisory = warn_only and not fatal and not issues
-    payload = {
-        "diagnostics_blocking": len(blocking),
-        "diagnostics_total": len(visible),
-        "family_count": family_count,
-        "findings": findings,
-        "files_scanned": files,
-        "kind": "ouro.clippy-grade-firewall-report.v1",
-        "pass": passed,
-        "profile": profile,
-        "rule_count": rule_count,
-        "scopes": scopes,
-        "source_root": source_root,
-        "validation_issues": issues,
-        "warn_only": warn_only,
-    }
-    report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    sarif_results = []
-    for finding in visible:
-        sarif_results.append({
-            "ruleId": finding.get("rule_id", ""),
-            "level": "error" if finding.get("severity") in {"deny", "fatal"} else "warning",
-            "message": {"text": str(finding.get("message", ""))},
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": str(finding.get("path", ""))},
-                    "region": {
-                        "startLine": int(finding.get("line", 1) or 1),
-                        "startColumn": int(finding.get("column", 1) or 1),
-                    },
-                }
-            }],
-        })
-    sarif.write_text(json.dumps({
-        "version": "2.1.0",
-        "runs": [{
-            "properties": {"sourceRoot": source_root},
-            "results": sarif_results,
-            "tool": {"driver": {"name": "ouro-clippy-grade-firewall"}},
-        }],
-    }, indent=2) + "\n", encoding="utf-8")
-    print(
-        "CLIPPY_GRADE_FIREWALL: "
-        + ("PASS" if passed else "FAIL")
-        + f" profile={profile} files={files} blocking={len(blocking)}"
-        + f" rules={rule_count} report={report.as_posix() if report.is_absolute() else Path(os.path.relpath(report, ROOT)).as_posix()}",
-        flush=True,
-    )
-    return payload, 0 if passed or advisory else 1
+    return len(visible), blocking, passed, int(not passed and (not warn_only or fatal or bool(issues)))
 
 
-def _print_findings(findings: list[dict[str, Any]]) -> None:
-    for finding in findings:
-        if finding.get("suppressed_by"):
-            continue
-        path = finding.get("path", "")
-        line = finding.get("line", 1)
-        column = finding.get("column", 1)
-        code = finding.get("rule_id", "")
-        message = finding.get("message", "")
-        fix = finding.get("fix", "")
-        print(f"{path}:{line}:{column}: {code}: {message}")
-        if fix:
-            print(f"  fix: {fix}")
+def _sarif(findings: list[dict], source_root: str) -> dict:
+    results = [{"ruleId": row["rule_id"], "level": "error" if row["severity"] in {"deny", "fatal"} else "warning",
+                "message": {"text": row["message"] + " Fix: " + row["fix"]},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": row["path"]},
+                                                    "region": {"startLine": row["line"], "startColumn": row["column"]}}}]}
+               for row in findings if row["suppressed_by"] is None]
+    return {"version": "2.1.0", "runs": [{"properties": {"sourceRoot": source_root}, "results": results,
+                                          "tool": {"driver": {"name": "ouro-clippy-grade-firewall"}}}]}
+
+
+def _checked_part(report: Path, sarif: Path, chunk: list[str], scopes: list[str],
+                  result, plan: ScanPlan) -> tuple[list[dict], list[str]]:
+    if result.status != "ok" or type(result.returncode) is not int or result.returncode not in {0, 1}:
+        raise ValueError(f"Shed process {result.status} exit={result.returncode}")
+    data = _load_json(report)
+    if (data.get("kind") != _REPORT_KIND or data.get("profile") != plan.profile
+            or data.get("source_root") != plan.source_root or data.get("warn_only") is not plan.warn_only
+            or data.get("scopes") != scopes or data.get("files") != chunk):
+        raise ValueError("Shed worker report differs from the assigned scan")
+    findings, issues = _findings(data, chunk)
+    total, blocking, passed, status = _verdict(findings, issues, plan.warn_only)
+    counts = {"files_scanned": len(chunk), "family_count": plan.family_count, "rule_count": plan.rule_count,
+              "diagnostics_total": total, "diagnostics_blocking": blocking}
+    if (any(type(data.get(k)) is not int or data[k] != value for k, value in counts.items())
+            or data.get("pass") is not passed or result.returncode != status):
+        raise ValueError("Shed worker counts, verdict or exit status differ from its findings")
+    observed = _load_json(sarif)
+    if (observed != _sarif(findings, plan.source_root) or any(
+            type(position) is not int for row in observed["runs"][0]["results"]
+            for position in row["locations"][0]["physicalLocation"]["region"].values())):
+        raise ValueError("Shed worker SARIF differs from its findings")
+    return findings, issues
+
+
+def _publish_results(plan: ScanPlan, report: Path, sarif: Path, findings: list[dict], issues: list[str]) -> int:
+    findings.sort(key=lambda row: (row["path"], row["line"], row["column"], row["rule_id"]))
+    total, blocked, passed, code = _verdict(findings, issues, plan.warn_only)
+    data = {"kind": _REPORT_KIND, "diagnostics_blocking": blocked, "diagnostics_total": total,
+            "family_count": plan.family_count, "findings": findings, "files_scanned": len(plan.files), "files": plan.files,
+            "pass": passed, "profile": plan.profile, "rule_count": plan.rule_count, "scopes": plan.scopes,
+            "source_root": plan.source_root, "validation_issues": issues, "warn_only": plan.warn_only}
+    for row in findings:
+        if row["suppressed_by"] is None:
+            print(f"{row['path']}:{row['line']}:{row['column']}: {row['severity']}[{row['rule_id']}] "
+                  f"{row['family']}/{row['title']}: {row['message']}\n  fix: {row['fix']}")
+            if row["witness"]:
+                print(f"  witness: {row['witness']}")
+    write_json_atomic(sarif, _sarif(findings, plan.source_root))
+    write_json_atomic(report, data)
+    relative = report.relative_to(ROOT) if report.is_relative_to(ROOT) else report
+    print(f"CLIPPY_GRADE_FIREWALL: {'PASS' if passed else 'FAIL'} profile={plan.profile} files={len(plan.files)} "
+          f"blocking={blocked} rules={plan.rule_count} report={relative.as_posix()}", flush=True)
+    return code
 
 
 def _partition(files: list[str], jobs: int) -> list[list[str]]:
-    jobs = max(1, min(jobs, len(files)))
-    size = (len(files) + jobs - 1) // jobs
-    return [files[index:index + size] for index in range(0, len(files), size)]
+    count = min(len(files), jobs)
+    width, extra = divmod(len(files), count)
+    offsets = [i * width + min(i, extra) for i in range(count + 1)]
+    return [files[start:stop] for start, stop in pairwise(offsets)]
 
 
 def _run_native(executable: Path, argv: Sequence[str], *, timeout_s: float,
@@ -307,24 +228,10 @@ def _run_native(executable: Path, argv: Sequence[str], *, timeout_s: float,
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=native_report_fields)
     if not isinstance(data, dict):
         raise ValueError(f"{path} is not a JSON object")
     return data
-
-
-def _uses_native_clippy_surface(argv: Sequence[str]) -> bool:
-    if _query_mode(argv) or _has_flag(argv, "--print-files"):
-        return True
-    if _has_flag(argv, "--warn-only") or _has_flag(argv, "--include-fixtures"):
-        return True
-    if _has_flag(argv, "--lint-companion"):
-        return True
-    if _flag_values(argv, "--report") or _flag_values(argv, "--sarif"):
-        return True
-    if _flag_values(argv, "--source-root"):
-        return True
-    return False
 
 
 def _run_lint_semantic(argv: Sequence[str], *, timeout_s: float,
@@ -332,10 +239,11 @@ def _run_lint_semantic(argv: Sequence[str], *, timeout_s: float,
     from ourosmith.host import prepare_entry
     from ourosmith.limits import run_limited
 
-    scopes = _flag_values(argv, "--scope")
+    options = _options(argv)
+    scopes = [value for key, value in options if key == "--scope"]
     if not scopes:
         scopes = ["std", "compiler", "tools", "samples"]
-    profile = _option_or(argv, "--profile", "project")
+    profile = dict(options).get("--profile", "project")
     lint = prepare_entry("tools/lint.ouro", "ouro-lint")
     semantic = _firewall_executable()
     env = _native_env()
@@ -347,147 +255,108 @@ def _run_lint_semantic(argv: Sequence[str], *, timeout_s: float,
     )
     sys.stdout.write(result.stdout)
     sys.stderr.write(result.stderr)
-    if result.returncode is None:
-        return 1
-    return int(result.returncode)
+    return _process_exit(result)
 
 
 def _firewall_executable() -> Path:
-    from ourosmith.host import binary, prepare_entry
+    from argparse import Namespace
+    from native_tool_build import verify_published_tool
+    from ourosmith.host import binary, build_config, prepare_entry
 
+    name = "ouro-clippy-grade-firewall"
+    entry = "tools/clippy/main.ouro"
+    directory = build_config().path("c_build_dir")
+    compiler = Path(os.environ.get("OURO_BUILD_TOOL_COMPILER", directory / "ouro1"))
     try:
-        return binary("ouro-clippy-grade-firewall")
-    except FileNotFoundError:
-        env_was = os.environ.get("OURO_REUSE_EXISTING_COMPANION")
-        os.environ["OURO_REUSE_EXISTING_COMPANION"] = "1"
-        try:
-            return prepare_entry("tools/clippy/main.ouro", "ouro-clippy-grade-firewall")
-        finally:
-            if env_was is None:
-                os.environ.pop("OURO_REUSE_EXISTING_COMPANION", None)
-            else:
-                os.environ["OURO_REUSE_EXISTING_COMPANION"] = env_was
+        path = binary(name, directory=directory)
+        verify_published_tool(Namespace(entry=entry, output=directory / name, compiler=compiler, fuel=60000))
+    except (OSError, ValueError, RuntimeError):
+        return prepare_entry(entry, name)
+    return path
+
+
+def _run_report(executable: Path, options: list[tuple[str, str | None]], plan: ScanPlan, jobs: int,
+                timeout_s: float, memory_mb: int) -> int:
+    values = dict(options)
+    report = ROOT / values.get("--report", "_build/quality/clippy-grade-firewall.json")
+    sarif = ROOT / values.get("--sarif", "_build/quality/clippy-grade-firewall.sarif")
+    if report.resolve() == sarif.resolve():
+        raise ValueError("JSON and SARIF require separate output paths")
+    base = _argv([(k, v) for k, v in options if k not in {"--scope", "--report", "--sarif"}])
+    shards = _partition(plan.files, jobs)
+    worker_scopes = [plan.scopes] if len(shards) == 1 else shards
+    covered: set[str] = set()
+    findings: list[dict] = []
+    issues: list[str] = []
+    failed = False
+    with TemporaryDirectory(prefix="ouro-shed-") as directory:
+        def run_shard(index: int, scopes: list[str]):
+            part_report = Path(directory) / f"{index}.json"
+            part_sarif = part_report.with_suffix(".sarif")
+            args = [*base, *(word for path in scopes for word in ("--scope", path)),
+                    "--report", str(part_report), "--sarif", str(part_sarif)]
+            result = _run_native(executable, args, timeout_s=timeout_s, memory_mb=memory_mb)
+            return result, part_report, part_sarif
+
+        with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+            futures = [pool.submit(run_shard, index, scopes) for index, scopes in enumerate(worker_scopes)]
+            for index, (chunk, future) in enumerate(zip(shards, futures, strict=True)):
+                try:
+                    result, part_report, part_sarif = future.result()
+                    sys.stderr.write(result.stderr)
+                    if result.returncode not in {0, 1} or result.status != "ok":
+                        sys.stdout.write(result.stdout)
+                    rows, problems = _checked_part(part_report, part_sarif, chunk, worker_scopes[index], result, plan)
+                    if len(chunk) != len(set(chunk)) or not covered.isdisjoint(chunk):
+                        raise ValueError("duplicate assignment")
+                    covered.update(chunk)
+                    findings.extend(rows)
+                    issues.extend(problems)
+                except (OSError, ValueError) as exc:
+                    print(f"CLIPPY_GRADE_FIREWALL: FAIL shard {index}: {exc}", file=sys.stderr)
+                    failed = True
+    if failed:
+        return 1
+    if covered != set(plan.files):
+        raise ValueError("completed Shed workers do not cover the requested inventory")
+    return _publish_results(plan, report, sarif, findings, issues)
+
+
+def _dispatch(argv: list[str]) -> int:
+    from local_scheduler import MEMORY_ENV, available_memory_mib, bounded_jobs
+
+    options = _options(argv)
+    raw = _argv(options)
+    flags = dict(options)
+    timeout_s = _int_env("OURO_CLIPPY_TIMEOUT_S", 7200, minimum=1, maximum=86400)
+    memory_mb = _int_env("OURO_CLIPPY_MEMORY_MB", 3072, minimum=512, maximum=12288)
+    jobs = bounded_jobs(_int_env("OURO_CLIPPY_JOBS", 2, minimum=1, maximum=4))
+    if MEMORY_ENV in os.environ:
+        jobs = min(jobs, max(1, available_memory_mib() // memory_mb))
+    if flags.keys() <= {"--profile", "--scope"}:
+        return _run_lint_semantic(raw, timeout_s=timeout_s, memory_mb=memory_mb)
+    executable = _firewall_executable()
+    if flags.keys() & {"--list-rules", "--validate-rules", "--lint-companion"}:
+        if "--print-files" in flags:
+            raise ValueError("--print-files requires a scan scope")
+        result = _run_native(executable, raw, timeout_s=timeout_s, memory_mb=memory_mb)
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        return _process_exit(result)
+    args = _argv([(k, v) for k, v in options if k != "--print-files"])
+    plan = _scan_plan(executable, args, options, timeout_s=timeout_s, memory_mb=memory_mb)
+    if "--print-files" in flags:
+        print("\n".join(plan.files))
+        return 0
+    return _run_report(executable, options, plan, jobs, timeout_s, memory_mb)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    raw = list(sys.argv[1:] if argv is None else argv)
-    timeout_s = _int_env("OURO_CLIPPY_TIMEOUT_S", 7200, minimum=1, maximum=86400)
-    memory_mb = _int_env("OURO_CLIPPY_MEMORY_MB", 3072, minimum=512, maximum=12288)
-    from local_scheduler import MEMORY_ENV, available_memory_mib, bounded_jobs
-
-    jobs = bounded_jobs(_int_env("OURO_CLIPPY_JOBS", 2, minimum=1, maximum=3))
-    if MEMORY_ENV in os.environ:
-        jobs = min(jobs, max(1, available_memory_mib() // memory_mb))
-    if not _uses_native_clippy_surface(raw):
-        return _run_lint_semantic(raw, timeout_s=timeout_s, memory_mb=memory_mb)
-    if _has_flag(raw, "--print-files"):
-        if _query_mode(raw):
-            sys.stderr.write(
-                "CLIPPY_GRADE_FIREWALL: FAIL --print-files cannot be combined "
-                "with --list-rules or --validate-rules\n")
-            return 1
-        try:
-            files = _collect_clippy_files(raw)
-        except ValueError as exc:
-            sys.stderr.write(f"CLIPPY_GRADE_FIREWALL: FAIL {exc}\n")
-            return 1
-        sys.stdout.write("\n".join(files) + ("\n" if files else ""))
-        return 0
-    executable = _firewall_executable()
-    if _query_mode(raw) or jobs <= 1 or not _scope_looks_like_tree(raw):
-        result = _run_native(executable, raw, timeout_s=timeout_s, memory_mb=memory_mb)
-        sys.stdout.write(result.stdout)
-        sys.stderr.write(result.stderr)
-        if result.returncode is None:
-            return 1
-        return int(result.returncode)
-
     try:
-        files = _collect_clippy_files(raw)
-    except ValueError as exc:
-        sys.stderr.write(f"CLIPPY_GRADE_FIREWALL: FAIL {exc}\n")
+        return _dispatch(list(sys.argv[1:] if argv is None else argv))
+    except (OSError, ValueError) as exc:
+        print(f"CLIPPY_GRADE_FIREWALL: FAIL {exc}", file=sys.stderr)
         return 1
-    if len(files) <= 1:
-        result = _run_native(executable, raw, timeout_s=timeout_s, memory_mb=memory_mb)
-        sys.stdout.write(result.stdout)
-        sys.stderr.write(result.stderr)
-        if result.returncode is None:
-            return 1
-        return int(result.returncode)
-
-    report = Path(_option_or(raw, "--report", "_build/quality/clippy-grade-firewall.json"))
-    sarif = Path(_option_or(raw, "--sarif", "_build/quality/clippy-grade-firewall.sarif"))
-    if not report.is_absolute():
-        report = ROOT / report
-    if not sarif.is_absolute():
-        sarif = ROOT / sarif
-    profile = _option_or(raw, "--profile", "project")
-    warn_only = _has_flag(raw, "--warn-only")
-    source_root = _option_or(raw, "--source-root", ".")
-    scopes = _flag_values(raw, "--scope") or ["std", "compiler", "tools/analyze", "tools", "samples"]
-    shards = _partition(files, jobs)
-    base = _without_outputs(raw)
-    # Drop original directory scopes so shard file scopes are the inventory.
-    cleaned: list[str] = []
-    skip_value = False
-    for item in base:
-        if skip_value:
-            skip_value = False
-            continue
-        if item == "--scope":
-            skip_value = True
-            continue
-        if item.startswith("--scope="):
-            continue
-        cleaned.append(item)
-
-    def run_shard(index: int, chunk: list[str]):
-        part_report = Path(str(report) + f".part-{index}")
-        part_sarif = Path(str(sarif) + f".part-{index}")
-        part_report.unlink(missing_ok=True)
-        part_sarif.unlink(missing_ok=True)
-        shard_argv = list(cleaned)
-        for path in chunk:
-            shard_argv.extend(["--scope", path])
-        shard_argv.extend(["--report", str(part_report), "--sarif", str(part_sarif)])
-        result = _run_native(executable, shard_argv, timeout_s=timeout_s, memory_mb=memory_mb)
-        return index, chunk, result, part_report
-
-    merged_parts: list[dict[str, Any]] = []
-    findings: list[dict[str, Any]] = []
-    failed = False
-    with ThreadPoolExecutor(max_workers=len(shards)) as pool:
-        futures = [pool.submit(run_shard, index, chunk)
-                   for index, chunk in enumerate(shards)]
-        for future in as_completed(futures):
-            index, chunk, result, part_report = future.result()
-            sys.stderr.write(result.stderr)
-            if result.returncode is None or not part_report.is_file():
-                sys.stderr.write(
-                    "CLIPPY_GRADE_FIREWALL: FAIL shard "
-                    + str(index)
-                    + " did not publish a report for "
-                    + str(len(chunk))
-                    + " files\n"
-                )
-                failed = True
-                continue
-            part = _load_json(part_report)
-            merged_parts.append(part)
-            part_findings = part.get("findings", [])
-            if isinstance(part_findings, list):
-                findings.extend(item for item in part_findings if isinstance(item, dict))
-            if result.returncode not in {0, 1}:
-                failed = True
-    if failed or len(merged_parts) != len(shards):
-        return 1
-    findings.sort(key=_finding_sort_key)
-    _print_findings(findings)
-    _payload, status = _merge_reports(
-        merged_parts, report=report, sarif=sarif, profile=profile,
-        warn_only=warn_only, source_root=source_root, scopes=scopes,
-    )
-    return status
 
 
 if __name__ == "__main__":
