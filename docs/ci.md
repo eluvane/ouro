@@ -1763,11 +1763,12 @@ The public site source lives in `site/`. Hosted Pages use
 with `SITE_BASE=/` and add the hostname to `site/public/CNAME`. GitHub Pages
 must be set to GitHub Actions as the source.
 
-The site overrides `@jqhtml/core`'s Terser plugin to `1.0.0` so its serializer
-can receive the security fixes in `serialize-javascript` 7. The plugin requires
-Node 20, already covered by the site's Node 20.19 minimum. Keep the override
-until upstream updates that dependency; verify lockfile changes with
-`npm ci`, `npm audit`, `npm test`, `npm run lint`, and `npm run build` in `site/`.
+The Vite plugin uses `@jqhtml/parser` 2.3.77 because the documentation relies
+on fixed HTML IDs for navigation. Parser 2.4.5 rejects those IDs. Check the
+documentation links and skip links before removing the override.
+
+Use Node 20.19 or later for the site. Run `npm ci`, `npm audit`, `npm test`,
+`npm run lint`, and `npm run build` in `site/` to verify lockfile changes.
 
 Site controls use regular-weight SVGs from [Phosphor Icons](https://github.com/phosphor-icons/core),
 revision `2b75f3ad12b420c9504ef05df8d2564a28f8500e`. The files in
