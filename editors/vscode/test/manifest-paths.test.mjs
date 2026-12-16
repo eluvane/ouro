@@ -81,10 +81,11 @@ test("the grammar covers the compiler keyword table and contextual forms", async
 		}
 		return null;
 	}
+	const qualifier = "Module.";
 	for (const word of compilerKeywords) {
 		assert.equal(wordAt(word), word);
 		assert.equal(wordAt(`${word}'`), null, word);
-		assert.equal(wordAt(`Module.${word}`, 7), null, word);
+		assert.equal(wordAt(qualifier + word, qualifier.length), null, word);
 	}
 	for (const [source, expected] of [
 		["open Alias in value", "open"],

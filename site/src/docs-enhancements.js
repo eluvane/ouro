@@ -20,30 +20,37 @@ const OURO_TOKENS_RE = new RegExp([
 const TERMINAL_TOKENS_RE = /(?<string>"(?:\\.|[^"\\])*"|'[^']*')|(?<comment>^\s*#[^\r\n]*)|(?<keyword>^(?:git|cd|sh)\b)|(?<option>--[\w-]+)/gmu;
 const REGEXP_SPECIAL_RE = /[.*+?^${}()|[\]\\]/gu;
 
+function token_kind(groups, head, at_declaration_start) {
+  if (groups.keyword === 'static' && !at_declaration_start) {
+    return null;
+  }
+  if (groups.clause) {
+    if (head === 'import' || (groups.clause === 'as' && (head === '#reflect' || head === '#derive'))) {
+      return 'keyword';
+    }
+    return null;
+  }
+  return Object.keys(groups).find((name) => groups[name] !== undefined);
+}
+
 function* code_tokens(source, language) {
-  const pattern = language === 'terminal' ? TERMINAL_TOKENS_RE : OURO_TOKENS_RE;
+  let pattern = OURO_TOKENS_RE;
+  if (language === 'terminal') {
+    pattern = TERMINAL_TOKENS_RE;
+  }
   let head = '';
   let at_declaration_start = true;
   for (const match of source.matchAll(pattern)) {
-    let kind = Object.keys(match.groups).find(
-      (name) => match.groups[name] !== undefined,
-    );
-    if (kind === 'keyword' && match[0] === 'static' && !at_declaration_start) {
-      continue;
-    }
+    const [text] = match;
+    const kind = token_kind(match.groups, head, at_declaration_start);
     if (kind !== 'comment') {
-      at_declaration_start = match[0] === ';' || (kind === 'keyword' && match[0] === 'private');
+      at_declaration_start = text === ';' || match.groups.keyword === 'private';
     }
-    if (kind === 'clause') {
-      if (head !== 'import' && !(match[0] === 'as' && (head === '#reflect' || head === '#derive'))) {
-        continue;
-      }
-      kind = 'keyword';
-    } else if (kind === 'keyword' || match[0] === ';') {
-      head = match[0];
+    if (text === ';' || (kind === 'keyword' && !match.groups.clause)) {
+      head = text;
     }
     if (kind) {
-      yield { kind, index: match.index, text: match[0] };
+      yield { kind, index: match.index, text };
     }
   }
 }
