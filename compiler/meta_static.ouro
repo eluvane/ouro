@@ -120,22 +120,34 @@ private def meta_static_terminated (body : List MetaStaticToken) (initial : Bool
     | Nil => previous | Cons token tail => last tail (source_bytes_equal (meta_static_word token) b";")
     end) body initial;
 
+-- Keep capture first. A leading [] or 0 makes the initial triple match
+-- the bootstrap packer's erased pair marker.
 private inductive MetaStaticOutput : Type :=
-  | MetaStaticOutputOf : List Nat -> Nat -> OriginalCapture -> MetaStaticOutput;
+  | MetaStaticOutputOf : OriginalCapture -> List Nat -> Nat -> MetaStaticOutput;
+
+private def meta_static_copy : Nat -> List Nat -> List Nat -> Pair (List Nat) (List Nat) :=
+  fix copy (count : Nat) (input : List Nat) (output : List Nat) : Pair (List Nat) (List Nat) :=
+    match count with
+    | Z => MkPair (List Nat) (List Nat) output input
+    | S remaining => match input with
+      | Nil => MkPair (List Nat) (List Nat) output input
+      | Cons byte rest => copy remaining rest (Cons Nat byte output)
+      end
+    end;
 
 private def meta_static_emit (end_pos : Nat) : List MetaStaticChange -> Nat -> List Nat -> MetaStaticOutput -> MetaStaticOutput :=
   fix emit_changes (changes : List MetaStaticChange) (position : Nat) (input : List Nat)
       (emission : MetaStaticOutput) : MetaStaticOutput :=
-    let (MetaStaticOutputOf output output_position capture) := emission in match changes with
+    let (MetaStaticOutputOf capture output output_position) := emission in match changes with
     | Nil => let distance := sub end_pos position in
-        MetaStaticOutputOf (source_emit_reversed output (take Nat distance input)) (add distance output_position) capture
+        MetaStaticOutputOf capture (source_emit_reversed output (take Nat distance input)) (add distance output_position)
     | Cons change rest => let (MetaStaticChangeOf first past replacement width) := change in
-        let distance := sub first position in let start := drop Nat distance input in
-        let before := source_emit_reversed output (take Nat distance input) in
+        let distance := sub first position in
+        let (MkPair before start) := meta_static_copy distance input output in
         let after := source_emit_reversed before replacement in let tail := drop Nat (sub past first) start in
         let output_first := add distance output_position in let output_past := add width output_first in
         let captured := original_capture_at capture (MkPair Nat Nat first past) (MkPair Nat Nat output_first output_past) True in
-        emit_changes rest past tail (MetaStaticOutputOf after output_past captured)
+        emit_changes rest past tail (MetaStaticOutputOf captured after output_past)
     end;
 
 def meta_static (retain : Bool) (reg : RecReg) (src : List Nat)
@@ -148,7 +160,7 @@ def meta_static (retain : Bool) (reg : RecReg) (src : List Nat)
         ((fix visit (fuel : Nat) (remaining : List MetaStaticToken) (state : MetaStaticSupply) (from : Nat)
             (input : List Nat) (emission : MetaStaticOutput) (boundary : Bool)
             : Pair (Pair RecReg PrepResult) OriginalCapture :=
-          let (MetaStaticOutputOf output output_position capture) := emission in match fuel with
+          let (MetaStaticOutputOf capture output output_position) := emission in match fuel with
           | Z => record_origin_result reg (PrepErr 44 from) capture | S left => match remaining with
           | Nil => record_origin_result reg (PrepOk (append Nat (reverse_lin Nat output) input)) capture
           | Cons first rest =>
@@ -158,7 +170,8 @@ def meta_static (retain : Bool) (reg : RecReg) (src : List Nat)
                 | Nothing => MkPair (List Nat) (List MetaStaticToken) [] rest end in
               let (MkPair body after) := meta_static_segment head_tail in
               let next := match after with | Nil => size | Cons token _ => meta_static_start token end in
-              let distance := sub position from in let prefix := take Nat distance input in let source := drop Nat distance input in
+              let distance := sub position from in
+              let (MkPair copied source) := meta_static_copy distance input output in
               let tail := drop Nat (sub next position) source in
               let edit := if source_bytes_equal kind b"def" then meta_static_definition state position
                   (meta_static_past first) source body boundary
@@ -167,9 +180,9 @@ def meta_static (retain : Bool) (reg : RecReg) (src : List Nat)
                 else meta_static_other state (Cons MetaStaticToken first body) in
               match edit with | MetaStaticError code offset => record_origin_result reg (PrepErr code offset) capture
               | MetaStaticEditOf later changes =>
-                  let emitted := meta_static_emit next changes position source (MetaStaticOutputOf
-                    (source_emit_reversed output prefix) (add distance output_position) capture) in
+                  let emitted := meta_static_emit next changes position source (MetaStaticOutputOf capture
+                    copied (add distance output_position)) in
                   visit left after later next tail emitted (meta_static_terminated body False)
               end
           end end) (S (length MetaStaticToken tokens)) tokens
-        (MetaStaticSupplyOf 64 (mul 256 1024) (meta_static_stem tokens)) Z src (MetaStaticOutputOf [] 0 initial) True);
+        (MetaStaticSupplyOf 64 (mul 256 1024) (meta_static_stem tokens)) Z src (MetaStaticOutputOf initial [] 0) True);
