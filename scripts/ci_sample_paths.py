@@ -45,8 +45,11 @@ def _inventory(root: Path) -> tuple[dict[str, str], dict[str, set[str]], dict[st
     source = _file(root, INVENTORY).read_text(encoding="utf-8")
     if source.count(CASE_MARKER) != 1:
         raise ValueError("missing sample inventory")
-    body = re.fullmatch(r"\s*\(\[\s*(.+?)\s*\]\s*:\s*List\s+SampleCase\s*\)\s*;\s*",
-                        source.split(CASE_MARKER)[1], re.DOTALL)
+    expression = source.partition(CASE_MARKER)[2].strip()
+    pattern = r"\[(.+)\]"
+    if expression.startswith("("):
+        pattern = rf"\(\s*{pattern}\s*:\s*List\s+SampleCase\s*\)"
+    body = re.fullmatch(pattern + r"\s*;", expression, re.DOTALL)
     if not body:
         raise ValueError("unsupported sample inventory")
     sources: dict[str, str] = {}
@@ -242,7 +245,8 @@ def sample_listing_contract_failures() -> list[str]:
             stdin = 'Just String "samples/alpha.stdin"' if name == "alpha" else "Nothing String"
             rows.append(f'MkSampleCase "{name}" "{entry}" True "" {run} '
                         f'({stdin}) Z (Nothing String) ""')
-        literal = CASE_MARKER + "\n ([" + ", ".join(rows) + "] : List SampleCase);\n"
+        cases = "[" + ", ".join(rows) + "]"
+        literal = f"{CASE_MARKER}\n {cases};\n"
         inventory.write_text(literal, encoding="utf-8")
         (root / "samples/alpha.stdin").touch()
         beta = root / "samples/beta.ouro"
@@ -290,8 +294,10 @@ def sample_listing_contract_failures() -> list[str]:
         files[0].write_text("alpha native\nleft check\n", encoding="utf-8")
         files[1].write_text("beta native\nright check\n", encoding="utf-8")
         try:
-            if not verify_shard_listings(root, files):
-                return ["valid sample inventory did not enable shard routing"]
+            for contents in (f"{CASE_MARKER}\n ({cases} : List SampleCase);\n", literal):
+                inventory.write_text(contents, encoding="utf-8")
+                if not verify_shard_listings(root, files):
+                    return ["valid sample inventory did not enable shard routing"]
         except ValueError as exc:
             return [f"valid native sample listings rejected: {exc}"]
         files[0].write_text("beta native\nleft check\n", encoding="utf-8")
@@ -310,8 +316,7 @@ def sample_listing_contract_failures() -> list[str]:
         golden_option = f'(Just String "{WORKFLOW_STDLIB_GOLDEN}")'
         workflow_row = (f'MkSampleCase "workflow_stdlib" "{WORKFLOW_STDLIB_SOURCE}" True "" True '
                         f'(Nothing String) Z {golden_option} ""')
-        suffix = "] : List SampleCase);"
-        workflow_inventory = literal.replace(suffix, f", {workflow_row}{suffix}")
+        workflow_inventory = literal.replace("];", f", {workflow_row}];")
         inventory.write_text(workflow_inventory, encoding="utf-8")
         workflow_paths = [WORKFLOW_STDLIB_GOLDEN]
         if sample_routes(workflow_paths, root) != {WORKFLOW_STDLIB_GOLDEN: {"samples-1"}}:
@@ -334,9 +339,10 @@ def sample_listing_contract_failures() -> list[str]:
         workflow_golden.unlink()
         if sample_routes(workflow_paths, root):
             return ["a missing workflow golden narrowed validation"]
-        inventory.write_text(literal.replace(" Z ", " (S Z) ", 1), encoding="utf-8")
-        if sample_routes(["samples/alpha.ouro"], root) or verify_shard_listings(root, files):
-            return ["unrecognized sample inventory must use the complete PR profile"]
+        for invalid in (literal.replace(" Z ", " (S Z) ", 1), f"{CASE_MARKER}\n ({cases} : List Nat);\n"):
+            inventory.write_text(invalid, encoding="utf-8")
+            if sample_routes(["samples/alpha.ouro"], root) or verify_shard_listings(root, files):
+                return ["unrecognized sample inventory must use the complete PR profile"]
         try:
             verify_shard_listings(root, (files[0], root / "absent-list.txt"))
         except FileNotFoundError:

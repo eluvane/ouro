@@ -1,4 +1,4 @@
-import "../../tools/clippy/semantic_registry.ouro", "../../compiler/source_spans.ouro",
+import "../../tools/clippy/semantic_registry.ouro", "proof_spans.ouro",
   "../../std/listx.ouro";
 import "nat_paths_subject.ouro" as Subject;
 
@@ -17,9 +17,6 @@ private inductive NpVerdict : Type :=
   | NpFixed : Bool -> NpVerdict | NpBoth : NpVerdict
   | NpUnreachable : NpVerdict | NpUnknown : NpVerdict;
 
-private def np_bare (term : Expr) : Expr :=
-    snd (Maybe (Pair Nat Nat)) Expr (span_peel 8 (Nothing (Pair Nat Nat)) term);
-
 private def np_lookup (scope : NpScope) (name : Nat) : Maybe NpValue :=
     lookup Nat NpValue eq_nat name scope;
 
@@ -32,11 +29,11 @@ private def np_family (unit : ClippySemanticUnit) (name : Nat) (expected : Strin
       eq_nat (sc_decl_kind decl) 2 && cm_decl_visible (cm_entry unit) decl (cm_units unit)
         && prim_string_eq (cm_string intern (sc_decl_module decl)) "std/types.ouro"
         && prim_string_eq (cm_name intern (sc_decl_name decl)) expected
-        && (if let ESort level := np_bare (sc_decl_type decl) then eq_nat level 0 else False)
+        && (if let ESort level := proof_expr_core (sc_decl_type decl) then eq_nat level 0 else False)
     else False;
 
 private def np_nat_type (unit : ClippySemanticUnit) (scope : NpScope) (term : Expr) : Bool :=
-    if let EVar name := np_bare term then
+    if let EVar name := proof_expr_core term then
       if let Just _ := np_lookup scope name then False else np_family unit name "Nat"
     else False;
 
@@ -46,9 +43,9 @@ private def np_signature (unit : ClippySemanticUnit) (api : CmApi) : Bool :=
     let decl : ScDecl := cm_api_decl api in
     if cm_contract_pure contract && eq_nat (cm_api_arity api) 2 && eq_nat (sc_decl_kind decl) 0
         && elem Nat eq_nat role [26,28,32] then
-      if let EPi first _ rest := np_bare (sc_decl_type decl) then
-        if let EPi second _ result := np_bare rest then
-          if let EVar family := np_bare result then
+      if let EPi first _ rest := proof_expr_core (sc_decl_type decl) then
+        if let EPi second _ result := proof_expr_core rest then
+          if let EVar family := proof_expr_core result then
             notb (orb (eq_nat family first) (eq_nat family second))
               && np_family unit family (if eq_nat role 28 then "Nat" else "Bool")
           else False
@@ -59,9 +56,9 @@ private def np_signature (unit : ClippySemanticUnit) (api : CmApi) : Bool :=
 private def np_binary (unit : ClippySemanticUnit) (apis : CmApiIndex) (scope : NpScope)
     (term : Expr) : Maybe NpBinary :=
     let absent : Maybe NpBinary := Nothing NpBinary in
-    if let EApp first right := np_bare term then
-      if let EApp head left := np_bare first then
-        if let EVar name := np_bare head then
+    if let EApp first right := proof_expr_core term then
+      if let EApp head left := proof_expr_core first then
+        if let EVar name := proof_expr_core head then
           if let Just _ := np_lookup scope name then absent
           else if let Just api := cm_api_lookup_global unit name apis then
             if np_signature unit api then
@@ -78,11 +75,11 @@ private def np_value (binary : Expr -> Maybe NpBinary) (scope : NpScope)
     : Nat -> Expr -> Maybe NpValue :=
   fix go (fuel : Nat) (term : Expr) : Maybe NpValue :=
     if let S left := fuel then
-      if let EVar name := np_bare term then np_lookup scope name
+      if let EVar name := proof_expr_core term then np_lookup scope name
       else if let Just call := binary term then
         let (NpBinaryOf role source number) := call in
         if eq_nat role 28 then
-          if let ENat offset := np_bare number then
+          if let ENat offset := proof_expr_core number then
             if leb_nat offset np_limit then
               if let Just old := go left source then
                 let (NpValueOf identity delta) := old in
@@ -112,9 +109,9 @@ private def np_compare (binary : Expr -> Maybe NpBinary) (scope : NpScope) (term
     if let Just call := binary term then
       let (NpBinaryOf role left right) := call in
       if orb (eq_nat role 26) (eq_nat role 32) then
-        if let ENat bound := np_bare right then
+        if let ENat bound := proof_expr_core right then
           maybe_bind NpValue NpCut (np_value binary scope 8 left) (np_threshold role False bound)
-        else if let ENat bound := np_bare left then
+        else if let ENat bound := proof_expr_core left then
           maybe_bind NpValue NpCut (np_value binary scope 8 right) (np_threshold role True bound)
         else Nothing NpCut
       else Nothing NpCut
@@ -181,9 +178,9 @@ private def np_branches (unit : ClippySemanticUnit) (apis : CmApiIndex) (scope :
     if let EIf cond yes no := term then
       np_arms binary scope cond NpTrue yes NpFalse no
     else if let EMatch cond arms := term then
-      if let EBranch pat_a body_a more := np_bare arms then
-        if let EBranch pat_b body_b stop := np_bare more then
-          if let ENoBranch := np_bare stop then
+      if let EBranch pat_a body_a more := proof_expr_core arms then
+        if let EBranch pat_b body_b stop := proof_expr_core more then
+          if let ENoBranch := proof_expr_core stop then
             if let Just first := np_pattern unit apis pat_a then
               if let Just second := np_pattern unit apis pat_b then
                 match first with
@@ -209,7 +206,7 @@ private def np_walk (unit : ClippySemanticUnit) (apis : CmApiIndex)
     : Nat -> Expr -> NpScope -> NpRanges -> List Bool -> NpVerdict :=
   fix go (fuel : Nat) (term : Expr) (scope : NpScope) (ranges : NpRanges) (path : List Bool) : NpVerdict :=
     if let S left := fuel then
-      let expr : Expr := np_bare term in
+      let expr : Expr := proof_expr_core term in
       if let ELet name ann value body := expr then
         if maybe Expr Bool True (np_nat_type unit scope) ann then
           if let Just source := np_value (np_binary unit apis scope) scope 8 value then
@@ -237,8 +234,8 @@ private def np_query (unit : ClippySemanticUnit) (apis : CmApiIndex) (decl : ScD
       if let Just body := sc_decl_body decl then
         (fix parameters (fuel : Nat) (ty : Expr) (value : Expr) (scope : NpScope) : NpVerdict :=
           if let S left := fuel then
-            if let EPi name domain result := np_bare ty then
-              if let ELam binder ann inner := np_bare value then
+            if let EPi name domain result := proof_expr_core ty then
+              if let ELam binder ann inner := proof_expr_core value then
                 if eq_nat name binder && np_nat_type unit scope domain
                     && maybe Expr Bool False (np_nat_type unit scope) ann then
                   -- Each parameter consumes one level. Its ID stays unique along this path.

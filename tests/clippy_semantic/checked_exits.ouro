@@ -1,5 +1,5 @@
 import "../../tools/clippy/semantic_definition.ouro",
-  "../../compiler/source_spans.ouro", "../../std/string.ouro";
+  "proof_spans.ouro", "../../std/string.ouro";
 
 private inductive CeArm : Type :=
   | CeUnknown : CeArm | CeObserved : CeArm | CeSuccess : CeArm;
@@ -9,17 +9,14 @@ private inductive CeOutcome : Type :=
   | CeIncomplete : CeOutcome | CeNoSplitLoss : CeOutcome
   | CeSplitLoss : Nat -> Nat -> Nat -> Nat -> Bool -> Maybe (Pair Nat Nat) -> CeOutcome;
 
-private def ce_core (term : Expr) : Expr :=
-    snd (Maybe (Pair Nat Nat)) Expr (span_peel 8 (Nothing (Pair Nat Nat)) term);
-
 private def ce_bound (ctx : CmContext) (term : Expr) : Maybe ClippyBindingFact :=
-    if let EVar name := ce_core term then cm_binding_lookup name (cm_env ctx)
+    if let EVar name := proof_expr_core term then cm_binding_lookup name (cm_env ctx)
     else Nothing ClippyBindingFact;
 
 private def ce_parameter_type (unit : ClippySemanticUnit) (ctx : CmContext)
     (annotation : Maybe Expr) (kind : Nat) (path spelling : String) : Bool :=
     if let Just ty := annotation then
-      if let EVar name := ce_core ty then
+      if let EVar name := proof_expr_core ty then
         if let Just _ := cm_binding_lookup name (cm_env ctx) then False
         else if let Just decl := cm_global_decl unit name then
           eq_nat (sc_decl_kind decl) kind && prim_string_eq (cm_string (cm_intern unit) (sc_decl_module decl)) path &&
@@ -30,7 +27,7 @@ private def ce_parameter_type (unit : ClippySemanticUnit) (ctx : CmContext)
 
 private def ce_global (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmContext)
     (term : Expr) : Maybe CmApi :=
-    if let EVar name := ce_core term then
+    if let EVar name := proof_expr_core term then
       if let Just _ := cm_binding_lookup name (cm_env ctx) then Nothing CmApi
       else cm_api_lookup_global unit name apis
     else Nothing CmApi;
@@ -52,8 +49,8 @@ private def ce_role (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmCon
 
 private def ce_type_arguments (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmContext)
     (term : Expr) (role arity : Nat) : Bool :=
-    if let EApp prefix result_type := ce_core term then
-      if let EApp callee error_type := ce_core prefix then
+    if let EApp prefix result_type := proof_expr_core term then
+      if let EApp callee error_type := proof_expr_core prefix then
         ce_role unit apis ctx callee role arity &&
           ce_parameter_type unit ctx (Just Expr error_type) 2 "std/fs.ouro" "FsError" &&
           ce_parameter_type unit ctx (Just Expr result_type) 4 "std/string_prims.ouro" "String"
@@ -62,13 +59,13 @@ private def ce_type_arguments (unit : ClippySemanticUnit) (apis : CmApiIndex) (c
 
 private def ce_value_exit (unit : ClippySemanticUnit) (apis : CmApiIndex)
     (ctx : CmContext) (produced : CmValue) (term : Expr) (fresh : Nat) : CeArm :=
-    if let EApp prefix payload := ce_core term then
-      if let EApp pure typ := ce_core prefix then
+    if let EApp prefix payload := proof_expr_core term then
+      if let EApp pure typ := proof_expr_core prefix then
         if ce_role unit apis ctx pure 9 2 && ce_type_arguments unit apis ctx typ 12 2 then
           let propagated : Bool := if let Just binding := ce_bound ctx payload then
               cm_law_same (cm_binding_value binding) produced else False in
-          let success : Bool := if let EApp typed literal := ce_core payload then
-              if let EStr _ := ce_core literal then ce_type_arguments unit apis ctx typed 11 3 else False
+          let success : Bool := if let EApp typed literal := proof_expr_core payload then
+              if let EStr _ := proof_expr_core literal then ce_type_arguments unit apis ctx typed 11 3 else False
             else False in
           if propagated || success then
             -- Both arms inherit the original bindings. Observations belong to one arm.
@@ -113,7 +110,7 @@ private def ce_exit (unit : ClippySemanticUnit) (apis : CmApiIndex) (produced : 
     : Nat -> CmContext -> CmState -> Expr -> CeArm :=
   fix visit (fuel : Nat) (ctx : CmContext) (state : CmState) (term : Expr) : CeArm := match fuel with
     | Z => CeUnknown
-    | S less => let core : Expr := ce_core term in
+    | S less => let core : Expr := proof_expr_core term in
         if let ELet name ann rhs body := core then
           if let Just _ := ann then CeUnknown
           else if let Just binding := ce_bound ctx rhs then
@@ -123,9 +120,9 @@ private def ce_exit (unit : ClippySemanticUnit) (apis : CmApiIndex) (produced : 
         else if let EMatch subject arms := core then
           if let Just binding := ce_bound ctx subject then
             if cm_law_same produced (cm_binding_value binding) then
-              if let EBranch first first_body more := ce_core arms then
-                if let EBranch second second_body tail := ce_core more then
-                  if let ENoBranch := ce_core tail then
+              if let EBranch first first_body more := proof_expr_core arms then
+                if let EBranch second second_body tail := proof_expr_core more then
+                  if let ENoBranch := proof_expr_core tail then
                     let a : Nat := ce_case_role unit apis ctx produced first first_body state in
                     let b : Nat := ce_case_role unit apis ctx produced second second_body state in
                     if (eq_nat a 10 && eq_nat b 11) || (eq_nat a 11 && eq_nat b 10) then CeObserved else CeUnknown
@@ -139,11 +136,11 @@ private def ce_exit (unit : ClippySemanticUnit) (apis : CmApiIndex) (produced : 
 
 private def ce_split (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmContext)
     (produced : CmValue) (guard_id : Nat) (state : CmState) (term : Expr) : CeOutcome :=
-    if let EIf condition yes no := ce_core term then
+    if let EIf condition yes no := proof_expr_core term then
       if let Just tested := ce_bound ctx condition then
         if eq_nat (cm_binding_id tested) guard_id then
           let witness (side : Bool) (arm : Expr) : CeOutcome :=
-            let (MkPair span _) := span_peel 8 (Nothing (Pair Nat Nat)) arm in
+            let (MkPair span _) := proof_peel_spans arm in
             CeSplitLoss (sc_decl_module (cm_owner ctx)) (sc_decl_name (cm_owner ctx))
               (cm_value_id produced) guard_id side span in
           match ce_exit unit apis produced 8 ctx state yes, ce_exit unit apis produced 8 ctx state no with
@@ -159,7 +156,7 @@ private def ce_split (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmCo
 
 private def ce_action (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmContext)
     (path_id : Nat) (action : Expr) : Bool :=
-    if let EApp callee arg := ce_core action then
+    if let EApp callee arg := proof_expr_core action then
       if let Just api := ce_global unit apis ctx callee then
         if let Just binding := ce_bound ctx arg then
           -- An empty path reaches Left before filesystem access for this API.
@@ -177,7 +174,7 @@ private def ce_do (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmConte
     if let Cons first other := statements then
       if let Cons tail rest := other then
         if nullb Expr rest then
-          if let EDoBind name action := ce_core first then
+          if let EDoBind name action := proof_expr_core first then
             if ce_action unit apis ctx path_id action then
               match cm_visit unit apis 32 ctx False False action state with
               | Left _ => CeIncomplete
@@ -198,7 +195,7 @@ private def ce_do (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmConte
 private def ce_definition (unit : ClippySemanticUnit) (apis : CmApiIndex) (decl : ScDecl) : CeOutcome :=
     let ctx : CmContext := CmContextOf decl [] 0 False (Nothing Nat) False False 0 in
     let result_type : Bool := if let Right typ := sc_type_result 8 (sc_decl_type decl) then
-        if let EApp io payload := ce_core typ then ce_role unit apis ctx io 14 1 &&
+        if let EApp io payload := proof_expr_core typ then ce_role unit apis ctx io 14 1 &&
           ce_type_arguments unit apis ctx payload 12 2 else False
       else False in
     let eligible : Bool := if let Just api := cm_api_lookup_global unit (sc_decl_name decl) apis then
@@ -207,15 +204,15 @@ private def ce_definition (unit : ClippySemanticUnit) (apis : CmApiIndex) (decl 
       else False in
     if eligible && result_type then
       if let Just body := sc_decl_body decl then
-        if let ELam path path_type rest := ce_core body then
+        if let ELam path path_type rest := proof_expr_core body then
           if ce_parameter_type unit ctx path_type 4 "std/string_prims.ouro" "String" then
             let path_id : Nat := cm_fresh cm_state0 in
             let (MkPair paths next) := cm_bind path (cm_local_value path_id 0) ctx cm_state0 in
-            if let ELam flag flag_type tail := ce_core rest then
+            if let ELam flag flag_type tail := proof_expr_core rest then
               if ce_parameter_type unit paths flag_type 2 "std/types.ouro" "Bool" then
                 let guard_id : Nat := cm_fresh next in
                 let (MkPair scope start) := cm_bind flag (cm_local_value guard_id 0) paths next in
-                if let EDo statements := ce_core tail then ce_do unit apis scope path_id guard_id start statements
+                if let EDo statements := proof_expr_core tail then ce_do unit apis scope path_id guard_id start statements
                 else CeIncomplete
               else CeIncomplete
             else CeIncomplete

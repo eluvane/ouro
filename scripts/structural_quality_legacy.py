@@ -1350,9 +1350,14 @@ def boundaries(root, paths):
 
 
 def encoded_symbol_names(tokens):
-    """Ouro's interned symbol literals use ASCII Nat lists, like string roots."""
+    """Collect ASCII identifiers encoded as byte strings or numeric lists."""
     names = set()
     for index, token in enumerate(tokens):
+        if token.value.startswith('b"'):
+            name = re.sub(r'\\x([0-9A-Fa-f]{2})', lambda match: chr(int(match[1], 16)), token.value[2:-1])
+            if IDENT.fullmatch(name):
+                names.add(name)
+            continue
         if token.value != '[':
             continue
         codes = []
