@@ -1,6 +1,7 @@
 -- Small process/CLI helpers are wrappers over std/io and std/args.
 
 import "args.ouro", "format.ouro", "io.ouro";
+import "utf8_scalar.ouro" as Utf8 exposing (utf8_prefix_width);
 
 inductive ProcessError : Type :=
   | ProcessFailed : String -> Nat -> String -> ProcessError;
@@ -223,11 +224,10 @@ def process_run_captured_bounded_with_input (limits : ProcessCaptureLimits) (com
     : IO (Either ProcessCaptureError ProcessCaptureResult) := match process_capture_limits_error limits with
     | Just field => io_pure (Either ProcessCaptureError ProcessCaptureResult)
         (Left ProcessCaptureError ProcessCaptureResult (ProcessCaptureInvalidLimits field))
-    | Nothing => io_bind (Pair(Nat, Pair(Nat, Pair(Nat, Pair String String))))
-        (Either ProcessCaptureError ProcessCaptureResult)
-        (prim_process_capture_bounded command arguments (process_capture_request limits input))
-        (fun (reply : Pair Nat (Pair Nat (Pair Nat (Pair String String)))) =>
-          io_pure(Either ProcessCaptureError ProcessCaptureResult, process_capture_decode_checked limits reply)) end;
+    | Nothing =>
+        do let! reply := prim_process_capture_bounded command arguments (process_capture_request limits input);
+           io_pure(Either ProcessCaptureError ProcessCaptureResult, process_capture_decode_checked limits reply)
+    end;
 
 def process_run_captured_bounded (limits : ProcessCaptureLimits) (command : String) (arguments : List String)
     : IO (Either ProcessCaptureError ProcessCaptureResult) :=
@@ -242,45 +242,24 @@ def process_directory_continuation (code : Nat) : Bool := andb(leb_nat 128 code,
 def process_directory_utf8_valid : List Nat -> Bool :=
   fix valid (bytes : List Nat) : Bool := match bytes with
     | Nil => True
-    | Cons first rest => match ltb_nat first 128 with
-      | True => valid rest
-      | False => match andb(leb_nat 194 first, leb_nat first 223) with
-        | True => match rest with
+    | Cons first rest => if ltb_nat first 128 then valid rest else match rest with
+      | Nil => False
+      | Cons second tail =>
+        let width : Nat := Utf8.utf8_prefix_width first second in
+        if eq_nat width 2 then valid tail
+        else if eq_nat width Z then False
+        else match tail with
           | Nil => False
-          | Cons second tail => andb(process_directory_continuation second, valid tail)
-          end
-        | False => match andb(leb_nat 224 first, leb_nat first 239) with
-          | True => match rest with
-            | Nil => False
-            | Cons second tail => match tail with
-              | Nil => False
-              | Cons third more =>
-                  let low : Nat := if eq_nat first 224 then 160 else 128 in
-                  let high : Nat := if eq_nat first 237 then 159 else 191 in
-                  andb(andb(leb_nat low second, leb_nat second high),
-                    andb(process_directory_continuation third, valid more))
-              end
-            end
-          | False => match andb(leb_nat 240 first, leb_nat first 244) with
-            | False => False
-            | True => match rest with
-              | Nil => False
-              | Cons second tail => match tail with
+          | Cons third after_third =>
+            if process_directory_continuation third then
+              if eq_nat width 3 then valid after_third
+              else match after_third with
                 | Nil => False
-                | Cons third last => match last with
-                  | Nil => False
-                  | Cons fourth more =>
-                      let low : Nat := if eq_nat first 240 then 144 else 128 in
-                      let high : Nat := if eq_nat first 244 then 143 else 191 in
-                      andb(andb(leb_nat low second, leb_nat second high),
-                        andb(process_directory_continuation third,
-                          andb(process_directory_continuation fourth, valid more)))
-                  end
+                | Cons fourth after_fourth =>
+                  if process_directory_continuation fourth then valid after_fourth else False
                 end
-              end
-            end
+            else False
           end
-        end
       end
     end;
 
@@ -329,12 +308,10 @@ def process_run_captured_bounded_at_with_input (limits : ProcessCaptureLimits) (
       | Just field => io_pure (Either ProcessDirectoryError ProcessCaptureResult)
           (Left ProcessDirectoryError ProcessCaptureResult
             (ProcessDirectoryCapture (ProcessCaptureInvalidLimits field)))
-      | Nothing => io_bind (Pair(Nat, Pair(Nat, Pair(Nat, Pair String String))))
-          (Either ProcessDirectoryError ProcessCaptureResult)
-          (prim_process_capture_bounded_at command arguments checked (process_capture_request limits input))
-          (fun (reply : Pair Nat (Pair Nat (Pair Nat (Pair String String)))) =>
-            io_pure (Either ProcessDirectoryError ProcessCaptureResult)
-              (process_directory_result (process_capture_decode_checked limits reply)))
+      | Nothing =>
+          do let! reply := prim_process_capture_bounded_at command arguments checked (process_capture_request limits input);
+             io_pure (Either ProcessDirectoryError ProcessCaptureResult)
+               (process_directory_result (process_capture_decode_checked limits reply))
       end
     end;
 

@@ -72,6 +72,10 @@ def dump(tables, typ=TABLE):
     return [len(tables) + 1, *entries, *PRIOR, len(tables), *emissions]
 
 
+def snapshot(tokens):
+    return HEADER + " ".join(map(str, tokens)).encode("ascii") + b" \n"
+
+
 class ObservationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -79,7 +83,7 @@ class ObservationTests(unittest.TestCase):
         self.path = Path(temporary.name) / "observations.checked"
 
     def write(self, tokens):
-        self.path.write_bytes(HEADER + " ".join(map(str, tokens)).encode("ascii") + b" \n")
+        self.path.write_bytes(snapshot(tokens))
 
     def test_reads_real_table_prefix_and_returns_source_order(self):
         observed = list(map(int, (
@@ -191,6 +195,56 @@ class ObservationTests(unittest.TestCase):
         ):
             with self.subTest(prefix=tokens[:10]), self.assertRaises(ValueError):
                 self.write(tokens)
+                read_rows(self.path, ["row"], 1)
+
+    def test_counts_and_trailing_emissions_cannot_hide_a_different_body(self):
+        body = table([[1]])
+        entries = [2, *entry("row", body), *PRIOR]
+        expected = emitted("row", body)
+        changed = emitted("row", table([[]]))
+        for middle in ([], [0], [2], [99], [1, *changed], [2, *changed], [1, *expected]):
+            with self.subTest(middle=middle[:5]), self.assertRaises(ValueError):
+                self.write([*entries, *middle, *expected])
+                read_rows(self.path, ["row"], 1)
+
+    def test_imported_declarations_and_emissions(self):
+        sort = [1, 0]
+        arrow = [2, *NAT, *NAT]
+        family = [1, *name("Nat"), *name("Nat"), 0, 0, 0, 2, *name("Z"), *NAT, *name("S"), *arrow]
+        role = [3, 0, *name("Nat"), 0, 0, *sort, 2, *NAT, *arrow]
+        string = [2, *name("String"), *sort, 0, *name("ouro.string"), 0, 0, 0]
+        external = [2, *name("host"), *arrow, 1, 0, 0, *name("test.dll"), *name("call"),
+                    3, 0, *name("U32"), 1, *NAT, 2, *arrow, 1, 0, *name("U32"), 1]
+        case = [9, *name("Nat"), 0, 2, 0, 1, 3, *NAT, *NAT]
+        branches = [2, *ZERO, 3, *NAT, 0, 0]
+        worker = [10, 0, 1, *arrow, 3, *NAT, 5, *case, *case, 0, 0, *branches, *branches, *NAT, 0, 0]
+        literal = [12, *name("String"), 3, 65, 0, 255]
+        body = table([[1]])
+        self.write([7, *entry("row", body), *entry("text", literal, [6, *name("String")]),
+                    *entry("pred", worker, arrow), *external, *string, *role, *family,
+                    3, *emitted("pred", worker), *emitted("text", literal), *emitted("row", body)])
+        self.assertEqual(read_rows(self.path, ["row"], 1), [((1,),)])
+
+    def test_imported_emissions_must_match_their_definitions(self):
+        body = table([[1]])
+        entries = [3, *entry("row", body), *entry("first", ZERO, NAT), *entry("second", ZERO, NAT)]
+        for prefix in ([2, *emitted("unknown", ZERO)], [2, *emitted("first", nat(1))],
+                       [3, *emitted("first", ZERO), *emitted("first", ZERO)]):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                self.write([*entries, *prefix, *emitted("row", body)])
+                read_rows(self.path, ["row"], 1)
+
+    def test_imported_terms_are_iterative_and_framed(self):
+        body = table([[]])
+        deep = nat(3500)
+        prefix = [2, *entry("row", body)]
+        tail = emitted("row", body)
+        self.write([*prefix, *entry("large", deep, NAT), 2, *emitted("large", deep), *tail])
+        self.assertEqual(read_rows(self.path, ["row"], 1), [((),)])
+        wrong_count = [9, *name("Nat"), 0, 2, 0, 1, 3, *NAT, *NAT, *ZERO, 1, *ZERO]
+        for broken in ([11], [4, *SUCC], [6, 999999], wrong_count):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                self.write([*prefix, *entry("large", broken, NAT), 2, *emitted("large", broken), *tail])
                 read_rows(self.path, ["row"], 1)
 
     def test_snapshot_framing_applies_to_the_whole_file(self):

@@ -1,23 +1,79 @@
 -- Token-level helpers shared by the line-oriented analyzer extractor.
 
-import "model.ouro";
+import "../../compiler/source_text.ouro", "../../compiler/token.ouro";
+import "../../std/char.ouro" as Chars exposing (ch_semi);
 
 
 def codes_contains (pat : List Nat) : List Nat -> Bool := fix codes_contains (cs : List Nat) : Bool :=
     is_prefix Nat eq_nat pat cs ||
       (match cs with | Nil => False | Cons _ rest => codes_contains rest end);
 
-def codes_start_word (word : List Nat) (cs : List Nat) : Bool :=
-  is_prefix Nat eq_nat word cs && (match drop Nat (length Nat word) cs with
-    | Nil => True
-    | Cons c _ => notb (is_ident_cont c)
-    end);
+def codes_start_word : List Nat -> List Nat -> Bool := source_word_at;
 
 def codes_has (want : Nat) : List Nat -> Bool := elem Nat eq_nat want;
 
-def kw_import_cs : List Nat := [105, 109, 112, 111, 114, 116];
-def kw_def_cs : List Nat := [100, 101, 102];
-def kw_axiom_cs : List Nat := [97, 120, 105, 111, 109];
-def kw_inductive_cs : List Nat := [105, 110, 100, 117, 99, 116, 105, 118, 101];
-def kw_record_cs : List Nat := [114, 101, 99, 111, 114, 100];
-def kw_effect_cs : List Nat := [101, 102, 102, 101, 99, 116];
+inductive AnalyzeDeclContext : Type :=
+  | AnalyzeBoundary : AnalyzeDeclContext
+  | AnalyzePrivate : AnalyzeDeclContext
+  | AnalyzeStatic : Bool -> AnalyzeDeclContext
+  | AnalyzeBody : AnalyzeDeclContext;
+
+private def analyze_after_static (previous : AnalyzeDeclContext) : AnalyzeDeclContext := match previous with
+  | AnalyzeBoundary => AnalyzeStatic False | AnalyzePrivate => AnalyzeStatic True
+  | AnalyzeStatic _ | AnalyzeBody => AnalyzeBody
+  end;
+
+def analyze_private_head (context : AnalyzeDeclContext) : Bool := match context with
+  | AnalyzePrivate => True | AnalyzeStatic hidden => hidden | AnalyzeBoundary | AnalyzeBody => False
+  end;
+
+def analyze_static_head (context : AnalyzeDeclContext) : Bool :=
+  if let AnalyzeStatic _ := context then True else False;
+
+private def analyze_def_follows (after_word : List Nat) (rows : List (Pair (List Nat) (List Nat))) : Bool :=
+  (fix follows (remaining : List (Pair (List Nat) (List Nat))) (text : List Nat) : Bool :=
+    let next := source_skip_ws text in
+    if nullb Nat next then match remaining with
+      | Nil => False | Cons row rest => let (MkPair _ raw) := row in follows rest raw
+      end
+    else source_word_at token_kw_chars_def next) rows after_word;
+
+def analyze_line_head (previous : AnalyzeDeclContext) (code raw : List Nat)
+    (rows : List (Pair (List Nat) (List Nat))) : Pair AnalyzeDeclContext (List Nat) :=
+  let trimmed := drop_while Nat source_is_ws code in
+  let hidden := source_word_at token_kw_chars_private trimmed in
+  let context := if hidden then AnalyzePrivate else previous in
+  let text := if hidden then drop_while Nat source_is_ws (source_drop_prefix token_kw_chars_private trimmed)
+              else trimmed in
+  if source_word_at token_kw_chars_static text then
+    let tail := drop_while Nat source_is_ws (source_drop_prefix token_kw_chars_static text) in
+    let offset := sub (length Nat code) (length Nat text) in
+    if analyze_def_follows (source_drop_prefix token_kw_chars_static (drop Nat offset raw)) rows then
+      let before := if hidden || all Nat source_is_ws (take Nat offset raw) then context else AnalyzeBody in
+      let after := analyze_after_static before in
+      if source_word_at token_kw_chars_def tail then MkPair AnalyzeDeclContext (List Nat) after tail
+      else if analyze_static_head after then MkPair AnalyzeDeclContext (List Nat) after tail
+      else MkPair AnalyzeDeclContext (List Nat) before text
+    else MkPair AnalyzeDeclContext (List Nat) context text
+  else MkPair AnalyzeDeclContext (List Nat) context text;
+
+-- Before def, the previous token distinguishes the static modifier from an
+-- identifier. A masked literal is still the previous operand.
+def analyze_context_after (initial : AnalyzeDeclContext) (masked raw : List Nat) : AnalyzeDeclContext :=
+  (fix scan (code : List Nat) (source : List Nat) (previous : AnalyzeDeclContext) (inside_word : Bool)
+      : AnalyzeDeclContext := match code with
+    | Nil => previous
+    | Cons c rest => match source with
+        | Nil => previous
+        | Cons original more =>
+          if source_is_comment_after_head c rest then previous
+          else if source_is_ws c then scan rest more (if source_is_ws original then previous else AnalyzeBody) False
+          else if source_is_ident_char c then
+            if inside_word then scan rest more previous True
+            else let next := if source_word_at token_kw_chars_private code then AnalyzePrivate
+                             else if source_word_at token_kw_chars_static code then analyze_after_static previous
+                             else AnalyzeBody in
+              scan rest more next True
+          else scan rest more (if eq_nat c Chars.ch_semi then AnalyzeBoundary else AnalyzeBody) False
+        end
+    end) masked raw initial False;

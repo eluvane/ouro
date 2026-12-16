@@ -555,9 +555,15 @@ def format_skeleton_line(line: str) -> str:
     return "\n" if line.endswith("\n") else ""
 
 
+class DefinitionRegion(NamedTuple):
+    lines: range
+    static_context: tuple[int, ...] = ()
+
+
 class SkeletonRegions(NamedTuple):
     imports: list[range]
-    definitions: list[range]
+    definitions: list[DefinitionRegion]
+    multiline_literals: list[range]
 
 
 class ArchitectureSkeletonInput(NamedTuple):
@@ -576,32 +582,52 @@ class SkeletonInput(NamedTuple):
 
 
 def skeleton_regions(text: str, line_filter) -> SkeletonRegions:
-    regions = SkeletonRegions([], [])
+    regions = SkeletonRegions([], [], [])
     if line_filter in (skeleton_line, local_skeleton_line, format_skeleton_line):
-        from api_baseline_regen import signature_at
+        from api_baseline_regen import signature_at, static_def_at
         from structural_quality import lex
 
         tokens, _comments = lex(text, "ouro")
         forms = {"import", "def", "axiom", "inductive", "record", "effect", "open"}
-        starts = [index for index, token in enumerate(tokens)
-                  if token.value in forms and (index == 0 or tokens[index - 1].value != ".")]
+        keywords = [index for index, token in enumerate(tokens)
+                    if token.value in forms and (index == 0 or tokens[index - 1].value != ".")]
+        starts = []
+        for keyword in keywords:
+            start = keyword - 1 if keyword and static_def_at(tokens, keyword - 1) else keyword
+            if tokens[keyword].value in {"def", "record"} and start and tokens[start - 1].value == "private":
+                start -= 1
+            starts.append(start)
         ends = [*starts[1:], len(tokens)] if starts else []
-        for start, past in zip(starts, ends, strict=True):
-            first, last = tokens[start], tokens[past - 1]
-            if first.value == "import":
+        for start, keyword, past in zip(starts, keywords, ends, strict=True):
+            first, form, last = tokens[start], tokens[keyword].value, tokens[past - 1]
+            if form == "import":
                 # Keep the entire declaration region, including comments and
                 # malformed tails; the analyzer still owns its syntax errors.
                 finish_line = first.line + text.count("\n", first.start, last.end)
                 regions.imports.append(range(first.line, finish_line + 1))
-            elif first.value == "record" and line_filter != skeleton_line:
-                regions.definitions.append(range(first.line, last.line + 1))
-            elif first.value == "def" and line_filter != skeleton_line:
+            elif form == "record" and line_filter != skeleton_line:
+                regions.definitions.append(DefinitionRegion(range(first.line, last.line + 1)))
+            elif form == "def" and line_filter != skeleton_line:
                 try:
-                    _signature, finish_line = signature_at(tokens, start, "analyzer input")
+                    signature_start = start + 1 if first.value == "private" else start
+                    _signature, finish_line = signature_at(tokens, signature_start, "analyzer input")
                 except ValueError:
                     # Preserve malformed headers for native diagnostics too.
                     finish_line = first.line + text.count("\n", first.start, last.end)
-                regions.definitions.append(range(first.line, finish_line + 1))
+                context = ()
+                if keyword and tokens[keyword - 1].value == "static":
+                    # The preceding token determines whether static modifies def or ends an expression.
+                    context = tuple(token.line for token in tokens[max(0, keyword - 2):keyword])
+                regions.definitions.append(DefinitionRegion(range(first.line, finish_line + 1), context))
+        if any(region.static_context for region in regions.definitions):
+            for token in tokens:
+                count = token.value.count("\n")
+                if count:
+                    # A retained boundary can share a line with the end of a multiline literal.
+                    first_line = token.line
+                    if regions.multiline_literals and first_line in regions.multiline_literals[-1]:
+                        first_line = regions.multiline_literals.pop().start
+                    regions.multiline_literals.append(range(first_line, token.line + count + 1))
     return regions
 
 
@@ -611,8 +637,13 @@ def render_skeleton(lines: list[str], line_filter, regions: SkeletonRegions) -> 
     if line_filter != format_skeleton_line:
         for region in regions.imports:
             kept_lines.update(region)
-    for region in regions.definitions:
-        if any(filtered[line - 1].rstrip("\r\n") for line in region):
+    for definition in regions.definitions:
+        if ((line_filter == local_skeleton_line and definition.static_context)
+                or any(filtered[line - 1].rstrip("\r\n") for line in definition.lines)):
+            kept_lines.update(definition.lines)
+            kept_lines.update(definition.static_context)
+    for region in regions.multiline_literals:
+        if any(line in kept_lines or filtered[line - 1].rstrip("\r\n") for line in region):
             kept_lines.update(region)
     return "".join(line if index in kept_lines else filtered[index - 1]
                    for index, line in enumerate(lines, 1))
@@ -640,7 +671,7 @@ def write_skeleton_file(source: Path, target: Path, line_filter, *,
             lines = text.splitlines(keepends=True)
             if (line_filter == skeleton_line and architecture_input is not None
                     and hashlib.sha256(data).digest() == architecture_input.digest):
-                regions = SkeletonRegions(architecture_input.imports, [])
+                regions = SkeletonRegions(architecture_input.imports, [], [])
             else:
                 regions = skeleton_regions(text, line_filter)
             snapshot = SkeletonInput(data, regions, lines)
@@ -899,6 +930,9 @@ def header_skeleton_self_test() -> int:
     record = "record Datum : Type where\n  number : Nat;\nend;\n"
     assert source_skeleton(record, local_skeleton_line) == record
     assert source_skeleton(record, format_skeleton_line) == "\n" * 3
+    assert source_skeleton("def use : Nat :=\n  static\n", local_skeleton_line) == "def use : Nat :=\n\n"
+    imported = 'import "dep.ouro";\nprivate -- internal\n static -- computed\n def hidden := 9;\n'
+    assert source_skeleton(imported, skeleton_line) == 'import "dep.ouro";\n\n\n\n'
     for line, expected in (
         ("", ""), ("body\n", "\n"), ("body ", "body "), ("body \n", "body \n"),
         ("body\r\n", "body\r\n"), ("body\r", "body\r"), ("\tbody\n", "\tbody\n"),
@@ -912,6 +946,8 @@ def header_skeleton_self_test() -> int:
         "def defaulted (x : Nat := 30)\n    : Nat :=\n",
         'def quoted : Eq String r#"left\ndef hidden := text\nright"# :=\n',
         "def one_line : Nat := 0;\n",
+        "static def table : Nat :=\n",
+        "static -- constant\n    def table : Nat :=\n",
     ]
     checked = 0
     for newline in ("\n", "\r\n"):
@@ -928,7 +964,18 @@ def header_skeleton_self_test() -> int:
             assert retained == original
             assert hash_text(retained[0]) == hash_text(original[0])
             checked += 1
-        for header_template in ("def\tcontinued (x : Nat)\n    : Nat :=\n",
+        for before, declaration in (
+            ("def first : Nat :=\n  0;\n", "static def computed : Nat := 1;\n"),
+            ('def label : String :=\n  r#"label\n; private static def fake := 2;"#;\n',
+             "static def computed : Nat := 1;\n"),
+            ("", "private -- internal\n static -- computed\n def hidden := 9;\n"),
+            ("def static : Nat := 9;\ndef prior :=\n  static\n", "def next : Nat := prior;\n"),
+        ):
+            source = (before + declaration).replace("\n", newline)
+            assert source_skeleton(source, local_skeleton_line) == source
+            checked += 1
+        for header_template in ("static def table\n\t: Nat :=\n",
+                       "def\tcontinued (x : Nat)\n    : Nat :=\n",
                        "def continued (x : Nat)\n\t: Nat :=\n",
                        "def continued (x : Nat) \n    : Nat :=\n"):
             header = header_template.replace("\n", newline)

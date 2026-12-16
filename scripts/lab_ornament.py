@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from lab_syntax import Cursor, Term
+from lab_syntax import Cursor, Term, definition_heads
 from structural_quality import IDENT, lex
 
 if TYPE_CHECKING:
@@ -67,13 +67,8 @@ def _read(source: str, name: str) -> _Operation:
     tokens, _ = lex(source, "ouro", collect_comments=False)
     words = [token.value for token in tokens]
     positions = []
-    for pos, word in enumerate(words):
-        if word != "def" or words[pos + 1:pos + 2] != [name]:
-            continue
-        start = pos
-        while start and words[start - 1] in {"private", "static"}:
-            start -= 1
-        if start and words[start - 1] != ";":
+    for start, pos, label in definition_heads(words):
+        if label != name or (start and words[start - 1] != ";"):
             continue
         if start != pos:
             raise ValueError(f"expected a public ordinary definition, found {' '.join(words[start:pos + 1])}")

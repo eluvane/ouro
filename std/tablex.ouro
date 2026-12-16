@@ -23,30 +23,47 @@ def tablex_map_records (A : Type) (rows : List (List String)) (f : Map String ->
 def tablex_has_column (header : List String) (name : String) : Bool :=
     result_is_ok String Nat (table_require_col header name);
 
+private def tablex_required_index (header : List String) (name : String) : Validation String Nat :=
+    validation_from_result String Nat (table_require_col header name);
+
 def tablex_require_column (header : List String) (name : String) : Validation String Unit :=
-    validation_from_result String Unit (result_to_unit String Nat (table_require_col header name));
+    result_to_unit (List String) Nat (tablex_required_index header name);
+
+private def tablex_required_indices (header names : List String) : Validation String (List Nat) :=
+    validation_collect String Nat (map String (Validation String Nat) (tablex_required_index header) names);
 
 def tablex_validate_columns (header : List String) : List String -> Validation String Unit :=
-    fix tablex_validate_columns (names : List String) : Validation String Unit := match names with
-      | Nil => valid String Unit MkUnit
-      | Cons name rest => validation_and(String, tablex_require_column header name, tablex_validate_columns rest)
-      end;
+    fun names => result_to_unit (List String) (List Nat) (tablex_required_indices header names);
 
 def tablex_project_required (rows : List (List String)) (names : List String) : Validation String (List (List String)) :=
-    validation_map String Unit (List (List String)) (fun (_ : Unit) => table_project rows names)
-      (tablex_validate_columns (table_header rows) names);
+    let project (columns : List Nat) : List (List String) := match rows with
+      | Nil => []
+      | Cons _ body =>
+          let project_row (row : List String) : List String :=
+            map Nat String (fun index => nth String "" index row) columns in
+          Cons (List String) names (map (List String) (List String) project_row body)
+      end in
+    validation_map String (List Nat) (List (List String)) project (tablex_required_indices (table_header rows) names);
 
 def tablex_record_get_or (row : Map String) (name : String) (fallback : String) : String :=
     fromMaybe String fallback (table_lookup row name);
 
+private def tablex_column_matches (header : List String) (name want : String) : List String -> Bool :=
+    match csv_lookup_col header name with
+    | Nothing => fun (_ : List String) => False
+    | Just index => fun row => if let Just got := nth_maybe String index row then str_eq got want else False
+    end;
+
 def tablex_row_matches (header : List String) (name : String) (want : String) (row : List String) : Bool :=
-    match table_cell header row name with | Nothing => False | Just got => str_eq got want end;
+    tablex_column_matches header name want row;
 
 def tablex_select_where_eq (rows : List (List String)) (name : String) (want : String) : List (List String) :=
-    tablex_filter_rows rows (tablex_row_matches (table_header rows) name want);
+    if let Nil := table_rows rows then rows else
+      tablex_filter_rows rows (tablex_column_matches (table_header rows) name want);
 
 def tablex_count_where (rows : List (List String)) (name : String) (want : String) : Nat :=
-    count_if (List String) (tablex_row_matches (table_header rows) name want) (table_rows rows);
+    let body := table_rows rows in
+    if let Nil := body then Z else count_if (List String) (tablex_column_matches (table_header rows) name want) body;
 
 def tablex_csv_project (text : String) (names : List String) : String :=
     table_to_csv (table_project(table_from_csv text, names));

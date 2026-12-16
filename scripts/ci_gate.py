@@ -1536,6 +1536,16 @@ def contains_integration_base(base: str, tested: str) -> bool:
 
 def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str | None,
                 dependency_review: bool, pull_request: bool = False) -> tuple[dict, dict]:
+    plan, outputs = hosted_job_plan(selection, base, head, pr_head=pr_head, dependency_review=dependency_review,
+                                    pull_request=pull_request)
+    plan["compiler_input_key"] = compiler_input_key() if selection.host_compiler else None
+    outputs["compiler_input_key"] = plan["compiler_input_key"] or ""
+    outputs["plan_digest"] = hash_json(plan)
+    return plan, outputs
+
+
+def hosted_job_plan(selection: PathSelection, base: str, head: str, *, pr_head: str | None,
+                    dependency_review: bool, pull_request: bool = False) -> tuple[dict, dict]:
     from ci_plan import coverage_jobs, planned_command, policy_digest, smith_surface_cases
     from ci_prepared_tools import FAMILIES, prepared_families, prepared_tools_mode
     from compiler_shards import fixture_plan
@@ -1651,7 +1661,6 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
             "scripts/structural_quality_legacy.py", "tools/lint_worker.ouro", "tools/quality/source.ouro",
         )),
         "inventory_digest": hash_json({"groups": gate_inventory, "compiler_fixtures": fixtures}),
-        "compiler_input_key": compiler_input_key() if selection.host_compiler else None,
         "selected_gate_ids": sorted(selected_gates), "selected_fixture_ids": sorted(selected_fixtures),
         "smith_surface_seed_cases": smith_surface_cases(selected_gates),
         "jobs": jobs, "required_jobs": sorted(jobs), "prepared_tools_mode": mode, "prepared_consumers": demand,
@@ -1664,16 +1673,27 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         **{output: {"include": matrices[job]} for job, output in PR_MATRIX_OUTPUTS.items()},
         "compiler_matrix": {"include": [*direct, *prepared]}, "matrix": {"include": [*fast, *direct, *prepared]},
         "compiler_groups": [row["group"] for row in [*direct, *prepared]],
-        "changed_paths": list(selection.paths), "selection_key": plan["selection_key"], "plan_digest": hash_json(plan),
-        "compiler_input_key": plan["compiler_input_key"] or "",
+        "changed_paths": list(selection.paths), "selection_key": plan["selection_key"],
     }
     return plan, outputs
+
+
+def hosted_selection(base: str, tested: str, pr_head: str | None, *, full: bool = False) -> tuple[PathSelection, bool, str]:
+    from docs_text_gate import text_only_git_changes
+
+    paths, reason, manifests = hosted_diff(base, tested, pr_head)
+    if paths and pr_head is not None and not contains_integration_base(base, tested):
+        paths, reason, manifests = [], "cannot verify the base of the tested integration commit", True
+    docs_text = not full and not reason and text_only_git_changes(ROOT, base, tested, paths)
+    selection = hosted_pr_selection(paths, full=full, docs_text=docs_text)
+    if reason and not full:
+        selection = replace(selection, reason=reason)
+    return selection, manifests, reason
 
 
 def run_hosted_plan(base: str, head: str, github_output: str, plan_out: Path, *,
                     pr_head: str | None = None, full: bool = False) -> int:
     from ci_plan import checked_commit
-    from docs_text_gate import text_only_git_changes
 
     try:
         tested = checked_commit(ROOT, head)
@@ -1681,13 +1701,7 @@ def run_hosted_plan(base: str, head: str, github_output: str, plan_out: Path, *,
             raise ValueError("planner checkout differs from the GitHub event SHA")
         if os.environ.get("GITHUB_EVENT_NAME") == "merge_group" and pr_head and pr_head != tested:
             raise ValueError("checkout does not match the requested merge group head")
-        paths, reason, manifests = hosted_diff(base, tested, pr_head)
-        if paths and pr_head is not None and not contains_integration_base(base, tested):
-            paths, reason, manifests = [], "cannot verify the base of the tested integration commit", True
-        docs_text = not full and not reason and text_only_git_changes(ROOT, base, tested, paths)
-        selection = hosted_pr_selection(paths, full=full, docs_text=docs_text)
-        if reason and not full:
-            selection = replace(selection, reason=reason)
+        selection, manifests, _ = hosted_selection(base, tested, pr_head, full=full)
         plan, outputs = hosted_plan(selection, base, tested, pr_head=pr_head, dependency_review=manifests,
                                     pull_request=os.environ.get("GITHUB_EVENT_NAME") == "pull_request")
         write_json_atomic(plan_out, plan)
@@ -3276,6 +3290,7 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ["scripts/lint_shard_timing_test.py"], ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
         ["scripts/windows_targeted_producer_test.py"],
         ["-m", "unittest", "discover", "-s", "scripts", "-p", "fast_check*_test.py"],
+        ["-m", "unittest", "discover", "-s", "scripts", "-p", "ci_predict*_test.py"],
         ["-m", "unittest", "discover", "-s", "scripts", "-p", "*law*_test.py"],
         ["-m", "unittest", "discover", "-s", "scripts", "-p", "lab_*_test.py"],
     ):
@@ -4082,6 +4097,7 @@ def area_selection_contract_failures() -> list[str]:
             (["tests/clippy_semantic/cases.json"], {"lint-clippy"}),
             (["tests/clippy_semantic/laws.ouro"], {"lint-clippy"}),
             (["tests/clippy_semantic/result_laws.ouro"], {"lint-clippy"}),
+            (["tests/clippy_semantic/nat_paths_subject.ouro"], {"lint-clippy"}),
             (["tests/clippy_semantic/process_status.ouro"], {"lint-clippy"}),
             (["tests/clippy_semantic/imported_contracts.ouro"], set(PR_LINT_PHASES)),
             (["tests/clippy_semantic/cases.json", "compiler/lexer.ouro"], {"lint-clippy"}),

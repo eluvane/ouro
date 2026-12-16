@@ -34,7 +34,7 @@ def windows_fs_create_terminated (wide : RawPtr U8) (units : USize) (one : USize
             (fun (second : RawPtr U8) => runtime_bind Unit WindowsFsCreateResult (raw_store_u8 second nul)
               (fun (_ : Unit) => runtime_bind U32 WindowsFsCreateResult (create wide units)
                 (fun (status : U32) => runtime_pure WindowsFsCreateResult
-                  (fs_create_dir_result (u32_equal(status, u32_sub status status))))))))
+                  (fs_create_dir_result (u32_equal(status, u32_literal 0))))))))
     end;
 
 -- One owner: UTF-8 [0,98304), UTF-16 [98304,163840), U32 count [163840,163844).
@@ -47,10 +47,10 @@ def windows_fs_create_convert (owner : RawPtr U8) (bytes : USize) (wide_capacity
       (fun (wide : RawPtr U8) => runtime_bind (RawPtr U8) WindowsFsCreateResult (raw_add U8 owner count_offset)
         (fun (cell : RawPtr U8) => runtime_bind (RawPtr U32) WindowsFsCreateResult (raw_cast U8 U32 cell)
           (fun (count : RawPtr U32) => runtime_bind Unit WindowsFsCreateResult
-            (raw_store_u32(count, raw_size_to_u32 (usize_sub one one)))
+            (raw_store_u32(count, u32_literal 0))
             (fun (_ : Unit) => runtime_bind U32 WindowsFsCreateResult
               (raw_windows_utf8_to_utf16 owner bytes wide (usize_sub wide_capacity one) count)
-              (fun (status : U32) => if u32_equal(status, u32_sub status status) then
+              (fun (status : U32) => if u32_equal(status, u32_literal 0) then
                 runtime_bind U32 WindowsFsCreateResult (raw_load_u32 count)
                   (fun (actual : U32) => match fs_create_dir_wide_count (fs_create_u32_to_nat actual)
                       (fs_create_u32_to_nat (raw_size_to_u32 wide_capacity)) with
@@ -65,7 +65,7 @@ def windows_fs_create_owned (path : String) (bytes : Nat) (owner : RawPtr U8)
     (one : USize) (wide_capacity : USize) (release : RawPtr U8 -> Runtime Bool)
     (create : RawPtr U8 -> USize -> Runtime U32) : Runtime WindowsFsCreateResult :=
     runtime_bind WindowsFsCreateResult WindowsFsCreateResult
-      (windows_fs_create_copy path owner one bytes 0 (usize_sub one one))
+      (windows_fs_create_copy path owner one bytes 0 (usize_literal 0))
       (fun (copied : WindowsFsCreateResult) => runtime_bind WindowsFsCreateResult WindowsFsCreateResult
         (match copied with
          | Left error => windows_fs_create_fail error
@@ -80,12 +80,11 @@ def windows_fs_create_owned (path : String) (bytes : Nat) (owner : RawPtr U8)
 def windows_fs_create_with (allocate : USize -> USize -> Runtime (RawPtr U8))
     (release : RawPtr U8 -> Runtime Bool) (create : RawPtr U8 -> USize -> Runtime U32)
     (path : String) : Runtime WindowsFsCreateResult :=
-    match usize_from_nat 1, u32_from_nat 15 with
-    | Just one, Just shift =>
+    let one := usize_literal 1 in
         let two : USize := usize_add one one in
         let four : USize := usize_add two two in
         let eight : USize := usize_add four four in
-        let wide_capacity : USize := usize_shift_left one shift in
+        let wide_capacity : USize := usize_shift_left one (u32_literal 15) in
         let wide_bytes : USize := usize_add wide_capacity wide_capacity in
         let input_capacity : USize := usize_add wide_bytes wide_capacity in
         let allocation_bytes : USize := usize_add(usize_add input_capacity wide_bytes, four) in
@@ -94,13 +93,9 @@ def windows_fs_create_with (allocate : USize -> USize -> Runtime (RawPtr U8))
         | Right bytes => runtime_bind (RawPtr U8) WindowsFsCreateResult (allocate allocation_bytes eight)
             (fun (owner : RawPtr U8) => runtime_bind USize WindowsFsCreateResult (raw_to_bits U8 owner)
               (fun (address : USize) =>
-                if usize_equal(address, usize_sub one one) then windows_fs_create_fail FsCreateDirAllocationFailed
+                if usize_equal(address, usize_literal 0) then windows_fs_create_fail FsCreateDirAllocationFailed
                 else windows_fs_create_owned path bytes owner one wide_capacity release create))
-        end
-    | Just _, Nothing => windows_fs_create_fail FsCreateDirConstantsFailed
-    | Nothing, Just _ => windows_fs_create_fail FsCreateDirConstantsFailed
-    | Nothing, Nothing => windows_fs_create_fail FsCreateDirConstantsFailed
-    end;
+        end;
 
 def windows_fs_create_checked (path : String) : Runtime WindowsFsCreateResult :=
     windows_fs_create_with

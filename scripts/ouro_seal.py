@@ -112,15 +112,16 @@ def parse_seal_text(text: str, path: Path) -> Tuple[int, Dict[str, Dict[str, obj
         if not s:
             continue
         if version is None:
-            parts = s.split()
+            parts = [word for word in s.split(" ") if word]
             if len(parts) != 2 or parts[0] != "seal":
                 _die(path, lineno, "first line must be `seal 1`")
-            try:
-                version = int(parts[1], 10)
-            except ValueError:
-                _die(path, lineno, "seal version must be an integer")
-            if version != SEAL_VERSION:
-                _die(path, lineno, f"unsupported seal version {version}")
+            digits = parts[1].strip("\t\r\n")
+            if not re.fullmatch(r"[0-9]+", digits):
+                _die(path, lineno, "seal version must contain only ASCII digits")
+            number = digits.lstrip("0") or "0"
+            if number != str(SEAL_VERSION):
+                _die(path, lineno, f"unsupported seal version {number}")
+            version = SEAL_VERSION
             continue
         if current:
             if s == "}":

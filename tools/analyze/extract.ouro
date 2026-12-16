@@ -1,36 +1,45 @@
 -- Line-oriented extraction is deliberate: analyzer fixtures use source markers that the parser discards.
 
 import "../../std/pathx.ouro", "model.ouro", "extract_tokens.ouro", "../../std/fs.ouro",
-  "../quality/import_scan.ouro", "../../compiler/preprocess_record_decls.ouro";
+  "../quality/import_scan.ouro", "../../compiler/preprocess_record_decls.ouro", "../../compiler/token.ouro";
+
+inductive DeclStep : Type :=
+  | DsNamed : Bool -> DeclStep
+  | DsType : DeclStep
+  | DsSkip : DeclStep;
 
 inductive LineRule : Type :=
-  | LineKw : Nat -> List Nat -> Nat -> LineRule
+  | LineKw : List Nat -> Nat -> DeclStep -> LineRule
   | LineChar : Nat -> Nat -> LineRule;
 
 def line_kind_rules : List LineRule :=
-  [ LineKw 105 kw_import_cs (S Z)
-  , LineKw 105 kw_inductive_cs 4
-  , LineKw 100 kw_def_cs 2
-  , LineKw 97 kw_axiom_cs 3
-  , LineKw 114 kw_record_cs 5
-  , LineKw 101 kw_effect_cs 6
+  [ LineKw token_kw_chars_import 1 DsSkip
+  , LineKw token_kw_chars_inductive 4 DsType
+  , LineKw token_kw_chars_def 2 (DsNamed False)
+  , LineKw token_kw_chars_axiom 3 (DsNamed True)
+  , LineKw token_kw_chars_record 5 DsType
+  , LineKw token_kw_chars_effect 6 DsType
   , LineChar ch_pipe 7
   ];
 
-def line_kind (trimmed : List Nat) : Nat := match trimmed with
-  | Nil => Z
-  | Cons c _ => match find LineRule
-        (fun (rule : LineRule) => match rule with
-          | LineKw first kw _ => andb(eq_nat c first, codes_start_word kw trimmed)
-          | LineChar first _ => eq_nat c first
-          end)
-        line_kind_rules with
-      | Nothing => Z
-      | Just rule => match rule with
-          | LineKw _ _ kind => kind | LineChar _ kind => kind
-          end
+def line_rule (trimmed : List Nat) : Maybe LineRule := match trimmed with
+  | Nil => Nothing LineRule
+  | Cons c _ => find LineRule (fun (rule : LineRule) => match rule with
+      | LineKw word _ _ => codes_start_word word trimmed
+      | LineChar first _ => eq_nat c first
+      end) line_kind_rules
+  end;
+
+def line_rule_kind (rule : Maybe LineRule) : Nat := match rule with
+  | Nothing => Z
+  | Just found => match found with
+      | LineKw _ kind _ => kind | LineChar _ kind => kind
       end
   end;
+
+def line_kind (trimmed : List Nat) : Nat :=
+  let (MkPair context declaration) := analyze_line_head AnalyzeBoundary trimmed trimmed [] in
+  if analyze_private_head context then Z else line_rule_kind (line_rule declaration);
 
 inductive ExtractError : Type :=
   | ExtractImportError : ImportScanError -> ExtractError
@@ -84,8 +93,8 @@ def api_header_declaration_start (code : List Nat) : Bool :=
   let trimmed : List Nat := skip_ws_line code in
   let kind : Nat := line_kind trimmed in
   orb(andb(notb(eq_nat kind Z), notb(eq_nat kind 7)),
-    any String (fun (keyword : String) => codes_start_word (str_codes keyword) trimmed)
-      (["private", "intrinsic", "representation"] : List String));
+    any (List Nat) (fun (keyword : List Nat) => codes_start_word keyword trimmed)
+      [token_kw_chars_private, token_kw_chars_intrinsic, token_kw_chars_representation]);
 
 -- Look ahead only through this header, using the remaining structural tail.
 def api_header_collect (code : List Nat) (source : List Nat)
@@ -102,8 +111,7 @@ def api_header_collect (code : List Nat) (source : List Nat)
         end
     end) remaining (api_header_line code source (Nil Nat) (Nil Nat));
 
-def parse_kw_name_cs (line : List Nat) (word : List Nat) : Maybe (Pair String Nat) :=
-  let trimmed : List Nat := drop_while Nat is_ws line in
+def parse_kw_name_cs (line trimmed word : List Nat) : Maybe (Pair String Nat) :=
   if codes_start_word word trimmed then
     let rest : List Nat := drop_while Nat is_ws (drop Nat (length Nat word) trimmed) in
     let (MkPair _ name) := take_ident_cs rest in
@@ -128,25 +136,19 @@ def parse_ctor_cs (line : List Nat) : Maybe (Pair String Nat) :=
   | Nil => Nothing (Pair String Nat)
   end;
 
-def pat_ouro_analyze_cs : List Nat := [111, 117, 114, 111, 45, 97, 110, 97, 108, 121, 122, 101, 58];
-def pat_entry_cs : List Nat := [64, 101, 110, 116, 114, 121];
-def pat_analyze_entry_cs : List Nat :=
-  [111, 117, 114, 111, 45, 97, 110, 97, 108, 121, 122, 101, 58,
-    101, 110, 116, 114, 121];
-def pat_export_cs : List Nat := [64, 101, 120, 112, 111, 114, 116];
-def pat_public_cs : List Nat := [45, 45, 32, 112, 117, 98, 108, 105, 99];
-def pat_api_root_cs : List Nat :=
-  [111, 117, 114, 111, 45, 97, 110, 97, 108, 121, 122, 101, 58,
-    97, 112, 105, 45, 114, 111, 111, 116];
-def pat_allow_layer_cs : List Nat :=
-  [111, 117, 114, 111, 45, 97, 110, 97, 108, 121, 122, 101, 58,
-    97, 108, 108, 111, 119, 45, 108, 97, 121, 101, 114, 45, 105, 109,
-    112, 111, 114, 116];
-def pat_allow_trust_cs : List Nat :=
-  [111, 117, 114, 111, 45, 97, 110, 97, 108, 121, 122, 101, 58,
-    97, 108, 108, 111, 119, 45, 116, 114, 117, 115, 116, 45, 105, 109,
-    112, 111, 114, 116];
-def pat_ouro_lint_cs : List Nat := [111, 117, 114, 111, 45, 108, 105, 110, 116, 58];
+private def pat_ouro_analyze_text : String := "ouro-analyze:";
+def pat_ouro_analyze_cs : List Nat := str_codes pat_ouro_analyze_text;
+private def pat_entry_text : String := "@entry";
+def pat_entry_cs : List Nat := str_codes pat_entry_text;
+private def pat_analyze_entry_text : String := str_concat pat_ouro_analyze_text "entry";
+def pat_analyze_entry_cs : List Nat := str_codes pat_analyze_entry_text;
+private def pat_export_text : String := "@export";
+def pat_export_cs : List Nat := str_codes pat_export_text;
+def pat_public_cs : List Nat := b"-- public";
+def pat_api_root_cs : List Nat := append Nat pat_ouro_analyze_cs b"api-root";
+def pat_allow_layer_cs : List Nat := append Nat pat_ouro_analyze_cs b"allow-layer-import";
+def pat_allow_trust_cs : List Nat := append Nat pat_ouro_analyze_cs b"allow-trust-import";
+def pat_ouro_lint_cs : List Nat := b"ouro-lint:";
 
 def take_code (s : String) : Pair String String :=
   let (MkPair code rest) := span Nat
@@ -161,7 +163,7 @@ def skip_tag_sep (cs : List Nat) : List Nat :=
 -- A marker may name several roots. Stop at another annotation or punctuation.
 -- Fuel is first: take_ident_cs does not expose a smaller Rel of `cs`.
 def tagged_name_list : List Nat -> List String -> Pair (List Nat) (List String) :=
-  fun (cs : List Nat) (found : List String) =>
+  fun cs found =>
     (fix go (fuel : Nat) (xs : List Nat) (acc : List String) : Pair (List Nat) (List String) :=
       match fuel with
       | Z => MkPair(List Nat, List String, xs, acc)
@@ -171,7 +173,7 @@ def tagged_name_list : List Nat -> List String -> Pair (List Nat) (List String) 
           else go fuel' more (Cons String name acc)
       end) (S (length Nat cs)) cs found;
 
-def tagged_names (line : String) (tag : String) : List String :=
+def tagged_names (line tag : String) : List String :=
   (fix go (fuel : Nat) (s : String) (acc : List String) : List String := match fuel with
     | Z => reverse String acc
     | S fuel' => match str_index s tag with
@@ -200,11 +202,11 @@ def policy_layer_of (line : String) (cur : Nat) : Nat :=
   | Just row => let (MkPair _ n) := row in n
   end;
 
-def policy_flag (line : String) (yes : String) (no : String) (cur : Bool) : Bool :=
+def policy_flag (line yes no : String) (cur : Bool) : Bool :=
   if str_contains line yes then True else if str_contains line no then False else cur;
 
 def apply_policy (f : AFile) (line : String) : AFile :=
-  if str_contains line "ouro-analyze:" then
+  if str_contains line pat_ouro_analyze_text then
     let checker : Bool := checker_boundary_member (AFile_path f) in
     let layer : Nat := if checker then Z else policy_layer_of(line, AFile_layer f) in
     let trusted : Bool := checker || policy_flag line "trusted=true" "trusted=false" (AFile_trusted f) in
@@ -214,26 +216,24 @@ def apply_policy (f : AFile) (line : String) : AFile :=
     MkAFile (AFile_path f) layer trusted ci sr
   else f;
 
-inductive FileAcc : Type :=
-  | MkFileAcc : AFile -> List AEdge -> List ADecl -> String ->
-      List String -> List String -> String -> List (List Nat) -> List (Pair Nat (List Nat)) -> FileAcc;
-
-def FileAcc_file (a : FileAcc) : AFile := match a with | MkFileAcc f _ _ _ _ _ _ _ _ => f end;
-def FileAcc_edges (a : FileAcc) : List AEdge := match a with | MkFileAcc _ e _ _ _ _ _ _ _ => e end;
-def FileAcc_decls (a : FileAcc) : List ADecl := match a with | MkFileAcc _ _ d _ _ _ _ _ _ => d end;
-def FileAcc_last_ind (a : FileAcc) : String := match a with | MkFileAcc _ _ _ s _ _ _ _ _ => s end;
-def FileAcc_entries (a : FileAcc) : List String := match a with | MkFileAcc _ _ _ _ e _ _ _ _ => e end;
-def FileAcc_exports (a : FileAcc) : List String := match a with | MkFileAcc _ _ _ _ _ e _ _ _ => e end;
-def FileAcc_src (a : FileAcc) : String := match a with | MkFileAcc _ _ _ _ _ _ src _ _ => src end;
-def FileAcc_lines (a : FileAcc) : List (List Nat) :=
-  match a with | MkFileAcc _ _ _ _ _ _ _ lines _ => lines end;
-def FileAcc_supp_lines (a : FileAcc) : List (Pair Nat (List Nat)) :=
-  match a with | MkFileAcc _ _ _ _ _ _ _ _ supps => supps end;
+record FileAcc : Type where
+  file : AFile;
+  edges : List AEdge;
+  decls : List ADecl;
+  last_ind : String;
+  entries : List String;
+  exports : List String;
+  src : String;
+  lines : List (List Nat);
+  supp_lines : List (Pair Nat (List Nat));
+end;
 
 def FileAcc_put_decl (acc : FileAcc) (d : ADecl) (last_ind : String) : FileAcc :=
-  MkFileAcc (FileAcc_file acc) (FileAcc_edges acc) (Cons ADecl d (FileAcc_decls acc)) last_ind
-    (FileAcc_entries acc) (FileAcc_exports acc) (FileAcc_src acc)
-    (FileAcc_lines acc) (FileAcc_supp_lines acc);
+  { acc with decls := Cons ADecl d (FileAcc_decls acc), last_ind := last_ind };
+
+def stamp_acc (i : Nat) (acc : FileAcc) : FileAcc :=
+  { acc with edges := map AEdge AEdge (AEdge_with_src i) (FileAcc_edges acc),
+             decls := map ADecl ADecl (ADecl_with_file i) (FileAcc_decls acc) };
 
 def path_is_std (path : String) : Bool := str_starts path "std/";
 
@@ -247,13 +247,12 @@ def clear_allow_entries (entries : List String) : List String :=
   filter String (fun (name : String) =>
       andb (notb (str_eq name allow_layer_entry)) (notb (str_eq name allow_trust_entry))) entries;
 
-inductive ImportAt : Type :=
-  | MkImportAt : String -> Nat -> Nat -> Nat -> ImportAt;
-
-def ImportAt_path (site : ImportAt) : String := match site with | MkImportAt path _ _ _ => path end;
-def ImportAt_decl_line (site : ImportAt) : Nat := match site with | MkImportAt _ n _ _ => n end;
-def ImportAt_line (site : ImportAt) : Nat := match site with | MkImportAt _ _ n _ => n end;
-def ImportAt_col (site : ImportAt) : Nat := match site with | MkImportAt _ _ _ n => n end;
+record ImportAt : Type where
+  path : String;
+  decl_line : Nat;
+  line : Nat;
+  col : Nat;
+end;
 
 def import_at (src : String) (row : ScannedImport) : ImportAt :=
   let (MkScannedImport path _ declaration_byte quote_byte _ _) := row in
@@ -293,80 +292,34 @@ def add_ctor (acc : FileAcc) (line_no : Nat) (name : String) (col : Nat) : FileA
       (analyze_name_in(name, FileAcc_exports acc)) False (ns_of_path path) (FileAcc_last_ind acc) w64_zero in
   FileAcc_put_decl acc d (FileAcc_last_ind acc);
 
-inductive DeclStep : Type :=
-  | DsDef : DeclStep
-  | DsAxiom : DeclStep
-  | DsType : DeclStep
-  | DsCtor : DeclStep
-  | DsSkip : DeclStep;
-
-def decl_step_rows : List (Pair Nat DeclStep) :=
-  [ MkPair Nat DeclStep 2 DsDef
-  , MkPair Nat DeclStep 3 DsAxiom
-  , MkPair Nat DeclStep 4 DsType
-  , MkPair Nat DeclStep 5 DsType
-  , MkPair Nat DeclStep 6 DsType
-  , MkPair Nat DeclStep 7 DsCtor
-  ];
-
-def decl_step_of (kind : Nat) : DeclStep := lookup Nat DeclStep eq_nat kind decl_step_rows ?? DsSkip;
-
-def type_kw_rows : List (Pair Nat (List Nat)) :=
-  [ MkPair Nat (List Nat) 4 kw_inductive_cs
-  , MkPair Nat (List Nat) 5 kw_record_cs
-  , MkPair Nat (List Nat) 6 kw_effect_cs
-  ];
-
-def type_kw_of (kind : Nat) : List Nat := lookup Nat (List Nat) eq_nat kind type_kw_rows ?? kw_effect_cs;
-
 def step_import (acc : FileAcc) (site : ImportAt) : FileAcc :=
   let e : AEdge := MkAEdge Z no_idx
       (path_resolve_from_file(AFile_path (FileAcc_file acc), ImportAt_path site))
       (ImportAt_line site) (ImportAt_col site) (FileAcc_allow_layer acc) (FileAcc_allow_trust acc) in
-  MkFileAcc (FileAcc_file acc) (Cons AEdge e (FileAcc_edges acc)) (FileAcc_decls acc) (FileAcc_last_ind acc)
-    (clear_allow_entries (FileAcc_entries acc)) (FileAcc_exports acc) (FileAcc_src acc) (FileAcc_lines acc)
-    (FileAcc_supp_lines acc);
+  { acc with edges := Cons AEdge e (FileAcc_edges acc), entries := clear_allow_entries (FileAcc_entries acc) };
 
-def step_named (acc0 : FileAcc) (cs : List Nat) (source_cs : List Nat) (line_no : Nat)
-    (is_axiom : Bool) : FileAcc :=
-  let word : List Nat := if is_axiom then kw_axiom_cs else kw_def_cs in
-  match parse_kw_name_cs cs word with
-  | Nothing => acc0
-  | Just p => let (MkPair name col) := p in
-      add_def acc0 source_cs line_no name col is_axiom
-        (codes_contains pat_public_cs cs) (codes_contains pat_api_root_cs cs)
+def step_decl (acc : FileAcc) (cs trimmed source_cs : List Nat) (line_no : Nat)
+    (rule : Maybe LineRule) : FileAcc := match rule with
+  | Nothing => acc
+  | Just found => match found with
+      | LineChar _ _ => match parse_ctor_cs cs with
+          | Nothing => acc
+          | Just p => let (MkPair name col) := p in add_ctor acc line_no name col
+          end
+      | LineKw word _ step => if let DsSkip := step then acc else match parse_kw_name_cs cs trimmed word with
+          | Nothing => acc
+          | Just p => let (MkPair name col) := p in
+              let public := codes_contains pat_public_cs cs in
+              let root := codes_contains pat_api_root_cs cs in
+              if let DsNamed is_axiom := step then add_def acc source_cs line_no name col is_axiom public root
+              else add_ind acc line_no name col public root
+          end
+      end
   end;
 
-def step_type (acc0 : FileAcc) (cs : List Nat) (line_no : Nat) (kind : Nat) : FileAcc :=
-  match parse_kw_name_cs(cs, type_kw_of kind) with
-  | Nothing => acc0
-  | Just p => let (MkPair name col) := p in
-      add_ind acc0 line_no name col (codes_contains pat_public_cs cs) (codes_contains pat_api_root_cs cs)
-  end;
-
-def step_ctor (acc0 : FileAcc) (cs : List Nat) (line_no : Nat) : FileAcc := match parse_ctor_cs cs with
-  | Nothing => acc0
-  | Just p => let (MkPair name col) := p in add_ctor acc0 line_no name col
-  end;
-
-def step_decl (acc0 : FileAcc) (cs : List Nat) (source_cs : List Nat)
-    (line_no : Nat) (kind : Nat) : FileAcc := match decl_step_of kind with
-  | DsDef => step_named acc0 cs source_cs line_no False
-  | DsAxiom => step_named acc0 cs source_cs line_no True
-  | DsType => step_type acc0 cs line_no kind
-  | DsCtor => step_ctor acc0 cs line_no
-  | DsSkip => acc0
-  end;
-
-def step_line (acc : FileAcc) (cs0 : List Nat) (source_cs : List Nat) (line_no : Nat)
-    (sites : List ImportAt) (has_import_decl : Bool) : FileAcc :=
-  let trimmed : List Nat := drop_while Nat is_ws cs0 in
-  let raw_kind : Nat := line_kind trimmed in
-  let kind : Nat := if andb(eq_nat(raw_kind, S Z), notb has_import_decl) then Z else raw_kind in
-  let is_marker_line : Bool := match trimmed with
-    | Cons c1 rest => codes_start_pair ch_minus ch_minus c1 rest
-    | Nil => False
-    end in
+def step_line (acc : FileAcc) (cs0 trimmed source_cs : List Nat) (line_no : Nat)
+    (sites : List ImportAt) (kind : Nat) (rule : Maybe LineRule) : FileAcc :=
+  let is_marker_line : Bool := source_is_comment (skip_ws_line cs0) in
   let has_policy : Bool := is_marker_line && codes_contains pat_ouro_analyze_cs cs0 in
   let has_supp : Bool := is_marker_line && codes_contains pat_ouro_lint_cs cs0 in
   let has_at : Bool := is_marker_line && codes_has ch_at cs0 in
@@ -384,8 +337,8 @@ def step_line (acc : FileAcc) (cs0 : List Nat) (source_cs : List Nat) (line_no :
     let f2 : AFile := if has_policy then apply_policy(FileAcc_file acc, line) else FileAcc_file acc in
     let ents0 : List String := if orb has_entry has_analyze_entry then
         append String (FileAcc_entries acc)
-          (append String (if has_entry then tagged_names line "@entry" else Nil String)
-            (if has_analyze_entry then tagged_names line "ouro-analyze:entry" else Nil String))
+          (append String (if has_entry then tagged_names line pat_entry_text else Nil String)
+            (if has_analyze_entry then tagged_names line pat_analyze_entry_text else Nil String))
       else FileAcc_entries acc in
     let ents1 : List String := if has_policy then
         if codes_contains pat_allow_layer_cs cs then Cons String allow_layer_entry ents0 else ents0
@@ -397,14 +350,13 @@ def step_line (acc : FileAcc) (cs0 : List Nat) (source_cs : List Nat) (line_no :
       if orb(has_policy, orb(eq_nat(kind, S Z), notb (nullb ImportAt sites))) then ents2
       else clear_allow_entries ents2 in
     let exps : List String :=
-      if has_export then append(String, FileAcc_exports acc, tagged_names line "@export")
+      if has_export then append(String, FileAcc_exports acc, tagged_names line pat_export_text)
       else FileAcc_exports acc in
     let supps : List (Pair Nat (List Nat)) := if has_supp then
         Cons (Pair(Nat, List Nat)) (MkPair Nat (List Nat) line_no cs) (FileAcc_supp_lines acc)
       else FileAcc_supp_lines acc in
-    let acc0 : FileAcc := MkFileAcc f2 (FileAcc_edges acc) (FileAcc_decls acc)
-        (FileAcc_last_ind acc) ents exps (FileAcc_src acc) (FileAcc_lines acc) supps in
-    foldl ImportAt FileAcc step_import (step_decl acc0 cs source_cs line_no kind) sites
+    let acc0 := ({ acc with file := f2, entries := ents, exports := exps, supp_lines := supps } : FileAcc) in
+    foldl ImportAt FileAcc step_import (step_decl acc0 cs0 trimmed source_cs line_no rule) sites
   else acc;
 
 private def api_record_header (header : List Nat) : Maybe (List Nat) :=
@@ -438,30 +390,38 @@ private def api_record_fields (acc : FileAcc) (source code : List Nat) (line : N
 def extract_go (acc : FileAcc) (ls : List (Pair (List Nat) (List Nat))) (source : List Nat)
     (sites : List ImportAt) (n : Nat) : Either ExtractError FileAcc :=
   (fix go (xs : List (Pair (List Nat) (List Nat))) (pending : List ImportAt)
-      (a : FileAcc) (k : Nat) (raw : List Nat) : Either ExtractError FileAcc := match xs with
+      (a : FileAcc) (k : Nat) (raw : List Nat) (previous : AnalyzeDeclContext) : Either ExtractError FileAcc := match xs with
     | Nil => Right ExtractError FileAcc a
     | Cons row rest => let (MkPair ln source_ln) := row in
-        let kind := line_kind (skip_ws_line ln) in
+        let (MkPair context trimmed) := analyze_line_head previous ln source_ln rest in
+        let rule := if analyze_private_head context then Nothing LineRule else line_rule trimmed in
+        let kind := line_rule_kind rule in
         let header : Maybe (List Nat) :=
-          if eq_nat kind 2 then api_header_collect ln source_ln rest
+          if eq_nat kind 2 then
+            let original := drop Nat (sub (length Nat ln) (length Nat trimmed)) source_ln in
+            api_header_collect trimmed original rest
           else Just(List Nat, source_ln) in
         match header with
         | Nothing => Left ExtractError FileAcc (ExtractHeaderError k)
         | Just signature => let (MkPair on_line after) := span ImportAt
               (fun (site : ImportAt) => eq_nat(ImportAt_line site, k)) pending in
-            let has_decl : Bool := any ImportAt (fun (site : ImportAt) => eq_nat(ImportAt_decl_line site, k))
-                pending in
-            let next := step_line a ln signature k on_line has_decl in
+            let effective_kind := if eq_nat kind 1 then
+                if any ImportAt (fun (site : ImportAt) => eq_nat (ImportAt_decl_line site) k) pending then kind else Z
+              else kind in
+            let header_bytes := if analyze_static_head context then
+                append Nat token_kw_chars_static (Cons Nat ch_space signature) else signature in
+            let next := step_line a ln trimmed header_bytes k on_line effective_kind rule in
             let with_fields : Either ExtractError FileAcc := if eq_nat kind 5 then
                 api_record_fields next raw ln k else Right ExtractError FileAcc next in
             match with_fields with
             | Left err => Left ExtractError FileAcc err
             | Right result => go rest after result (S k) (drop Nat (S (length Nat source_ln)) raw)
+                (analyze_context_after previous ln source_ln)
             end
         end
-    end) ls sites acc n source;
+    end) ls sites acc n source AnalyzeBoundary;
 
-def extract_file (path : String) (src : String) : Either ExtractError FileAcc :=
+def extract_file (path src : String) : Either ExtractError FileAcc :=
   match scan_source_imports src with
   | Left error => Left ExtractError FileAcc (ExtractImportError error)
   | Right imports => let source_codes : List Nat := str_codes src in

@@ -61,8 +61,7 @@ private def comptime_origins : Bool :=
           andb (comptime_copy exact source output b"named") (andb (comptime_copy exact source output b"param")
             (comptime_copy exact source output b"following")) end end end;
 
-private def comptime_copy_modes : Bool :=
-    let source : List Nat := b"  def first := #eval(1);#assert True;\r\n-- gap\ndef next := #eval(2); -- end" in
+private def comptime_copy_modes (source gap : List Nat) : Bool :=
     let (MkPair plain no_map) := meta_static False empty_rec_reg source in
     let (MkPair tracked with_map) := meta_static True empty_rec_reg source in
     let (MkPair _ plain_result) := plain in let (MkPair _ tracked_result) := tracked in
@@ -73,11 +72,16 @@ private def comptime_copy_modes : Bool :=
       match with_map with | Left _ => False | Right present =>
         if let Just mapping := present then
           andb disabled (andb (source_bytes_equal bytes output)
-            (andb (comptime_copy mapping source output b"-- gap") (comptime_copy mapping source output b"-- end")))
+            (andb (comptime_copy mapping source output gap) (comptime_copy mapping source output b"; -- end")))
         else False end
     | PrepErr _ _, PrepOk _ => False
     | PrepOk _, PrepErr _ _ => False
     | PrepErr _ _, PrepErr _ _ => False end;
+
+private def comptime_adjacent : Bool :=
+    let gap : List Nat := b"\r\n-- gap\ndef unchanged := 3;\r\n" in
+    let source : List Nat := flatten Nat [b"  def first := #eval(1);#assert True;", gap, b"def next := #eval(2); -- end"] in
+    comptime_copy_modes source gap;
 
 private def comptime_budget : Bool :=
     let directive : List Nat := b"#assert True;" in
@@ -89,9 +93,18 @@ private def comptime_token_boundary : Bool :=
     let source := append Nat comptime_bool b"def gOuroMetaStaticValue : Bool := True; def bad : Bool := g#eval(False);" in
     match comptime_compile source with | COk _ => False | CErr _ => True end;
 
+private def comptime_pattern_heads : Bool :=
+    let source := flatten Nat [comptime_bool,
+      b"def pick (b : Bool) : Bool := match b with | True => #eval(True) ",
+      b"| False => if let False := b then #eval(False) else True end; ",
+      b"def both (a b : Bool) : Bool := match a, b with ",
+      b"| True, False => #eval(False) | True, True => pick a ",
+      b"| False, True => False | False, False => False end; #assert both True True;"] in
+    match comptime_compile source with | COk _ => True | CErr _ => False end;
+
 def main : IO Unit := test_run [
     assert_true "inline evaluation reaches checked and emitted data and proves true" comptime_normal,
-    assert_true "adjacent static edits keep the same bytes with and without source maps" comptime_copy_modes,
+    assert_true "adjacent static edits keep the same bytes with and without source maps" comptime_adjacent,
     assert_true "a trailing static identifier stays with its definition before an inline evaluation"
       (match comptime_compile (append Nat comptime_bool
         b"def static : Bool := True; def old : Bool := static def f : Bool := #eval(True); #assert old;")
@@ -100,8 +113,26 @@ def main : IO Unit := test_run [
       (comptime_code (append Nat comptime_bool b"#assert False;") 41),
     assert_true "a parameter cannot capture an older global inside an inline computation"
       (comptime_bad_at b"def x : Nat := 3; def f (x : Nat) : Nat := " b"#eval(x);"),
+    assert_true "for is an ordinary parameter outside a loop"
+      (comptime_bad_at b"def for : Bool := False; def pick (for : Bool) : Bool := " b"#eval(for);"),
+    assert_true "forall is an ordinary parameter"
+      (comptime_bad_at b"def forall : Bool := False; def pick (forall : Bool) : Bool := " b"#eval(forall);"),
+    assert_true "a loop index cannot escape into an inline computation"
+      (comptime_bad_at b"def f := for i in 0..3 with total := 0 do " b"#eval(i) end;"),
+    assert_true "pattern constructors remain available to closed inline computations" comptime_pattern_heads,
     assert_true "a match pattern cannot capture a global inside an inline computation"
       (comptime_bad_at b"def f (x : Nat) : Nat := match x with | S child => " b"#eval(child) | Z => Z end;"),
+    assert_true "nested matches retain the outer pattern fields"
+      (comptime_bad_at b"def f (x : Nat) := match x with | S child => match x with | Z => "
+        b"#eval(child) | S _ => Z end | Z => Z end;"),
+    assert_true "a second pattern still binds its fields"
+      (comptime_bad_at b"def f (x y : Nat) := match x, y with | Z, S child => " b"#eval(child) end;"),
+    assert_true "a destructuring let still binds its fields"
+      (comptime_bad_at b"def f := let (MkPair left right) := pair in " b"#eval(right);"),
+    assert_true "a conditional pattern still binds its fields"
+      (comptime_bad_at b"def f (x : Nat) := if let S child := x then " b"#eval(child) else Z;"),
+    assert_true "an ordinary let in a conditional still binds its name"
+      (comptime_bad_at b"def f := if let x := if True then False else True in " b"#eval(x) then True else False;"),
     assert_true "an older do binder cannot capture a global inside an inline computation"
       (comptime_bad_at b"def x : Nat := Z; def run := do x <- input; consume (" b"#eval(x));"),
     assert_true "a string interpolation cannot hide a local capture"

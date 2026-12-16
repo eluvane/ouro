@@ -1,7 +1,9 @@
 """Cost recurrence and rejection cases for checked first-order list folds."""
 
+import sys
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 
 from lab_cost import analyze, compare_identity
@@ -15,13 +17,17 @@ LIFTED = """def add_list (A : Type) : List A -> List A -> List A :=
     | Nil => ys
     | Cons item rest => Cons A item (lift rest ys)
     end;"""
+IDENTITY = """
+def ouro_laws_left (xs : List Nat) : List Nat := append Nat xs (Nil Nat);
+def ouro_laws_right (xs : List Nat) : List Nat := xs;
+"""
 
 
 class LabCostTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
+        root = Path(directory.name).resolve()
         std = root / "std"
         std.mkdir()
         for name in ("types.ouro", "prelude.ouro"):
@@ -55,20 +61,33 @@ class LabCostTests(unittest.TestCase):
         ])
 
     def test_identity_cost_is_bound_to_both_expressions(self):
-        source = (
-            'import "../std/prelude.ouro";\n'
-            "def ouro_laws_left (xs : List Nat) : List Nat := append Nat xs (Nil Nat);\n"
-            "def ouro_laws_right (xs : List Nat) : List Nat := xs;\n"
-        )
+        source = 'import "../std/prelude.ouro";' + IDENTITY
         units = [*self.closure, self.unit]
         self.unit.write_text(source, encoding="utf-8")
-        self.assertEqual(compare_identity(self.unit, "append", units=units),
-                         ["  list_visits <= n + 1 -> 0", "  cons_allocations <= n -> 0"])
+        expected = ["  list_visits <= n + 1 -> 0", "  cons_allocations <= n -> 0"]
+        self.assertEqual(compare_identity(self.unit, "append", units=units), expected)
+        with chdir(self.unit.parent):
+            relative = Path(self.unit.name)
+            self.assertEqual(compare_identity(relative, "append", units=units), expected)
+            with self.assertRaisesRegex(ValueError, "outside the checked closure"):
+                compare_identity(relative, "append", units=self.closure)
         for altered in [source.replace("xs (Nil Nat)", "(Nil Nat) xs"),
                         source.replace(":= xs;", ":= append Nat (Nil Nat) xs;")]:
             self.unit.write_text(altered, encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "expression in the identity proof"):
                 compare_identity(self.unit, "append", units=units)
+
+    def test_analysis_depth_is_rejected_for_both_cost_checks(self):
+        depth = sys.getrecursionlimit()
+        helper = LIFTED.replace("add_list", "helper").replace("Nil => ys", "Nil => " + "(" * depth + "ys" + ")" * depth)
+        caller = LIFTED.replace("Nil => ys", "Nil => helper A xs ys")
+        source = f'import "../std/prelude.ouro";\n{helper}\n{caller}' + IDENTITY.replace("append", "add_list")
+        self.unit.write_text(source, encoding="utf-8")
+        for check in (analyze, compare_identity):
+            with self.subTest(check=check.__name__):
+                with self.assertRaisesRegex(ValueError, "unsupported cost analysis depth") as caught:
+                    check(self.unit, "add_list", units=[*self.closure, self.unit])
+                self.assertNotIn(": add_list:", str(caught.exception))
 
     def test_triangular_visits_and_contracts(self):
         contracts = "-- @time O(n^2)\n-- @allocations <= n\n-- @bound(nodes <= 80)\n\n"
@@ -102,9 +121,15 @@ class LabCostTests(unittest.TestCase):
     def test_annotation_scope_and_syntax(self):
         unrelated = '-- @time O(n)\ndef text : Nat := Z; -- @time O(1)\n'
         self.assertEqual(self.analyze_source(unrelated + SUFFIXES)[-1], "  time O(n^2)")
+        private = "-- @time O(n^2)\nprivate\n-- @allocations <= n\n"
+        self.assertEqual(self.analyze_source(private + SUFFIXES)[-2:],
+                         ["  VERIFIED @time O(n^2)", "  VERIFIED @allocations <= n"])
         for annotation, message in [
             ("-- @time O(log n)", "invalid cost contract"),
             ("-- @time O(n^2)\n-- @space O(1)", "unsupported cost contract @space"),
+            ("-- @time O(n^2)\nprivate\n-- @space O(1)", "unsupported cost contract @space"),
+            ("private\n-- @time O(n)", "contract violated: @time"),
+            ("-- @allocations <= n\nprivate\n-- @allocations <= 0", "duplicate cost contract"),
             ("-- @allocations < n", "invalid cost contract"),
             ("-- @allocations <= n\n-- @allocations <= 0", "duplicate cost contract"),
         ]:

@@ -22,7 +22,7 @@ inductive IndexedUnitParse : Type :=
   | IndexedUnitOk : SrcUnit -> LexerIntern -> IndexedUnitParse
   | IndexedUnitErr : Nat -> Nat -> InternState -> IndexedUnitParse;
 
-def finish_parse_unit (State : Type) (A : Type) (canonicalize : State -> List Decl -> Pair (List Decl) State)
+def finish_parse_unit (State A : Type) (canonicalize : State -> List Decl -> Pair (List Decl) State)
     (success : SrcUnit -> State -> A) (failure : Nat -> State -> A)
     (pid : Nat) (state : State) (parsed : ParseResult ParsedFile) : A := match parsed with
   | POk file _toks _pos => let (MkParsedFile decls private_names) := file in
@@ -149,16 +149,11 @@ def ident_char_e (c : Nat) : Bool :=
   orb (ident_start_e c)
     (orb (eqNat c ch_squote_e) (andb(compiler_le_nat ch_zero_e c, compiler_le_nat c ch_nine_e)));
 
-def n1e (c : Nat) : List Nat := ([c] : List Nat);
-
 def not_ident_cont_e (xs : List Nat) : Bool :=
   match xs with | Nil => True | Cons c _ => notb (ident_char_e c) end;
 
 def word_e (prev_ident : Bool) (w : List Nat) (xs : List Nat) : Bool :=
   if prev_ident then False else andb(source_starts w xs, not_ident_cont_e (source_drop_prefix w xs));
-
-def w_do_e : List Nat := ([100, 111] : List Nat);
-def w_let_e : List Nat := ([108, 101, 116] : List Nat);
 
 def skip_ht_e : List Nat -> List Nat :=
   fix go (xs : List Nat) : List Nat := match xs with | Nil => Nil Nat
@@ -214,7 +209,7 @@ def classify_ergo (parse_fail : Bool) (src : List Nat) : Maybe (Pair Nat Nat) :=
     | Z => Nothing (Pair Nat Nat)
     | S remaining => match xs with | Nil => Nothing (Pair Nat Nat)
         | Cons c rest =>
-            if andb(eqNat c ch_dash_e, source_starts(n1e ch_dash_e, rest)) then
+            if andb(eqNat c ch_dash_e, source_starts([ch_dash_e], rest)) then
               let (MkPair xs2 p2) := source_skip_line_pos(rest, S pos) in go remaining xs2 p2 do_d False
             else if orb(eqNat c ch_dq_e, source_char_boundary prev_id xs) then
               let (MkPair xs2 p2) := source_skip_quote_pos(rest, c, S pos) in
@@ -223,16 +218,16 @@ def classify_ergo (parse_fail : Bool) (src : List Nat) : Maybe (Pair Nat Nat) :=
               | Nothing => Nothing (Pair Nat Nat)
               | Just skipped => let (MkPair xs2 p2) := skipped in go remaining xs2 p2 do_d False
               end
-            else if word_e prev_id w_do_e xs then
-              go(remaining, source_drop_prefix w_do_e xs, S (S pos), S do_d, True)
+            else if word_e prev_id token_kw_chars_do xs then
+              go(remaining, source_drop_prefix token_kw_chars_do xs, S (S pos), S do_d, True)
             else if andb (eqNat c ch_q_e) (ident_start_e (match rest with | Nil => Z | Cons c2 _ => c2 end))
             then Just (Pair Nat Nat) (MkPair Nat Nat ergo_hole_code pos)
-            else if andb (word_e prev_id w_let_e xs)
-                (source_starts (n1e ch_bang_e) (source_drop_prefix w_let_e xs)) then
+            else if andb (word_e prev_id token_kw_chars_let xs)
+                (source_starts [ch_bang_e] (source_drop_prefix token_kw_chars_let xs)) then
               match do_d with | Z => Just (Pair Nat Nat) (MkPair Nat Nat ergo_do_code pos)
-              | S _ => go remaining (source_drop_prefix w_let_e xs) (S (S (S pos))) do_d True end
-            else if andb (eqNat c ch_pipe_e) (source_starts(n1e ch_gt_e, rest)) then
-              if pipe_dangling_e (source_drop_prefix (n1e ch_gt_e) rest) then
+              | S _ => go remaining (source_drop_prefix token_kw_chars_let xs) (S (S (S pos))) do_d True end
+            else if andb (eqNat c ch_pipe_e) (source_starts([ch_gt_e], rest)) then
+              if pipe_dangling_e (source_drop_prefix [ch_gt_e] rest) then
                 Just (Pair Nat Nat) (MkPair Nat Nat ergo_pipe_code pos)
               else go remaining rest (S pos) do_d False
             else if eqNat c ch_lbrack_e then match scan_list_e rest with
@@ -364,7 +359,7 @@ def pipeline_records_unobserved
     (records path aliases reg source)
     (Right SourceOriginError (Maybe OriginalSourceMap) (Nothing OriginalSourceMap));
 
-def pipeline_src_origin_error (code : Nat) (detail : Nat)
+def pipeline_src_origin_error (code detail : Nat)
     : Pair SrcPrep (Either SourceOriginError (Maybe OriginalSourceMap)) :=
   MkPair SrcPrep (Either SourceOriginError (Maybe OriginalSourceMap)) (SrcPrepErr code detail)
     (Right SourceOriginError (Maybe OriginalSourceMap) (Nothing OriginalSourceMap));
@@ -469,7 +464,7 @@ def preprocess_file_list (preprocess_imports_reg : ImpReg -> List Nat -> Pair Im
     (preprocess_file_list_observed False preprocess_imports_reg
       (pipeline_records_unobserved preprocess_records_reg) files);
 
-def import_err (A : Type) (c : Nat) (det : Nat) : CompResult A := module_import_error A c det;
+def import_err (A : Type) (c det : Nat) : CompResult A := module_import_error A c det;
 
 -- Packed multi-file stitcher. Returns the intern table beside the
 -- CompResult so the host can recover emit names (ouro_fe_last_intern).
@@ -512,7 +507,7 @@ def stitch_parsed_units (retain_slots : Bool) (A : Type)
       end
   end;
 
-def stitch_prepared_units (retain_origin : Bool) (retain_slots : Bool) (A : Type)
+def stitch_prepared_units (retain_origin retain_slots : Bool) (A : Type)
   (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))
@@ -530,7 +525,7 @@ def stitch_prepared_units (retain_origin : Bool) (retain_slots : Bool) (A : Type
       (parse_units_observed retain_origin lex_go intern_string parse_file fuel empty_intern files1 origin_files)
   end;
 
-def stitch_units_observed (retain_origin : Bool) (retain_slots : Bool) (A : Type)
+def stitch_units_observed (retain_origin retain_slots : Bool) (A : Type)
   (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))

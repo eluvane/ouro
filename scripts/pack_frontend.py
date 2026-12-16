@@ -526,6 +526,16 @@ class _SourceShapeTokens(NamedTuple):
     values: list[str]
     starts: dict[tuple[bool, str], int | None]
 
+    def require_import(self, expected: str, message: str) -> None:
+        tokens, _comments = lex(expected, "ouro")
+        if self.values[:len(tokens)] != [token.value for token in tokens] or self.values.count("import") != 1:
+            raise RuntimeError(message)
+
+    def require_unrepresented_ordering(self, label: str) -> None:
+        # The C comparison returns unrepresented LT, EQ and GT tags in this order.
+        if (True, "Ordering") in self.starts:
+            raise RuntimeError(label + " Ordering representation changed")
+
 
 def require_source_shapes(sources, shapes, label, *, token_cache=None):
     """Check shapes in order using token values from the same source snapshot."""
@@ -570,31 +580,18 @@ def require_source_shapes(sources, shapes, label, *, token_cache=None):
 def source_name_compare_source_contract(sources, *, token_cache=None):
     token_cache = require_source_shapes(sources, SOURCE_NAME_COMPARE_SOURCE_SHAPES, "source name compare scope",
                                         token_cache=token_cache)
-    values = token_cache[NAT_COMPARE_OWNER].values
-    expected, _comments = lex('import "prelude.ouro";', "ouro")
-    prefix = [token.value for token in expected]
-    if values[:len(prefix)] != prefix or values.count("import") != 1:
-        raise RuntimeError("source name compare scope Nat comparison imports changed")
-    values = token_cache[SOURCE_NAME_COMPARE_OWNER].values
-    expected, _comments = lex('import "source_text.ouro";', "ouro")
-    prefix = [token.value for token in expected]
-    if values[:len(prefix)] != prefix or values.count("import") != 1:
-        raise RuntimeError("source name compare scope source imports changed")
-    values = token_cache["std/types.ouro"].values
-    if any(values[index:index + 2] == ["representation", "Ordering"]
-           for index in range(len(values) - 1)):
-        raise RuntimeError("source name compare scope Ordering representation changed")
+    token_cache[NAT_COMPARE_OWNER].require_import(
+        'import "prelude.ouro";', "source name compare scope Nat comparison imports changed")
+    token_cache[SOURCE_NAME_COMPARE_OWNER].require_import(
+        'import "source_text.ouro";', "source name compare scope source imports changed")
+    token_cache["std/types.ouro"].require_unrepresented_ordering("source name compare scope")
 
 
 def elem_source_contract(sources, *, token_cache=None):
     token_cache = require_source_shapes(sources, ELEM_SOURCE_SHAPES, "elem scope", token_cache=token_cache)
     for owner, expected in ((ELEM_OWNER, 'import "prelude.ouro";'),
                             (ELEM_ORB_OWNER, 'import "types.ouro";')):
-        values = token_cache[owner].values
-        prefix, _comments = lex(expected, "ouro")
-        expected_values = [token.value for token in prefix]
-        if values[:len(expected_values)] != expected_values or values.count("import") != 1:
-            raise RuntimeError("elem scope imports changed: " + owner)
+        token_cache[owner].require_import(expected, "elem scope imports changed: " + owner)
 
 
 def _static_symbol_starts(text: str) -> dict[str, list[int]]:
@@ -686,19 +683,35 @@ class _StaticChecks:
             raise RuntimeError(f"missing, malformed or duplicate {self.scope} {label}")
         return matches[0]
 
-    def check_cache(self, cache: str) -> None:
-        self.unique(rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", "cache declaration", symbol=cache)
-        self.unique(re.escape(f"static ouro_v *{cache};"), "cache", symbol=cache)
+    def check_cache(self, cache: str, prefix: str = "") -> None:
+        self.unique(rf"\bstatic\s+ouro_v\s*\*\s*{re.escape(cache)}(?:_d[0-9]+)?\b",
+                    prefix + "cache declaration", symbol=cache)
+        self.unique(re.escape(f"static ouro_v *{cache};"), prefix + "cache", symbol=cache)
 
-    def wrap_getter(self, getter: str, cache: str, raw: str, wrapper: str, installed: bool) -> str:
+    def check_body(self, body: str, label: str) -> None:
+        try:
+            tokens, _comments = lex(body, "c")
+            values = [token.value for token in tokens]
+            opening = values.index("{")
+        except ValueError as error:
+            raise RuntimeError(f"malformed {self.scope} {label} body") from error
+        if pairs(values).get(opening) != len(values) - 1:
+            raise RuntimeError(f"noncanonical {self.scope} {label} body")
+
+    def wrap_getter(self, getter: str, cache: str, raw: str, wrapper: str, installed: bool, *,
+                    require_prior_declarations: bool = False) -> str:
         value = f"{wrapper}({raw})" if installed else raw
         header, tail = _getter_envelope(getter, cache)
         match = self.unique(r"\b" + re.escape(header + value + tail), "getter", symbol=getter)
         declaration = f"ouro_v *{wrapper}(ouro_v *raw);\n"
         include = self.unique(re.escape('#include "ouro_rt.h"\n'), "runtime include")
+        if require_prior_declarations and include.end() > match.start():
+            raise RuntimeError(f"{self.scope} runtime include must precede getter")
         if installed:
             if self.text.count(declaration) != 1 or self.text.count(wrapper) != 2:
                 raise RuntimeError(f"missing, duplicate or unexpected {self.scope} wrapper")
+            if require_prior_declarations and self.text.find(declaration, 0, match.start()) < 0:
+                raise RuntimeError(f"{self.scope} wrapper declaration must precede getter")
             return self.text
         if wrapper in self.text:
             raise RuntimeError(f"{self.scope} source is already transformed")
@@ -723,19 +736,22 @@ class _StaticChecks:
         raw = rf"ouro_(?:clos|fix)\(ouro_f{gid}_,env\)"
         value = rf"{wrapper}\({raw}\)" if wrapper is not None else raw
         self.unique(re.escape(header) + value + re.escape(tail), label, symbol=getter)
+        self.check_curry(gid, name, arity, self.index.definition_counts)
+
+    def check_curry(self, gid: str, name: str, arity: int, definition_counts: Counter[str]) -> None:
         for step in range(arity):
             suffix = "0_" * step + gid + "_"
             function = "ouro_f" + suffix
-            if self.index.definition_counts[function] != 1:
+            if definition_counts[function] != 1:
                 raise RuntimeError(f"missing or duplicate {self.scope} curry family")
-            capture = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
-                       "ouro_env *env=ouro_cons(arg,env0);(void)env;return ")
-            self.unique(re.escape(capture), name + " curry capture", symbol=function)
-            partial = re.escape(capture) + rf"ouro_(?:clos|fix)\(ouro_f0_{suffix},env\);\}}"
+            capture = re.escape(f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
+                                "ouro_env *env=ouro_cons(arg,env0);(void)env;return ")
+            self.unique(capture, name + " curry capture", symbol=function)
             if step + 1 < arity:
+                partial = capture + rf"ouro_(?:clos|fix)\(ouro_f0_{re.escape(suffix)},env\);\}}"
                 self.unique(partial, name + " curry step", symbol=function)
-            elif re.search(re.escape(capture) +
-                           rf"ouro_(?:clos|fix)\s*\(\s*ouro_f0_{suffix}(?:_d[0-9]+)?\s*,\s*env\s*\)\s*;",
+            elif re.search(capture +
+                           rf"ouro_(?:clos|fix)\s*\(\s*ouro_f0_{re.escape(suffix)}(?:_d[0-9]+)?\s*,\s*env\s*\)\s*;",
                            self.text) is not None:
                 raise RuntimeError(f"extra {self.scope} curry parameter")
 
@@ -832,14 +848,7 @@ def hook_source_name_compare_scope(text, units, canonical_units, entry, sources,
         elif re.search(partial, text) is not None:
             raise RuntimeError("extra source name compare scope curry parameter")
         body = unique(r"(?m)^" + re.escape(header + capture) + r"[^\n]*\}\r?\n", f"curry body {step + 1}", symbol=function)
-        try:
-            tokens, _comments = lex(body.group(), "c")
-            values = [token.value for token in tokens]
-            opening = values.index("{")
-        except ValueError as error:
-            raise RuntimeError("malformed source name compare scope curry body") from error
-        if pairs(values).get(opening) != len(values) - 1:
-            raise RuntimeError("noncanonical source name compare scope curry body")
+        checks.check_body(body.group(), "curry")
     raw = f"ouro_fix(ouro_f{gid}_,env)"
     return checks.wrap_getter(getter, cache, raw, wrapper, installed)
 
@@ -866,8 +875,6 @@ def hook_pe_fixup_step(text, units, canonical_units, entry, sources, *, installe
     definitions = _SCOPED_STATIC_DEFINITION.findall(text)
 
     checks = _StaticChecks(static_index, "PE fixup step")
-    unique = checks.unique
-
     for symbol in (getter, function):
         if sum(_base_ver(value)[0] == symbol for value in definitions) != 1:
             raise RuntimeError("missing or duplicate PE fixup step function family")
@@ -875,32 +882,10 @@ def hook_pe_fixup_step(text, units, canonical_units, entry, sources, *, installe
            for value in definitions):
         raise RuntimeError("extra PE fixup step curry parameter")
     checks.check_cache(cache)
-    body = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
-            "ouro_env *env=ouro_cons(arg,env0);(void)env;"
-            "return ouro_app(ouro_get(env,0),ouro_ctor(0,0,0));}")
-    unique(r"\b" + re.escape(body), "runner body", symbol=function)
+    body = _curry_helper_body(function, "ouro_app(ouro_get(env,0),ouro_ctor(0,0,0))")
+    checks.unique(r"\b" + re.escape(body), "runner body", symbol=function)
     raw = f"ouro_clos({function},env)"
-    value = f"{wrapper}({raw})" if installed else raw
-    header, tail = _getter_envelope(getter, cache)
-    match = unique(r"\b" + re.escape(header + value + tail), "getter", symbol=getter)
-    declaration = f"ouro_v *{wrapper}(ouro_v *raw);\n"
-    position = unique(re.escape('#include "ouro_rt.h"\n'), "runtime include").end()
-    getter_start, getter_end = match.span()
-    if position > getter_start:
-        raise RuntimeError("PE fixup step runtime include must precede getter")
-    if installed:
-        if text.count(declaration) != 1 or text.count(wrapper) != 2:
-            raise RuntimeError("missing, duplicate or unexpected PE fixup step wrapper")
-        if text.find(declaration, 0, getter_start) < 0:
-            raise RuntimeError("PE fixup step wrapper declaration must precede getter")
-        return text
-    if wrapper in text:
-        raise RuntimeError("PE fixup step source is already transformed")
-    replacement = header + f"{wrapper}({raw})" + tail
-    return replace_spans(text, [
-        (getter_start, getter_end, replacement),
-        (position, position, declaration),
-    ])
+    return checks.wrap_getter(getter, cache, raw, wrapper, installed, require_prior_declarations=True)
 
 
 def prelude_list_length_source_contract(sources, *, token_cache=None):
@@ -912,33 +897,18 @@ def prelude_arithmetic_source_contract(sources, *, token_cache=None):
                                         token_cache=token_cache)
     prelude_list_length_source_contract(sources, token_cache=token_cache)
     require_source_shapes(sources, PRELUDE_LIST_APPEND_SOURCE_SHAPES, "prelude list append", token_cache=token_cache)
-    values = token_cache[PRELUDE_ARITHMETIC_OWNER].values
-    expected, _comments = lex('import "types.ouro";', "ouro")
-    prefix = [token.value for token in expected]
-    if values[:len(prefix)] != prefix or values.count("import") != 1:
-        raise RuntimeError("prelude arithmetic source imports changed")
+    token_cache[PRELUDE_ARITHMETIC_OWNER].require_import(
+        'import "types.ouro";', "prelude arithmetic source imports changed")
     if NAT_COMPARE_OWNER in sources:
         require_source_shapes(sources, NAT_COMPARE_SOURCE_SHAPES, "Nat comparison", token_cache=token_cache)
-        values = token_cache[NAT_COMPARE_OWNER].values
-        expected, _comments = lex('import "prelude.ouro";', "ouro")
-        prefix = [token.value for token in expected]
-        if values[:len(prefix)] != prefix or values.count("import") != 1:
-            raise RuntimeError("Nat comparison source imports changed")
-        values = token_cache["std/types.ouro"].values
-        # The existing C comparison returns unrepresented LT, EQ and GT tags in this order.
-        if any(values[index:index + 2] == ["representation", "Ordering"]
-               for index in range(len(values) - 1)):
-            raise RuntimeError("Nat comparison Ordering representation changed")
+        token_cache[NAT_COMPARE_OWNER].require_import('import "prelude.ouro";', "Nat comparison source imports changed")
+        token_cache["std/types.ouro"].require_unrepresented_ordering("Nat comparison")
     if NAT_EQUALITY_OWNER in sources:
         if NAT_COMPARE_OWNER not in sources:
             raise RuntimeError("Nat equality comparison source is missing")
         require_source_shapes(sources, NAT_EQUALITY_SOURCE_SHAPES, "Nat equality", token_cache=token_cache)
         require_source_shapes(sources, NAT_MEMBERSHIP_SOURCE_SHAPES, "Nat membership", token_cache=token_cache)
-        values = token_cache[NAT_EQUALITY_OWNER].values
-        expected, _comments = lex('import "../std/data.ouro";', "ouro")
-        prefix = [token.value for token in expected]
-        if values[:len(prefix)] != prefix or values.count("import") != 1:
-            raise RuntimeError("Nat equality source imports changed")
+        token_cache[NAT_EQUALITY_OWNER].require_import('import "../std/data.ouro";', "Nat equality source imports changed")
 
 
 def _curry_helper_body(function, result):
@@ -951,10 +921,7 @@ def restore_bridge2_list_nth(text, units, canonical_units, entry, sources, modul
         return text
     index = StaticSymbolIndex.for_text(text, static_index)
     tokens = require_source_shapes(sources, BRIDGE2_NTH_SHAPES, "bridge2 list nth", token_cache=index.shape_tokens)
-    imports, _ = lex('import "natx.ouro";', "ouro")
-    values = tokens[BRIDGE2_NTH_OWNER].values
-    if values[:len(imports)] != [token.value for token in imports] or values.count("import") != 1:
-        raise RuntimeError("bridge2 list nth source imports changed")
+    tokens[BRIDGE2_NTH_OWNER].require_import('import "natx.ouro";', "bridge2 list nth source imports changed")
     routes = (("nth", "nth", (BRIDGE2_NTH_OWNER,)),)
     getter = scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module,
                                         export_index=index.exports)["nth"]
@@ -1093,7 +1060,8 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             continue
         definition_counts[base] += 1
 
-    unique = _StaticChecks(static_index, "canonical Nat/List fast value").unique
+    checks = _StaticChecks(static_index, "canonical Nat/List fast value")
+    unique = checks.unique
 
     replacements = []
     removed_families = []
@@ -1103,9 +1071,7 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
         cache = "ouro_c" + gid
         if definition_counts[getter] != 1:
             raise RuntimeError("missing or duplicate canonical Nat/List fast value getter family")
-        unique(rf"\bstatic\s+ouro_v\s*\*\s*{re.escape(cache)}(?:_d[0-9]+)?\b",
-               name + " cache declaration", symbol=cache)
-        unique(re.escape(f"static ouro_v *{cache};"), name + " cache", symbol=cache)
+        checks.check_cache(cache, name + " ")
         fast = (f'static ouro_v *{getter}(void){{if({cache}==0)'
                 f'{cache}=ouro_fast("{name}");return {cache};}}')
         family = rf"ouro_[ft](?:[0-9]+_)*{re.escape(gid)}_(?:_d[0-9]+)?"
@@ -1154,35 +1120,14 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             exact_bodies = _list_reverse_helper_bodies(gid, getters["append"])
         else:
             arity = PRELUDE_LIST_LENGTH_ROUTE[2] if name == PRELUDE_LIST_LENGTH_ROUTE[0] else 2
-            for step in range(arity):
-                suffix = "0_" * step + gid + "_"
-                function = "ouro_f" + suffix
-                if definition_counts[function] != 1:
-                    raise RuntimeError("missing or duplicate canonical Nat/List fast value curry family")
-                capture = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
-                           "ouro_env *env=ouro_cons(arg,env0);(void)env;return ")
-                unique(re.escape(capture), name + " curry capture", symbol=function)
-                partial = re.escape(capture) + rf"ouro_(?:clos|fix)\(ouro_f0_{re.escape(suffix)},env\);\}}"
-                if step + 1 < arity:
-                    unique(partial, name + " curry step", symbol=function)
-                elif re.search(re.escape(capture) +
-                               rf"ouro_(?:clos|fix)\s*\(\s*ouro_f0_{re.escape(suffix)}(?:_d[0-9]+)?\s*,\s*env\s*\)\s*;",
-                               text) is not None:
-                    raise RuntimeError("extra canonical Nat/List fast value curry parameter")
+            checks.check_curry(gid, name, arity, definition_counts)
         if exact_bodies and (len(helpers) != len(exact_bodies) or set(helpers) != set(exact_bodies)):
             raise RuntimeError("missing or duplicate canonical Nat/List fast value " + name + " helper family")
         for helper in helpers:
             pattern = (r"(?m)^" + re.escape(exact_bodies[helper]) + r"\r?\n" if exact_bodies else
                        rf"(?m)^static ouro_v \*{re.escape(helper)}\([^;\n]*\)\{{[^\n]*\}}\r?\n")
             body = unique(pattern, name + " helper body", symbol=helper)
-            try:
-                tokens, _comments = lex(body.group(), "c")
-                values = [token.value for token in tokens]
-                opening = values.index("{")
-            except ValueError as error:
-                raise RuntimeError("malformed canonical Nat/List fast value helper body") from error
-            if pairs(values).get(opening) != len(values) - 1:
-                raise RuntimeError("noncanonical canonical Nat/List fast value helper body")
+            checks.check_body(body.group(), "helper")
             replacements.append((body.start(), body.end(), ""))
     transformed = replace_spans(text, replacements)
     references = re.finditer(
@@ -1245,11 +1190,7 @@ def lower_local_lookup_source_contract(sources, *, token_cache=None):
             (LOWER_LOCAL_LOOKUP_OWNER, 'import "../std/data.ouro", "ast.ouro", "core.ouro", "pipeline_abi.ouro";'),
             ("compiler/core.ouro", 'import "../std/data.ouro", "base.ouro";'),
             ("compiler/base.ouro", 'import "../std/data.ouro";')):
-        values = token_cache[owner].values
-        prefix, _comments = lex(expected, "ouro")
-        expected_values = [token.value for token in prefix]
-        if values[:len(expected_values)] != expected_values or values.count("import") != 1:
-            raise RuntimeError("lower local lookup imports changed: " + owner)
+        token_cache[owner].require_import(expected, "lower local lookup imports changed: " + owner)
 
 
 def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module="", *, installed=False,

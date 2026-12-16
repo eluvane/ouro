@@ -434,20 +434,36 @@ def make_module_plans(modules: Sequence[str], tool_hash: str, *,
     return plans
 
 
-def artifact_cache_state(path: Path, expected_hash: str, expected_kind: str) -> Tuple[bool, str]:
-    data = read_json_object_or_none(path)
-    if data is None:
-        return False, "missing-or-invalid-artifact"
-    if data.get("kind") != expected_kind:
-        return False, "artifact-kind"
-    if data.get("artifact_sha256") != expected_hash:
-        return False, "artifact-hash"
-    return True, "hit"
+def _same_artifact_value(actual: object, expected: object) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _same_artifact_value(actual[key], value) for key, value in expected.items())
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _same_artifact_value(a, b) for a, b in zip(actual, expected, strict=True))
+    return actual == expected
 
 
 def artifact_digest(payload: Dict[str, object]) -> str:
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     return sha256_bytes(text.encode("utf-8"))
+
+
+def _cache_artifact(path: Path, payload: Dict[str, object]) -> Tuple[bool, str]:
+    expected_hash = artifact_digest(payload)
+    data = read_json_object_or_none(path)
+    if data is None:
+        reason = "missing-or-invalid-artifact"
+    elif data.get("kind") != payload["kind"]:
+        reason = "artifact-kind"
+    elif data.pop("artifact_sha256", None) != expected_hash or not _same_artifact_value(data, payload):
+        reason = "artifact-hash"
+    else:
+        return True, "hit"
+    write_json_if_changed(path, {**payload, "artifact_sha256": expected_hash})
+    return False, reason
 
 
 def closure_key_for(
@@ -578,7 +594,6 @@ def materialize_module_artifacts(
         if cache_enabled:
             direct_payload: Dict[str, object] = {
                 "kind": "ouro.selfhost-module-direct-artifact.v1",
-                "label": label,
                 "path": mod,
                 "source": closure_entries[mod]["source"],
                 "imports": list(plan.imports),
@@ -586,8 +601,7 @@ def materialize_module_artifacts(
                 "direct_key": plan.direct_key,
                 "tool_hash": tool_hash,
             }
-            direct_artifact_hash = artifact_digest(direct_payload)
-            ok, reason = artifact_cache_state(direct_cache_path, direct_artifact_hash, "ouro.selfhost-module-direct-artifact.v1")
+            ok, reason = _cache_artifact(direct_cache_path, direct_payload)
             if ok:
                 direct_cache = "hit"
                 direct_reason = reason
@@ -595,7 +609,6 @@ def materialize_module_artifacts(
             else:
                 direct_cache = "miss"
                 direct_reason = "source-or-import-changed" if old.get("direct_key") and old.get("direct_key") != plan.direct_key else reason
-                write_json_if_changed(direct_cache_path, {**direct_payload, "artifact_sha256": direct_artifact_hash})
                 direct_misses += 1
         else:
             direct_misses += 1
@@ -610,7 +623,6 @@ def materialize_module_artifacts(
         if cache_enabled:
             closure_payload: Dict[str, object] = {
                 "kind": "ouro.selfhost-module-closure-artifact.v1",
-                "label": label,
                 "path": mod,
                 "root": mod,
                 "closure": [closure_entries[u] for u in closure_lists[mod]],
@@ -620,8 +632,7 @@ def materialize_module_artifacts(
                 "seed": seed_entry,
                 "fuel": fuel,
             }
-            closure_artifact_hash = artifact_digest(closure_payload)
-            ok, reason = artifact_cache_state(closure_cache_path, closure_artifact_hash, "ouro.selfhost-module-closure-artifact.v1")
+            ok, reason = _cache_artifact(closure_cache_path, closure_payload)
             if ok:
                 closure_cache = "hit"
                 closure_reason = reason
@@ -629,7 +640,6 @@ def materialize_module_artifacts(
             else:
                 closure_cache = "miss"
                 closure_reason = "import-closure-changed" if old.get("closure_key") and old.get("closure_key") != ckey else reason
-                write_json_if_changed(closure_cache_path, {**closure_payload, "artifact_sha256": closure_artifact_hash})
                 closure_misses += 1
         else:
             closure_misses += 1

@@ -8,7 +8,7 @@ import "managed_roots.ouro", "managed_heap.ouro";
 -- object retains the scheduling policy. This is not an OS allocation size.
 -- Overflow cannot grant a collection budget.
 def managed_collection_budget (count : USize) (bytes : USize) : USize :=
-    let zero : USize := usize_sub count count in
+    let zero := usize_literal 0 in
     let one : USize := managed_one count in
     let four : USize := usize_add(usize_add one one, usize_add one one) in
     let eight : USize := managed_word_offset one in
@@ -24,7 +24,7 @@ def managed_collection_budget (count : USize) (bytes : USize) : USize :=
 -- Saturating subtraction admits a single large allocation only after the
 -- caller collected. It cannot wrap and silently postpone the next collection.
 def managed_collection_remaining (budget : USize) (bytes : USize) : USize :=
-    let zero : USize := usize_sub budget budget in
+    let zero := usize_literal 0 in
     let one : USize := managed_one budget in
     let four : USize := usize_add(usize_add one one, usize_add one one) in
     let page : USize := usize_shift_left(one, raw_size_to_u32 (usize_add(managed_word_offset one, four))) in
@@ -33,7 +33,7 @@ def managed_collection_remaining (budget : USize) (bytes : USize) : USize :=
       match usize_less remaining bytes with | True => zero | False => usize_sub remaining bytes end end;
 
 def managed_write_collection_budget (context : RawPtr U8) (budget : USize) : Runtime Bool :=
-    let zero : USize := usize_sub budget budget in
+    let zero := usize_literal 0 in
     let one : USize := managed_one budget in
     let four : USize := usize_add(usize_add one one, usize_add one one) in
     runtime_bind USize Bool (managed_read_word context four) (fun (descriptors : USize) =>
@@ -46,7 +46,7 @@ def managed_write_collection_budget (context : RawPtr U8) (budget : USize) : Run
 -- sizes. Failed collection or release keeps the prior budget unchanged.
 def managed_reset_collection_budget (context : RawPtr U8) : Runtime Bool :=
     runtime_bind USize Bool (raw_to_bits U8 context) (fun (anchor : USize) =>
-      let zero : USize := usize_sub anchor anchor in
+      let zero := usize_literal 0 in
       let one : USize := managed_one anchor in
       let two : USize := usize_add one one in
       let three : USize := usize_add two one in
@@ -59,7 +59,7 @@ def managed_reset_collection_budget (context : RawPtr U8) : Runtime Bool :=
 -- Publication charges successful allocations. Rejected requests and failed
 -- OS allocations never enter this function or consume credit.
 def managed_consume_collection_budget (context : RawPtr U8) (bytes : USize) : Runtime Unit :=
-    let zero : USize := usize_sub bytes bytes in
+    let zero := usize_literal 0 in
     let one : USize := managed_one bytes in
     let four : USize := usize_add(usize_add one one, usize_add one one) in
     runtime_bind USize Unit (managed_read_word context four) (fun (descriptors : USize) =>
@@ -69,7 +69,7 @@ def managed_consume_collection_budget (context : RawPtr U8) (bytes : USize) : Ru
           managed_write_word context word (managed_collection_remaining budget bytes))));
 
 def managed_gc_mark_state (base : RawPtr U8) (anchor : USize) (clearing : Bool) : Runtime Unit :=
-    let zero : USize := usize_sub anchor anchor in
+    let zero := usize_literal 0 in
     let one : USize := managed_one anchor in
     let three : USize := usize_add(usize_add one one, one) in
     runtime_bind USize Unit (managed_read_word base three) (fun (mark : USize) =>
@@ -81,7 +81,7 @@ def managed_gc_mark_state (base : RawPtr U8) (anchor : USize) (clearing : Bool) 
 def managed_gc_heap_step (context : RawPtr U8) (base : RawPtr U8) (scratch : RawPtr U8)
     (clearing : Bool) : Runtime (RawPtr U8) :=
     runtime_bind USize (RawPtr U8) (raw_to_bits U8 base) (fun (bits : USize) =>
-      let zero : USize := usize_sub bits bits in
+      let zero := usize_literal 0 in
       let one : USize := managed_one bits in
       let two : USize := usize_add one one in
       let six : USize := usize_add(usize_add two two, two) in
@@ -102,7 +102,7 @@ def managed_gc_heap_step (context : RawPtr U8) (base : RawPtr U8) (scratch : Raw
 -- to bytes. A cycle, missing node, duplicate visit or stale mark is an error.
 def managed_gc_heap (context : RawPtr U8) (scratch : RawPtr U8) (clearing : Bool) : Runtime Unit :=
     runtime_bind USize Unit (raw_to_bits U8 context) (fun (bits : USize) =>
-      let zero : USize := usize_sub bits bits in
+      let zero := usize_literal 0 in
       let one : USize := managed_one bits in
       let two : USize := usize_add one one in
       let three : USize := usize_add two one in
@@ -112,24 +112,23 @@ def managed_gc_heap (context : RawPtr U8) (scratch : RawPtr U8) (clearing : Bool
         runtime_bind Unit Unit (managed_write_word scratch six count) (fun (_budget : Unit) =>
           runtime_bind Unit Unit (managed_write_word scratch seven zero) (fun (_sum : Unit) =>
             runtime_bind (RawPtr U8) Unit (managed_read_pointer context zero) (fun (first : RawPtr U8) =>
-              match u8_from_nat 1 with | Nothing => managed_panic bits | Just running =>
-                runtime_bind (RawPtr U8) Unit (runtime_loop (RawPtr U8) first
+              runtime_bind (RawPtr U8) Unit (runtime_loop (RawPtr U8) first
                   (fun (base : RawPtr U8) => runtime_bind Bool U8 (managed_pointer_is_null base)
                     (fun (empty : Bool) => runtime_pure U8 (match empty with
-                      | True => u8_sub running running | False => running end)))
+                      | True => u8_literal 0 | False => u8_literal 1 end)))
                   (fun (base : RawPtr U8) => managed_gc_heap_step context base scratch clearing))
                   (fun (_finished : RawPtr U8) => runtime_bind USize Unit (managed_read_word scratch six)
                     (fun (remaining : USize) => runtime_bind USize Unit (managed_read_word scratch seven)
                       (fun (total : USize) => runtime_bind USize Unit (managed_read_word context three)
                         (fun (expected : USize) => managed_require (raw_bool_and
-                          (usize_equal remaining zero) (usize_equal total expected)) bits)))) end)))));
+                          (usize_equal remaining zero) (usize_equal total expected)) bits)))))))));
 
 -- link addresses context.heap or a surviving object's next field. The object
 -- is unlinked only after HeapFree succeeds. No pointer into a freed object
 -- is returned or dereferenced after that call.
 def managed_sweep_step (context : RawPtr U8) (link : RawPtr U8) : Runtime (RawPtr U8) :=
     runtime_bind USize (RawPtr U8) (raw_to_bits U8 link) (fun (bits : USize) =>
-      let zero : USize := usize_sub bits bits in
+      let zero := usize_literal 0 in
       let one : USize := managed_one bits in
       let two : USize := usize_add one one in
       let three : USize := usize_add two one in
@@ -154,18 +153,16 @@ def managed_sweep_step (context : RawPtr U8) (link : RawPtr U8) : Runtime (RawPt
                                       (fun (_summed : Unit) => runtime_pure(RawPtr U8, link)))) end))))))) end)));
 
 def managed_sweep (context : RawPtr U8) : Runtime Bool :=
-    match u8_from_nat 1 with | Nothing => runtime_pure Bool False | Just running =>
-      runtime_bind (RawPtr U8) Bool (runtime_loop (RawPtr U8) context
+    runtime_bind (RawPtr U8) Bool (runtime_loop (RawPtr U8) context
         (fun (link : RawPtr U8) => runtime_bind Bool U8 (managed_pointer_is_null link) (fun (failed : Bool) =>
-          match failed with | True => runtime_pure(U8, u8_sub running running)
-          | False => runtime_bind USize U8 (raw_to_bits U8 link) (fun (bits : USize) =>
-              runtime_bind (RawPtr U8) U8 (managed_read_pointer(link, usize_sub bits bits))
+          match failed with | True => runtime_pure(U8, u8_literal 0)
+          | False => runtime_bind (RawPtr U8) U8 (managed_read_pointer(link, usize_literal 0))
                 (fun (base : RawPtr U8) => runtime_bind Bool U8 (managed_pointer_is_null base)
                   (fun (empty : Bool) => runtime_pure U8 (match empty with
-                    | True => u8_sub running running | False => running end)))) end))
+                    | True => u8_literal 0 | False => u8_literal 1 end))) end))
         (fun (link : RawPtr U8) => managed_sweep_step context link))
         (fun (last : RawPtr U8) => runtime_bind Bool Bool (managed_pointer_is_null last)
-          (fun (failed : Bool) => runtime_pure(Bool, raw_bool_not failed))) end;
+          (fun (failed : Bool) => runtime_pure(Bool, raw_bool_not failed)));
 
 -- Successful sweep and post-validation precede owner retirement. Failed
 -- block release or HeapDestroy never grants a new allocation budget.
@@ -213,7 +210,7 @@ def managed_collect_indexed_with_scratch (context : RawPtr U8) (scratch : RawPtr
 -- scratch reservation succeeds, this function leaves the heap unchanged.
 def managed_collect (context : RawPtr U8) : Runtime Bool :=
     runtime_bind USize Bool (raw_to_bits U8 context) (fun (bits : USize) =>
-      let zero : USize := usize_sub bits bits in
+      let zero := usize_literal 0 in
       let one : USize := managed_one bits in
       let two : USize := usize_add one one in
       let eight : USize := managed_word_offset one in

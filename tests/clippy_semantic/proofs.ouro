@@ -1,6 +1,8 @@
 -- @entry main
 import "../quality_test_support.ouro",
   "../../tools/clippy/semantic_proof.ouro",
+  "checked_exits.ouro",
+  "nat_paths.ouro",
   "expansion_laws.ouro",
   "result_laws.ouro",
   "collection_laws.ouro",
@@ -98,11 +100,12 @@ def pr_base_laws : List (Pair String Bool) :=
 -- Select before evaluating the eager law lists. Separate processes retain the
 -- complete inventory while bounding allocations in the transitional C runtime.
 def pr_groups : List String :=
-    ["base", "pure-parse", "quality", "expansion", "result", "collection",
+    ["base", "pure-parse", "quality", "expansion", "result", "collection", "checked-exits", "nat-paths",
      "premises-0", "premises-1", "premises-2", "premises-3"];
 
 def pr_group_laws (group : String) : Maybe (List (Pair String Bool)) :=
     if prim_string_eq group "base" then Just(List (Pair String Bool), pr_base_laws)
+    else if prim_string_eq group "checked-exits" then Just(List (Pair String Bool), checked_exit_laws)
     else
       if prim_string_eq group "quality" then Just(List (Pair String Bool), qx_laws)
       else
@@ -133,12 +136,17 @@ def pr_usage : IO Unit :=
     (do eprintln "usage: clippy proofs --list-groups | --group NAME";
         exit 2);
 
+private def pr_run_laws (laws : List (Pair String Bool)) : IO Unit :=
+    do let! ok := io_fold (Pair String Bool) Bool quality_test_print True laws;
+       exit (if ok then 0 else 1)
+
 def pr_run_group (group : String) : IO Unit :=
-    match pr_group_laws group with
-    | Nothing => pr_usage
-    | Just laws => do let! ok := io_fold (Pair String Bool) Bool quality_test_print True laws;
-                     exit (match ok with | True => 0 | False => 1 end)
-    end;
+    if prim_string_eq group "nat-paths" then
+      do let! laws := nat_path_laws; pr_run_laws laws
+    else match pr_group_laws group with
+      | Nothing => pr_usage
+      | Just laws => pr_run_laws laws
+      end;
 
 def main : IO Unit :=
     do let! arguments := argv;

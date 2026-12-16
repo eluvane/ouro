@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from lab_syntax import definition_heads
 from structural_quality import IDENT, lex
 
 if TYPE_CHECKING:
@@ -96,16 +97,13 @@ def generate(path: Path, name: str) -> str:
     except (OSError, ValueError) as error:
         raise ValueError(f"{path}: cannot read source: {error}") from error
     words = [token.value for token in tokens]
-    definitions = [pos for pos, word in enumerate(words) if word == "def" and words[pos + 1:pos + 2] == [name]]
+    definitions = [(start, pos) for start, pos, label in definition_heads(words) if label == name]
     if not definitions:
         raise ValueError(f"{path}: no definition of {name!r}")
     if len(definitions) > 1:
         raise ValueError(f"{path}: duplicate definition of {name!r}")
-    pos = definitions[0]
+    start, pos = definitions[0]
     location = f"{path}:{tokens[pos].line}: {name}"
-    start = pos
-    while start and words[start - 1] in {"private", "static"}:
-        start -= 1
     if "private" in words[start:pos]:
         raise ValueError(f"{location}: private program")
     body = pos + 2

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING
 
+from lab_syntax import DECLARATIONS, NAT_LITERAL, definition_end, definition_heads
 from structural_quality import IDENT, lex
 
 if TYPE_CHECKING:
@@ -13,21 +13,12 @@ if TYPE_CHECKING:
 
 MAX_TABLE_SLOTS = 8
 MIN_TABLE_ITEMS = 3
-DECLARATIONS = {"def", "axiom", "inductive", "record", "effect", "intrinsic", "extern", "representation", "import"}
-NAT_LITERAL = re.compile(r"(?:[0-9](?:_?[0-9])*|0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*)\Z")
 
 
 def _definitions(words: list[str]):
-    for pos, word in enumerate(words[:-1]):
-        if word != "def":
-            continue
-        start = pos
-        while start and words[start - 1] in {"static", "private"}:
-            start -= 1
-        end = pos + 2
-        while end < len(words) and words[end] != ";" and words[end] not in DECLARATIONS:
-            end += 1
-        yield words[pos + 1], "private" in words[start:pos], words[pos + 2:end]
+    for start, pos, name in definition_heads(words):
+        end = definition_end(words, pos + 2)
+        yield name, "private" in words[start:pos], words[pos + 2:end]
 
 
 def _literal_keys(path: Path, name: str, definition: list[str]) -> list[int]:

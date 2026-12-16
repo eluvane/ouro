@@ -1,4 +1,4 @@
-import "preprocess_record_destructure.ouro";
+import "preprocess_record_destructure.ouro", "token.ouro";
 
 inductive RecLocalParse : Type :=
   | RecLocalNone : RecLocalParse
@@ -20,13 +20,13 @@ def open_in_tail (after_open : List Nat) : Maybe (List Nat) :=
   let (MkPair alias after_alias) := source_take_ident (skip_ws_p after_open) in
   match alias with | Nil => Nothing (List Nat)
   | Cons _ _ => let (MkPair keyword after_in) := source_take_ident (skip_ws_p after_alias) in
-      if source_bytes_equal keyword (n2p 105 110) then Just (List Nat) after_in else Nothing (List Nat)
+      if source_bytes_equal keyword token_kw_chars_in then Just (List Nat) after_in else Nothing (List Nat)
   end;
 
 def local_end_opener (name : List Nat) : Bool :=
-  orb(source_bytes_equal name (n2p 100 111),
-    orb(source_bytes_equal name (n5p 109 97 116 99 104),
-      source_bytes_equal name (n6p 104 97 110 100 108 101)));
+  orb(source_bytes_equal name token_kw_chars_do,
+    orb(source_bytes_equal name token_kw_chars_match,
+      source_bytes_equal name token_kw_chars_handle));
 
 def local_fallible_after (after_let : List Nat) : Bool := match skip_ws_p after_let with
   | Nil => False
@@ -42,7 +42,7 @@ def local_record_destructure_after (after_let : List Nat) : Bool :=
       | Cons colon after_colon => if eqNat colon ch_colon_p then
           let (MkPair ty after_type) := source_take_ident (skip_ws_p after_colon) in
           match ty with | Nil => False
-          | Cons _ _ => source_starts (n2p ch_colon_p ch_eq_p) (skip_ws_p after_type) end
+          | Cons _ _ => source_starts [ch_colon_p, ch_eq_p] (skip_ws_p after_type) end
         else False
       end
   end;
@@ -57,7 +57,7 @@ def take_local_boundary (input : List Nat) : RecLocalBoundary :=
             go remaining next False next_acc depth nested_lets end_depth
         | Nothing => let outside_delimiters : Bool := eqNat depth Z in
             if andb(outside_delimiters, andb(eqNat end_depth Z, eqNat c ch_semi_p)) then
-              match nested_lets with | Z => RecLocalBoundaryAt (reverse Nat acc) (n1p ch_semi_p) rest
+              match nested_lets with | Z => RecLocalBoundaryAt (reverse Nat acc) [ch_semi_p] rest
               | S _ => go remaining rest (source_is_ident_char c) (Cons Nat c acc)
                   depth nested_lets end_depth
               end
@@ -77,10 +77,10 @@ def take_local_boundary (input : List Nat) : RecLocalBoundary :=
                       else go remaining after True next_acc depth nested_lets end_depth
                     | Z => if local_end_opener name then
                         go remaining after True next_acc depth nested_lets (S Z)
-                      else if source_bytes_equal name (n2p 105 110) then match nested_lets with
-                        | Z => RecLocalBoundaryAt (reverse Nat acc) (n2p 105 110) after
+                      else if source_bytes_equal name token_kw_chars_in then match nested_lets with
+                        | Z => RecLocalBoundaryAt (reverse Nat acc) token_kw_chars_in after
                         | S previous => go remaining after True next_acc depth previous Z end
-                      else if source_bytes_equal name (n4p 111 112 101 110) then match open_in_tail after with
+                      else if source_bytes_equal name token_kw_chars_open then match open_in_tail after with
                         | Just after_in => go remaining after_in False
                             (emit acc (source_prefix_before_tail xs after_in))
                             depth nested_lets Z
@@ -151,8 +151,8 @@ private def record_group_ascription (reg : RecReg) (current : List Nat)
         | Just braced => let (MkPair _ after_brace) := braced in
             match skip_ws_p after_brace with | Cons _ _ => RecAscriptionNone
             | Nil => match type_record_hint reg current aliases ty with | Nothing => RecAscriptionNone
-              | Just ri => RecAscriptionOk (append Nat before (n1p ch_lparen_p))
-                  value ri (append Nat annotation (n1p ch_rparen_p)) tail
+              | Just ri => RecAscriptionOk (append Nat before [ch_lparen_p])
+                  value ri (append Nat annotation [ch_rparen_p]) tail
               end
             end
         end
@@ -205,7 +205,7 @@ def rewrite_expr (reg : RecReg) (env : RecEnv)
         | RecDestructureOk ri ty selected after_assignment => match take_local_boundary after_assignment with
             | RecLocalBoundaryNone => RwErr rec_code_malformed
             | RecLocalBoundaryAt subject separator body =>
-                match andb(source_bytes_equal separator (n2p 105 110),
+                match andb(source_bytes_equal separator token_kw_chars_in,
                     notb(source_bytes_equal (skip_ws_p subject) (Nil Nat))) with
                 | False => RwErr rec_code_malformed
                 | True => let (MkRecReg _ recs _ _) := reg in
@@ -263,7 +263,7 @@ def rewrite_expr (reg : RecReg) (env : RecEnv)
                                   | RwOk rewritten_body _ =>
                                       let prefix : List Nat := source_prefix_before_tail inner body_expr in
                                       let expanded : List Nat := Cons Nat ch_lbrace_p
-                                        (append Nat prefix (append Nat rewritten_body (n1p ch_rbrace_p))) in
+                                        (append Nat prefix (append Nat rewritten_body [ch_rbrace_p])) in
                                       go scan_left tail False (emit acc expanded)
                                   end
                                 | Nothing => let field_start : Bool := top_starts_record_field inner in
@@ -345,7 +345,7 @@ def rewrite_expr (reg : RecReg) (env : RecEnv)
                                     | RwErr code => RwErr code
                                     | RwOk rewritten _ =>
                                         let wrapped : List Nat :=
-                                          Cons Nat c (append Nat rewritten (n1p ch_rparen_p)) in
+                                          Cons Nat c (append Nat rewritten [ch_rparen_p]) in
                                         go scan_left tail False (emit acc wrapped)
                                     end
                                 end

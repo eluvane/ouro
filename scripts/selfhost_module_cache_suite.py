@@ -113,6 +113,37 @@ def test_supplied_root_closures(tmp: Path) -> None:
     assert summary["closure_changed_modules"] == [leaf, middle, root], summary
 
 
+def test_module_artifact_identity(tmp: Path) -> None:
+    repo = tmp / "artifact-identity"
+    repo.mkdir()
+    write_modules(repo)
+    root = "mini/c.ouro"
+    options = dict(roots=[root], work=repo / "work", cache_root=tmp / "art")
+    with patch.object(module_cache, "ROOT", repo):
+        first = module_cache.materialize_module_artifacts(**options, label="stage1/backend")
+        row = by_path(first)[root]
+        originals = {}
+        for kind in ("direct", "closure"):
+            path = ROOT / row[f"{kind}_cache_path"]
+            originals[path] = path.read_bytes()
+            payload = json.loads(originals[path])
+            if kind == "direct":
+                payload["source"]["bytes"] = float(payload["source"]["bytes"])
+            else:
+                payload["closure"] = []
+            path.write_text(json.dumps(payload), encoding="utf-8")
+        repaired = module_cache.materialize_module_artifacts(**options, label="stage1/backend")
+        for kind in ("direct", "closure"):
+            assert repaired["summary"][f"{kind}_misses"] == 1
+            assert by_path(repaired)[root][f"{kind}_reason"] == "artifact-hash"
+        assert all(path.read_bytes() == data for path, data in originals.items())
+        with patch.object(module_cache, "write_json_if_changed", wraps=module_cache.write_json_if_changed) as write:
+            warm = module_cache.materialize_module_artifacts(**options, label="stage2/backend")
+        assert warm["label"] == "stage2/backend"
+        assert warm["summary"]["direct_hits"] == warm["summary"]["closure_hits"] == 3
+        assert [args[0] for args, _ in write.call_args_list] == [repo / "work/selfhost-module-cache.json"]
+
+
 def test_rejects_stale_root_closures(tmp: Path) -> None:
     repo = tmp / "stale-graph"
     repo.mkdir()
@@ -266,6 +297,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ouro-module-cache-suite-") as d:
         tmp = Path(d)
         test_supplied_root_closures(tmp)
+        test_module_artifact_identity(tmp)
         test_rejects_stale_root_closures(tmp)
         test_planned_closures_keep_each_import_order(tmp)
         test_absolute_import_uses_regular_walk(tmp)

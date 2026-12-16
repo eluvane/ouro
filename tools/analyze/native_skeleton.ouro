@@ -178,6 +178,24 @@ def native_skeleton_forms (tokens : List STTok) : List NativeSkeletonRegion :=
             else scan rest token current rev
         end) tokens (MkSTTok "" Z Z Z) (Nothing (Pair String Nat)) []);
 
+-- Keep the token before static. Removing a terminator or operand can change
+-- the meaning of the remaining declaration.
+private def native_skeleton_def_prefixes (tokens : List STTok) : List NativeSkeletonRegion :=
+    reverse_lin NativeSkeletonRegion
+      ((fix scan (remaining : List STTok) (previous : STTok) (before : Nat) (rev : List NativeSkeletonRegion)
+          : List NativeSkeletonRegion :=
+      match remaining with
+      | Nil => rev
+      | Cons token rest => let previous_line := st_tok_line previous in
+          let prefix := st_tok_value previous in
+          let split_private := str_eq prefix "private" && ltb_nat previous_line (st_tok_line token) in
+          let next := if str_eq (st_tok_value token) "def" && (str_eq prefix "static" || split_private) then
+              let first := if str_eq prefix "static" && notb (eq_nat before Z) then before else previous_line in
+              Cons NativeSkeletonRegion (MkNativeSkeletonRegion "def-prefix" first (st_tok_line token)) rev
+            else rev in
+          scan rest token previous_line next
+      end) tokens (MkSTTok "" Z Z Z) Z []);
+
 def native_skeleton_contains (line : Nat) (region : NativeSkeletonRegion) : Bool :=
     let (MkNativeSkeletonRegion _ first last) := region in andb(leb_nat first line, leb_nat line last);
 
@@ -204,7 +222,7 @@ private def native_skeleton_header_last_from (rows : List NativeSkeletonRow) (fi
     match rows with
     | Nil => Nothing Nat
     | Cons row rest => let (MkNativeSkeletonRow raw code) := row in
-      if notb(codes_start_word kw_def_cs (str_codes (qt_strip code))) then Nothing Nat else
+      if notb(eq_nat (line_kind (str_codes (qt_strip code))) 2) then Nothing Nat else
       (fix collect (remaining : List NativeSkeletonRow) (line : Nat) (step : ApiHeaderStep) : Maybe Nat :=
         match step with
         | ApiHeaderBad => Nothing Nat | ApiHeaderDone _ => Just Nat line
@@ -219,7 +237,7 @@ private def native_skeleton_header_last_from (rows : List NativeSkeletonRow) (fi
     end;
 
 def native_skeleton_nondef_last : Nat -> List NativeSkeletonRegion -> Nat :=
-    fun (current : Nat) (remaining : List NativeSkeletonRegion) =>
+    fun current remaining =>
       (fix last (pending_regions : List NativeSkeletonRegion) (last_line : Nat) : Nat :=
         match pending_regions with
         | Nil => last_line
@@ -375,8 +393,12 @@ def native_skeleton_project (mode : NativeSkeletonMode) (rel : String) (source :
               (str_lines (str_of_codes (source_mask_literals source_codes))) with
             | Nothing => refusal SkeletonRowMismatch
             | Just rows => if all NativeSkeletonRow native_skeleton_comment_prefix rows then
-                let forms : List NativeSkeletonRegion :=
+                let declarations : List NativeSkeletonRegion :=
                   native_skeleton_regions mode (native_skeleton_forms tokens) rows in
+                let forms := if native_skeleton_mode_eq mode SkeletonLocal then
+                    quality_merge_sorted NativeSkeletonRegion native_skeleton_region_le declarations
+                      (native_skeleton_def_prefixes tokens)
+                  else declarations in
                 let literals : List NativeSkeletonRegion :=
                   native_skeleton_selected_literals mode rows (native_skeleton_literal_regions tokens) forms in
                 -- Both streams follow lexer line order. The plan keeps their original grouping.

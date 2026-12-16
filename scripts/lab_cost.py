@@ -37,12 +37,11 @@ def _read_module(path: Path):
     for end in [*ends, len(tokens)]:
         if start < end:
             line = tokens[start].line
-            contracts = tuple(annotations[i] for i in range(previous_line + 1, line) if i in annotations)
+            if tokens[start].value == "private":
+                start += 1
+            if start + 1 < end and tokens[start].value == "static" and tokens[start + 1].value == "def":
+                start += 1
             words = [token.value for token in tokens[start:end]]
-            if words[0] == "private":
-                words = words[1:]
-            if words[:2] == ["static", "def"]:
-                words = words[1:]
             if len(words) < 2 or words[0] not in {"import", "def", "inductive", "representation", "axiom"}:
                 raise ValueError(f"{path}:{line}: unsupported declaration in cost scope")
             if _DECLARATIONS.intersection(words[1:]):
@@ -57,6 +56,7 @@ def _read_module(path: Path):
                     else:
                         raise ValueError(f"{path}:{line}: unsupported import path {word!r}")
             elif words[0] != "representation":
+                contracts = tuple(annotations[i] for i in range(previous_line + 1, tokens[start].line) if i in annotations)
                 yield _Declaration(path, line, words[0], words[1], words[2:], contracts)
         if end < len(tokens):
             previous_line = tokens[end].line
@@ -124,6 +124,11 @@ class _Scope:
         try:
             proof = _prove_fold(self, declaration)
             _check_contracts(declaration.contracts, proof)
+        except RecursionError as error:
+            # Report once at the root. Repeating the call path at each level takes quadratic space.
+            if len(self.active) > 1:
+                raise
+            raise ValueError("unsupported cost analysis depth") from error
         except ValueError as error:
             raise ValueError(f"{declaration.path}:{declaration.line}: {name}: {error}") from error
         finally:
@@ -353,6 +358,7 @@ def _check_contracts(contracts: tuple[str, ...], proof: _Proof) -> None:
 
 def compare_identity(path: Path, name: str, *, units: list[Path]) -> list[str]:
     """Cost the exact pair of wrappers checked by the list induction proof."""
+    path = Path(os.path.abspath(path))
     scope = _Scope(path, units)
     scope.family("List")
     scope.family("Nat")
@@ -381,8 +387,6 @@ def analyze(path: Path, name: str, *, units: list[Path] | None = None) -> list[s
             raise ValueError(f"expected a definition of {name!r} in the selected file")
         scope.family("List")
         proof = scope.prove(name)
-    except RecursionError as error:
-        raise ValueError(f"{path}: unsupported cost analysis depth") from error
     except (OSError, ValueError) as error:
         raise ValueError(f"cost {name} in {path}: {error}") from error
     return [

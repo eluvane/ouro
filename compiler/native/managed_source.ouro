@@ -55,7 +55,7 @@ def managed_raw_reachable_indexed (environment : CheckEnvironment) (body_fuel : 
 
 def managed_raw_reachable (entries : List Entry) (body_fuel : Nat)
     : Nat -> List Nat -> List Nat -> Either NativeLowerError (List Nat) :=
-    fun (fuel : Nat) (pending : List Nat) (seen : List Nat) =>
+    fun fuel pending seen =>
       match pending with | Nil => Right NativeLowerError (List Nat) seen
       | Cons _ _ => match fuel with | Z => Left NativeLowerError (List Nat) LowerResourceExhausted
         | S _ => managed_raw_reachable_indexed (check_environment_from_entries entries) body_fuel fuel pending seen end end;
@@ -102,7 +102,7 @@ def managed_raw_contracts (compiler : ManagedCompiler) (fuel : Nat) : Either Nat
 
 -- Runtime Unit is the ordinary effectful program entry. It exits with zero
 -- after the action and heap cleanup; the existing U32 entries retain their code.
-def managed_entry_type (compiler : ManagedCompiler) (fuel : Nat) (entry : Nat) : Either NativeLowerError LowerType :=
+def managed_entry_type (compiler : ManagedCompiler) (fuel entry : Nat) : Either NativeLowerError LowerType :=
     let program : CheckedProgram := managed_compiler_program compiler in
     match lookup_type(entry, checked_program_entries program), lookup_const(entry, checked_program_entries program) with
     | Just annotation, Just _ => lower_bind LowerContract LowerType
@@ -148,7 +148,7 @@ def managed_entry_value (compiler : ManagedCompiler) (action : Bool) (value : Mi
           (fun supplied after =>
             managed_invoke compiler 5 value supplied after)) end;
 
-def managed_entry_adapter (compiler : ManagedCompiler) (fuel : Nat) (entry : Nat) (typ : LowerType) (state : ManagedState)
+def managed_entry_adapter (compiler : ManagedCompiler) (fuel entry : Nat) (typ : LowerType) (state : ManagedState)
     : Either NativeLowerError ManagedState :=
     lower_bind ManagedResult ManagedState (managed_global_value compiler (managed_expression compiler fuel) fuel entry (managed_with_flow(state, lower_empty_state 0)))
       (fun (main : ManagedResult) => match main with | ManagedResultOf initial next =>
@@ -157,7 +157,7 @@ def managed_entry_adapter (compiler : ManagedCompiler) (fuel : Nat) (entry : Nat
             lower_map ManagedResult ManagedState (fun (unboxed : ManagedResult) => match unboxed with
               | ManagedResultOf value finished => match managed_flow finished with | LowerStateOf _ locals _ _ =>
                 managed_add_function (MirFunctionDef (managed_descriptor compiler 17)
-                  ([111,117,114,111,95,109,97,110,97,103,101,100,95,101,110,116,114,121,95,118,97,108,117,101] : List Nat)
+                  b"ouro_managed_entry_value"
                   ([] : List MirLocal) (reverse MirLocal locals) (Just MirType MirU32) 0
                   (lower_finish_blocks(MirReturn (Just MirValue value), managed_flow finished))) finished end end)
               (managed_entry_status compiler typ boxed after) end) end);
@@ -166,7 +166,7 @@ def managed_entry_adapter (compiler : ManagedCompiler) (fuel : Nat) (entry : Nat
 -- cleanup is an explicit process failure, before any raw storage is reused.
 def managed_process_entry (compiler : ManagedCompiler) : MirFunction :=
     match compiler with | ManagedCompilerOf _ _ _ _ release _ exit _ _ _ =>
-      MirFunctionDef (managed_descriptor compiler 16) ([111,117,114,111,95,109,97,110,97,103,101,100,95,101,110,116,114,121] : List Nat)
+      MirFunctionDef (managed_descriptor compiler 16) b"ouro_managed_entry"
         ([] : List MirLocal) ([MirLocalDef 0 MirU32, MirLocalDef 1 MirRawPtr, MirLocalDef 2 MirRawPtr,
           MirLocalDef 3 MirU8, MirLocalDef 4 MirUSize, MirLocalDef 5 MirU8] : List MirLocal) (Nothing MirType) 0
         ([MirBlockDef 0 ([MirCall(MirMayGc, Just Nat 0, MirDirect (managed_descriptor compiler 17), [] : List MirValue), MirManagedContext 1,
@@ -194,7 +194,7 @@ def managed_finish_program (compiler : ManagedCompiler) (contracts : List LowerC
       Right NativeLowerError ManagedProgramParts
         (ManagedProgramOf (managed_compiler_program compiler) contracts mir) end;
 
-def managed_prepare_entry (compiler : ManagedCompiler) (fuel : Nat) (entry : Nat)
+def managed_prepare_entry (compiler : ManagedCompiler) (fuel entry : Nat)
     (fresh : Nat) : Either NativeLowerError ManagedSourcePlan :=
     lower_bind LowerType ManagedSourcePlan (managed_entry_type compiler fuel entry) (fun (typ : LowerType) =>
       lower_map (List LowerContract) ManagedSourcePlan (fun (contracts : List LowerContract) =>
@@ -270,7 +270,7 @@ def managed_rechecked_types (normalize : Nat -> CheckEnvironment -> CoreTerm -> 
     | CErr err => CErr (Pair ManagedSourceContext (List Nat)) err
     | COk types => COk (Pair ManagedSourceContext (List Nat)) (MkPair ManagedSourceContext (List Nat) context types) end;
 
-def managed_prepare_indexed (fuel : Nat) (entry : Nat) (context : ManagedSourceContext)
+def managed_prepare_indexed (fuel entry : Nat) (context : ManagedSourceContext)
     (types : List Nat) : Either NativeLowerError ManagedSourcePlan :=
     let (ManagedSourceContextOf program environment) := context in
     let maximum : Nat := foldr Entry Nat (fun (item : Entry) (other : Nat) => maxNat(lower_entry_max item, other))
@@ -279,21 +279,21 @@ def managed_prepare_indexed (fuel : Nat) (entry : Nat) (context : ManagedSourceC
     lower_bind Unit ManagedSourcePlan (lower_require(ltb_nat fresh pe_max_rva, LowerResourceExhausted))
       (fun (_ : Unit) =>
         lower_bind Nat ManagedSourcePlan
-        (managed_source_symbol_using(program, environment, [109,97,110,97,103,101,100,95,97,108,108,111,99,97,116,101,95,114,97,119] : List Nat))
+        (managed_source_symbol_using(program, environment, b"managed_allocate_raw"))
         (fun (allocator : Nat) => lower_bind Nat ManagedSourcePlan
-          (managed_source_symbol_using(program, environment, [109,97,110,97,103,101,100,95,99,111,108,108,101,99,116] : List Nat))
+          (managed_source_symbol_using(program, environment, b"managed_collect"))
           (fun (collector : Nat) => lower_bind Nat ManagedSourcePlan
-          (managed_source_symbol_using(program, environment, [109,97,110,97,103,101,100,95,114,101,108,101,97,115,101,95,97,108,108] : List Nat))
+          (managed_source_symbol_using(program, environment, b"managed_release_all"))
           (fun (release : Nat) => lower_bind Nat ManagedSourcePlan
-            (managed_source_symbol_using(program, environment, [109,97,110,97,103,101,100,95,105,110,115,112,101,99,116,95,114,111,111,116,115] : List Nat))
+            (managed_source_symbol_using(program, environment, b"managed_inspect_roots"))
             (fun (inspect : Nat) => lower_bind Nat ManagedSourcePlan
-              (managed_source_symbol_using(program, environment, [119,105,110,100,111,119,115,95,101,120,105,116,95,112,114,111,99,101,115,115] : List Nat))
+              (managed_source_symbol_using(program, environment, b"windows_exit_process"))
               (fun (exit : Nat) => managed_prepare_entry
                 (ManagedCompilerOf program types allocator collector release inspect exit (S maximum) ([] : List LowerContract)
                   environment)
                   fuel entry fresh))))));
 
-def managed_prepare_rechecked (fuel : Nat) (entry : Nat) (program : CheckedProgram)
+def managed_prepare_rechecked (fuel entry : Nat) (program : CheckedProgram)
     (types : List Nat) : Either NativeLowerError ManagedSourcePlan :=
     managed_prepare_indexed fuel entry (managed_source_context program) types;
 
@@ -306,7 +306,7 @@ private def managed_build_prepared (fuel : Nat) (prepared : Either NativeLowerEr
             contracts contracts)
           (managed_finish_plan fuel plan) end);
 
-def managed_build_rechecked (fuel : Nat) (entry : Nat) (program : CheckedProgram)
+def managed_build_rechecked (fuel entry : Nat) (program : CheckedProgram)
     (types : List Nat) : Either NativeLowerError ManagedProgramParts :=
     managed_build_prepared fuel (managed_prepare_rechecked fuel entry program types);
 

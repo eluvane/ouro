@@ -354,6 +354,60 @@ class BrowserBuildRecipeTests(unittest.TestCase):
 
 
 class BrowserPublicationTests(unittest.TestCase):
+    def build_fixture(self, out, *, debug_map=False, validate=None):
+        source = ROOT / "tests/browser/checked_wasm_bool.ouro"
+        args = argparse.Namespace(source=source, project_root=None, abi=None, signature="bool", export="invert",
+                                  compiler=source, wasm_opt=source, llvm_bin=out.parent, emscripten_root=out.parent,
+                                  node="node", out=out, debug_map=debug_map)
+        tools = SimpleNamespace(node="node", sdk_sources={}, checked_evidence=lambda *_: {})
+        inputs = SimpleNamespace(files={}, sha256=digest, metadata=dict)
+
+        def link(_checked, _bridge, _tools, _target, _exports, wasm, _work, _env, **_options):
+            wasm.write_bytes(browser.WASM_HEADER)
+            return inputs, {"invert": 7}, digest(wasm)
+
+        with (
+            patch.object(browser, "prepare_wasm_tools", return_value=tools),
+            patch.object(browser, "emit_checked_c", return_value=source),
+            patch.object(browser, "compile_browser_wasm", side_effect=link),
+            patch.object(browser, "run_phase", side_effect=validate),
+        ):
+            browser.build(args)
+
+    def test_artifacts_match_the_validated_library_with_and_without_debug_map(self):
+        names = ("module.wasm", "abi.json", "abi.mjs")
+        for debug_map in (False, True):
+            with self.subTest(debug_map=debug_map), tempfile.TemporaryDirectory() as temporary:
+                out = Path(temporary).resolve() / "out"
+                for name in names:
+                    def modify(_phase, argv, _work, _env, artifact=name):
+                        path = argv[-1].with_name(artifact)
+                        path.write_bytes(path.read_bytes()[:-1] + b"x")
+
+                    with self.subTest(name=name), self.assertRaisesRegex(browser.BrowserBuildError, re.escape(name)):
+                        self.build_fixture(out, debug_map=debug_map, validate=modify)
+                    self.assertFalse(out.exists())
+                self.build_fixture(out, debug_map=debug_map)
+                receipt = json.loads((out / "manifest.json").read_bytes())
+                for name in names:
+                    self.assertEqual(receipt["artifacts"][name]["sha256"], digest(out / name))
+
+    def test_rechecks_wasm_before_retrying_publication(self):
+        error = PermissionError("locked")
+        error.winerror = 32
+
+        def locked(bundle, _out):
+            (bundle / "module.wasm").write_bytes(b"changed")
+            raise error
+
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary).resolve() / "out"
+            with (patch.object(Path, "rename", locked), patch.object(browser.time, "sleep") as sleep,
+                  self.assertRaisesRegex(browser.BrowserBuildError, "module.wasm")):
+                self.build_fixture(out)
+            sleep.assert_called_once()
+            self.assertFalse(out.exists())
+
     def test_windows_lock_retries_only_the_final_rename(self):
         error = PermissionError("locked")
         error.winerror = 5
@@ -628,13 +682,22 @@ class BrowserDependencyReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(browser.BrowserBuildError, "input size limit exceeded"):
                 inputs.capture(sdk)
 
-    def test_compile_rejects_header_changed_after_discovery(self):
-        checked = self.write("work/checked.c", b'#include "value.h"\n')
-        header = self.write("work/value.h", b"#define VALUE 42\n")
+    def compile_fixture(self, checked, run_compile):
         bridge = self.write("work/entry.c", b"bridge\n")
         work = checked.parent
         tools = browser.BrowserWasmTools(Path("clang"), Path("lld"), self.root, self.root, {},
                                          Path("wasm-opt"), Path("node"), {})
+        with (
+            patch.object(browser, "RUNTIME_SOURCES", ()),
+            patch.object(browser, "run_phase", side_effect=run_compile),
+            patch.object(browser, "clang_resource_dir", return_value=self.root),
+        ):
+            browser.compile_browser_wasm(checked, bridge, tools, browser.BROWSER_WASM_TARGET,
+                                         ("source",), work / "module.wasm", work, {})
+
+    def test_compile_rejects_header_changed_after_discovery(self):
+        checked = self.write("work/checked.c", b'#include "value.h"\n')
+        header = self.write("work/value.h", b"#define VALUE 42\n")
         original = header.stat()
 
         def run_compile(phase, argv, _cwd, _env):
@@ -651,15 +714,32 @@ class BrowserDependencyReceiptTests(unittest.TestCase):
 
         identity = pkg_lock.source_identity
         with (
-            patch.object(browser, "RUNTIME_SOURCES", ()),
-            patch.object(browser, "run_phase", side_effect=run_compile),
-            patch.object(browser, "clang_resource_dir", return_value=self.root),
             patch.object(browser, "_source_file_identity", side_effect=lambda info: (*identity(info)[:-1], 0)),
             self.assertRaisesRegex(browser.BrowserBuildError, "value.h: file changed during compilation"),
         ):
-            browser.compile_browser_wasm(checked, bridge, tools, browser.BROWSER_WASM_TARGET,
-                                         ("source",), work / "module.wasm", work, {})
-        self.assertFalse((work / "module.wasm").exists())
+            self.compile_fixture(checked, run_compile)
+        self.assertFalse((checked.parent / "module.wasm").exists())
+
+    def test_oversized_linker_output_is_rejected_before_reading(self):
+        checked = self.write("work/checked.c", b"checked\n")
+
+        def run_compile(phase, argv, work, _env):
+            if phase == "Wasm link":
+                (work / "linked.wasm").write_bytes(browser.WASM_HEADER + b"x")
+            else:
+                depfile = argv[argv.index("-MF") + 1]
+                depfile.write_bytes(f"{browser.DEPFILE_TARGET}: {depfile.stem}.c\n".encode())
+            return b""
+
+        with (
+            patch.object(browser, "MAX_MODULE_BYTES", len(browser.WASM_HEADER)),
+            patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded file read")),
+            patch.object(browser.os, "open", wraps=browser.os.open) as opened,
+            self.assertRaisesRegex(browser.BrowserBuildError, "Wasm validation: invalid module header or size"),
+        ):
+            self.compile_fixture(checked, run_compile)
+        self.assertNotIn(checked.parent / "linked.wasm", (call.args[0] for call in opened.call_args_list))
+        self.assertFalse((checked.parent / "module.wasm").exists())
 
     def test_compile_rejects_depfile_change_after_discovery(self):
         source = self.write("work/source.c", b"main")
@@ -851,6 +931,26 @@ class BrowserSourceTests(unittest.TestCase):
             output = browser.emit_checked_c(Path("ouro1"), entry, sources, declarations.declarations, stage,
                                             {"OURO_EMIT_BROWSER_ENTRY_COUNT": "64"}, exports=declarations.abi["exports"])
         self.assertEqual(output.read_bytes(), b"checked C")
+
+    def test_checked_c_size_is_bounded_before_scanning(self):
+        checked = self.root / "checked.c"
+        data = b"int x;"
+        checked.write_bytes(data)
+        with (patch.object(browser, "run_phase", return_value=b"CHECK_OK\n"),
+              patch.object(browser, "MAX_C_INPUT_BYTES", len(data))):
+            self.assertEqual(browser.emit_c(Path("ouro1"), "entry.ouro", {}, self.root, {}), checked)
+            checked.write_bytes(data + b" ")
+            with (patch.object(Path, "open", side_effect=AssertionError("unexpected read")),
+                  patch.object(browser.os, "open", side_effect=AssertionError("unexpected read")),
+                  self.assertRaisesRegex(browser.BrowserBuildError, "checked.c: input size limit exceeded")):
+                browser.emit_c(Path("ouro1"), "entry.ouro", {}, self.root, {})
+
+    def test_checked_c_requires_success_marker_and_nonempty_output(self):
+        for data, diagnostics in ((b"int x;", b"NO_CHECK_OK\n"), (b"", b"CHECK_OK\n")):
+            (self.root / "checked.c").write_bytes(data)
+            with (self.subTest(data=data), patch.object(browser, "run_phase", return_value=diagnostics),
+                  self.assertRaisesRegex(browser.BrowserBuildError, "missing checked C output")):
+                browser.emit_c(Path("ouro1"), "entry.ouro", {}, self.root, {})
 
     def test_emitter_fast_binding_is_rejected(self):
         entry = Path("entry.ouro")

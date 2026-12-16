@@ -9,24 +9,18 @@ import "managed_memory.ouro";
 -- One budget word follows the unchanged descriptor entries. Zero means a
 -- collection is due. The word index and its byte offset must both fit USize.
 def managed_collection_budget_word (count : USize) : USize :=
-    let zero : USize := usize_sub count count in
-    let one : USize := managed_one count in
-    let two : USize := usize_add one one in
-    let three : USize := usize_add two one in
-    let five : USize := usize_add three two in
     let entries : USize := usize_add count count in
-    let word : USize := usize_add entries five in
+    let word : USize := usize_add entries (usize_literal 5) in
     match raw_bool_and (raw_bool_not (usize_less entries count))
       (raw_bool_and (usize_less entries word)
-        (usize_equal(managed_shift_right(managed_word_offset word, raw_size_to_u32 three), word))) with
-    | False => zero | True => word end;
+        (usize_equal(managed_shift_right(managed_word_offset word, u32_literal 3), word))) with
+    | False => usize_literal 0 | True => word end;
 
 -- The heap owner follows the unchanged budget. Check the complete final
 -- word, including its end, before any caller forms a footer address.
 def managed_heap_handle_word (count : USize) : USize :=
-    let zero : USize := usize_sub count count in
-    let one : USize := managed_one count in
-    let three : USize := usize_add(usize_add one one, one) in
+    let zero := usize_literal 0 in
+    let one := usize_literal 1 in
     let budget : USize := managed_collection_budget_word count in
     let owner : USize := usize_add budget one in
     let ending : USize := usize_add owner one in
@@ -34,41 +28,37 @@ def managed_heap_handle_word (count : USize) : USize :=
       (raw_bool_and (usize_less budget owner)
         (raw_bool_and (usize_less owner ending)
           (usize_equal (managed_shift_right (managed_word_offset ending)
-            (raw_size_to_u32 three)) ending))) with
+            (u32_literal 3)) ending))) with
     | False => zero | True => owner end;
 
 def managed_descriptor_known (context : RawPtr U8) (descriptor : RawPtr U8) (role : USize) : Runtime Bool :=
     runtime_bind USize Bool (raw_to_bits U8 descriptor) (fun (wanted : USize) =>
-      let zero : USize := usize_sub wanted wanted in
-      let one : USize := managed_one wanted in
-      let two : USize := usize_add one one in
-      let four : USize := usize_add two two in
-      let five : USize := usize_add four one in
-      runtime_bind USize Bool (managed_read_word context four) (fun (count : USize) =>
-        match u8_from_nat 1 with | Nothing => runtime_pure Bool False | Just running =>
-          runtime_bind USize Bool (runtime_loop USize zero
+      let zero := usize_literal 0 in
+      let one := usize_literal 1 in
+      runtime_bind USize Bool (managed_read_word context (usize_literal 4)) (fun (count : USize) =>
+        runtime_bind USize Bool (runtime_loop USize zero
             (fun (index : USize) => match usize_less index count with
-              | False => runtime_pure(U8, u8_sub running running)
-              | True => let offset : USize := usize_add(five, usize_add index index) in
+              | False => runtime_pure(U8, u8_literal 0)
+              | True => let offset : USize := usize_add(usize_literal 5, usize_add index index) in
                   runtime_bind USize U8 (managed_read_word context offset)
                     (fun (candidate : USize) => runtime_bind USize U8
                       (managed_read_word(context, usize_add offset one))
                       (fun (actual : USize) => runtime_pure U8 (match raw_bool_and
                         (usize_equal candidate wanted) (usize_equal actual role) with
-                        | True => u8_sub running running | False => running end))) end)
+                        | True => u8_literal 0 | False => u8_literal 1 end))) end)
             (fun (index : USize) => runtime_pure(USize, usize_add index one)))
-            (fun (found : USize) => runtime_pure(Bool, usize_less found count)) end));
+            (fun (found : USize) => runtime_pure(Bool, usize_less found count))));
 
 def managed_descriptor_shape (kind : USize) (prefix : USize) (start : USize)
     (mode : USize) (argument : USize) : Bool :=
-    let zero : USize := usize_sub kind kind in
-    let one : USize := managed_one kind in
-    let two : USize := usize_add one one in
-    let three : USize := usize_add two one in
-    let four : USize := usize_add two two in
-    let five : USize := usize_add four one in
-    let six : USize := usize_add five one in
-    let seven : USize := usize_add six one in
+    let zero := usize_literal 0 in
+    let one := usize_literal 1 in
+    let two := usize_literal 2 in
+    let three := usize_literal 3 in
+    let four := usize_literal 4 in
+    let five := usize_literal 5 in
+    let six := usize_literal 6 in
+    let seven := usize_literal 7 in
     let eight : USize := managed_word_offset one in
     let sixteen : USize := usize_add eight eight in
     let valid : Bool := match usize_less kind sixteen with
@@ -95,11 +85,11 @@ def managed_descriptor_shape (kind : USize) (prefix : USize) (start : USize)
                 (raw_bool_and(usize_equal mode zero, usize_equal argument zero))) end end end end;
 
 def managed_descriptor_fields (descriptor : RawPtr U8) (bytes : USize) : Runtime Bool :=
-    let zero : USize := usize_sub bytes bytes in
-    let one : USize := managed_one bytes in
-    let two : USize := usize_add one one in
-    let three : USize := usize_add two one in
-    let four : USize := usize_add two two in
+    let zero := usize_literal 0 in
+    let one := usize_literal 1 in
+    let two := usize_literal 2 in
+    let three := usize_literal 3 in
+    let four := usize_literal 4 in
     runtime_bind U32 Bool (managed_read_u32 descriptor zero) (fun (version : U32) =>
       match u32_equal(version, raw_size_to_u32 one) with | False => runtime_pure Bool False | True =>
         runtime_bind U32 Bool (managed_read_u32 descriptor four) (fun (kind : U32) =>
@@ -111,8 +101,8 @@ def managed_descriptor_fields (descriptor : RawPtr U8) (bytes : USize) : Runtime
                     (managed_descriptor_shape (raw_u32_to_size kind) prefix start mode argument))))))) end);
 
 def managed_descriptor_valid (context : RawPtr U8) (descriptor : RawPtr U8) (bytes : USize) : Runtime Bool :=
-    let zero : USize := usize_sub bytes bytes in
-    let one : USize := managed_one bytes in
+    let zero := usize_literal 0 in
+    let one := usize_literal 1 in
     let seven : USize := usize_sub(managed_word_offset one, one) in
     match raw_bool_and(raw_bool_not (usize_equal bytes zero), usize_equal(usize_and bytes seven, zero)) with
     | False => runtime_pure Bool False
@@ -125,11 +115,11 @@ def managed_descriptor_valid (context : RawPtr U8) (descriptor : RawPtr U8) (byt
 -- range then fits inside the recorded object bytes, without multiplication.
 def managed_check_object (context : RawPtr U8) (base : RawPtr U8) : Runtime Unit :=
     runtime_bind USize Unit (raw_to_bits U8 base) (fun (bits : USize) =>
-      let zero : USize := usize_sub bits bits in
-      let one : USize := managed_one bits in
-      let two : USize := usize_add one one in
-      let three : USize := usize_add two one in
-      let four : USize := usize_add two two in
+      let zero := usize_literal 0 in
+      let one := usize_literal 1 in
+      let two := usize_literal 2 in
+      let three := usize_literal 3 in
+      let four := usize_literal 4 in
       let seven : USize := usize_sub(managed_word_offset one, one) in
       runtime_bind Unit Unit (managed_require
         (raw_bool_and(raw_bool_not (usize_equal bits zero), usize_equal(usize_and bits seven, zero))) bits)

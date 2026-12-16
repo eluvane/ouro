@@ -2,7 +2,9 @@
 -- Input library/function order is preserved; timestamps and hints are zero.
 
 import "pe_model.ouro", "../../std/natx.ouro";
+import "../../std/listx.ouro" exposing (foldl, nullb);
 import "nat_index.ouro" as Index;
+import "../source_name_index.ouro" as Names;
 
 inductive PeImportTable : Type :=
   | PeImportTableData : List Nat -> List (Pair Nat Nat) -> Nat -> Nat -> Nat -> PeImportTable;
@@ -22,43 +24,49 @@ def pe_all_imports : List PeLibrary -> List PeImport :=
     | Cons library rest =>
       match library with | PeImportLibrary _ imports => append PeImport imports (pe_all_imports rest) end end;
 
-def pe_library_present (name : List Nat) : List PeLibrary -> Bool :=
-  fix pe_library_present (libraries : List PeLibrary) : Bool :=
-    match libraries with | Nil => False
-    | Cons library rest =>
-      match library with | PeImportLibrary other _ => orb(pe_library_equal name other, pe_library_present rest) end
-    end;
-
-def pe_import_name_present (name : List Nat) : List PeImport -> Bool :=
-  fix pe_import_name_present (imports : List PeImport) : Bool :=
-    match imports with | Nil => False
-    | Cons item rest =>
-      match item with | PeNamedImport _ other => orb(pe_bytes_equal name other, pe_import_name_present rest) end
-    end;
+-- A duplicate is an error at its first occurrence. Mark repeated keys before
+-- checking rows so earlier name and signature errors retain priority.
+def pe_validate_named_rows (A E : Type) (key : A -> List Nat) (check : A -> Bool -> Either E Unit)
+    (rows : List A) : Either E Unit :=
+    let (MkPair _ duplicates) := foldl A (Pair Names.SourceNameIndex Names.SourceNameIndex)
+      (fun (indexes : Pair Names.SourceNameIndex Names.SourceNameIndex) (row : A) =>
+        let (MkPair seen repeated) := indexes in
+        let name : List Nat := key row in
+        match Names.source_name_index_lookup name seen with
+        | Nothing => MkPair Names.SourceNameIndex Names.SourceNameIndex
+            (Names.source_name_index_insert name 0 seen) repeated
+        | Just _ => MkPair Names.SourceNameIndex Names.SourceNameIndex seen
+            (Names.source_name_index_insert name 0 repeated) end)
+      (MkPair Names.SourceNameIndex Names.SourceNameIndex Names.SourceNameIndexEmpty Names.SourceNameIndexEmpty) rows in
+    let has_duplicates : Bool := ltb_nat 0 (Names.source_name_index_height duplicates) in
+    (fix validate (remaining : List A) : Either E Unit :=
+      match remaining with | Nil => Right E Unit MkUnit
+      | Cons row rest =>
+        let repeated : Bool := has_duplicates && (match Names.source_name_index_lookup (key row) duplicates with
+          | Nothing => False | Just _ => True end) in
+        match check row repeated with | Left error => Left E Unit error | Right _ => validate rest end end) rows;
 
 def pe_validate_import_names : List PeImport -> Either PeError Unit :=
-  fix pe_validate_import_names (imports : List PeImport) : Either PeError Unit :=
-    match imports with | Nil => Right PeError Unit MkUnit
-    | Cons item rest => let (PeNamedImport name bytes) := item in
-      if andb(leb_nat name pe_max_rva, pe_name_valid bytes) then
-        if pe_import_name_present bytes rest then Left PeError Unit (PeDuplicateImport name)
-        else pe_validate_import_names rest
-      else Left PeError Unit PeInvalidName end;
+    pe_validate_named_rows PeImport PeError (fun (item : PeImport) => let (PeNamedImport _ bytes) := item in bytes)
+      (fun (item : PeImport) (repeated : Bool) =>
+        let (PeNamedImport name bytes) := item in
+        if andb(leb_nat name pe_max_rva, pe_name_valid bytes) then
+          if repeated then Left PeError Unit (PeDuplicateImport name) else Right PeError Unit MkUnit
+        else Left PeError Unit PeInvalidName);
 
 def pe_validate_libraries : List PeLibrary -> Either PeError Unit :=
-  fix pe_validate_libraries (libraries : List PeLibrary) : Either PeError Unit :=
-    match libraries with | Nil => Right PeError Unit MkUnit
-    | Cons library rest => let (PeImportLibrary name imports) := library in
-      if pe_name_valid name then
-        match imports with | Nil => Left PeError Unit PeEmptyLibrary
-        | Cons _ _ => if pe_library_present name rest then Left PeError Unit PeDuplicateLibrary
-          else match pe_validate_import_names imports with
-            | Left err => Left PeError Unit err | Right _ => pe_validate_libraries rest end
-        end
-      else Left PeError Unit PeInvalidName end;
+    pe_validate_named_rows PeLibrary PeError
+      (fun (library : PeLibrary) => let (PeImportLibrary name _) := library in map Nat Nat pe_lower_ascii name)
+      (fun (library : PeLibrary) (repeated : Bool) =>
+        let (PeImportLibrary name imports) := library in
+        if pe_name_valid name then
+          if nullb PeImport imports then Left PeError Unit PeEmptyLibrary
+          else if repeated then Left PeError Unit PeDuplicateLibrary
+          else pe_validate_import_names imports
+        else Left PeError Unit PeInvalidName);
 
 def pe_validate_import_ids : List PeImport -> Either PeError Unit :=
-  fun (imports : List PeImport) =>
+  fun imports =>
     -- An earlier repeated ID takes precedence over any duplicate in its suffix.
     let (MkPair _ duplicate) := foldr PeImport (Pair (Index.NatIndex Unit) (Maybe Nat))
       (fun (item : PeImport) (suffix : Pair (Index.NatIndex Unit) (Maybe Nat)) =>

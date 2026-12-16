@@ -54,6 +54,42 @@ class TraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected a public def"):
             why.trace(self.values, "missing")
 
+    def test_public_observations_keep_their_lines_and_final_expression(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "case.ouro"
+            path.write_text("private static def hidden : Nat := 2;\n"
+                            "static def first : Nat := hidden;\n"
+                            "def result : Nat := S first", encoding="utf-8")
+            self.assertEqual(why.bindings(path), {
+                "first": why.Binding(2, ("hidden",)),
+                "result": why.Binding(3, ("S", "first")),
+            })
+
+    def test_adjacent_observations_end_at_the_next_declaration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "case.ouro"
+            path.write_text("def static : Nat := 0x1\n"
+                            "private def hidden : Nat := 0\n"
+                            "def result : Nat := S static\n"
+                            "def expected_result : Nat := 2\n"
+                            "axiom unrelated : Nat;", encoding="utf-8")
+            values = why.bindings(path)
+            self.assertEqual(values, {
+                "static": why.Binding(1, ("0x1",)),
+                "result": why.Binding(3, ("S", "static")),
+                "expected_result": why.Binding(4, ("2",)),
+            })
+            self.assertEqual(why.trace(values, "result"), {"result": ("static",), "static": ()})
+
+    def test_nat_literal_spellings(self):
+        for literal in ("1_0", "0xA", "0X0_A", "0b1010", "0B10_10"):
+            with self.subTest(literal=literal):
+                values = {"result": why.Binding(1, (literal,))}
+                self.assertEqual(why.trace(values, "result"), {"result": ()})
+        for literal in ("1__0", "0x_A", "0b2", "12u32"):
+            with self.subTest(literal=literal), self.assertRaises(ValueError):
+                why.trace({"result": why.Binding(1, (literal,))}, "result")
+
     def test_never_substitutes_for_program_and_golden_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "case.ouro"

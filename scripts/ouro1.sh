@@ -23,6 +23,7 @@ usage() {
 	printf '%s\n' "usage:" "  ouro1 <file.ouro> [fuel] [--module SUF] [--unit PATH]..." \
 		"  ouro1 check FILE [fuel] [--emit-checked-program FILE]" "  ouro1 collect FILE" \
 		"  ouro1 check --fast [--base REF | FILE ...] [--jobs N] [--plan | --watch] [--lint]" \
+		"  ouro1 predict --event pull_request|push|merge_group --base REF [--head REF] [--pr-head REF] [--json] [--probe lint-changed-fast -- FILE]" \
 		"  ouro1 laws FILE [--functions NAME,...] [--depth N] [--max-length N] [--proofs N] [--induct]" \
 		"  ouro1 lab (collections|specialize|ornament|cost|euclid|simplify) ..." \
 		"  ouro1 test --why FILE [--root NAME] [--against FILE | --ask]" \
@@ -191,6 +192,11 @@ run_prepared_driver() {
 if [ "$cmd" = check ] && [ "${2:-}" = --fast ] && [ -z "$program" ]; then
 	shift 2
 	run_prepared_driver fast_check.py "CHECK_FAIL: no working Python for check --fast" "$@"
+fi
+
+if [ "$cmd" = predict ]; then
+	shift
+	run_prepared_driver ci_predict.py "PREDICT_FAIL: no working Python for predict" "$@"
 fi
 
 if [ "$cmd" = laws ]; then

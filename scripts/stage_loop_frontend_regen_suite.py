@@ -58,6 +58,8 @@ if "--module" in args:
 if not mod:
     sys.stderr.write("fake ouro1: missing --module\n")
     sys.exit(2)
+if "OURO_EMIT_EVAL_TYPE" in os.environ:
+    raise SystemExit(f"fake ouro1: eval output requested for {mod}")
 log = os.environ.get("FAKE_OURO1_LOG", "fake_ouro1.log")
 with open(log, "a", encoding="utf-8") as f:
     f.write(f"{mod} {root}\n")
@@ -615,6 +617,7 @@ def test_stage_loop_input_fast_path(tmp: Path) -> None:
             "OURO_CACHE_DIR": str(repo / "_cache_test"),
             "OURO_CACHE": "1",
             "OURO_STAGE_MAX": "2",
+            "OURO_EMIT_EVAL_TYPE": "1",
             "OURO_FRONTEND_JOBS": "1",
             "PYTHON": sys.executable,
         }

@@ -37,6 +37,11 @@ adjacent spellings could change tokenization. For example, `x 2` must stay
 two tokens. In `b "A"` the space separates an identifier from a string,
 while `b"A"` is one byte-string token.
 
+The serializer preserves the three hole spellings `_`, `?`, and `?name`.
+It keeps the space in `_ 1` because `_1` is an identifier. Use the same
+lexer mode when reading compact bytes. The import-aware lexer reads `open`
+as a scoped-open keyword, and the ordinary lexer reads it as an identifier.
+
 ## Preserved metadata
 
 `canonical_directives` returns the unit's `SourceDirective` records in

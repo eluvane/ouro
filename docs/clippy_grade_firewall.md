@@ -78,12 +78,16 @@ analyzer and implementation modules to stub. A root under `runtime/` also
 keeps indirect `runtime/platform/` imports. Missing required imports and
 exhausted queue, file or graph budgets produce input errors.
 
-Imported declarations retain names and arities. Standard-library imports
-also retain the result spine so Shed can classify checked Either and IO
-APIs. Outside `std/`, a nullary constructor whose signature returns its
-declared parent keeps that parent as one `EVar`. The family, module and
-visibility checks still apply. The loader drops other result trees and
-parses those imports without token-span wrappers.
+Imported declarations retain names and arities. Imports under `std/` and
+the exact module `tools/quality/registry.ouro` also retain the result spine.
+This lets Shed recognize the executed Either returned by `qr_write_text`
+and `qr_write_json`. The registry still determines which calls require
+observation. The loader drops parameter domains and cannot infer the result
+shape of an arbitrary imported wrapper from its delegation contract alone.
+For other imports, a nullary constructor whose signature returns its declared
+parent keeps that parent as one `EVar`. The family, module and visibility
+checks still apply. The loader drops other result trees and parses imports
+without token-span wrappers.
 
 A worker shares an intern table and an import cache across
 [allocation epochs](#session-lifetime-boundary). A cache hit requires a
@@ -125,6 +129,16 @@ Proven `io_pure` preserves its exact payload without executing nested actions.
 Aliases of an executed result preserve producer identity; a match,
 return or escape can discharge observation. Generic Either/Maybe values do not
 acquire a must-observe contract from their type or spelling alone.
+
+`OURO-CLIPPY-CHECKED-006` checks whether any observation or escape exists
+in the definition. It does not prove that every exit observes the result.
+Two experimental proof groups run only in the native law suite.
+[checked-exits](../tests/clippy_semantic/checked_exits.ouro) distinguishes a
+terminal success that drops a checked read from the sibling branch that
+handles or returns it. [nat-paths](../tests/clippy_semantic/nat_paths.ouro)
+intersects bounds along a selected branch of a resolved Nat comparison.
+It tracks aliases and saturating subtraction by a literal. Unsupported
+expressions leave the result unknown. Neither group emits a lint diagnostic.
 
 `OURO-CLIPPY-ERROR-004` separately requires observation of a fully applied pure
 parser registered by canonical identity: `std/text.ouro::str_parse_nat`,

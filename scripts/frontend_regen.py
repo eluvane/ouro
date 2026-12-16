@@ -65,6 +65,12 @@ def ouro1_cmd(ouro1: Path) -> list[str]:
     return [str(ouro1)]
 
 
+def module_emission_env(inherited: Mapping[str, str]) -> dict[str, str]:
+    env = dict(inherited)
+    env.pop("OURO_EMIT_EVAL_TYPE", None)
+    return env
+
+
 def ouro1_usable(ouro1: Path) -> bool:
     if not ouro1.is_file():
         return False
@@ -873,7 +879,7 @@ def emit_one(
         cmd = ouro1_cmd(ouro1) + ["--module", mod, root, fuel]
         for unit in units:
             cmd.extend(["--unit", unit])
-        env = dict(os.environ)
+        env = module_emission_env(os.environ)
         if historical_bridge or bridge2:
             env.pop("OURO_EMIT_SCOPED_ARITHMETIC", None)
         else:

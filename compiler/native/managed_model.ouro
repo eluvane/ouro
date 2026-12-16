@@ -62,7 +62,7 @@ def managed_compiler_with_raw (compiler : ManagedCompiler) (contracts : List Low
     match compiler with | ManagedCompilerOf program types allocator collector release inspect exit base _ environment =>
       ManagedCompilerOf program types allocator collector release inspect exit base contracts environment end;
 
-def managed_source_module_prefix : List Nat := [95,111,117,114,111,95,109,95];
+def managed_source_module_prefix : List Nat := b"_ouro_m_";
 
 -- Module envelopes select ordinary definitions. They do not prove source ownership.
 def managed_source_spelling (requested : List Nat) (spelling : List Nat) : Bool :=
@@ -161,6 +161,9 @@ def managed_word_kind (word : PrimitiveWord) : Nat :=
 
 def managed_bits (typ : MirType) (value : Nat) : MirValue :=
     MirBits(typ, X64Words64(pe_word32 value, codegen_zero));
+
+def managed_i32_max_as_usize : MirValue :=
+    MirBits(MirUSize, X64Words64(X64Bytes32 255 255 255 127, codegen_zero));
 
 def managed_flow (state : ManagedState) : LowerState :=
     match state with | ManagedStateOf _ _ _ _ _ flow _ => flow end;
@@ -291,7 +294,7 @@ def managed_allocate_sized (compiler : ManagedCompiler) (kind : Nat) (bytes : Mi
       managed_fresh MirManagedPtr (fun (local : Nat) =>
         MirManagedAlloc local allocator collector (managed_descriptor compiler kind) bytes) state end;
 
-def managed_allocate_value (compiler : ManagedCompiler) (kind : Nat) (bytes : Nat) (state : ManagedState)
+def managed_allocate_value (compiler : ManagedCompiler) (kind bytes : Nat) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     lower_bind Unit ManagedResult (lower_require(leb_nat bytes pe_max_rva, LowerResourceExhausted))
       (fun (_ : Unit) => managed_allocate_sized compiler kind (managed_bits MirUSize bytes) state);
@@ -384,7 +387,7 @@ def managed_capture_scope : ManagedScope -> Nat -> ManagedState
                 MkPair ManagedScope ManagedState (Cons(Maybe MirValue, Just MirValue value, values)) after end)
               (capture rest (S index) next) end) end end;
 
-def managed_emit_callable (compiler : ManagedCompiler) (kind : Nat) (code : Nat) (recursive : Bool)
+def managed_emit_callable (compiler : ManagedCompiler) (kind code : Nat) (recursive : Bool)
     (captures : List MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let capture_count : Nat := length MirValue captures in
     managed_then (managed_allocate_value compiler 2 (40 + 8 * capture_count) state)
@@ -429,7 +432,7 @@ def managed_callable (compiler : ManagedCompiler) (kind : Nat) (name : List Nat)
 def managed_action (compiler : ManagedCompiler) (captures : List MirValue)
     (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     managed_callable compiler 5
-      ([111,117,114,111,95,109,97,110,97,103,101,100,95,97,99,116,105,111,110] : List Nat) captures body state;
+      b"ouro_managed_action" captures body state;
 
 def managed_unary (compiler : ManagedCompiler) (name : List Nat)
     (body : MirValue -> ManagedState -> Either NativeLowerError ManagedResult)

@@ -178,22 +178,28 @@ def original_envelope_merge (left : Maybe OriginalEnvelope) (right : OriginalEnv
     else Nothing OriginalEnvelope
   else Just OriginalEnvelope right;
 
+private def original_translate_interval (origin first start past : Nat) : Pair Nat Nat :=
+  MkPair Nat Nat (add origin (sub start first)) (add origin (sub past first));
+
 def original_region_part (region : OriginalRegion) (start : Nat) (past : Nat) : Maybe OriginalEnvelope :=
   let (OriginalRegionOf output source) := region in
   let (MkPair first _) := output in
   match source with | OriginalUnknown => Nothing OriginalEnvelope
   | OriginalParent envelope => Just OriginalEnvelope envelope
   | OriginalCopy input => let (MkPair origin _) := input in
-      Just OriginalEnvelope (OriginalEnvelopeOf
-        (MkPair Nat Nat (add origin (sub start first)) (add origin (sub past first))) False)
+      Just OriginalEnvelope (OriginalEnvelopeOf (original_translate_interval origin first start past) False)
   end;
 
--- Missing ownership is valid absence; an invalid map is a separate refusal.
-def original_map_cover (mapping : OriginalSourceMap) (interval : Pair Nat Nat)
-    : Either SourceOriginError (Maybe OriginalEnvelope) := match original_map_validate mapping with
-  | Left error => Left SourceOriginError (Maybe OriginalEnvelope) error
-  | Right checked => let (OriginalSourceMapOf totals regions) := checked in
-      let (MkPair _ total) := totals in
+private def OriginalMapLookup : Type := Pair Nat Nat -> Either SourceOriginError (Maybe OriginalEnvelope);
+
+def original_map_lookup (mapping : OriginalSourceMap)
+    : Either SourceOriginError (Pair Nat Nat -> Either SourceOriginError (Maybe OriginalEnvelope)) :=
+  match original_map_validate mapping with
+  | Left error => Left SourceOriginError OriginalMapLookup error
+  | Right checked =>
+    let (OriginalSourceMapOf totals regions) := checked in
+    let (MkPair _ total) := totals in
+    Right SourceOriginError OriginalMapLookup (fun (interval : Pair Nat Nat) =>
       if original_interval_valid total interval then
         let (MkPair start past) := interval in
         (fix go (remaining : List OriginalRegion) (position : Nat)
@@ -213,15 +219,22 @@ def original_map_cover (mapping : OriginalSourceMap) (interval : Pair Nat Nat)
             else Left SourceOriginError (Maybe OriginalEnvelope) SourceOriginCoverage
           else Left SourceOriginError (Maybe OriginalEnvelope) SourceOriginCoverage)
           regions start (Nothing OriginalEnvelope)
-      else Left SourceOriginError (Maybe OriginalEnvelope) SourceOriginBounds
+      else Left SourceOriginError (Maybe OriginalEnvelope) SourceOriginBounds)
+  end;
+
+-- Missing ownership is valid absence; an invalid map is a separate refusal.
+def original_map_cover (mapping : OriginalSourceMap) (interval : Pair Nat Nat)
+    : Either SourceOriginError (Maybe OriginalEnvelope) := match original_map_lookup mapping with
+  | Left error => Left SourceOriginError (Maybe OriginalEnvelope) error
+  | Right cover => cover interval
   end;
 
 def original_map_compose (before : OriginalSourceMap) (after : OriginalSourceMap)
-    : Either SourceOriginError OriginalSourceMap := match original_map_validate before with
+    : Either SourceOriginError OriginalSourceMap := match original_map_lookup before with
   | Left error => Left SourceOriginError OriginalSourceMap error
-  | Right prior => match original_map_validate after with
+  | Right cover => match original_map_validate after with
     | Left error => Left SourceOriginError OriginalSourceMap error
-    | Right later => let (OriginalSourceMapOf prior_totals prior_regions) := prior in
+    | Right later => let (OriginalSourceMapOf prior_totals prior_regions) := before in
         let (OriginalSourceMapOf later_totals later_regions) := later in
         let (MkPair original_total prior_output_bytes) := prior_totals in
         let (MkPair later_input_bytes final_total) := later_totals in
@@ -230,11 +243,11 @@ def original_map_compose (before : OriginalSourceMap) (after : OriginalSourceMap
               : Either SourceOriginError OriginalSourceMap := match remaining with
             | Nil => original_map_validate
                 (OriginalSourceMapOf (MkPair Nat Nat original_total final_total)
-                  (reverse OriginalRegion result))
+                  (reverse_lin OriginalRegion result))
             | Cons region rest => let (OriginalRegionOf output source) := region in
                 match source with | OriginalUnknown => go rest (Cons OriginalRegion region result)
                 | OriginalParent envelope => let (OriginalEnvelopeOf input generated) := envelope in
-                    match original_map_cover prior input with
+                    match cover input with
                     | Left error => Left SourceOriginError OriginalSourceMap error
                     | Right origin =>
                         let composed : OriginalRegionSource := match origin with | Nothing => OriginalUnknown
@@ -247,29 +260,26 @@ def original_map_compose (before : OriginalSourceMap) (after : OriginalSourceMap
                     let (MkPair output_start _) := output in
                     -- This copy can span several regions in the prior map.
                     -- Translate each overlap using its own origin.
-                    let pieces : List OriginalRegion :=
-                      (fix split (regions : List OriginalRegion) : List OriginalRegion :=
+                    let copied : List OriginalRegion :=
+                      (fix split (regions : List OriginalRegion) (acc : List OriginalRegion) : List OriginalRegion :=
                         if let Cons previous tail := regions then
                           let (OriginalRegionOf extent origin) := previous in
                           let (MkPair region_start region_end) := extent in
-                          let overlap_start : Nat := maxNat copy_start region_start in
-                          let overlap_end : Nat := minNat copy_end region_end in
-                          if ltb_nat overlap_start overlap_end then
-                            let output_span : Pair Nat Nat := MkPair Nat Nat
-                              (add output_start (sub overlap_start copy_start))
-                              (add output_start (sub overlap_end copy_start)) in
+                          if leb_nat region_end copy_start then split tail acc
+                          else if leb_nat copy_end region_start then acc
+                          else
+                            let first := maxNat copy_start region_start in
+                            let past := minNat copy_end region_end in
+                            let output_span := original_translate_interval output_start copy_start first past in
                             let mapped : OriginalRegionSource := match origin with
                               | OriginalUnknown => OriginalUnknown
                               | OriginalParent parent => OriginalParent parent
                               | OriginalCopy original => let (MkPair original_start _) := original in
-                                  OriginalCopy (MkPair Nat Nat
-                                    (add original_start (sub overlap_start region_start))
-                                    (add original_start (sub overlap_end region_start)))
+                                  OriginalCopy (original_translate_interval original_start region_start first past)
                               end in
-                            Cons OriginalRegion (OriginalRegionOf output_span mapped) (split tail)
-                          else split tail
-                        else []) prior_regions in
-                    go rest (append OriginalRegion (reverse OriginalRegion pieces) result)
+                            split tail (Cons OriginalRegion (OriginalRegionOf output_span mapped) acc)
+                        else acc) prior_regions result in
+                    go rest copied
                 end
             end) later_regions []
         else Left SourceOriginError OriginalSourceMap SourceOriginCoverage

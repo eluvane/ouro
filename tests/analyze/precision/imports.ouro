@@ -1,6 +1,6 @@
 -- Import facts preserve every operand, its source position, and per-edge markers.
 
-import "../../../tools/analyze/policy.ouro",
+import "../../../tools/analyze/policy.ouro", "../../../tools/analyze/families.ouro",
   "assertions.ouro",
   "../../../compiler/base.ouro";
 
@@ -124,6 +124,28 @@ def precision_ordinary_marker_is_not_authority : Bool :=
       andb(precision_strings (["real"] : List String) (FileAcc_exports acc),
         precision_strings (["real", "text"] : List String)
           (map ADecl String ADecl_name (FileAcc_decls acc)))
+  end;
+
+private def precision_declaration_kinds : Bool :=
+  let lines := ["import \"dep.ouro\";", "def value", "axiom law", "inductive T", "record R", "effect E",
+                "| First", "define", "recorded", "imported", "effectful", ""] in
+  eq_nat_list (map String Nat (fun line => line_kind (str_codes line)) lines)
+    [1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0];
+
+private def precision_declaration_fields : Bool :=
+  let source := str_join "\r\n" ["-- @entry value", "-- @export value", "def value : Nat := 1;",
+    "axiom law : Type;", "inductive T : Type :=", "  | First : T;"] in
+  match extract_file "fixtures/decls.ouro" source with
+  | Left _ => False
+  | Right acc =>
+      let decls := reverse ADecl (FileAcc_decls acc) in
+      precision_strings ["value", "law", "T", "First"] (map ADecl String ADecl_name decls) &&
+      precision_strings ["", "", "", "T"] (map ADecl String ADecl_owner decls) &&
+      eq_nat_list (map ADecl Nat ADecl_line decls) [3, 4, 5, 6] &&
+      (if let Cons value rest := decls then
+         ADecl_is_entry value && ADecl_is_export value && notb (ADecl_is_axiom value) &&
+           (if let Cons law _ := rest then ADecl_is_axiom law else False)
+       else False)
   end;
 
 def precision_signature_preserves_literal : Bool :=
@@ -268,6 +290,52 @@ def precision_api_header_excludes_body : Bool :=
   precision_api_signature_is "def continued (x : Nat)\n : Nat := S x; -- body"
     "def continued (x : Nat) : Nat";
 
+private def precision_static_declarations : Bool :=
+  let source := str_join "\r\n" ["def static : Nat := 1;", "  static\tdef sized : Nat := static;",
+    "private -- modifier", "static", "def hidden : Nat := sized; -- public",
+    "static -- modifier", "-- before def", "def inferred := 4;",
+    "def old : Nat :=", "  static", "def next : Nat := static;"] in
+  match extract_file "std/fixture.ouro" source with
+  | Left _ => False
+  | Right acc =>
+      let decls := reverse ADecl (FileAcc_decls acc) in
+      let headers := ["def static : Nat", "static def sized : Nat", "static def inferred",
+        "def old : Nat", "def next : Nat"] in
+      precision_strings ["static", "sized", "inferred", "old", "next"] (map ADecl String ADecl_name decls) &&
+      eq_nat_list (map ADecl Nat ADecl_line decls) [1, 2, 8, 9, 11] &&
+      eq_nat_list (map ADecl Nat ADecl_col decls) [5, 14, 5, 5, 5] &&
+      all ADecl ADecl_is_api_checked decls &&
+      all (Pair ADecl String) (fun row => let (MkPair decl header) := row in
+        w64_eq (ADecl_sig_hash decl) (fnv1a64_codes (str_codes header))) (zip ADecl String decls headers)
+  end;
+
+private def precision_static_references : Bool :=
+  let source := str_join "\n" ["def static : Nat := 0;", "static def width : Nat := 2;",
+    "def use : Nat := static;", "static def computed : Nat := width;", "private static def hidden := computed;",
+    "def old : Nat :=", "  static def next : Nat := width;", "def read := do", "  let! n := f;", "  static", "end;"] in
+  match extract_file "std/fixture.ouro" source with
+  | Left _ => False
+  | Right acc =>
+      let index := analyze_prepare_references (reverse ADecl (FileAcc_decls acc)) in
+      let rows := FileAcc_lines acc in
+      let refs := refs_for_file_indexed Z rows rows index in
+      eq_nat_list (map ARef Nat ARef_src refs) [6, 5, 4, 3, 2] &&
+        eq_nat_list (map ARef Nat ARef_dst refs) [0, 1, 0, 1, 0]
+  end;
+
+private def precision_suppression_fields : Bool :=
+  let suppression := MkASupp "OURO-API001" 2 4 8 False True False True False False in
+  let diagnostic := MkADiag "OURO-API001" "error" "api" "changed" 2 5 9 "message" "hint" "witness" False in
+  let (MkPair supps diags) := apply_supps [suppression] [diagnostic] in
+  if let Cons used _ := supps then
+    if let Cons marked _ := diags then ASupp_used used && ADiag_suppressed marked && supp_match used marked &&
+      eq_nat (ASupp_col used) 8 && eq_nat (ADiag_col marked) 9 &&
+      precision_strings ["error", "api", "changed", "message", "hint", "witness"]
+        [ADiag_severity marked, ADiag_analyzer marked, ADiag_rule marked, ADiag_message marked, ADiag_hint marked,
+         ADiag_witness marked]
+    else False
+  else False;
+
 -- Header data only: this does not assert compiler acceptance of default arguments.
 def precision_api_header_nested_assignment : Bool :=
   precision_api_signature_is "def defaulted {A : Type} (x : Nat := 30)\n : Nat := x;"
@@ -353,6 +421,8 @@ def precision_import_tests : List (Pair String Bool) :=
       precision_raw_marker_is_not_authority
   , MkPair String Bool "imports/quoted/public-markers-and-decls-are-opaque"
       precision_ordinary_marker_is_not_authority
+  , MkPair String Bool "declarations/keyword-boundaries" precision_declaration_kinds
+  , MkPair String Bool "declarations/markers-and-constructor-owner" precision_declaration_fields
   , MkPair String Bool "imports/quoted/signature-hashes-use-source-bytes"
       precision_signature_preserves_literal
   , MkPair String Bool "imports/lexical/no-comment-literal-or-projection" precision_literal_projection_comment
@@ -364,6 +434,9 @@ def precision_import_tests : List (Pair String Bool) :=
   , MkPair String Bool "api/header/continuation-and-comments" precision_api_header_continuation
   , MkPair String Bool "api/header/same-first-line-result-drift" precision_api_header_result_drift
   , MkPair String Bool "api/header/body-excluded" precision_api_header_excludes_body
+  , MkPair String Bool "api/static/visibility-location-and-context" precision_static_declarations
+  , MkPair String Bool "references/static/definition-and-identifier" precision_static_references
+  , MkPair String Bool "suppressions/updates-keep-diagnostic-and-source-fields" precision_suppression_fields
   , MkPair String Bool "api/header/nested-assignment-boundary" precision_api_header_nested_assignment
   , MkPair String Bool "api/header/quoted-markers-and-primed-name" precision_api_header_quoted_markers
   , MkPair String Bool "api/header/unterminated-and-malformed-fail" precision_api_header_unterminated

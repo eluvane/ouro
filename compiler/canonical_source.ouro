@@ -61,7 +61,7 @@ private def cs_interpolation_codes (idents : List (Pair (List Nat) Nat)) (string
         end
       end) pieces [34, 102];
 
-private def cs_numeric_codes (negative : Bool) (magnitude : Nat) (scale : Nat) : CanonicalBytesResult :=
+private def cs_numeric_codes (negative : Bool) (magnitude scale : Nat) : CanonicalBytesResult :=
     let digits : List Nat := cs_nat_codes magnitude in
     let sign : List Nat := if negative then [45] else [] in
     match scale with | Z => if negative then CanonicalBytesOk (append Nat sign digits) else CanonicalBytesErr cs_err_numeric scale
@@ -89,9 +89,7 @@ def cs_byte_codes (content : List Nat) : CanonicalBytesResult :=
     end) content [34, 98];
 
 def cs_keyword_codes (keyword : Nat) : Maybe (List Nat) :=
-    if eqNat keyword kwStatic then Just (List Nat) token_kw_chars_static
-    else if eqNat keyword kwFor then Just (List Nat) token_kw_chars_for
-    else cs_lookup_id token_keyword_table keyword;
+    cs_lookup_id token_keyword_spellings keyword;
 
 private def cs_operator_codes (code : Nat) : CanonicalBytesResult :=
     if eqNat code opAdd then CanonicalBytesOk [43]
@@ -116,13 +114,13 @@ def cs_token_codes (idents : List (Pair (List Nat) Nat)) (strings : List (Pair (
   | TNumeric negative magnitude scale => cs_numeric_codes negative magnitude scale
   | TKeyword keyword => match cs_keyword_codes keyword with
       | Nothing => CanonicalBytesErr cs_err_keyword keyword | Just text => CanonicalBytesOk text end
-  | TType level => match level with | Z => CanonicalBytesOk [84, 121, 112, 101]
-      | S _ => CanonicalBytesOk (append Nat [84, 121, 112, 101] (cs_nat_codes level)) end
+  | TType level => match level with | Z => CanonicalBytesOk b"Type"
+      | S _ => CanonicalBytesOk (append Nat b"Type" (cs_nat_codes level)) end
   | TColon => CanonicalBytesOk [58] | TColonEq => CanonicalBytesOk [58, 61]
   | TArrow => CanonicalBytesOk [45, 62] | TFatArrow => CanonicalBytesOk [61, 62]
   | TBar => CanonicalBytesOk [124] | TLparen => CanonicalBytesOk [40]
   | TRparen => CanonicalBytesOk [41] | TSemi => CanonicalBytesOk [59]
-  | THole hole => match hole with | Nothing => CanonicalBytesOk [63]
+  | THole hole => match hole with | Nothing => CanonicalBytesOk [source_ch_under]
       | Just id => match id with | Z => CanonicalBytesOk [63]
           | S _ => match cs_lookup_id idents id with | Nothing => CanonicalBytesErr cs_err_ident id
               | Just text => CanonicalBytesOk (Cons Nat 63 text) end
@@ -132,8 +130,8 @@ def cs_token_codes (idents : List (Pair (List Nat) Nat)) (strings : List (Pair (
       | Just text => CanonicalBytesOk (cs_escape_string text) end
   | TByteString bytes => cs_byte_codes bytes
   | TInterpolated yes no pieces => match cs_lookup_id strings yes, cs_lookup_id strings no with
-      | Just t, Just f => if source_bytes_equal t [116, 114, 117, 101] then
-            if source_bytes_equal f [102, 97, 108, 115, 101] then cs_interpolation_codes idents strings pieces
+      | Just t, Just f => if source_bytes_equal t b"true" then
+            if source_bytes_equal f b"false" then cs_interpolation_codes idents strings pieces
             else CanonicalBytesErr cs_err_string no
           else CanonicalBytesErr cs_err_string yes
       | Nothing, Nothing => CanonicalBytesErr cs_err_string yes | Nothing, Just _ => CanonicalBytesErr cs_err_string yes
@@ -147,39 +145,24 @@ def cs_token_codes (idents : List (Pair (List Nat) Nat)) (strings : List (Pair (
   | TCoalesce => CanonicalBytesOk [63, 63]
   | TOperator code _ => cs_operator_codes code end;
 
-def cs_between (lower : Nat) (byte : Nat) (upper : Nat) : Bool :=
-  andb
-    (match compareNat lower byte with | GT => False | LT | EQ => True end)
-    (match compareNat byte upper with | GT => False | LT | EQ => True end);
-
-def cs_is_digit (byte : Nat) : Bool := cs_between 48 byte 57;
-
-def cs_is_alpha (byte : Nat) : Bool := orb(cs_between 65 byte 90, cs_between 97 byte 122);
-
-def cs_is_ident_start (byte : Nat) : Bool := orb(cs_is_alpha byte, eqNat byte 95);
-
-def cs_is_ident_char (byte : Nat) : Bool := orb(cs_is_ident_start byte, orb(cs_is_digit byte, eqNat byte 39));
-
 -- A following quote can turn b, f, or "" into a literal opener.
 private def cs_needs_separator_after (previous : Token) (previous_bytes : List Nat)
     (sub_after_operand : Bool) (next_bytes : List Nat) : Bool := match next_bytes with
   | Nil => False
   | Cons first rest =>
       let signed_argument : Bool := if eqNat first source_ch_dash then match rest with
-        | Nil => False | Cons digit _ => cs_is_digit digit && token_ends_operand previous end
+        | Nil => False | Cons digit _ => source_is_digit digit && token_ends_operand previous end
         else False in
       if signed_argument then True else match previous with
       | TIdent _ =>
           if eqNat first source_ch_double_quote then
             orb(source_bytes_equal previous_bytes [98], source_bytes_equal previous_bytes [102])
-          else cs_is_ident_char first
-      | TKeyword _ | TType _ => cs_is_ident_char first
-      | TNat _ | TNumeric _ _ _ => orb(cs_is_digit first, cs_is_ident_start first)
+          else source_is_ident_char first
+      | TKeyword _ | TType _ => source_is_ident_char first
+      | TNat _ | TNumeric _ _ _ => orb(source_is_digit first, source_is_ident_start first)
       | TInterpolated _ _ _ => False
-      | THole hole => match hole with | Nothing => orb(cs_is_ident_start first, eqNat first 63)
-          | Just id => match id with | Z => orb(cs_is_ident_char first, eqNat first 63)
-              | S _ => cs_is_ident_char first end
-          end
+      | THole hole => source_is_ident_char first ||
+          (eqNat first 63 && (if let Just id := hole then eqNat id Z else False))
       | TColon => eqNat first 61
       | TColonEq | TArrow | TFatArrow => False
       | TBar => orb (eqNat first 62) (eqNat first 124)
@@ -194,7 +177,7 @@ private def cs_needs_separator_after (previous : Token) (previous_bytes : List N
       | TDotDotEq | TCoalesce => False
       | TOperator op _ =>
           if eqNat op opSub then
-            if cs_is_digit first then notb sub_after_operand else orb (eqNat first 45) (eqNat first 62)
+            if source_is_digit first then notb sub_after_operand else orb (eqNat first 45) (eqNat first 62)
           else if eqNat op opLt then orb (eqNat first 45) (eqNat first 61)
           else eqNat op opGt && eqNat first 61 end
   end;

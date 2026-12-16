@@ -28,32 +28,28 @@ def raw_windows_stdin_pipe_eof (one : USize) : U32 :=
 def raw_windows_stdin_pipe_step (stream_handle : RawPtr U8) (buffer : RawPtr U8)
     (bytes : USize) (count : RawPtr U32) (one : USize) : Runtime USize :=
     runtime_bind U32 USize (raw_windows_file_read stream_handle buffer bytes count) (fun (status : U32) =>
-      let zero : U32 := u32_sub status status in
+      let zero := u32_literal 0 in
       if u32_equal(status, raw_windows_stdin_pipe_eof one) then
         runtime_bind U32 USize (raw_windows_store_count count zero)
-          (fun (_cleared : U32) => runtime_pure(USize, usize_sub one one))
+          (fun (_cleared : U32) => runtime_pure(USize, usize_literal 0))
       else if u32_equal status zero then
         runtime_bind U32 USize (raw_load_u32 count) (fun (actual : U32) =>
-          runtime_pure USize (if u32_equal actual zero then raw_windows_stdin_retry one else usize_sub one one))
+          runtime_pure USize (if u32_equal actual zero then raw_windows_stdin_retry one else usize_literal 0))
       else runtime_pure(USize, raw_u32_to_size status));
 
 def raw_windows_stdin_pipe (stream_handle : RawPtr U8) (buffer : RawPtr U8)
     (bytes : USize) (count : RawPtr U32) (one : USize) : Runtime U32 :=
-    match u8_from_nat 1 with | Nothing => runtime_pure(U32, raw_windows_general_error one) | Just running =>
-      let retry : USize := raw_windows_stdin_retry one in
+    let retry : USize := raw_windows_stdin_retry one in
       runtime_bind USize U32 (runtime_loop USize retry
-        (fun (status : USize) => runtime_pure U8 (if usize_equal status retry then running else u8_sub running running))
+        (fun (status : USize) => runtime_pure U8 (if usize_equal status retry then u8_literal 1 else u8_literal 0))
         (fun (_status : USize) => raw_windows_stdin_pipe_step stream_handle buffer bytes count one))
-        (fun (finished : USize) => runtime_pure(U32, raw_size_to_u32 finished)) end;
+        (fun (finished : USize) => runtime_pure(U32, raw_size_to_u32 finished));
 
 -- Validate storage even for an empty request, but do not inspect stdin then.
 -- GetFileType distinguishes disk/character EOF from empty pipe messages.
 def raw_windows_stdin (buffer : RawPtr U8) (bytes : USize) (count : RawPtr U32) : Runtime U32 :=
-    match usize_from_nat 1 with
-    | Nothing => runtime_bind Unit U32 (raw_windows_panic_code (raw_size_to_u32 bytes))
-        (fun (_unexpected : Unit) => runtime_pure(U32, raw_size_to_u32 bytes))
-    | Just one =>
-      let zero : USize := usize_sub one one in
+    let one := usize_literal 1 in
+      let zero := usize_literal 0 in
       runtime_bind Bool U32 (raw_windows_conversion_storage buffer bytes (raw_null U8) zero count one)
         (fun (storage : Bool) =>
           if storage then
@@ -63,7 +59,7 @@ def raw_windows_stdin (buffer : RawPtr U8) (bytes : USize) (count : RawPtr U32) 
               let four : USize := usize_add two two in
               let selector : U32 := raw_size_to_u32 (usize_add(usize_add four four, two)) in
               runtime_bind (RawPtr U8) U32
-                (windows_get_std_handle (u32_sub(u32_sub selector selector, selector)))
+                (windows_get_std_handle (u32_sub(u32_literal 0, selector)))
                 (fun (stream_handle : RawPtr U8) => runtime_bind Bool U32
                   (raw_windows_handle_valid stream_handle one) (fun (valid : Bool) =>
                     if valid then runtime_bind U32 U32 (windows_get_file_type stream_handle) (fun (kind : U32) =>
@@ -74,4 +70,4 @@ def raw_windows_stdin (buffer : RawPtr U8) (bytes : USize) (count : RawPtr U32) 
                         if disk_or_char then raw_windows_file_read stream_handle buffer bytes count
                         else raw_windows_last_failure one)
                     else runtime_pure(U32, raw_windows_invalid_handle one)))
-          else runtime_pure(U32, raw_windows_parameter_error one)) end;
+          else runtime_pure(U32, raw_windows_parameter_error one));

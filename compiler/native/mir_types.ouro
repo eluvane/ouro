@@ -93,7 +93,7 @@ def mir_conversion_valid (conversion : MirConversion) (source : MirType) (dest :
     | MirRawToBits => andb(mir_type_equal source MirRawPtr, mir_type_equal dest MirUSize)
     | MirRawFromBits => andb(mir_type_equal source MirUSize, mir_type_equal dest MirRawPtr) end;
 
-def mir_check_symbol_address (program : MirProgram) (local : Nat) (id : Nat) : Either MirError Unit :=
+def mir_check_symbol_address (program : MirProgram) (local id : Nat) : Either MirError Unit :=
     match program with | MirProgramDef functions objects libraries _ =>
       match any MirFunction (fun (function : MirFunction) => eq_nat(id, mir_function_id function)) functions with
       | True => Right MirError Unit MkUnit | False =>
@@ -134,7 +134,7 @@ def mir_check_managed_allocator (program : MirProgram) (allocator : Nat) : Eithe
     match program with | MirProgramDef functions _ _ _ => match mir_find_function allocator functions with
       | Nothing => Left MirError Unit (MirInvalidCall allocator)
       | Just function => match mir_function_signature function with | MirSignatureOf args result =>
-        let expected : List MirType := ([MirRawPtr, MirRawPtr, MirUSize] : List MirType) in
+        let expected : List MirType := [MirRawPtr, MirRawPtr, MirUSize] in
         mir_require (andb (eq_nat(length MirType args, 3))
           (andb (all (Pair MirType MirType) (fun (pair : Pair MirType MirType) => match pair with
             | MkPair actual wanted => mir_type_equal actual wanted end) (zip MirType MirType args expected))
@@ -207,10 +207,10 @@ private def mir_check_return_with (lookup : MirLocalLookup) (id : Nat) (expected
     | Just _, Nothing => Left MirError Unit (MirInvalidReturn id) end;
 
 private def mir_check_block_types_with (program : MirProgram) (lookup : MirLocalLookup) (function : Nat)
-    (result : Maybe MirType) (ids : List Nat) (block : MirBlock) : Either MirError Unit :=
+    (result : Maybe MirType) (has_block : Nat -> Bool) (block : MirBlock) : Either MirError Unit :=
     match block with | MirBlockDef _ instructions term =>
       mir_checks ([mir_each MirInstruction (mir_check_instruction_with program lookup function) instructions,
-        mir_each(Nat, fun (id : Nat) => mir_require(mir_has id ids, MirUnknownBlock id), mir_successors block),
+        mir_each(Nat, fun (id : Nat) => mir_require(has_block id, MirUnknownBlock id), mir_successors block),
         match term with | MirBranch condition _ _ => mir_expect_value_with lookup function MirU8 condition
         | MirReturn value => mir_check_return_with lookup function result value
         | MirJump _ | MirTrap => Right MirError Unit MkUnit end]
@@ -218,10 +218,12 @@ private def mir_check_block_types_with (program : MirProgram) (lookup : MirLocal
 
 def mir_check_block_types (program : MirProgram) (locals : List MirLocal) (function : Nat)
     (result : Maybe MirType) (ids : List Nat) (block : MirBlock) : Either MirError Unit :=
-    mir_check_block_types_with program (mir_type_of_local locals) function result ids block;
+    mir_check_block_types_with program (mir_type_of_local locals) function result (fun (id : Nat) => mir_has id ids) block;
 
 def mir_check_blocks_types_indexed (program : MirProgram) (locals : List MirLocal) (function : Nat)
     (result : Maybe MirType) (ids : List Nat) (blocks : List MirBlock) : Either MirError Unit :=
     let find_local : Nat -> Maybe MirLocal := nat_index_lookup_from MirLocal mir_local_id locals in
     let lookup (id : Nat) : Either MirError MirType := mir_local_lookup_result id (find_local id) in
-    mir_each MirBlock (mir_check_block_types_with program lookup function result ids) blocks;
+    let find_block : Nat -> Maybe Nat := nat_index_lookup_from Nat (fun (id : Nat) => id) ids in
+    let has_block (id : Nat) : Bool := match find_block id with | Nothing => False | Just _ => True end in
+    mir_each MirBlock (mir_check_block_types_with program lookup function result has_block) blocks;

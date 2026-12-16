@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from lab_syntax import declaration_start
 from structural_quality import IDENT, lex, pairs
 
 if TYPE_CHECKING:
@@ -99,9 +100,7 @@ def _declarations(path: Path, kind: str):
                 raise ValueError(f"{path}:{tokens[pos].line}: laws supports only plain imports")
         if word != kind or pos + 1 >= len(words) or not IDENT.fullmatch(words[pos + 1]):
             continue
-        start = pos
-        while start and words[start - 1] in {"private", "static"}:
-            start -= 1
+        start = declaration_start(words, pos)
         name = words[pos + 1]
         hidden = "private" in words[start:pos]
         if hidden or kind != "def":

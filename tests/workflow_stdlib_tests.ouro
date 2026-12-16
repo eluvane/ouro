@@ -22,6 +22,50 @@ def workflow_json : Json :=
 def workflow_table : List (List String) :=
     table_from_csv "name,kind\ncli,tool\nreport,doc\n";
 
+private def workflow_sparse_table : List (List String) :=
+    [["id", "status", "status"], ["a", "", "later"], ["b"], ["c", "ok", ""], []];
+
+private def workflow_rows_equal : List (List String) -> List (List String) -> Bool :=
+    list_eq (List String) (list_eq String str_eq);
+
+private def workflow_table_projection : Bool :=
+    let names := ["status", "id", "status"] in
+    let expected := [names, ["", "a", ""], ["", "b", ""], ["ok", "c", "ok"], ["", "", ""]] in
+    workflow_rows_equal (table_project workflow_sparse_table names) expected &&
+      (if let Right checked := tablex_project_required workflow_sparse_table names then
+         workflow_rows_equal checked expected else False);
+
+private def workflow_table_missing_columns : Bool :=
+    let names := ["absent", "id", "unknown", "absent"] in
+    let expected := ["missing column: absent", "missing column: unknown", "missing column: absent"] in
+    let columns := tablex_validate_columns (table_header workflow_sparse_table) names in
+    if let Left errors := tablex_project_required workflow_sparse_table names then
+      list_eq String str_eq errors expected &&
+        list_eq String str_eq (validation_errors String Unit columns) expected &&
+        list_eq String str_eq (table_project_row ["id"] names ["a"]) ["", "a", "", ""]
+    else False;
+
+private def workflow_table_selection : Bool :=
+    let header := table_header workflow_sparse_table in
+    list_eq String str_eq (table_col_named workflow_sparse_table "status") ["", "ok"] &&
+      nullb String (table_col_named workflow_sparse_table "unknown") &&
+      workflow_rows_equal (tablex_select_where_eq workflow_sparse_table "status" "") [header, ["a", "", "later"]] &&
+      eq_nat (tablex_count_where workflow_sparse_table "status" "") 1 &&
+      workflow_rows_equal (tablex_select_where_eq workflow_sparse_table "unknown" "") [header] &&
+      eq_nat (tablex_count_where workflow_sparse_table "unknown" "") 0;
+
+private def workflow_empty_table_projection : Bool :=
+    workflow_rows_equal (table_project [["id"], ["a"]] []) [[], []] &&
+      workflow_rows_equal (table_project [["id"]] ["absent"]) [["absent"]] &&
+      nullb String (table_col_named [["id"]] "id") &&
+      workflow_rows_equal (tablex_select_where_eq [["id"]] "id" "") [["id"]] &&
+      eq_nat (tablex_count_where [["id"]] "id" "") 0 &&
+      (if let Right empty := tablex_project_required [] [] then workflow_rows_equal empty [] else False) &&
+      (if let Left errors := tablex_project_required [] ["absent"] then
+         list_eq String str_eq errors ["missing column: absent"] else False) &&
+      (if let Right output := tablex_project_required [["id"]] ["id"] then
+         workflow_rows_equal output [["id"]] else False);
+
 def workflow_schema : Validation ConfigError Unit :=
     configx_validate_schema
       (config_parse "path=input.txt\nlimit=3\nenabled=true\n")
@@ -59,6 +103,10 @@ def main : IO Unit :=
       ([ assert_eq "line values" (show_nat (length Nat workflow_values)) "3"
       , assert_eq "json getter" (fromMaybe String "" (jsonx_get_string workflow_json "name")) "ouro"
       , assert_eq "table count" (show_nat (tablex_count_where workflow_table "kind" "tool")) "1"
+      , assert_true "projection keeps duplicate names and uses the first matching column" workflow_table_projection
+      , assert_true "missing columns keep request order and multiplicity" workflow_table_missing_columns
+      , assert_true "column selection distinguishes empty cells from short rows" workflow_table_selection
+      , assert_true "projection preserves empty and header-only tables" workflow_empty_table_projection
       , assert_eq "process render" (process_plan_render workflow_plan) "echo ouro"
       , assert_true("config schema", validation_is_valid ConfigError Unit workflow_schema)
       , assert_eq "validation errors" (show_nat (length(String, validation_errors String Unit workflow_validation))) "2"

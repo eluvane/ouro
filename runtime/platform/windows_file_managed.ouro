@@ -13,11 +13,8 @@ extern windows_file_set_end : RawPtr U8 -> Runtime U32 :=
 -- The owner cell is unchanged on failure. Call prepare_write on this handle
 -- before writing; a successful open must be closed even if preparation fails.
 def raw_windows_file_open_write (path : RawPtr U8) (units : USize) (owner : RawPtr USize) : Runtime U32 :=
-    match usize_from_nat 1 with
-    | Nothing => runtime_bind Unit U32 (raw_windows_panic_code (raw_size_to_u32 units))
-        (fun (_unexpected : Unit) => runtime_pure(U32, raw_size_to_u32 units))
-    | Just one =>
-        let zero : USize := usize_sub one one in
+    let one := usize_literal 1 in
+        let zero := usize_literal 0 in
         let two : USize := usize_add one one in
         let four : USize := usize_add two two in
         let eight : USize := usize_add four four in
@@ -37,7 +34,7 @@ def raw_windows_file_open_write (path : RawPtr U8) (units : USize) (owner : RawP
                     match opened with | False => raw_windows_last_failure one | True =>
                       runtime_bind USize U32 (raw_to_bits U8 stream_handle) (fun (bits : USize) =>
                         runtime_bind Unit U32 (raw_store_usize owner bits)
-                          (fun (_stored : Unit) => runtime_pure(U32, raw_size_to_u32 zero))) end)) end)) end;
+                          (fun (_stored : Unit) => runtime_pure(U32, raw_size_to_u32 zero))) end)) end));
 
 def raw_windows_file_restore_size (output : RawPtr USize) (saved : USize) (error : U32) : Runtime U32 :=
     let result : Runtime U32 := raw_restore_size output saved error in result;
@@ -47,22 +44,19 @@ def raw_windows_file_restore_size (output : RawPtr USize) (saved : USize) (error
 -- Failure leaves the aligned, caller-owned USize cell unchanged; negative
 -- sizes are rejected.
 def raw_windows_file_length (stream_handle : RawPtr U8) (output : RawPtr USize) : Runtime U32 :=
-    match usize_from_nat 1 with
-    | Nothing => runtime_bind USize U32 (raw_to_bits USize output) (fun (bits : USize) =>
-        runtime_bind Unit U32 (raw_windows_panic_code (raw_size_to_u32 bits))
-          (fun (_unexpected : Unit) => runtime_pure(U32, raw_size_to_u32 bits)))
-    | Just one => runtime_bind Bool U32 (raw_windows_size_cell output one) (fun (valid : Bool) =>
+    let one := usize_literal 1 in
+    runtime_bind Bool U32 (raw_windows_size_cell output one) (fun (valid : Bool) =>
         match valid with | False => runtime_pure(U32, raw_windows_parameter_error one) | True =>
           runtime_bind Bool U32 (raw_windows_handle_valid stream_handle one) (fun (opened : Bool) =>
             match opened with | False => runtime_pure(U32, raw_windows_invalid_handle one) | True =>
               runtime_bind USize U32 (raw_load_usize output) (fun (saved : USize) =>
                 runtime_bind U32 U32 (windows_flush_file stream_handle) (fun (_flushed : U32) =>
                 runtime_bind U32 U32 (windows_file_size stream_handle output) (fun (status : U32) =>
-                  match u32_equal(status, u32_sub status status) with
+                  match u32_equal(status, u32_literal 0) with
                   | True => runtime_bind U32 U32 (raw_windows_last_failure one)
                       (fun (error : U32) => raw_windows_file_restore_size output saved error)
                   | False => runtime_bind USize U32 (raw_load_usize output) (fun (length : USize) =>
-                      let zero : USize := usize_sub one one in
+                      let zero := usize_literal 0 in
                       let two : USize := usize_add one one in
                       let four : USize := usize_add two two in
                       let eight : USize := usize_add four four in
@@ -72,18 +66,14 @@ def raw_windows_file_length (stream_handle : RawPtr U8) (output : RawPtr USize) 
                       let maximum : USize := usize_sub(usize_shift_left(one, raw_size_to_u32 shift), one) in
                       match usize_less maximum length with
                       | True => raw_windows_file_restore_size output saved (raw_windows_general_error one)
-                      | False => runtime_pure(U32, raw_size_to_u32 zero) end) end))) end) end) end;
+                      | False => runtime_pure(U32, raw_size_to_u32 zero) end) end))) end) end);
 
 -- FileAttributeTagInfo is eight bytes. Reject a final-component reparse point
 -- by checking the opened handle before seeking or truncating.
 -- The caller owns the scratch cell and the handle on every return path.
 def raw_windows_file_prepare_write (stream_handle : RawPtr U8) (scratch : RawPtr USize) : Runtime U32 :=
-    match usize_from_nat 1 with
-    | Nothing => runtime_bind USize U32 (raw_to_bits USize scratch) (fun (bits : USize) =>
-        runtime_bind Unit U32 (raw_windows_panic_code (raw_size_to_u32 bits))
-          (fun (_unexpected : Unit) => runtime_pure(U32, raw_size_to_u32 bits)))
-    | Just one =>
-        let zero : USize := usize_sub one one in
+    let one := usize_literal 1 in
+        let zero := usize_literal 0 in
         let two : USize := usize_add one one in
         let four : USize := usize_add two two in
         let eight : USize := usize_add four four in
@@ -96,7 +86,7 @@ def raw_windows_file_prepare_write (stream_handle : RawPtr U8) (scratch : RawPtr
                 runtime_bind (RawPtr U8) U32 (raw_cast USize U8 scratch) (fun (buffer : RawPtr U8) =>
                   runtime_bind U32 U32 (windows_file_information stream_handle (raw_size_to_u32 nine)
                     buffer (raw_size_to_u32 eight)) (fun (status : U32) =>
-                      match u32_equal(status, u32_sub status status) with
+                      match u32_equal(status, u32_literal 0) with
                       | True => raw_windows_last_failure one
                       | False => runtime_bind (RawPtr U32) U32 (raw_cast U8 U32 buffer) (fun (attributes : RawPtr U32) =>
                           runtime_bind U32 U32 (raw_load_u32 attributes) (fun (flags : U32) =>
@@ -104,7 +94,7 @@ def raw_windows_file_prepare_write (stream_handle : RawPtr U8) (scratch : RawPtr
                             | False => runtime_pure(U32, raw_size_to_u32 (usize_add four one))
                             | True => runtime_bind U32 U32 (windows_seek_file stream_handle (usize_to_u64 zero)
                                 (raw_null U8) (raw_size_to_u32 zero)) (fun (sought : U32) =>
-                                  match u32_equal(sought, u32_sub sought sought) with
+                                  match u32_equal(sought, u32_literal 0) with
                                   | True => raw_windows_last_failure one
                                   | False => runtime_bind U32 U32 (windows_file_set_end stream_handle)
-                                      (fun (truncated : U32) => raw_windows_bool_status truncated one) end) end)) end)) end) end) end;
+                                      (fun (truncated : U32) => raw_windows_bool_status truncated one) end) end)) end)) end) end);

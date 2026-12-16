@@ -30,8 +30,10 @@ class DriverTests(unittest.TestCase):
             checked.append((generated, generated.read_bytes()))
 
         self.tools.check.side_effect = capture
-        source, costs = self.module.verify("def copy : Nat := example;\n")
+        fragment = "def copy : Nat := example; -- \u03bb\n"
+        source, costs = self.module.verify(fragment)
         self.assertIn('program.ouro";', source)
+        self.assertTrue(source.endswith(fragment))
         self.assertEqual(costs, [])
         self.assertEqual(checked[0][1], source.encode("utf-8"))
         self.assertFalse(checked[0][0].exists())
@@ -62,9 +64,39 @@ class DriverTests(unittest.TestCase):
         def replace(units, **_kwargs):
             (lab.fast.ROOT / units[-1]).write_text("def unsafe : Nat := Z;", encoding="utf-8")
 
-        self.tools.check.side_effect = replace
-        with self.assertRaisesRegex(ValueError, "generated source changed"):
+        def append(units, **_kwargs):
+            with (lab.fast.ROOT / units[-1]).open("ab") as stream:
+                stream.write(b" ")
+
+        for change in (replace, append):
+            with self.subTest(change=change.__name__), self.assertRaisesRegex(ValueError, "generated source changed"):
+                self.tools.check.side_effect = change
+                self.module.verify("def copied : Nat := example;")
+
+    def test_missing_generation_preserves_the_checker_error(self):
+        def fail(units, **_kwargs):
+            (lab.fast.ROOT / units[-1]).unlink()
+            raise ValueError("type mismatch")
+
+        self.tools.check.side_effect = fail
+        with self.assertRaisesRegex(ValueError, "generated module: type mismatch"):
             self.module.verify("def copied : Nat := example;")
+
+    def test_cost_requires_the_checked_source_before_and_after_analysis(self):
+        def append(path):
+            with path.open("ab") as stream:
+                stream.write(b" ")
+
+        with patch("lab_cost.analyze") as cost:
+            self.tools.check.side_effect = lambda units, **_: append(lab.fast.ROOT / units[-1])
+            with self.assertRaisesRegex(ValueError, "generated source changed"):
+                self.module.verify("def copied : Nat := example;", cost_of="copied")
+            cost.assert_not_called()
+            self.tools.check.side_effect = None
+            cost.side_effect = lambda path, *_args, **_kwargs: append(path)
+            with self.assertRaisesRegex(ValueError, "generated source changed"):
+                self.module.verify("def copied : Nat := example;", cost_of="copied")
+            cost.assert_called_once()
 
     def test_cost_runs_on_the_checked_transport(self):
         root = lab.fast.ROOT / "std/prelude.ouro"

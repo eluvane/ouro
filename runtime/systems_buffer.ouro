@@ -80,7 +80,7 @@ private def buffer_run_next (base : RawPtr U8) (capacity : USize) (width : USize
       end end;
 
 private def buffer_run_more (one : U8) (state : BufferExecution) : Runtime U8 :=
-    let zero : U8 := u8_sub one one in
+    let zero := u8_literal 0 in
     runtime_pure U8 (match state with
       | BufferExecutionFailed _ => zero
       | BufferExecutionPending pending _ => match pending with | Nil => zero | Cons _ _ => one end
@@ -116,7 +116,7 @@ private def buffer_release_pages (base : RawPtr U8) (one : U8) : Runtime Bool :=
 private def buffer_take_pages (capacity : USize) (width : USize) : Runtime (Maybe (RawPtr U8)) :=
     runtime_bind (RawPtr U8) (Maybe (RawPtr U8)) (raw_pages_allocate capacity width) (fun (base : RawPtr U8) =>
       runtime_bind USize (Maybe (RawPtr U8)) (raw_to_bits U8 base) (fun (bits : USize) =>
-        runtime_pure (Maybe (RawPtr U8)) (if usize_equal bits (usize_sub bits bits)
+        runtime_pure (Maybe (RawPtr U8)) (if usize_equal bits (usize_literal 0)
           then Nothing (RawPtr U8) else Just (RawPtr U8) base)));
 
 private def buffer_run_release (base : RawPtr U8) (one : U8) (result : SystemsBufferResult)
@@ -141,10 +141,7 @@ private def buffer_run_checked (checked : CheckedSystemsBuffer) : Runtime System
         | Nothing => buffer_run_error SystemsBufferNativeSizeRejected
         | Just capacity => match usize_from_nat (systems_buffer_stride layout) with
           | Nothing => buffer_run_error SystemsBufferNativeSizeRejected
-          | Just width => match u8_from_nat 1 with
-            | Nothing => buffer_run_error SystemsBufferNativeSizeRejected
-            | Just one => buffer_run_allocate image capacity width one
-            end end
+          | Just width => buffer_run_allocate image capacity width (u8_literal 1) end
       end end;
 
 def systems_buffer_run_windows (plan : SystemsBufferPlan) : Runtime SystemsBufferResult :=
@@ -271,7 +268,7 @@ private def systems_run_next (one : U8) (state : SysExecution) : Runtime SysExec
     end;
 
 private def systems_run_more (one : U8) (state : SysExecution) : Runtime U8 :=
-    let zero : U8 := u8_sub one one in
+    let zero := u8_literal 0 in
     runtime_pure U8 (match state with
       | SysRunning pending _ _ => if nullb SystemsInstruction pending then zero else one
       | SysRunFailed _ _ | SysReleaseStopped _ => zero end);
@@ -289,7 +286,7 @@ private def systems_cleanup_next (one : U8) (state : SysCleanup) : Runtime SysCl
       end end;
 
 private def systems_cleanup_more (one : U8) (state : SysCleanup) : Runtime U8 :=
-    let zero : U8 := u8_sub one one in
+    let zero := u8_literal 0 in
     runtime_pure U8 (match state with
       | SysCleanupStopped _ => zero
       | SysCleanupPending live => if nullb SysReservation live then zero else one
@@ -315,8 +312,7 @@ private def systems_run_finish (one : U8) (state : SysExecution) : Runtime Syste
     end;
 
 def systems_run_windows (program : Sys) : Runtime SystemsResult :=
-    match u8_from_nat 1 with | Nothing => systems_run_error SystemsExecutionIncomplete | Just one =>
+    let one := u8_literal 1 in
         let initial : SysExecution := SysRunning (systems_checked_code program) [] [] in
         runtime_bind SysExecution SystemsResult
-          (runtime_loop SysExecution initial (systems_run_more one) (systems_run_next one)) (systems_run_finish one)
-    end;
+          (runtime_loop SysExecution initial (systems_run_more one) (systems_run_next one)) (systems_run_finish one);

@@ -192,20 +192,33 @@ class HostedResultTests(unittest.TestCase):
         self.assertEqual(ci_gate.hosted_gate_ids(set(ci_gate.HOSTED_CONTRACT_OWNERS)),
                          tuple(sorted(ci_gate.HOSTED_CONTRACT_OWNERS)))
 
-    def test_positive_parity_rows_require_one_success_verdict_from_each_compiler(self):
-        from ourosmith.host import shell
-
+    def parity_checkout(self, wrapper, direct):
         root = self.directory / "parity"
         scripts = root / "scripts"
         scripts.mkdir(parents=True)
         shutil.copyfile(ci_gate.ROOT / "scripts/parity_suite.sh", scripts / "parity_suite.sh")
         (scripts / "python.sh").write_bytes(b': "${PYTHON:?}"\n')
         (scripts / "anvil.py").write_text("", encoding="utf-8")
-        (scripts / "ouro1.sh").write_bytes(b'case "$1" in collect) printf "%s\\n" "$2";; check) cat "$2.host";; *) exit 2;; esac\n')
+        (scripts / "ouro1.sh").write_bytes(wrapper)
         compiler = root / "_build/c/ouro1"
         compiler.parent.mkdir(parents=True)
-        compiler.write_bytes(b'#!/bin/sh\ncat "$2.direct"\n')
+        compiler.write_bytes(b'#!/bin/sh\n' + direct)
         compiler.chmod(0o755)
+        return root
+
+    def run_parity(self, root):
+        from ourosmith.host import shell
+
+        sh = shell()
+        env = {**os.environ, "PYTHON": Path(sys.executable).as_posix(), "PARITY_OUT": "_build/parity",
+               "PATH": os.pathsep.join([str(sh.parent), os.environ["PATH"]])}
+        return subprocess.run([sh, "scripts/parity_suite.sh"], cwd=root, env=env, capture_output=True, timeout=30)
+
+    def test_positive_parity_rows_require_one_success_verdict_from_each_compiler(self):
+        root = self.parity_checkout(
+            b'case "$1" in collect) printf "%s\\n" "$2";; check) cat "$2.host";; *) exit 2;; esac\n',
+            b'cat "$2.direct"\n',
+        )
         malformed = {
             "std/io.ouro": (b"", b""),
             "samples/examples/nat.ouro": (b"CHECK_FAIL\n", b"CHECK_FAIL\n"),
@@ -220,16 +233,50 @@ class HostedResultTests(unittest.TestCase):
             fixture.touch()
             Path(str(fixture) + ".host").write_bytes(host)
             Path(str(fixture) + ".direct").write_bytes(direct)
-        sh = shell()
-        env = {**os.environ, "PYTHON": Path(sys.executable).as_posix(), "PARITY_OUT": "_build/parity",
-               "PATH": os.pathsep.join([str(sh.parent), os.environ["PATH"]])}
-        result = subprocess.run([sh, "scripts/parity_suite.sh"], cwd=root, env=env, capture_output=True, timeout=30)
+        result = self.run_parity(root)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads((root / "_build/parity/result.json").read_bytes()),
                          {"pass": False, "rows": 6, "fail": 5})
         self.assertIn(f"PARITY_OK {control} status=0".encode(), result.stdout)
         for path in malformed:
             self.assertIn(f"PARITY_FAIL {path} ".encode(), result.stderr)
+
+    def test_full_parity_preserves_unit_arguments_and_rejects_bad_collections(self):
+        root = self.parity_checkout(
+            b'case "$1" in check) echo CHECK_OK;; collect) cat "$2.units" || exit 1; '
+            b'if [ -f "$2.fail" ]; then exit 7; fi;; *) exit 2;; esac\n',
+            b'source=$2; shift 3; for arg do printf "%s\\n" "$arg"; done >>"$source.args"\necho CHECK_OK\n',
+        )
+        nat = "samples/examples/nat.ouro"
+        effect = "std/import_alias_demo.ouro"
+        plain = "std/io.ouro"
+        failed = "compiler/extract.ouro"
+        empty = "std/record_demo.ouro"
+        wrong = "compiler/desugar_record.ouro"
+        deps = ["with space.ouro", "literal[ab].ouro"]
+        for path in [*deps, "literala.ouro"]:
+            (root / path).touch()
+        for path, units in {nat: [*deps, nat], effect: [effect], plain: [plain], failed: [failed],
+                            empty: [], wrong: [plain]}.items():
+            (root / path).parent.mkdir(exist_ok=True, parents=True)
+            (root / path).write_bytes(b"effect Example\n" if path == effect else b"")
+            (root / (path + ".units")).write_bytes(b"".join(u.encode() + b"\r\n" for u in units))
+        (root / (failed + ".fail")).touch()
+        stage = root / "_build/stage_loop"
+        stage.mkdir()
+        (stage / "result.json").write_bytes(b'{"pass":true,"frontend_eq":true,"backend_eq":true}')
+        shutil.copy(root / "_build/c/ouro1", stage / "ouro1_stage2")
+        result = self.run_parity(root)
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        self.assertEqual(json.loads((root / "_build/parity/result.json").read_bytes()),
+                         {"pass": False, "rows": 7, "fail": 3})
+        for path, reason in [(failed, "collect failed status=7"), (empty, "invalid import closure"),
+                             (wrong, "invalid import closure")]:
+            self.assertIn(f"PARITY_FAIL {path} {reason}".encode(), result.stderr.splitlines())
+            self.assertFalse((root / (path + ".args")).exists())
+        expected = [arg for path in [*deps, nat] for arg in ("--unit", path)]
+        for path, args in [(nat, expected * 3), (plain, []), (effect, ["--unit", effect])]:
+            self.assertEqual((root / (path + ".args")).read_text(encoding="utf-8").splitlines(), args)
 
     def test_quality_commands_match_all_planned_sources_and_families(self):
         cases = {

@@ -8,7 +8,7 @@
 -- @export preprocess_imports_reg; @doc docs/syntax.md
 
 import "source_text.ouro", "lexer.ouro", "../std/data.ouro", "base.ouro",
-  "pipeline_abi.ouro";
+  "pipeline_abi.ouro", "token.ouro";
 
 def empty_imp_reg : ImpReg :=
   MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
@@ -25,53 +25,22 @@ def ch_dot_i : Nat := 46;
 def ch_marker_i : Nat := 64;
 def ch_semi_i : Nat := 59;
 
-def n1i (a : Nat) : List Nat := ([a] : List Nat);
-def n2i (a : Nat) (b : Nat) : List Nat := Cons Nat a (n1i b);
-def n3i (a : Nat) (b : Nat) (c : Nat) : List Nat := Cons Nat a (n2i b c);
-def n4i (a : Nat) (b : Nat) (c : Nat) (d : Nat) : List Nat := Cons Nat a (n3i b c d);
-def n5i (a : Nat) (b : Nat) (c : Nat) (d : Nat) (e : Nat) : List Nat := Cons Nat a (n4i b c d e);
-def n6i (a : Nat) (b : Nat) (c : Nat) (d : Nat) (e : Nat) (f : Nat) : List Nat := Cons Nat a (n5i b c d e f);
-def n7i (a : Nat) (b : Nat) (c : Nat) (d : Nat) (e : Nat) (f : Nat)
-    (g : Nat) : List Nat := Cons Nat a (n6i b c d e f g);
-
-def w_import : List Nat := n6i 105 109 112 111 114 116;
+def w_import : List Nat := token_kw_chars_import;
 private def import_as_head : Nat := 97;
-private def import_as_tail : List Nat := n1i 115;
+private def import_as_tail : List Nat := b"s";
 def w_as : List Nat := Cons Nat import_as_head import_as_tail;
 private def import_exposing_head : Nat := 101;
-private def import_exposing_tail : List Nat := ([120, 112, 111, 115, 105, 110, 103] : List Nat);
+private def import_exposing_tail : List Nat := b"xposing";
 def w_exposing : List Nat := Cons Nat import_exposing_head import_exposing_tail;
-private def import_open_head : Nat := 111;
-private def import_open_tail : List Nat := n3i 112 101 110;
-def w_open : List Nat := Cons Nat import_open_head import_open_tail;
-def w_in : List Nat := n2i 105 110;
-def w_def_i : List Nat := n3i 100 101 102;
-def w_let : List Nat := n3i 108 101 116;
-def w_fun : List Nat := n3i 102 117 110;
-def w_end_i : List Nat := n3i 101 110 100;
-def w_Type : List Nat := n4i 84 121 112 101;
-def w_intrinsic_i : List Nat := ([105, 110, 116, 114, 105, 110, 115, 105, 99] : List Nat);
-def w_extern_i : List Nat := n6i 101 120 116 101 114 110;
-def w_representation_i : List Nat :=
-  ([114, 101, 112, 114, 101, 115, 101, 110, 116, 97, 116, 105, 111, 110] : List Nat);
-def w_if : List Nat := n2i 105 102;
-def w_then : List Nat := n4i 116 104 101 110;
-def w_else : List Nat := n4i 101 108 115 101;
-def w_private_i : List Nat := n7i 112 114 105 118 97 116 101;
 
 def skip_ws_i (input : List Nat) : List Nat := source_skip_ws input;
 
-def reserved_alias_base (n : List Nat) : Bool :=
-  orb (source_bytes_equal n w_as) (orb (source_bytes_equal n w_open)
-    (orb (source_bytes_equal n w_import) (orb (source_bytes_equal n w_in)
-      (orb (source_bytes_equal n w_def_i) (orb (source_bytes_equal n w_let)
-        (orb (source_bytes_equal n w_fun) (orb (source_bytes_equal n w_end_i)
-          (orb (source_bytes_equal n w_Type) (orb (source_bytes_equal n w_intrinsic_i)
-            (orb (source_bytes_equal n w_extern_i) (source_bytes_equal n w_representation_i)))))))))));
-
 def reserved_alias (n : List Nat) : Bool :=
-  orb (source_bytes_equal n w_private_i) (orb (source_bytes_equal n w_if)
-    (orb (source_bytes_equal n w_then) (orb (source_bytes_equal n w_else) (reserved_alias_base n))));
+  name_in n
+    [ token_kw_chars_private, token_kw_chars_if, token_kw_chars_then, token_kw_chars_else
+    , w_as, token_kw_chars_open, w_import, token_kw_chars_in, token_kw_chars_def, token_kw_chars_let
+    , token_kw_chars_fun, token_kw_chars_end, b"Type", token_kw_chars_intrinsic
+    , token_kw_chars_extern, token_kw_chars_representation ];
 
 -- Validate the alias before extending the registry; zero means valid.
 def import_alias_error (alias : List Nat) (aliases : List (List Nat)) : Nat :=
@@ -85,7 +54,7 @@ def import_alias_error (alias : List Nat) (aliases : List (List Nat)) : Nat :=
 -- A legacy alias must stay on a single import. Otherwise erasing `as Alias`
 -- would accidentally grant meaning to an alias inside a parser-owned group.
 def import_single_alias_error (alias : List Nat) (aliases : List (List Nat)) (after : List Nat) : Nat :=
-    if source_starts(n1i 44, skip_ws_i after) then imp_code_malformed else import_alias_error alias aliases;
+    if source_starts(b",", skip_ws_i after) then imp_code_malformed else import_alias_error alias aliases;
 
 def copy_ws_i (acc : List Nat) (src : List Nat) : Pair (List Nat) (List Nat) :=
   (fix go (xs : List Nat) (a : List Nat) (comment : Bool) : Pair (List Nat) (List Nat) := match xs with
@@ -172,10 +141,9 @@ def imports_maybe_needed (src : List Nat) : Bool :=
               go remaining tail False
           else
               let needed : Bool :=
-                if eqNat c import_open_head then source_word_at import_open_tail rest
-                else if eqNat c import_as_head then source_word_at import_as_tail rest
+                if eqNat c import_as_head then source_word_at import_as_tail rest
                 else if eqNat c import_exposing_head then source_word_at import_exposing_tail rest
-                else False in
+                else source_word_at token_kw_chars_open xs in
               if needed then True
               else if source_is_ident_start c then go remaining (source_skip_ident rest) True
               else go remaining rest (source_is_ident_char c)
@@ -222,13 +190,13 @@ def import_copy_consumed (acc : List Nat) (before : List Nat) (after : List Nat)
   import_emit_consumed False acc before after;
 
 def import_open_clause (aliases : List (List Nat)) (source : List Nat) : Either Nat (Pair (List Nat) Bool) :=
-  let (MkPair alias xs3) := source_take_ident (skip_ws_i (source_drop_prefix w_open source)) in
+  let (MkPair alias xs3) := source_take_ident (skip_ws_i (source_drop_prefix token_kw_chars_open source)) in
   match alias with | Nil => Left Nat (Pair (List Nat) Bool) imp_code_malformed
   | Cons _ _ => match name_in alias aliases with | False => Left Nat (Pair (List Nat) Bool) imp_code_unknown
     | True => let xs4 : List Nat := skip_ws_i xs3 in
-        match source_word_at w_in xs4 with
+        match source_word_at token_kw_chars_in xs4 with
         | True => Right Nat (Pair (List Nat) Bool)
-            (MkPair (List Nat) Bool (skip_ws_i (source_drop_prefix w_in xs4)) True)
+            (MkPair (List Nat) Bool (skip_ws_i (source_drop_prefix token_kw_chars_in xs4)) True)
         | False => match xs4 with | Nil => Left Nat (Pair (List Nat) Bool) imp_code_malformed
           | Cons sc xs5 =>
               if eqNat sc ch_semi_i then Right Nat (Pair (List Nat) Bool) (MkPair (List Nat) Bool xs5 False)
@@ -303,7 +271,7 @@ def preprocess_imports_reg (reg0 : ImpReg) (src : List Nat) : Pair ImpReg ImpPre
                       end
                     end
                   end
-                else if source_word_at w_open xs then match import_open_clause aliases xs with
+                else if source_word_at token_kw_chars_open xs then match import_open_clause aliases xs with
                   | Left code => MkPair ImpReg ImpPrep
                       (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
                           aliases bindings) rules)

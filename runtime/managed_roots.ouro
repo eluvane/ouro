@@ -7,7 +7,7 @@ import "managed_mark.ouro";
 def managed_visit_slot_with_heap (context : RawPtr U8) (frame : RawPtr U8) (descriptor : RawPtr U8)
     (base : RawPtr U8) (index : USize) (scratch : RawPtr U8) (tracing : Bool)
     (heap_checked : Bool) : Runtime Unit :=
-    let zero : USize := usize_sub index index in
+    let zero := usize_literal 0 in
     let one : USize := managed_one index in
     let two : USize := usize_add one one in
     let four : USize := usize_add two two in
@@ -38,7 +38,7 @@ def managed_visit_slot_with_heap (context : RawPtr U8) (frame : RawPtr U8) (desc
 def managed_visit_frame_with_heap (context : RawPtr U8) (frame : RawPtr U8) (scratch : RawPtr U8) (tracing : Bool)
     (heap_checked : Bool) : Runtime (RawPtr U8) :=
     runtime_bind USize (RawPtr U8) (raw_to_bits U8 frame) (fun (frame_bits : USize) =>
-      let zero : USize := usize_sub frame_bits frame_bits in
+      let zero := usize_literal 0 in
       let one : USize := managed_one frame_bits in
       let two : USize := usize_add one one in
       let three : USize := usize_add two one in
@@ -62,31 +62,28 @@ def managed_visit_frame_with_heap (context : RawPtr U8) (frame : RawPtr U8) (scr
                               (raw_bool_and (raw_bool_not (usize_equal count zero))
                                 (raw_bool_not (usize_less(managed_shift_right(usize_sub frame_bits base_bits, raw_size_to_u32 three), count)))) frame_bits)
                               (fun (_bounded : Unit) => runtime_bind Unit (RawPtr U8) (managed_increment scratch zero) (fun (_counted : Unit) =>
-                                match u8_from_nat 1 with
-                                | Nothing => runtime_pure(RawPtr U8, raw_null U8)
-                                | Just running => runtime_bind USize (RawPtr U8) (runtime_loop USize zero
+                                runtime_bind USize (RawPtr U8) (runtime_loop USize zero
                                     (fun (index : USize) => runtime_pure U8 (match usize_less index count with
-                                      | True => running | False => u8_sub running running end))
+                                      | True => u8_literal 1 | False => u8_literal 0 end))
                                     (fun (index : USize) => runtime_bind Unit USize (managed_visit_slot_with_heap context frame descriptor base index scratch tracing heap_checked)
                                       (fun (_checked : Unit) => runtime_pure(USize, usize_add index one))))
-                                    (fun (_finished : USize) => runtime_pure(RawPtr U8, previous)) end))))))))))))));
+                                    (fun (_finished : USize) => runtime_pure(RawPtr U8, previous))))))))))))))));
 
 def managed_visit_roots_with_heap (context : RawPtr U8) (scratch : RawPtr U8) (tracing : Bool)
     (heap_checked : Bool) : Runtime Unit :=
     runtime_bind USize Unit (raw_to_bits U8 context) (fun (bits : USize) =>
-      let zero : USize := usize_sub bits bits in
+      let zero := usize_literal 0 in
       let one : USize := managed_one bits in
       let two : USize := usize_add one one in
       runtime_bind Unit Unit (managed_write_word scratch zero zero) (fun (_a : Unit) =>
         runtime_bind Unit Unit (managed_write_word scratch one zero) (fun (_b : Unit) =>
           runtime_bind Unit Unit (managed_write_word scratch two zero) (fun (_c : Unit) =>
             runtime_bind (RawPtr U8) Unit (managed_read_pointer context one) (fun (first : RawPtr U8) =>
-              match u8_from_nat 1 with | Nothing => managed_panic bits | Just running =>
-                runtime_bind (RawPtr U8) Unit (runtime_loop (RawPtr U8) first
+              runtime_bind (RawPtr U8) Unit (runtime_loop (RawPtr U8) first
                   (fun (frame : RawPtr U8) => runtime_bind Bool U8 (managed_pointer_is_null frame) (fun (empty : Bool) =>
-                    runtime_pure(U8, match empty with | True => u8_sub running running | False => running end)))
+                    runtime_pure(U8, match empty with | True => u8_literal 0 | False => u8_literal 1 end)))
                   (fun (frame : RawPtr U8) => managed_visit_frame_with_heap context frame scratch tracing heap_checked))
-                  (fun (_finished : RawPtr U8) => runtime_pure Unit MkUnit) end)))));
+                  (fun (_finished : RawPtr U8) => runtime_pure Unit MkUnit))))));
 
 def managed_visit_roots (context : RawPtr U8) (scratch : RawPtr U8) (tracing : Bool) : Runtime Unit :=
     managed_visit_roots_with_heap context scratch tracing False;

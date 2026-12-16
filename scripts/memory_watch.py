@@ -28,9 +28,12 @@ def rusage_kb(value: int) -> int:
     return int(value // 1024) if platform.system() == "Darwin" else int(value)
 
 
-def read_rss_kb_win(pid: int) -> int:
+if os.name == "nt":
     import ctypes
+    from contextlib import contextmanager
     from ctypes import wintypes
+
+    from ourosmith.windows_job import api, close_handle
 
     class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
         _fields_ = [
@@ -47,21 +50,55 @@ def read_rss_kb_win(pid: int) -> int:
             ("PrivateUsage", ctypes.c_size_t),
         ]
 
-    PROCESS_QUERY_INFORMATION = 0x0400
-    PROCESS_VM_READ = 0x0010
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    psapi = ctypes.WinDLL("psapi", use_last_error=True)
-    handle = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, int(pid))
-    if not handle:
-        return 0
-    try:
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_TERMINATE = 0x0001
+    _open_process = api("OpenProcess", wintypes.HANDLE, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD])
+    _terminate = api("TerminateProcess", wintypes.BOOL, [wintypes.HANDLE, wintypes.UINT])
+    _memory_info = api("K32GetProcessMemoryInfo", wintypes.BOOL, [
+        wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX), wintypes.DWORD,
+    ])
+    _process_times = api("GetProcessTimes", wintypes.BOOL, [wintypes.HANDLE] + [wintypes.LPFILETIME] * 4)
+    _snapshot = api("CreateToolhelp32Snapshot", wintypes.HANDLE, [wintypes.DWORD, wintypes.DWORD])
+    _first = api("Process32FirstW", wintypes.BOOL, [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)])
+    _next = api("Process32NextW", wintypes.BOOL, [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)])
+
+    @contextmanager
+    def _process_handle(pid: int, access: int = PROCESS_QUERY_LIMITED_INFORMATION):
+        handle = _open_process(access, False, pid)
+        try:
+            yield handle
+        finally:
+            if handle:
+                close_handle(handle)
+
+
+def _working_set_kb_win(pid: int, *, peak: bool) -> int:
+    with _process_handle(pid) as handle:
+        if not handle:
+            return 0
         counters = PROCESS_MEMORY_COUNTERS_EX()
         counters.cb = ctypes.sizeof(counters)
-        if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+        if not _memory_info(handle, counters, counters.cb):
             return 0
-        return int(counters.WorkingSetSize // 1024)
-    finally:
-        kernel32.CloseHandle(handle)
+        return (counters.PeakWorkingSetSize if peak else counters.WorkingSetSize) // 1024
+
+
+def read_rss_kb_win(pid: int) -> int:
+    return _working_set_kb_win(pid, peak=False)
 
 
 def read_rss_kb(pid: int) -> int:
@@ -83,73 +120,32 @@ def read_rss_kb(pid: int) -> int:
 
 
 def proc_parent_map_win() -> dict[int, int]:
-    import ctypes
-    from ctypes import wintypes
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", wintypes.LONG),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
     TH32CS_SNAPPROCESS = 0x00000002
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snap == -1:
+    snap = _snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == wintypes.HANDLE(-1).value:
         return {}
     out: dict[int, int] = {}
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(entry)
-        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
-            return {}
-        while True:
-            out[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
-            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
-                break
+        found = _first(snap, entry)
+        while found:
+            out[entry.th32ProcessID] = entry.th32ParentProcessID
+            found = _next(snap, entry)
         return out
     finally:
-        kernel32.CloseHandle(snap)
+        close_handle(snap)
 
 
 def process_create_time_win(pid: int) -> int:
     """100-nanosecond ticks since 1601, or 0 if the process cannot be queried."""
-    import ctypes
-    from ctypes import wintypes
-
-    class FILETIME(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
-
-    PROCESS_QUERY_INFORMATION = 0x0400
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION, False, int(pid))
-    if not handle:
-        return 0
-    try:
-        created = FILETIME()
-        exited = FILETIME()
-        kernel = FILETIME()
-        user = FILETIME()
-        if not kernel32.GetProcessTimes(
-            handle,
-            ctypes.byref(created),
-            ctypes.byref(exited),
-            ctypes.byref(kernel),
-            ctypes.byref(user),
+    with _process_handle(pid) as handle:
+        created = wintypes.FILETIME()
+        if not handle or not _process_times(
+            handle, created, wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(),
         ):
             return 0
-        return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
-    finally:
-        kernel32.CloseHandle(handle)
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
 
 
 def proc_parent_map() -> dict[int, int]:
@@ -209,17 +205,9 @@ def tree_rss_kb(root_pid: int) -> int:
 
 
 def terminate_pid_win(pid: int) -> None:
-    import ctypes
-
-    PROCESS_TERMINATE = 0x0001
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
-    if not handle:
-        return
-    try:
-        kernel32.TerminateProcess(handle, 1)
-    finally:
-        kernel32.CloseHandle(handle)
+    with _process_handle(pid, PROCESS_TERMINATE) as handle:
+        if handle:
+            _terminate(handle, 1)
 
 
 def terminate_process_tree(process: subprocess.Popen[Any]) -> None:
@@ -254,7 +242,7 @@ def run_measured(
     started = time.perf_counter()
     children_maxrss_before = 0
     if resource_mod is not None:
-        children_maxrss_before = resource_mod.getrusage(resource_mod.RUSAGE_CHILDREN).ru_maxrss
+        children_maxrss_before = rusage_kb(resource_mod.getrusage(resource_mod.RUSAGE_CHILDREN).ru_maxrss)
     proc_available = Path("/proc").is_dir() or os.name == "nt"
     tree_peak_kib = 0
     popen_kwargs: dict[str, Any] = {}
@@ -278,18 +266,21 @@ def run_measured(
             tree_peak_kib = max(tree_peak_kib, tree_rss_kb(process.pid))
     finally:
         returncode = int(process.wait())
+    peak_rss_kib = tree_peak_kib
     children_peak_delta_kib = 0
     if resource_mod is not None:
-        children_maxrss_after = resource_mod.getrusage(resource_mod.RUSAGE_CHILDREN).ru_maxrss
-        children_peak_delta_kib = max(0, rusage_kb(children_maxrss_after) - rusage_kb(children_maxrss_before))
-    # ru_maxrss is a high-water mark, so subtraction may be zero after a larger
-    # earlier child.  In a one-command watch process it is still a useful
-    # fallback, while /proc or Win32 sampling gives process-tree attribution.
-    peak_rss_kib = tree_peak_kib if proc_available and tree_peak_kib > 0 else children_peak_delta_kib
+        children_maxrss_after = rusage_kb(resource_mod.getrusage(resource_mod.RUSAGE_CHILDREN).ru_maxrss)
+        # An unchanged high-water mark may belong to a previous child.
+        if children_maxrss_after > children_maxrss_before:
+            children_peak_delta_kib = children_maxrss_after - children_maxrss_before
+            peak_rss_kib = max(peak_rss_kib, children_maxrss_after)
+    if os.name == "nt":
+        # Popen retains the handle after exit. A short command can finish between samples.
+        peak_rss_kib = max(peak_rss_kib, _working_set_kb_win(process.pid, peak=True))
     elapsed_s = time.perf_counter() - started
     budget_status = "unbudgeted"
     if budget_kb is not None:
-        budget_status = "pass" if peak_rss_kib <= budget_kb and returncode == 0 else "fail"
+        budget_status = "pass" if 0 < peak_rss_kib <= budget_kb and returncode == 0 else "fail"
     return {
         "kind": REPORT_KIND,
         "label": label,
@@ -308,7 +299,8 @@ def run_measured(
             "sample_interval_s": sample_interval_s,
             "proc_tree_available": proc_available,
             "terminated_for_budget": terminated_for_budget,
-            "note": "Linux /proc tree sampling is preferred; Windows uses WorkingSetSize; resource.getrusage is a best-effort fallback.",
+            "note": ("RSS uses the maximum of the process-tree samples, a new getrusage peak and the Windows root peak."
+                     if peak_rss_kib else "No positive RSS reading available."),
         },
     }
 
@@ -356,10 +348,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         budget_kb=args.budget_kb,
         sample_interval_s=max(0.01, args.sample_interval),
     )
-    if args.json_path:
-        write_json_atomic(Path(args.json_path), report)
     if args.markdown:
         write_markdown(Path(args.markdown), report)
+    if args.json_path:
+        write_json_atomic(Path(args.json_path), report)
     print(
         "MEMORY_WATCH"
         f" label={label} rc={report['returncode']}"

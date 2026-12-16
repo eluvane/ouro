@@ -433,8 +433,11 @@ Its self-test also checks complete matrix coverage and affected-path routing.
 ### Lint and analyzer suites
 
 With a known PR diff, `analyzer-lint` runs blocking language lint on
-changed `.ouro` files from the production inventory. Full covers the style
-family in its blocking production lint. For a PR confined to
+changed `.ouro` files from the production inventory. Push and merge group
+events also select style. The changed-source command omits semantic lint.
+Use [the local preview](tooling.md#preview-ci-before-pushing) to inspect its
+arguments and dependencies. Full covers style and semantic lint in its
+production sweep. For a PR confined to
 `tools/analyze/errors.ouro`, CI runs these lint and precision commands.
 
 ```sh

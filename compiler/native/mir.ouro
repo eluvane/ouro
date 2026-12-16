@@ -2,6 +2,7 @@
 -- constructing the MirChecked wrapper by hand cannot bypass this boundary.
 import "mir_gc.ouro", "../../std/types.ouro", "mir_model.ouro",
   "x64.ouro", "pe_model.ouro", "mir_types.ouro", "mir_flow.ouro";
+import "pe_imports.ouro" exposing (pe_validate_named_rows);
 
 def mir_spend (A : Type) : Nat -> List A -> Either MirError Nat :=
   fix mir_spend (fuel : Nat) (items : List A) : Either MirError Nat :=
@@ -136,25 +137,17 @@ private def mir_check_extern_signature (external : MirExtern) : Either MirError 
           (MirInvalidCall id) end end;
 
 def mir_check_libraries : List MirLibrary -> Either MirError Unit :=
-  fix mir_check_libraries (libraries : List MirLibrary) : Either MirError Unit :=
-    match libraries with | Nil => Right MirError Unit MkUnit | Cons library rest =>
-      match library with | MirLibraryDef name externs =>
-        mir_checks ([mir_require(andb(pe_name_valid name, notb (nullb MirExtern externs)), MirInvalidName 0),
-          mir_require (notb (any MirLibrary (fun (other : MirLibrary) => match other with
-            | MirLibraryDef other_name _ => pe_library_equal name other_name end) rest)) (MirInvalidName 0),
-          -- A matching earlier name would have failed its own check.
-          (fix check_externs (pending : List MirExtern) : Either MirError Unit :=
-            match pending with | Nil => Right MirError Unit MkUnit
-            | Cons external tail => let id : Nat := mir_extern_id external in
-              let label : List Nat := mir_extern_name external in
-              match pe_name_valid label with | False => Left MirError Unit (MirInvalidName id)
-              | True =>
-                match find MirExtern (fun (other : MirExtern) => pe_bytes_equal label (mir_extern_name other)) tail with
-                | Nothing => match mir_check_extern_signature external with
-                  | Left err => Left MirError Unit err | Right _ => check_externs tail end
-                | Just _ => Left MirError Unit (MirInvalidName id) end
-            end end) externs,
-          mir_check_libraries rest] : List (Either MirError Unit)) end end;
+    pe_validate_named_rows MirLibrary MirError
+      (fun (library : MirLibrary) => let (MirLibraryDef name _) := library in map Nat Nat pe_lower_ascii name)
+      (fun (library : MirLibrary) (repeated : Bool) =>
+        let (MirLibraryDef name externs) := library in
+        if notb (pe_name_valid name) || nullb MirExtern externs || repeated then
+          Left MirError Unit (MirInvalidName 0)
+        else pe_validate_named_rows MirExtern MirError mir_extern_name
+          (fun (external : MirExtern) (duplicate : Bool) =>
+            if notb (pe_name_valid (mir_extern_name external)) || duplicate then
+              Left MirError Unit (MirInvalidName (mir_extern_id external))
+            else mir_check_extern_signature external) externs);
 
 -- Block, instruction, and operand charges bound local lookups. A short
 -- check can keep the list lookup without indexing unused declarations.

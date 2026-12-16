@@ -250,6 +250,27 @@ def browser_import_target(importer: str, spelling: str, *, root_name: str = "rep
     return path
 
 
+def _read_build_input(path: Path, label: str, limit: int,
+                      size_error: str = "input size limit exceeded") -> tuple[bytes, tuple]:
+    before = path.stat()
+    if not stat.S_ISREG(before.st_mode):
+        raise BrowserBuildError(f"{label}: expected a regular file")
+    if before.st_size > limit:
+        raise BrowserBuildError(f"{label}: {size_error}")
+    identity = _source_file_identity(before)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = _source_file_identity(os.fstat(stream.fileno()))
+        # Windows can report different ctime fields for a path and an open file.
+        if opened[:-1] != identity[:-1]:
+            raise BrowserBuildError(f"{label}: file changed during capture")
+        data = stream.read(before.st_size + 1)
+        if (len(data) != before.st_size or _source_file_identity(os.fstat(stream.fileno())) != opened
+                or _source_file_identity(path.stat()) != identity):
+            raise BrowserBuildError(f"{label}: file changed during capture")
+    return data, identity
+
+
 def _read_browser_source(root: Path, name: str, *, canonical_name: bool = False) -> bytes:
     path = root / name
     try:
@@ -260,23 +281,9 @@ def _read_browser_source(root: Path, name: str, *, canonical_name: bool = False)
             raise BrowserBuildError(f"source {name}: symbolic links and junctions are unsupported")
         if canonical_name and resolved.relative_to(root).as_posix() != name:
             raise BrowserBuildError(f"source {name}: path must match the file's spelling")
-        before = path.stat()
-        if not stat.S_ISREG(before.st_mode):
-            raise BrowserBuildError(f"source {name}: expected a regular file")
-        if before.st_size > MAX_SOURCE_BYTES:
-            raise BrowserBuildError(f"source {name}: file exceeds {MAX_SOURCE_BYTES} bytes")
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        flags |= getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            original = _source_file_identity(before)
-            opened = _source_file_identity(os.fstat(stream.fileno()))
-            # Windows can report different ctime fields for a path and an open file.
-            if opened[:-1] != original[:-1]:
-                raise BrowserBuildError(f"source {name}: file changed during capture")
-            data = stream.read(MAX_SOURCE_BYTES + 1)
-            if (len(data) != before.st_size or _source_file_identity(os.fstat(stream.fileno())) != opened
-                    or _source_file_identity(path.stat()) != original or path.resolve(strict=True) != resolved):
-                raise BrowserBuildError(f"source {name}: file changed during capture")
+        data, _ = _read_build_input(path, f"source {name}", MAX_SOURCE_BYTES, f"file exceeds {MAX_SOURCE_BYTES} bytes")
+        if path.resolve(strict=True) != resolved:
+            raise BrowserBuildError(f"source {name}: file changed during capture")
     except (OSError, RuntimeError) as error:
         raise BrowserBuildError(f"source {name}: {error}") from error
     return data
@@ -407,12 +414,14 @@ def emit_c(compiler: Path, entry: str, sources: dict[str, bytes], work: Path, en
         [compiler, "check", entry, FUEL, "--emit-c", *units],
         work, compiler_env, out,
     )
-    if b"CHECK_OK" not in diagnostics.splitlines() or out.stat().st_size == 0:
+    generated = b""
+    if b"CHECK_OK" in diagnostics.splitlines():
+        generated, _ = _read_build_input(out, "Ouro check and C emission: checked.c", MAX_C_INPUT_BYTES)
+    if not generated:
         raise BrowserBuildError("Ouro check and C emission: missing checked C output")
     # The legacy emitter substitutes C helpers by bare declaration name.
-    with out.open("rb") as generated:
-        if any(re.search(rb"\bouro_fast\s*\(", line) for line in generated):
-            raise BrowserBuildError("Ouro check and C emission: host fast binding is unsupported by this browser target")
+    if re.search(rb"\bouro_fast\s*\(", generated):
+        raise BrowserBuildError("Ouro check and C emission: host fast binding is unsupported by this browser target")
     return out
 
 
@@ -633,22 +642,7 @@ class BrowserCInputs:
 
     @staticmethod
     def _read_input(path: Path, name: str, limit: int) -> tuple[str, tuple, int]:
-        before = path.stat()
-        if not stat.S_ISREG(before.st_mode):
-            raise BrowserBuildError(f"Clang dependency {name}: expected a regular file")
-        if before.st_size > limit:
-            raise BrowserBuildError(f"Clang dependency {name}: input size limit exceeded")
-        identity = _source_file_identity(before)
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            opened = _source_file_identity(os.fstat(stream.fileno()))
-            if opened[:-1] != identity[:-1]:
-                raise BrowserBuildError(f"Clang dependency {name}: file changed during capture")
-            data = stream.read(before.st_size + 1)
-            if len(data) != before.st_size or _source_file_identity(os.fstat(stream.fileno())) != opened:
-                raise BrowserBuildError(f"Clang dependency {name}: file changed during capture")
-        if _source_file_identity(path.stat()) != identity:
-            raise BrowserBuildError(f"Clang dependency {name}: file changed during capture")
+        data, identity = _read_build_input(path, f"Clang dependency {name}", limit)
         return sha256_bytes(data), identity, len(data)
 
     def _read_unit(self, source: Path, depfile: Path) -> tuple[str, list[str]]:
@@ -721,7 +715,8 @@ def compile_browser_wasm(checked: Path, bridge: Path, tools: BrowserWasmTools, t
             strip, *objects, "-o", linker_out]
     inputs.link_args = inputs.portable_args(link)
     run_phase("Wasm link", [tools.lld, *link], work, env)
-    module, function_indices = private_module(linker_out.read_bytes(), exports, target)
+    linked, _ = _read_build_input(linker_out, "Wasm validation", MAX_MODULE_BYTES, "invalid module header or size")
+    module, function_indices = private_module(linked, exports, target)
     wasm.write_bytes(module)
     required_features = run_phase(
         "Binaryen validation",
@@ -736,7 +731,7 @@ def compile_browser_wasm(checked: Path, bridge: Path, tools: BrowserWasmTools, t
 def supported_intrinsics(inputs: BrowserCInputs) -> list[str]:
     if U64_RUNTIME not in inputs.files:
         return []
-    table = U64_HEADER.read_bytes()
+    table, _ = _read_build_input(U64_HEADER, "browser U64", MAX_C_INPUT_BYTES)
     if sha256_bytes(table) != inputs.sha256(U64_HEADER):
         raise BrowserBuildError("browser U64: operation table changed after compilation")
     keys = re.findall(rb'^\s*X\(\w+, "(ouro\.u64\.[a-z.]+)"\)', table, re.MULTILINE)
@@ -926,11 +921,6 @@ def build(args: argparse.Namespace) -> None:
     source_hashes = {name: sha256_bytes(data) for name, data in source_units.items()}
     locked_snapshot = package_lock.verify(source_units) if package_lock is not None else None
 
-    def recheck_inputs():
-        bindings.recipe.verify()
-        if package_lock is not None and package_lock.verify(source_units) != locked_snapshot:
-            raise BrowserBuildError("locked package inputs changed since verification")
-
     out.parent.mkdir(parents=True, exist_ok=True)
     env = build_environment()
 
@@ -954,16 +944,25 @@ def build(args: argparse.Namespace) -> None:
         write_json(abi, bindings.abi)
         loader = bundle / "abi.mjs"
         loader.write_bytes(bindings.adapter)
+        artifacts = {
+            wasm.name: {"sha256": module_hash},
+            abi.name: {"sha256": digest(abi)},
+            loader.name: {"sha256": sha256_bytes(bindings.adapter)},
+        }
+
+        def verify_artifacts():
+            for name, expected in artifacts.items():
+                if digest(bundle / name) != expected["sha256"]:
+                    raise BrowserBuildError(f"browser artifact {name}: changed during build")
+
         run_phase(
             "Wasm engine validation",
             [tools.node, "--input-type=module", "-e", NODE_VALIDATOR, wasm, abi, loader],
             work, env,
         )
         tool_evidence = tools.checked_evidence(compiler, compiler_hash)
-        artifacts = {path.name: {"sha256": digest(path)} for path in (wasm, abi, loader)}
+        verify_artifacts()
         if getattr(args, "debug_map", False):
-            if artifacts[wasm.name]["sha256"] != module_hash:
-                raise BrowserBuildError("debug map: Wasm module changed after reading its exports")
             write_json(bundle / "debug-map.json", debug_export_map(
                 source, source_units[source.as_posix()], bindings, function_indices, module_hash,
             ))
@@ -991,6 +990,13 @@ def build(args: argparse.Namespace) -> None:
         })
         if manifest.stat().st_size > MAX_RECEIPT_BYTES:
             raise BrowserBuildError(f"compiler receipt: exceeds {MAX_RECEIPT_BYTES} bytes")
+
+        def recheck_inputs():
+            bindings.recipe.verify()
+            if package_lock is not None and package_lock.verify(source_units) != locked_snapshot:
+                raise BrowserBuildError("locked package inputs changed since verification")
+            verify_artifacts()
+
         publish_bundle(bundle, out, recheck=recheck_inputs)
 
 

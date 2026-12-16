@@ -41,15 +41,15 @@ def id_of_name (st : InternState) (name : List Nat) : Nat :=
   let (MkIntern ids _nextId _strs _nextStr) := st in
   match source_lookup_id ids name with | Nothing => Z | Just n => n end;
 
-def name_String : List Nat := ([83, 116, 114, 105, 110, 103] : List Nat);
-def name_Unit : List Nat := ([85, 110, 105, 116] : List Nat);
+def name_String : List Nat := b"String";
+def name_Unit : List Nat := b"Unit";
 def name_IO : List Nat := lexer_legacy_io_name;
 def name_io_bind : List Nat := lexer_legacy_io_bind_name;
 def name_pure : List Nat := lexer_legacy_pure_name;
-def name_List : List Nat := ([76, 105, 115, 116] : List Nat);
-def name_Nil : List Nat := ([78, 105, 108] : List Nat);
-def name_Cons : List Nat := ([67, 111, 110, 115] : List Nat);
-def name_array_bytes : List Nat := [97, 114, 114, 97, 121, 95, 98, 121, 116, 101, 115];
+def name_List : List Nat := b"List";
+def name_Nil : List Nat := b"Nil";
+def name_Cons : List Nat := b"Cons";
+def name_array_bytes : List Nat := b"array_bytes";
 
 inductive PipelineRoleChoice : Type :=
   | PipelineNoRole : PipelineRoleChoice
@@ -143,16 +143,15 @@ private def pipeline_role_declarations (decls : List Decl) : Pair (List Decl) (L
 private def pipeline_standard_special_ids_with_roles (st : InternState)
     (intrinsics : List Decl) (representations : List Decl) (decls : List Decl) : List Nat :=
     let string_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 115, 116, 114, 105, 110, 103] : List Nat) True intrinsics in
+      b"ouro.string" True intrinsics in
     let unit_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 117, 110, 105, 116] : List Nat) False representations in
+      b"ouro.unit" False representations in
     let list_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 108, 105, 115, 116] : List Nat) False representations in
+      b"ouro.list" False representations in
     let runtime_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 114, 117, 110, 116, 105, 109, 101] : List Nat) True intrinsics in
+      b"ouro.runtime" True intrinsics in
     let runtime_bind_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 114, 117, 110, 116, 105, 109, 101,
-        46, 98, 105, 110, 100] : List Nat) True intrinsics in
+      b"ouro.runtime.bind" True intrinsics in
     let list_name : Nat := pipeline_role_or_name st name_List list_role in
     let list_ctors : Pair Nat Nat := match list_role with
       | PipelineNoRole => MkPair Nat Nat (id_of_name st name_Nil) (id_of_name st name_Cons)
@@ -171,16 +170,16 @@ def pipeline_standard_special_ids (st : InternState) (decls : List Decl) : List 
 private def pipeline_nominal_special_ids_with_roles (st : InternState)
     (representations : List Decl) (decls : List Decl) : List Nat :=
     let maybe_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 109, 97, 121, 98, 101] : List Nat) False representations in
+      b"ouro.maybe" False representations in
     let nat_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 110, 97, 116] : List Nat) False representations in
+      b"ouro.nat" False representations in
     let range_bound_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 114, 97, 110, 103, 101, 45, 98, 111, 117, 110, 100] : List Nat)
+      b"ouro.range-bound"
       False representations in
     let range_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 114, 97, 110, 103, 101] : List Nat) False representations in
+      b"ouro.range" False representations in
     let bool_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 98, 111, 111, 108] : List Nat) False representations in
+      b"ouro.bool" False representations in
     let maybe_ctors : Pair Nat Nat := match maybe_role with
       | PipelineOneRole selected => pipeline_role_ctors selected decls
       | PipelineNoRole => MkPair Nat Nat Z Z | PipelineDuplicateRole => MkPair Nat Nat Z Z
@@ -343,9 +342,9 @@ def source_origin_occurrence_follows (previous : Maybe (Pair Nat (Pair Nat Nat))
 
 def source_origin_capture_occurrences (unit : Nat) (before : List Decl) (after : List Decl)
     (occurrences : List ParsedSourceOccurrence) (spans : TokenSpans) (mapping : OriginalSourceMap)
-    : Either SourceOriginError (List OwnedSourceOccurrence) := match original_map_validate mapping with
+    : Either SourceOriginError (List OwnedSourceOccurrence) := match original_map_lookup mapping with
   | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
-  | Right checked => match checked with | OriginalSourceMapOf totals _ => match totals with
+  | Right cover => match mapping with | OriginalSourceMapOf totals _ => match totals with
     | MkPair _ prepared_total => match spans with | MkTokenSpans actual_total _ =>
       match eqNat prepared_total actual_total with
       | False => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginCoverage
@@ -384,7 +383,7 @@ def source_origin_capture_occurrences (unit : Nat) (before : List Decl) (after :
                         | True => match interval with | MkPair first past =>
                           match token_span_bytes spans first past with
                           | Nothing => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginOccurrence
-                          | Just bytes => match original_map_cover checked bytes with
+                          | Just bytes => match cover bytes with
                             | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
                             | Right envelope => match go rest tail more (S ordinal)
                                   (Just (Pair Nat (Pair Nat Nat)) (MkPair Nat (Pair Nat Nat) kind interval)) with
