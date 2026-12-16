@@ -3,7 +3,7 @@
 
 import "../std/string_prims.ouro", "../std/listx.ouro", "../compiler/lint.ouro", "../compiler/lexer.ouro",
   "../compiler/parser.ouro", "../compiler/semantic_scope.ouro", "../compiler/preprocess_import.ouro",
-  "../compiler/preprocess_record.ouro", "lint_names.ouro", "quality/diagnostic.ouro";
+  "../compiler/preprocess_record.ouro", "lint_names.ouro", "quality/diagnostic.ouro", "quality/input_error.ouro";
 
 -- Extra parse steps only. A 100k Peano addend is copied through parser
 -- closures and turns a 10k-byte file into multi-gigabyte RSS.
@@ -433,6 +433,18 @@ def prep_codes_with_imports (src : List Nat) : Pair ImpReg LintPrep :=
     end);
 
 def prep_codes (src : List Nat) : LintPrep := snd ImpReg LintPrep (prep_codes_with_imports src);
+
+def lint_import_symbols (path src : String) : Either QualityInputError (Pair (List String) (List String)) :=
+    let collect := fun (text : String) =>
+      Right QualityInputError (Pair (List String) (List String)) (harvest_public_symbols text) in
+    if prim_string_contains src "record" then
+      let (MkPair _ result) := expand_record_decls empty_rec_reg [] empty_imp_reg [] (ncodes src) in
+      match result with
+      | PrepOk expanded => collect (nstr expanded)
+      | PrepErr _ _ => Left QualityInputError (Pair (List String) (List String))
+          (QualityInvalidInput (prim_string_concat path ": preprocess-record"))
+      end
+    else collect src;
 
 -- Within one file, every WUnbound for the same ID has the same verdict.
 -- Cache only rejected IDs so repeated diagnostics keep their original order.

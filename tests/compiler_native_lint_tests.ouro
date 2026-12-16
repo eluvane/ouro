@@ -236,6 +236,17 @@ def native_lint_alias_ctor_identity : Bool :=
         end
     end;
 
+private def native_lint_record_exports : Bool :=
+    let source := prim_string_concat
+      "private record Hidden : Type where secret : Nat; end;\nrecord Row : Type where id : Nat; end;\n"
+      "record Tag : Type where\n  constructor Pack;\n  name : String;\nend;\n" in
+    match lint_import_symbols "records.ouro" source with
+    | Left _ => False
+    | Right symbols => let (MkPair names ctors) := symbols in
+        andb (precision_strings names ["Tag_name", "Pack", "Tag", "Row_id", "MkRow", "Row"])
+          (precision_strings ctors ["Pack", "MkRow"])
+    end;
+
 private def native_lint_private_ctor_alias : Bool :=
     let source : String :=
       "import \"a.ouro\" as A;\ndef bad : A.Pub := A.Make;\ndef good : A.Visible := A.First;" in
@@ -399,6 +410,11 @@ def native_lint_laws : List (Pair String Bool) :=
           ["Build"])
     , MkPair String Bool "native-lint/private-multiline-constructor-rejected-through-alias"
         native_lint_private_ctor_alias
+    , MkPair String Bool "native-lint/imported-record-constructors-and-projections"
+        native_lint_record_exports
+    , MkPair String Bool "native-lint/malformed-imported-record-rejected"
+        (match lint_import_symbols "bad.ouro" "record Bad : Type where missing : Nat;" with
+         | Left _ => True | Right _ => False end)
     , MkPair String Bool "native-lint/public-symbols-keep-visibility-and-order"
         (match harvest_public_symbols
           "private\r\n-- modifier\r\ninductive Hidden : Type := | Secret : Hidden;\r\ninductive Visible : Type :=\r\n | First : Visible\r\n | Second : Visible;\r\naxiom api : Visible;\r\n" with

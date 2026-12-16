@@ -32,18 +32,22 @@ private def workflow_table_projection : Bool :=
     let names := ["status", "id", "status"] in
     let expected := [names, ["", "a", ""], ["", "b", ""], ["ok", "c", "ok"], ["", "", ""]] in
     workflow_rows_equal (table_project workflow_sparse_table names) expected &&
-      (if let Right checked := tablex_project_required workflow_sparse_table names then
-         workflow_rows_equal checked expected else False);
+      (match tablex_project_required workflow_sparse_table names with
+       | Left _ => False
+       | Right checked => workflow_rows_equal checked expected
+       end);
 
 private def workflow_table_missing_columns : Bool :=
     let names := ["absent", "id", "unknown", "absent"] in
     let expected := ["missing column: absent", "missing column: unknown", "missing column: absent"] in
     let columns := tablex_validate_columns (table_header workflow_sparse_table) names in
-    if let Left errors := tablex_project_required workflow_sparse_table names then
+    match tablex_project_required workflow_sparse_table names with
+    | Left errors =>
       list_eq String str_eq errors expected &&
         list_eq String str_eq (validation_errors String Unit columns) expected &&
         list_eq String str_eq (table_project_row ["id"] names ["a"]) ["", "a", "", ""]
-    else False;
+    | Right _ => False
+    end;
 
 private def workflow_table_selection : Bool :=
     let header := table_header workflow_sparse_table in
@@ -60,11 +64,12 @@ private def workflow_empty_table_projection : Bool :=
       nullb String (table_col_named [["id"]] "id") &&
       workflow_rows_equal (tablex_select_where_eq [["id"]] "id" "") [["id"]] &&
       eq_nat (tablex_count_where [["id"]] "id" "") 0 &&
-      (if let Right empty := tablex_project_required [] [] then workflow_rows_equal empty [] else False) &&
-      (if let Left errors := tablex_project_required [] ["absent"] then
-         list_eq String str_eq errors ["missing column: absent"] else False) &&
-      (if let Right output := tablex_project_required [["id"]] ["id"] then
-         workflow_rows_equal output [["id"]] else False);
+      (match tablex_project_required [] [] with
+       | Left _ => False | Right empty => workflow_rows_equal empty [] end) &&
+      (match tablex_project_required [] ["absent"] with
+       | Left errors => list_eq String str_eq errors ["missing column: absent"] | Right _ => False end) &&
+      (match tablex_project_required [["id"]] ["id"] with
+       | Left _ => False | Right output => workflow_rows_equal output [["id"]] end);
 
 def workflow_schema : Validation ConfigError Unit :=
     configx_validate_schema
