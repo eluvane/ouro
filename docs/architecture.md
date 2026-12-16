@@ -520,24 +520,6 @@ the same data-type identities through the declarations in `std/types.ouro`.
 The raw vocabulary imports that module without executable standard-library
 helpers.
 
-The [Win64 layout API](systems_layout.md) computes field offsets and
-array strides and checks field addresses against caller-owned storage.
-The [Windows metadata adapter](../runtime/platform/windows_fs.ouro) calls
-`GetFileAttributesExW` with `GetFileExInfoStandard` (0). The caller owns a
-terminated UTF-16 path and a separate writable 36-byte output area aligned
-to four bytes. Both stay live through the synchronous call. The adapter
-retains neither address. Read the result only when the adapter returns
-status zero. The attributes occupy offset 0, the three `FILETIME` pairs
-start at offsets 4, 12 and 20, and the high and low size words start at
-28 and 32. The [Win64 probe](../scripts/win32_file_layout.py) checks the
-[SDK layout](../tests/win32_file_layout.c), compares all nine output words
-and requires rejection of the by-value signature. Run it with a Win64 C11
-compiler and a built native builder.
-
-```powershell
-python -B scripts/win32_file_layout.py --builder _build/native/ouro-native-build.exe
-```
-
 Managed entry accepts `U32`, `Runtime U32`, or `Runtime Unit`; completing a Unit
 action returns status zero after cleanup. `runtime_loop` evaluates its test and
 step actions at each iteration and keeps the current managed state rooted.
@@ -595,6 +577,92 @@ narrower than the general compiler and toolchain surface. Native compiler
 bootstrap and sustained compiler workloads require separate completion
 evidence.
 
+#### Win64 structure layout
+
+The layout API describes naturally aligned Win64 records and fixed-size
+arrays as Ouro data. Use the foreign function's prototype to choose the
+layout and access permissions for caller-owned storage passed by pointer.
+The foreign declaration checker validates the calling convention, argument
+types and return type. [Layout module](../runtime/win64_layout.ouro) ·
+[Foreign declaration checker](../compiler/primitive_registry.ouro)
+
+`win64_scalar_layout` supports signed and unsigned 8-, 16-, 32- and 64-bit
+integers, `F32`, `F64`, `USize` and `Win64Pointer`. A pointer field stores a
+`RawPtr U8`. Scalar size and alignment are 1, 2, 4 or 8 bytes.
+`win64_struct_layout fields` places fields in declaration order, aligns each
+field start and pads the final size to the largest field alignment.
+`win64_array_layout element count` uses the full element size, including tail
+padding, as the stride. Records and arrays can nest. Both constructors return
+`Either Win64LayoutError Win64Layout` and reject empty records, zero counts
+and sizes outside `USize`.
+
+In a source file at the project root, this record has byte offsets 0, 8 and
+16. `win64_layout_size` returns 24 and `win64_layout_alignment` returns 8.
+
+```ouro
+import "runtime/win64_layout.ouro";
+
+def example_layout : Either Win64LayoutError Win64Layout :=
+    win64_struct_layout [win64_scalar_layout Win64U8,
+      win64_scalar_layout Win64Pointer, win64_scalar_layout Win64U16];
+```
+
+`win64_root layout` selects the complete layout. `win64_field parent index`
+selects a record field and `win64_element parent index` selects an array
+element. Indices start at zero. Both operations preserve the root and return a
+typed error for an invalid index or parent kind. `win64_offset location` gives
+the byte offset from the root.
+
+`win64_address base capacity location` checks that the base is nonzero and
+aligned for the root, that the full root fits within capacity and that the
+last byte address fits in `USize`. It returns the selected address as a
+`RawPtr U8`. Use `win64_scalar_pointer Win64U16 base capacity location` for a
+`RawPtr U16` suitable for `raw_load_u16` or `raw_store_u16`. This operation
+also checks the declared scalar kind, distinguishing signed, unsigned, float
+and pointer fields of the same width. Both operations are `Runtime` actions
+with an `Either Win64LayoutError` result.
+[Pointer operations](../runtime/win64_layout_pointer.ouro)
+
+The caller supplies the true allocation extent and keeps the allocation live
+for every access. Loads require initialized bytes. Stores and foreign calls
+must meet the allocation's permission and aliasing requirements and the
+function's contract. A stored pointer also requires a live target when
+dereferenced. Bit fields, unions, flexible arrays, explicit packing and
+aggregate-by-value calls are unsupported.
+
+`windows_file_metadata_into path units base capacity` validates the output
+buffer and calls `GetFileAttributesExW` with `GetFileExInfoStandard` (0).
+Pass a terminated UTF-16 path and a separate writable output allocation of
+at least 36 bytes aligned to four bytes. The path length in code units
+excludes the terminator. Both addresses are borrowed until the synchronous
+call returns. Windows status zero yields the root location of the initialized
+record. Failure returns a layout error or Windows status and leaves the
+output bytes unspecified. [Metadata adapter](../runtime/platform/windows_file_layout.ouro) ·
+[Raw Windows call](../runtime/platform/windows_fs.ouro)
+
+In `WIN32_FILE_ATTRIBUTE_DATA`, the attribute word begins at offset 0, the
+three nested `FILETIME` records at 4, 12 and 20, and the high and low size
+words at 28 and 32. The compiler's file kind and file predicate helpers use
+the allocation size and attribute offset from the same
+[ABI description](../runtime/platform/windows_file_metadata_abi.ouro).
+
+Run the probe from the repository root on Windows x86-64 with a prepared
+native builder, a GCC-compatible C11 compiler and the Windows headers.
+
+```powershell
+python -B scripts/win32_file_layout.py --builder _build/native/ouro-native-build.exe
+```
+
+The C fixture checks the structure, field offsets and calling convention
+against `windows.h`. The probe compares all nine words read by the C and
+Ouro fixtures for the same file and the status for a missing file. It checks
+rejection of the by-value signature and direct use of the private location
+constructor. The layout tests cover nested arrays, padding, machine
+overflow, address checks and typed memory access. They also check the
+compiler's two layout constants against the computed record.
+[Probe](../scripts/win32_file_layout.py) · [C fixture](../tests/win32_file_layout.c) ·
+[Ouro fixture](../tests/win32_file_layout.ouro) · [Layout tests](../tests/win64_layout_tests.ouro)
+
 ### Experimental Linux backend
 
 [`native_compile_linux_units`](../compiler/native/lower_linux_source.ouro)
@@ -637,11 +705,6 @@ allocation. An OS release failure is terminal. Owners and loans are local to
 the plan. [Checked plan](../compiler/systems/buffer_core.ouro) ·
 [Win64 executor](../runtime/systems_buffer.ouro)
 
-Use [checked buffer ranges](systems_buffers.md) for a bounded sequence of
-reads, fills and copies. Ranges use element indices. The range compiler
-checks the operation budget before expanding the sequence into scalar
-accesses under a loan.
-
 ### Structured buffer programs
 
 `systems_check` converts a list of `SysOp` operations to a checked `Sys`
@@ -673,6 +736,66 @@ addresses on normal return and on a handled error.
 ```powershell
 python -B tests/pe_buffer_audit.py _build/native/ouro-native-build.exe
 ```
+
+#### Checked buffer ranges
+
+`systems_buffer_check_ranges layout extent operations` turns range fills,
+copies and reads into a checked `Sys` program for a scoped `U8` or `U32`
+buffer. In a source file at the project root, this program initializes four
+bytes and replaces the middle two. [Range operations](../compiler/systems/ranges.ouro) ·
+[Structured buffer programs](#structured-buffer-programs)
+
+```ouro
+import "compiler/systems/ranges.ouro";
+
+def packet_program : Either SystemsRangeError Sys :=
+    let packet := MkSystemsBufferRange 0 4 in
+    let middle := MkSystemsBufferRange 1 2 in
+    systems_buffer_check_ranges SystemsBufferU8 4
+      [ BufferRangeFill packet (SystemsBufferByte (u8_literal 0))
+      , BufferRangeCopyIn middle [SystemsBufferByte (u8_literal 80), SystemsBufferByte (u8_literal 69)]
+      , BufferRangeRead packet
+      ];
+```
+
+Import `runtime/systems_buffer.ouro` and `runtime/managed.ouro` in the Win64
+entry module. Pass the successful result to `systems_run_windows`. Its four
+byte reads are `0, 80, 69, 0`. The Win64 example copies the result of reading
+one allocation into another. [Win64 example](../tests/native_managed/systems_ranges.ouro)
+
+`MkSystemsBufferRange start count` describes a half-open range in elements.
+For `U32`, elements 1 and 2 have byte offsets 4 and 8. The whole range must
+fit the allocation. An empty range may start at its end.
+`systems_buffer_subrange parent inner` checks a relative range and returns
+the corresponding absolute range. Its bounds are checked against the
+allocation when used.
+
+| Operation | Behavior |
+|---|---|
+| `BufferRangeFill range scalar` | Stores the value in each element under one exclusive loan. |
+| `BufferRangeCopyIn range values` | Stores the supplied scalar values under one exclusive loan. Their number must equal the range count. |
+| `BufferRangeRead range` | Reads the elements under one shared loan. The executor returns every read in program order. |
+
+Stores must match the layout and can extend the initialized prefix one
+element at a time. Reads require every selected element to be initialized.
+Empty operations still acquire a loan. An empty fill stores no scalar and
+an empty copy requires an empty input list.
+
+The range checker validates the extent, range bounds and copy inputs.
+Allocation costs one operation. Each range costs one loan plus one access
+per element. A single fill can therefore cover 1,022 elements within the
+1,024-operation limit. The byte limit is 65,536 for either layout. The
+checker verifies the remaining budget before building each range's accesses.
+`BufferRangeAt` identifies the one-based range operation. `BufferRangeRejected`
+preserves the diagnostic from checking the expanded program.
+
+To insert a range into a program with other allocations, moves or loans,
+call `systems_buffer_range_loan extent owner fresh operation` with the
+owner's element count, current binding and next fresh loan name. Put the
+resulting `SysOp` inside the owner's scope and call `systems_check` on the
+whole program. It checks the actual bindings, permissions, bounds of each
+access, initialization and total operation budget. An empty loan has no
+element access, so the declared extent is its only range check.
 
 ### Windows parallel U32 reduction
 

@@ -16,7 +16,7 @@ unless a command specifies another directory.
 - [Build a Wasm library](#browser-library-build), [package an extension](#package-a-browser-extension) or [run a browser probe](#browser-extension-probe).
 - [Format](#formatter), [apply fixes](#autofixer), [analyze and lint](#analyzer-and-linter), [test](#user-tests) or [generate API pages](#documentation-generator).
 - [Manage packages](pkg.md#commands), [start the language server](#language-server) or [configure VS Code](../editors/vscode/README.md).
-- [Try checked transformations, cost contracts and differential tests](research/checked_experiments.md) with the hosted `lab` commands.
+- [Try checked transformations, cost contracts and differential tests](research/optimization_contracts.md#checked-language-experiments) with the hosted `lab` commands.
 
 ## Check and evaluate
 
@@ -169,7 +169,7 @@ REFUTED     append Nat xs ys = append Nat ys xs  xs=[0]  ys=[1]  lhs=[0, 1]  rhs
   of type `P lhs` at type `P rhs`. This works when conversion identifies both
   sides. A [static definition](tcb.md#checked-values) checks the proof's
   dependencies. With `--induct`, a failed conversion can also trigger a
-  [structural induction attempt](research/checked_experiments.md#discover-and-prove-equations).
+  [structural induction attempt](research/optimization_contracts.md#discover-and-prove-equations).
 - `DISCOVERED` means that the checked values matched on the selected finite
   domain. A larger domain may separate them. For example, lists of length two
   cannot expose every difference in duplicate handling on `[0, 1, 0]`.
@@ -203,7 +203,7 @@ No conjecture changes compiler optimization or program acceptance.
 The driver rejects searches over 2,048 observations before generating a
 module. Narrow the function list or lower the bounds to fit this limit.
 To turn a candidate identity into a checked replacement, see the
-[end-to-end simplification](research/checked_experiments.md#follow-one-simplification-end-to-end).
+[end-to-end simplification](research/optimization_contracts.md#follow-one-simplification-end-to-end).
 
 ## Native program compile
 
@@ -1036,7 +1036,7 @@ fallbacks, and cross-language candidates. See
 ## User tests
 
 For closed natural-number observations, the hosted
-[`test --why` command](research/checked_experiments.md#explain-a-disagreement)
+[`test --why` command](research/optimization_contracts.md#explain-a-disagreement)
 can compare a reference module or ask for judgments.
 
 Run a single test from the checkout root with the hosted launcher.

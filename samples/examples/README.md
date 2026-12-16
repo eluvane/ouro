@@ -36,7 +36,7 @@ and compares stdout with [`io_grep_lines.golden`](io_grep_lines.golden).
 The filter keeps lines containing lowercase `ouro`.
 
 See the [practical and workflow programs](../../docs/practical_programs.md#runnable-examples)
-for `practical_*` and `workflow_*` inputs, and the [application walkthrough](../../docs/practical_application_surface.md)
+for `practical_*` and `workflow_*` inputs, and the [application walkthrough](../../docs/practical_programs.md#build-and-use-the-sample-data-cli)
 for a CLI that validates JSON, projects CSV columns and runs a child process.
 
 ## Libraries and tools

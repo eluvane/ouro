@@ -978,7 +978,7 @@ It requires the Windows native backend and launches no external `sleep` command.
 ## Acceptance programs
 
 The [practical programs](practical_programs.md) and
-[sample data CLI](practical_application_surface.md) show these modules in
+[sample data CLI](practical_programs.md#build-and-use-the-sample-data-cli) show these modules in
 small executable tools.
 
 ## Running checks
