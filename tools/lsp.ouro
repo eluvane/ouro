@@ -630,55 +630,50 @@ private def lsp_lookup_selection (st : Lsp) (origin : String) (local : Maybe Sym
             end
     end;
 
-private def lsp_lookup_symbol (st : Lsp) (params : Json) : IO (Pair (Maybe Sym) (List LspModuleIndex)) :=
-    let uri : String := lsp_doc_uri params in
-    let text : String := lsp_text st uri in
-    let line : Nat := lsp_pos_line params in
-    let col : Nat := lsp_pos_char params in
-    let name : String := word_at text line col in
+private def lsp_lookup_symbol (st : Lsp) (origin text : String) (cursor : LspCursor)
+    : IO (Pair (Maybe Sym) (List LspModuleIndex)) :=
+    let name : String := lsp_cursor_word cursor in
     let missing := io_pure (Pair (Maybe Sym) (List LspModuleIndex))
       (MkPair (Maybe Sym) (List LspModuleIndex) (Nothing Sym) (lsp_navigation_cache st)) in
-    match! lsp_document_path (lsp_root st) uri with | Nothing => missing
-    | Just origin => match lsp_qualifier_at text line col with
-      | Just owner => if lsp_selection_reference text line col (str_cat3 owner "." name) then
+    match lsp_qualifier_at cursor with
+      | Just owner => if lsp_selection_reference text cursor (str_cat3 owner "." name) then
           lsp_lookup_selection st origin (Nothing Sym) (lsp_import_selections text (Just String owner) name)
         else missing
       | Nothing =>
           let selected : List (Pair String String) := if str_contains text "exposing" then
-            lsp_import_selections text (Nothing String) (lsp_bare_word_at text line col) else [] in
+            lsp_import_selections text (Nothing String) (lsp_bare_word_at text cursor) else [] in
           match selected with
-          | Cons _ _ => if lsp_selection_reference text line col name then
+          | Cons _ _ => if lsp_selection_reference text cursor name then
               lsp_lookup_selection st origin (sym_find name (syms_of_module origin text)) selected
             else missing
           | Nil => do let! index := lsp_index_at LspIndexRemember st origin text;
                       let (MkPair symbols cache) := index in
                       io_pure (Pair (Maybe Sym) (List LspModuleIndex))
-                        (MkPair (Maybe Sym) (List LspModuleIndex) (lsp_symbol_at origin text line col name symbols) cache)
+                        (MkPair (Maybe Sym) (List LspModuleIndex) (lsp_cursor_symbol origin text cursor name symbols) cache)
           end
-      end
     end;
 
-def on_sym (st : Lsp) (msg : Json) (ok : Sym -> Json) : IO (Pair Lsp Bool) :=
-    do let! lookup := lsp_lookup_symbol st (rpc_params msg);
-       let (MkPair symbol cache) := lookup in
-       let result : Json := match symbol with | Nothing => JNull | Just found => ok found end in
-       lsp_reply_keep (lsp_with_navigation_cache st cache) msg result
-
-private def lsp_hover (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
+private def on_sym (st : Lsp) (msg : Json) (hover : Bool) : IO (Pair Lsp Bool) :=
     let params := rpc_params msg in
     let uri := lsp_doc_uri params in
     let text := lsp_text st uri in
-    let directive := if str_contains text "#" then
-        lsp_directive_at text (lsp_pos_line params) (lsp_pos_char params)
-      else Nothing String in
-    if let Just word := directive then
-      if let Just result := Directives.lsp_directive_hover word then
-        match! lsp_document_path (lsp_root st) uri with
-        | Nothing => lsp_reply_keep st msg JNull
-        | Just _ => lsp_reply_keep st msg result
-        end
-      else on_sym st msg hover_result
-    else on_sym st msg hover_result;
+    match! lsp_document_path (lsp_root st) uri with
+    | Nothing => lsp_reply_keep st msg JNull
+    | Just origin => match lsp_cursor text (lsp_pos_line params) (lsp_pos_char params) with
+      | Nothing => lsp_reply_keep st msg JNull
+      | Just cursor =>
+          let directive := if hover then
+              if let Just word := lsp_cursor_directive text cursor then Directives.lsp_directive_hover word
+              else Nothing Json
+            else Nothing Json in
+          if let Just result := directive then lsp_reply_keep st msg result
+          else do let! lookup := lsp_lookup_symbol st origin text cursor;
+                  let (MkPair symbol cache) := lookup in
+                  let result := match symbol with | Nothing => JNull
+                    | Just found => if hover then hover_result found else location_result found end in
+                  lsp_reply_keep (lsp_with_navigation_cache st cache) msg result
+      end
+    end;
 
 def on_completion (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let params : Json := rpc_params msg in
@@ -875,8 +870,8 @@ def lsp_dispatch (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
             else if str_eq m "textDocument/didChange" then on_did_change st msg
               else if str_eq m "textDocument/didSave" then on_did_save st msg
                 else if str_eq m "textDocument/didClose" then on_did_close st msg
-                  else if str_eq m "textDocument/hover" then lsp_hover st msg
-                    else if str_eq m "textDocument/definition" then on_sym st msg location_result
+                  else if str_eq m "textDocument/hover" then on_sym st msg True
+                    else if str_eq m "textDocument/definition" then on_sym st msg False
                       else if str_eq m "textDocument/completion" then on_completion st msg
                         else if str_eq m "textDocument/formatting" then on_formatting st msg
                           else lsp_dispatch_more st msg m);

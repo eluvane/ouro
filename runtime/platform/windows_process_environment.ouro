@@ -9,18 +9,17 @@ extern windows_compare_ordinal : RawPtr U8 -> U32 -> RawPtr U8 -> U32 -> U32 -> 
     "windows-x86_64" "win64" "kernel32.dll" "CompareStringOrdinal" "nogc";
 
 def raw_process_previous_environment (block : RawPtr U8) (start : USize) (one : USize) : Runtime USize :=
-    match u8_from_nat 1 with | Nothing => runtime_pure USize start | Just running =>
-      runtime_loop USize (usize_sub start one)
-        (fun (position : USize) => match usize_equal(position, usize_sub one one) with
-          | True => runtime_pure(U8, u8_sub running running)
+    runtime_loop USize (usize_sub start one)
+        (fun (position : USize) => match usize_equal(position, usize_literal 0) with
+          | True => runtime_pure(U8, u8_literal 0)
           | False => runtime_bind USize U8 (raw_windows_wide_unit block (usize_sub position one) one)
-              (fun (code : USize) => runtime_pure U8 (match usize_equal(code, usize_sub one one) with
-                | True => u8_sub running running | False => running end)) end)
-        (fun (position : USize) => runtime_pure(USize, usize_sub position one)) end;
+              (fun (code : USize) => runtime_pure U8 (match usize_equal(code, usize_literal 0) with
+                | True => u8_literal 0 | False => u8_literal 1 end)) end)
+        (fun (position : USize) => runtime_pure(USize, usize_sub position one));
 
 def raw_process_environment_order (block : RawPtr U8) (start : USize)
     (name_end : USize) (one : USize) : Runtime Bool :=
-    match usize_equal(start, usize_sub one one) with | True => runtime_pure Bool True | False =>
+    match usize_equal(start, usize_literal 0) with | True => runtime_pure Bool True | False =>
       runtime_bind USize Bool (raw_process_previous_environment block start one) (fun (previous : USize) =>
         runtime_bind USize Bool (raw_process_scan block (usize_sub start one) previous (usize_add(raw_process_eight (usize_add(usize_add(one, usize_add one one), usize_add(usize_add one one, usize_add one one))), usize_add(usize_add one one, usize_add(one, usize_add one one)))) False one)
           (fun (previous_name_end : USize) =>
@@ -43,14 +42,14 @@ def raw_process_environment_entry (block : RawPtr U8) (units : USize) (start : U
                   | True => usize_add end_position one | False => units end)) end)) end);
 
 def raw_process_environment_step (block : RawPtr U8) (units : USize) (start : USize) (one : USize) : Runtime USize :=
-    runtime_bind USize USize (raw_process_scan block (usize_sub units one) start (usize_sub one one) False one)
+    runtime_bind USize USize (raw_process_scan block (usize_sub units one) start (usize_literal 0) False one)
       (fun (end_position : USize) => match raw_bool_and (usize_less start end_position)
         (usize_less(end_position, usize_sub units one)) with
         | False => runtime_pure USize units
         | True => raw_process_environment_entry block units start end_position one end);
 
 def raw_process_environment_valid (block : RawPtr U8) (units : USize) (one : USize) : Runtime Bool :=
-    let process_number_0 : USize := (usize_sub one one) in
+    let process_number_0 := usize_literal 0 in
 
     match raw_bool_and (raw_bool_not (usize_less(units, usize_add one one)))
       (raw_bool_not (usize_less(raw_windows_int_max one, units))) with
@@ -64,9 +63,8 @@ def raw_process_environment_valid (block : RawPtr U8) (units : USize) (one : USi
                   runtime_bind USize Bool (raw_windows_wide_unit block process_number_0 one) (fun (first : USize) =>
                     match usize_equal first process_number_0 with
                     | True => runtime_pure(Bool, usize_equal(units, usize_add one one))
-                    | False => match u8_from_nat 1 with | Nothing => runtime_pure Bool False | Just running =>
-                        runtime_bind USize Bool (runtime_loop USize process_number_0
+                    | False => runtime_bind USize Bool (runtime_loop USize process_number_0
                           (fun (start : USize) => runtime_pure U8 (match usize_less(start, usize_sub units one) with
-                            | True => running | False => u8_sub running running end))
+                            | True => u8_literal 1 | False => u8_literal 0 end))
                           (fun (start : USize) => raw_process_environment_step block units start one))
-                          (fun (finished : USize) => runtime_pure(Bool, usize_equal(finished, usize_sub units one))) end end) end) end) end) end;
+                          (fun (finished : USize) => runtime_pure(Bool, usize_equal(finished, usize_sub units one))) end) end) end) end) end;

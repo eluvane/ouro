@@ -6,6 +6,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from lab_syntax import NAT_LITERAL, definition_end, definition_heads
 from structural_quality import IDENT, lex
 
 if TYPE_CHECKING:
@@ -26,22 +27,16 @@ def bindings(path: Path) -> dict[str, Binding]:
     result = {}
     if path.with_suffix(".golden").exists():
         raise ValueError("use ordinary test for programs with golden output")
-    for pos, word in enumerate(words[:-1]):
-        if word != "def":
-            continue
-        name = words[pos + 1]
+    for start, pos, name in definition_heads(words):
         if name == "main":
             raise ValueError("use ordinary test for programs with main")
         if not IDENT.fullmatch(name) or words[pos + 2:pos + 5] != [":", "Nat", ":="]:
             continue
-        start = pos - 1
-        if start >= 0 and words[start] == "static":
-            start -= 1
-        if start >= 0 and words[start] == "private":
+        if "private" in words[start:pos]:
             continue
         if name in result:
             raise ValueError(f"duplicate computation {name}")
-        end = words.index(";", pos + 5) if ";" in words[pos + 5:] else len(words)
+        end = definition_end(words, pos + 5)
         result[name] = Binding(tokens[pos].line, tuple(words[pos + 5:end]))
     return result
 
@@ -60,7 +55,7 @@ def trace(values: dict[str, Binding], root: str) -> dict[str, tuple[str, ...]]:
             raise ValueError(f"dependency trace exceeds {MAX_NODES} named observations")
         body = values[name].body
         if not body or any(word in {"let", "match", "if", "fun", "fix", "do", "open", "handle", "perform"}
-                           or not (IDENT.fullmatch(word) or word.isdecimal() or word in {"(", ")", ","})
+                           or not (IDENT.fullmatch(word) or NAT_LITERAL.fullmatch(word) or word in {"(", ")", ","})
                            for word in body):
             raise ValueError(f"{name}: expose branches and local bindings through a named helper")
         children = tuple(dict.fromkeys(word for word in body if word in values))

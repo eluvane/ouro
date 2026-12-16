@@ -12,7 +12,7 @@ def raw_process_command_invalid (one : USize) : USize :=
     usize_shift_left(one, raw_size_to_u32 (usize_add(raw_process_eight one, usize_add(usize_add(one, usize_add one one), usize_add(usize_add one one, usize_add one one)))));
 
 def raw_process_string_valid (source : RawPtr U8) (units : USize) (one : USize) : Runtime Bool :=
-    let process_number_0 : USize := (usize_sub one one) in
+    let process_number_0 := usize_literal 0 in
 
     match usize_less(raw_process_command_limit one, units) with | True => runtime_pure Bool False | False =>
       match usize_equal units process_number_0 with | False => raw_windows_path_valid source units one | True =>
@@ -27,20 +27,19 @@ def raw_process_string_valid (source : RawPtr U8) (units : USize) (one : USize) 
 -- Equal=False stops at that code. Neither path reads the limit position.
 def raw_process_scan (source : RawPtr U8) (limit : USize) (start : USize)
     (code : USize) (equal : Bool) (one : USize) : Runtime USize :=
-    match u8_from_nat 1 with | Nothing => runtime_pure USize limit | Just running =>
-      runtime_loop USize start
+    runtime_loop USize start
         (fun (index : USize) => if usize_less index limit then
           runtime_bind USize U8 (raw_windows_wide_unit source index one) (fun (value : USize) =>
             let matched : Bool := if equal then usize_equal value code else raw_bool_not (usize_equal value code) in
-            runtime_pure U8 (if matched then running else u8_sub running running))
-          else runtime_pure(U8, u8_sub running running))
-        (fun (index : USize) => runtime_pure(USize, usize_add index one)) end;
+            runtime_pure U8 (if matched then u8_literal 1 else u8_literal 0))
+          else runtime_pure(U8, u8_literal 0))
+        (fun (index : USize) => runtime_pure(USize, usize_add index one));
 
 def raw_process_store_ascii (output : RawPtr U8) (index : USize) (value : U8) (one : USize) : Runtime Unit :=
     runtime_bind (RawPtr U8) Unit (raw_add U8 output (usize_add index index)) (fun (low : RawPtr U8) =>
       runtime_bind Unit Unit (raw_store_u8 low value) (fun (_stored : Unit) =>
         runtime_bind (RawPtr U8) Unit (raw_add U8 low one) (fun (high : RawPtr U8) =>
-          raw_store_u8(high, u8_sub value value))));
+          raw_store_u8(high, u8_literal 0))));
 
 -- Output is a private 32767-unit allocation. Writes before an overflow are
 -- discarded by the launch caller; no process or user output is created.
@@ -50,12 +49,11 @@ def raw_process_emit_ascii (output : RawPtr U8) (cursor : USize) (value : U8)
     match usize_less limit cursor with | True => runtime_pure(USize, raw_process_command_invalid one) | False =>
       match usize_less(usize_sub limit cursor, count) with | True => runtime_pure(USize, raw_process_command_invalid one) | False =>
         let end_position : USize := usize_add cursor count in
-        match u8_from_nat 1 with | Nothing => runtime_pure(USize, raw_process_command_invalid one) | Just running =>
-          runtime_loop USize cursor
+        runtime_loop USize cursor
             (fun (position : USize) => runtime_pure U8 (match usize_less position end_position with
-              | True => running | False => u8_sub running running end))
+              | True => u8_literal 1 | False => u8_literal 0 end))
             (fun (position : USize) => runtime_bind Unit USize (raw_process_store_ascii output position value one)
-              (fun (_stored : Unit) => runtime_pure(USize, usize_add position one))) end end end;
+              (fun (_stored : Unit) => runtime_pure(USize, usize_add position one))) end end;
 
 def raw_process_emit_wide (output : RawPtr U8) (cursor : USize)
     (source : RawPtr U8) (index : USize) (one : USize) : Runtime USize :=
@@ -81,7 +79,7 @@ def raw_process_quote_run (source : RawPtr U8) (units : USize) (index : USize)
         let slashes : USize := usize_sub next index in
         let escaped : USize := match usize_equal code process_number_34 with
           | False => slashes | True => usize_add (usize_add slashes slashes)
-              (match usize_equal next units with | True => (usize_sub one one) | False => one end) end in
+              (match usize_equal next units with | True => (usize_literal 0) | False => one end) end in
         runtime_bind USize USize (raw_load_usize cursor) (fun (position : USize) =>
           runtime_bind USize USize (match u8_from_nat 92 with
             | Nothing => runtime_pure(USize, raw_process_command_invalid one)
@@ -98,19 +96,18 @@ def raw_process_quote_run (source : RawPtr U8) (units : USize) (index : USize)
 def raw_process_quote_argument (source : RawPtr U8) (units : USize)
     (output : RawPtr U8) (cursor : RawPtr USize) (one : USize) : Runtime USize :=
     match u8_from_nat 34 with | Nothing => runtime_pure(USize, raw_process_command_invalid one) | Just quote =>
-      match u8_from_nat 1 with | Nothing => runtime_pure(USize, raw_process_command_invalid one) | Just running =>
-        runtime_bind USize USize (raw_load_usize cursor) (fun (position : USize) =>
+      runtime_bind USize USize (raw_load_usize cursor) (fun (position : USize) =>
           runtime_bind USize USize (raw_process_emit_ascii output position quote one one) (fun (opened : USize) =>
             runtime_bind Unit USize (raw_store_usize cursor opened) (fun (_stored_open : Unit) =>
-              runtime_bind USize USize (runtime_loop USize (usize_sub one one)
+              runtime_bind USize USize (runtime_loop USize (usize_literal 0)
                 (fun (index : USize) => runtime_pure U8 (match usize_less index units with
-                  | True => running | False => u8_sub running running end))
+                  | True => u8_literal 1 | False => u8_literal 0 end))
                 (fun (index : USize) => runtime_bind USize USize (raw_process_scan source units index (usize_add(raw_process_eight (usize_add(raw_process_eight one, usize_add(one, usize_add one one))), usize_add(usize_add one one, usize_add one one))) True one)
                   (fun (next : USize) => raw_process_quote_run source units index next output cursor one)))
                 (fun (_finished : USize) => runtime_bind USize USize (raw_load_usize cursor) (fun (after : USize) =>
                   runtime_bind USize USize (raw_process_emit_ascii output after quote one one) (fun (closed : USize) =>
                     runtime_bind Unit USize (raw_store_usize cursor closed)
-                      (fun (_stored_close : Unit) => runtime_pure USize closed))))))) end end;
+                      (fun (_stored_close : Unit) => runtime_pure USize closed))))))) end;
 
 -- argv excludes argv[0]. Each 16-byte descriptor is { pointer bits, units };
 -- each pointed-to string is valid, terminated UTF-16, including empty args.
@@ -132,17 +129,16 @@ def raw_process_command_step (arguments : RawPtr U8) (index : USize)
 def raw_process_build_command (executable : RawPtr U8) (executable_units : USize)
     (arguments : RawPtr U8) (count : USize) (output : RawPtr U8)
     (cursor : RawPtr USize) (one : USize) : Runtime USize :=
-    runtime_bind Unit USize (raw_store_usize(cursor, usize_sub one one)) (fun (_initialized : Unit) =>
+    runtime_bind Unit USize (raw_store_usize(cursor, usize_literal 0)) (fun (_initialized : Unit) =>
       runtime_bind USize USize (raw_process_quote_argument executable executable_units output cursor one) (fun (_first : USize) =>
-        match u8_from_nat 1 with | Nothing => runtime_pure(USize, raw_process_command_invalid one) | Just running =>
-          runtime_bind USize USize (runtime_loop USize (usize_sub one one)
+        runtime_bind USize USize (runtime_loop USize (usize_literal 0)
             (fun (index : USize) => runtime_bind USize U8 (raw_load_usize cursor) (fun (position : USize) =>
               runtime_pure U8 (match raw_bool_and (usize_less index count)
                 (raw_bool_not (usize_less(raw_process_command_limit one, position))) with
-                | True => running | False => u8_sub running running end)))
+                | True => u8_literal 1 | False => u8_literal 0 end)))
             (fun (index : USize) => raw_process_command_step arguments index output cursor one))
             (fun (_finished : USize) => runtime_bind USize USize (raw_load_usize cursor) (fun (position : USize) =>
               match usize_less(raw_process_command_limit one, position) with
               | True => runtime_pure(USize, raw_process_command_invalid one)
-              | False => runtime_bind Unit USize (raw_process_store_ascii output position (u8_sub running running) one)
-                  (fun (_terminated : Unit) => runtime_pure USize position) end)) end));
+              | False => runtime_bind Unit USize (raw_process_store_ascii output position (u8_literal 0) one)
+                  (fun (_terminated : Unit) => runtime_pure USize position) end))));

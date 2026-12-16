@@ -20,16 +20,14 @@ def lint_family_name (f : LintFamily) : String := match f with
     | LintFamSemantic => "semantic"
     end;
 
+def lint_all_families : List LintFamily := [ LintFamLanguage, LintFamStyle, LintFamSemantic ];
+
 def lint_parse_family (name : String) : Maybe LintFamily :=
-    if prim_string_eq name "language" then Just LintFamily LintFamLanguage
-    else if prim_string_eq name "style" then Just LintFamily LintFamStyle
-      else if prim_string_eq name "semantic" then Just LintFamily LintFamSemantic else Nothing LintFamily;
+    find LintFamily (fun (family : LintFamily) => prim_string_eq name (lint_family_name family)) lint_all_families;
 
 def lint_known_profiles : List String := [ "project", "strict", "release" ];
 
 def lint_known_profile (name : String) : Bool := elem String prim_string_eq name lint_known_profiles;
-
-def lint_all_families : List LintFamily := [ LintFamLanguage, LintFamStyle, LintFamSemantic ];
 
 def lint_family_eq (a : LintFamily) (b : LintFamily) : Bool :=
     prim_string_eq(lint_family_name a, lint_family_name b);
@@ -213,9 +211,9 @@ def lint_parse_args : List String -> String -> Bool -> List LintFamily
 
 def lint_dirname (path : String) : String := native_path_dirname path;
 
-def lint_join (dir : String) (name : String) : String := native_path_join dir name;
+def lint_join (dir name : String) : String := native_path_join dir name;
 
-def lint_choose_exe (windows : String) (base : String) (win : Bool) (posix : Bool) : Maybe String :=
+def lint_choose_exe (windows base : String) (win posix : Bool) : Maybe String :=
     if win then Just String windows else if posix then Just String base else Nothing String;
 
 def lint_pick_exe (base : String) : IO (Maybe String) :=
@@ -236,7 +234,7 @@ def lint_env_exe (name : String) : IO (Either String (Maybe String)) := match! p
         end
     end
 
-def lint_locate_companion (env_name : String) (sibling : String)
+def lint_locate_companion (env_name sibling : String)
     (argv0 : String) : IO (Either String (Maybe String)) := match! lint_env_exe env_name with
     | Left msg => io_pure (Either(String, Maybe String))
         (Left(String, Maybe String, concat "LINT_FAIL: " msg))
@@ -248,7 +246,7 @@ def lint_locate_companion (env_name : String) (sibling : String)
       end
     end
 
-def lint_missing_companion (label : String) (sibling : String) (env_name : String) : String :=
+def lint_missing_companion (label sibling env_name : String) : String :=
     lint_cat4 "LINT_FAIL: " label " companion unavailable: expected "
       (lint_cat4 sibling " next to the lint image or " env_name " pointing at a built executable");
 
@@ -263,7 +261,7 @@ def lint_companion_paths (exe : String) (args_of : String -> List String) (paths
         io_bind Nat Nat (lint_run_child(exe, args_of path))
           (fun (next : Nat) => io_pure(Nat, lint_join_status status next))) Z paths;
 
-def lint_style_args (profile : String) (path : String) : List String :=
+def lint_style_args (profile path : String) : List String :=
     (["--profile", profile, "--single-file", path] : List String);
 
 def lint_semantic_args_many (profile : String) (paths : List String) : List String :=
@@ -273,7 +271,7 @@ def lint_semantic_args_many (profile : String) (paths : List String) : List Stri
 
 -- The reporter owns source-root grouping and verified worker recycling.
 -- Family selection remains outside this function; style-only never enters it.
-def lint_semantic_companion_paths (exe : String) (profile : String) (paths : List String) : IO Nat :=
+def lint_semantic_companion_paths (exe profile : String) (paths : List String) : IO Nat :=
     (fix go (fuel : Nat) (pending : List String) (status : Nat) : IO Nat := match pending with
       | Nil => io_pure Nat status
       | Cons _ _ => match fuel with
@@ -285,7 +283,7 @@ def lint_semantic_companion_paths (exe : String) (profile : String) (paths : Lis
         end
       end) (length String paths) paths Z;
 
-def lint_require_companion (wanted : Bool) (label : String) (sibling : String)
+def lint_require_companion (wanted : Bool) (label sibling : String)
     (env_name : String) (argv0 : String) : IO (Either String (Maybe String)) :=
     (if wanted then
       do let! located := lint_locate_companion env_name sibling argv0;
@@ -356,7 +354,7 @@ def start (argv : List String) : IO Unit :=
            end
     end;
 
-def lint_selftest_write (path : String) (body : String) : IO Unit :=
+def lint_selftest_write (path body : String) : IO Unit :=
     do selftest_fs_require "LINT_SUITE: FAIL " (fs_write_checked path body);
        match! quality_read_file path with
        | Left e =>
@@ -366,7 +364,7 @@ def lint_selftest_write (path : String) (body : String) : IO Unit :=
            do eprintln (concat "LINT_SUITE: FAIL output readback differs: " path); exit (S Z)
        end
 
-def lint_selftest_output_path (out : String) (label : String) (path : String) (suffix : String) : String :=
+def lint_selftest_output_path (out label path suffix : String) : String :=
     quality_child(out, lint_cat4 label "_" (lint_path_stem path) suffix);
 
 def lint_selftest_case_pass (expect_findings : Bool) (r : ProcResult) : Bool :=
@@ -385,13 +383,13 @@ def lint_selftest_case_finish (expect_findings : Bool) (path : String) (r : Proc
              (prim_string_split(proc_stdout r, 10));
            io_pure Bool False);
 
-def lint_selftest_write_result (stdout_path : String) (stderr_path : String)
+def lint_selftest_write_result (stdout_path stderr_path : String)
     (result : ProcResult) : IO Unit :=
     let (MkProcResult _ stdout stderr) := result in
     do lint_selftest_write stdout_path stdout;
        lint_selftest_write stderr_path stderr;
 
-def lint_selftest_write_case (label : String) (out : String) (path : String)
+def lint_selftest_write_case (label out path : String)
     (result : ProcResult) : IO Unit :=
     lint_selftest_write_result (lint_selftest_output_path out label path ".out")
       (lint_selftest_output_path out label path ".err") result;
@@ -438,7 +436,7 @@ def lint_selftest_group (exe : String) (expect_findings : Bool) (label : String)
         end
     end
 
-def lint_arg_value (prefix : String) (fallback : String) : List String -> String :=
+def lint_arg_value (prefix fallback : String) : List String -> String :=
   fix lint_arg_value (xs : List String) : String := match xs with
     | Nil => fallback
     | Cons x rest => if prim_string_starts x prefix then
@@ -561,7 +559,7 @@ def lint_parse_contracts : Bool :=
                 (lint_parse_err (["--family", "frontend"] : List String)
                   "unknown lint family"))))));
 
-def lint_shard_request_ok (value : String) (index : Nat) (total : Nat) : Bool :=
+def lint_shard_request_ok (value : String) (index total : Nat) : Bool :=
     match lint_parse_args ["--shard", value, "--deny", "std"] "project" False
         (Nil LintFamily) (Nil String) (Nothing LintShard) with
     | Left _ => False

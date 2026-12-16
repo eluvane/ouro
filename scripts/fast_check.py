@@ -236,6 +236,16 @@ def check_root(tools: Toolchain, root: str) -> Outcome:
     return Outcome(root, "", inputs)
 
 
+def production_path(path: Path) -> Path | None:
+    # Lint both links into production and files imported through a production path.
+    for candidate in (path.resolve(strict=True), Path(os.path.abspath(path))):
+        if candidate.is_relative_to(ROOT):
+            relative = candidate.relative_to(ROOT)
+            if any(relative.is_relative_to(directory) for directory in PRODUCTION):
+                return relative
+    return None
+
+
 def preflight(paths: list[str], scanner: Path | None, changed: list[str] | None = None) -> list[str]:
     issues = native_law_issues(paths if changed is None else changed)
     for path in paths:
@@ -243,10 +253,10 @@ def preflight(paths: list[str], scanner: Path | None, changed: list[str] | None 
             source = (ROOT / path).read_bytes().decode("utf-8")
             for hint in source_hints(path, source):
                 print(hint, file=sys.stderr, flush=True)
-            if scanner and path.startswith(PRODUCTION):
+            if scanner and (target := production_path(ROOT / path)) is not None:
                 from strict_quality_firewall import scan_source
 
-                for finding in scan_source(Path(path), source, {}, "release", prepared=scanner):
+                for finding in scan_source(target, source, {}, "release", prepared=scanner):
                     if finding.blocking:
                         issues.append(f"{path}:{finding.line}:{finding.column}: {finding.code} {finding.message} {finding.replacement}")
         except (OSError, ValueError, subprocess.SubprocessError) as error:

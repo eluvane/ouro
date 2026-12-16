@@ -8,17 +8,17 @@ import "checked_program.ouro", "execution_erasure.ouro", "erasure_domain.ouro", 
   "file_check_model.ouro";
 
 def checked_output_number (value : Nat) : List Nat :=
-    append(Nat, map(Nat, Nat, fun (digit : Nat) => add 48 digit, to_digits value), [32] : List Nat);
+    append(Nat, map(Nat, Nat, fun (digit : Nat) => add 48 digit, to_digits value), b" ");
 
 def checked_output_numbers (values : List Nat) : List Nat :=
     append Nat (checked_output_number (length Nat values))
       ((fix emit (rest : List Nat) : List Nat :=
-        match rest with | Nil => ([] : List Nat) | Cons value tail =>
+        match rest with | Nil => [] | Cons value tail =>
           append(Nat, checked_output_number value, emit tail) end) values);
 
 def checked_output_join : List (CompResult (List Nat)) -> CompResult (List Nat) :=
   fix join (parts : List (CompResult (List Nat))) : CompResult (List Nat) := match parts with
-    | Nil => COk(List Nat, [] : List Nat)
+    | Nil => COk(List Nat, [])
     | Cons part rest => literal_bind (List Nat) (List Nat) part
         (fun (head : List Nat) => literal_map (List Nat) (List Nat)
           (fun (tail : List Nat) => append Nat head tail) (join rest))
@@ -34,14 +34,14 @@ def checked_output_list (A : Type) (emit : A -> CompResult (List Nat)) (values :
     literal_map (List Nat) (List Nat)
       (fun (bytes : List Nat) => append Nat (checked_output_number (length A values)) bytes)
       ((fix walk (rest : List A) : CompResult (List Nat) :=
-        match rest with | Nil => COk(List Nat, [] : List Nat)
-        | Cons value tail => checked_output_join ([emit value, walk tail] : List (CompResult (List Nat)))
+        match rest with | Nil => COk(List Nat, [])
+        | Cons value tail => checked_output_join [emit value, walk tail]
         end) values);
 
 def checked_output_optional (emit : CoreTerm -> CompResult (List Nat)) (value : Maybe CoreTerm)
     : CompResult (List Nat) := match value with
-    | Nothing => checked_output_tag(0, [] : List (CompResult (List Nat)))
-    | Just term => checked_output_tag(1, [emit term] : List (CompResult (List Nat))) end;
+    | Nothing => checked_output_tag(0, [])
+    | Just term => checked_output_tag(1, [emit term]) end;
 
 def checked_output_name (state : InternState) (ident : Nat) : CompResult (List Nat) :=
     match state with | MkIntern names _ _ _ =>
@@ -71,31 +71,31 @@ def checked_output_term_using (resolve : Nat -> CompResult (List Nat))
     | S next => let child (value : CoreTerm) : CompResult (List Nat) := emit next value in
         match term with
         | CRel index => checked_output_tag 0
-            ([COk(List Nat, checked_output_number index)] : List (CompResult (List Nat)))
+            [COk(List Nat, checked_output_number index)]
         | CSort level => checked_output_tag 1
-            ([COk(List Nat, checked_output_number level)] : List (CompResult (List Nat)))
-        | CPi domain body => checked_output_tag(2, [child domain, child body] : List (CompResult (List Nat)))
-        | CLam annotation body => checked_output_tag(3, [child annotation, child body] : List (CompResult (List Nat)))
-        | CApp function argument => checked_output_tag(4, [child function, child argument] : List (CompResult (List Nat)))
+            [COk(List Nat, checked_output_number level)]
+        | CPi domain body => checked_output_tag(2, [child domain, child body])
+        | CLam annotation body => checked_output_tag(3, [child annotation, child body])
+        | CApp function argument => checked_output_tag(4, [child function, child argument])
         | CLetIn value annotation body => checked_output_tag 5
-            ([child value, child annotation, child body] : List (CompResult (List Nat)))
-        | CConst name => checked_output_tag(6, [resolve name] : List (CompResult (List Nat)))
-        | CInd name => checked_output_tag(7, [resolve name] : List (CompResult (List Nat)))
+            [child value, child annotation, child body]
+        | CConst name => checked_output_tag(6, [resolve name])
+        | CInd name => checked_output_tag(7, [resolve name])
         | CConstruct family ordinal parameters => checked_output_tag 8
-            ([resolve family, COk(List Nat, checked_output_number ordinal),
-             COk(List Nat, checked_output_number parameters)] : List (CompResult (List Nat)))
+            [resolve family, COk(List Nat, checked_output_number ordinal),
+             COk(List Nat, checked_output_number parameters)]
         | CCase info motive scrutinee branches => match info with
             | MkCaseInfo family parameters arities => checked_output_tag 9
-                ([resolve family, COk(List Nat, checked_output_number parameters),
+                [resolve family, COk(List Nat, checked_output_number parameters),
                  COk(List Nat, checked_output_numbers arities), child motive, child scrutinee,
-                 checked_output_list CoreTerm child branches] : List (CompResult (List Nat)))
+                 checked_output_list CoreTerm child branches]
             end
         | CFix _ argument arity annotation body => checked_output_tag 10
-            ([COk(List Nat, checked_output_number argument), COk(List Nat, checked_output_number arity),
-             child annotation, child body] : List (CompResult (List Nat)))
+            [COk(List Nat, checked_output_number argument), COk(List Nat, checked_output_number arity),
+             child annotation, child body]
         | CStrLit name _ => CErr(List Nat, ErrCode 46 name)
         | CStrBytes bytes type_id => checked_output_tag 12
-            ([resolve type_id, COk(List Nat, checked_output_numbers bytes)] : List (CompResult (List Nat)))
+            [resolve type_id, COk(List Nat, checked_output_numbers bytes)]
         end
     end;
 
@@ -105,19 +105,19 @@ def checked_output_term (state : InternState) : Nat -> CoreTerm -> CompResult (L
 def checked_output_abi_value (emit : CoreTerm -> CompResult (List Nat))
     (value : PrimitiveAbiValue) : CompResult (List Nat) := match value with
     | PrimitiveAbiWord word => checked_output_tag 0
-        ([COk(List Nat, checked_output_numbers (primitive_word_name word))] : List (CompResult (List Nat)))
-    | PrimitiveAbiPointer pointee => checked_output_tag(1, [emit pointee] : List (CompResult (List Nat)))
-    | PrimitiveAbiFunction signature => checked_output_tag(2, [emit signature] : List (CompResult (List Nat)))
+        [COk(List Nat, checked_output_numbers (primitive_word_name word))]
+    | PrimitiveAbiPointer pointee => checked_output_tag(1, [emit pointee])
+    | PrimitiveAbiFunction signature => checked_output_tag(2, [emit signature])
     end;
 
 def checked_output_abi (emit : CoreTerm -> CompResult (List Nat))
     (signature : PrimitiveAbiSignature) : CompResult (List Nat) :=
     match signature with | PrimitiveAbiSignatureOf arguments result => checked_output_join
-      ([checked_output_list PrimitiveAbiValue (checked_output_abi_value emit) arguments,
+      [checked_output_list PrimitiveAbiValue (checked_output_abi_value emit) arguments,
        match result with
-       | Nothing => checked_output_tag(0, [] : List (CompResult (List Nat)))
-       | Just value => checked_output_tag(1, [checked_output_abi_value emit value] : List (CompResult (List Nat)))
-       end] : List (CompResult (List Nat)))
+       | Nothing => checked_output_tag(0, [])
+       | Just value => checked_output_tag(1, [checked_output_abi_value emit value])
+       end]
     end;
 
 def checked_output_gc (policy : PrimitiveGc) : List Nat :=
@@ -130,48 +130,48 @@ def checked_output_execution (mode : PrimitiveExecution) : List Nat :=
 def checked_output_binding (emit : CoreTerm -> CompResult (List Nat))
     (binding : PrimitiveBinding) : CompResult (List Nat) := match binding with
     | PrimitiveIntrinsicBinding id mode gc specialization => checked_output_tag 0
-        ([COk(List Nat, checked_output_numbers (primitive_key id)),
+        [COk(List Nat, checked_output_numbers (primitive_key id)),
          COk(List Nat, checked_output_execution mode), COk(List Nat, checked_output_gc gc),
-         checked_output_optional emit specialization] : List (CompResult (List Nat)))
+         checked_output_optional emit specialization]
     | PrimitiveExternBinding external => match external with
         | CheckedExternOf _ abi dll symbol signature gc => checked_output_tag 1
-            ([COk(List Nat, checked_output_number 0),
+            [COk(List Nat, checked_output_number 0),
              COk(List Nat, checked_output_number (primitive_abi_code abi)),
              COk(List Nat, checked_output_numbers dll), COk(List Nat, checked_output_numbers symbol),
-             checked_output_abi emit signature, COk(List Nat, checked_output_gc gc)] : List (CompResult (List Nat)))
+             checked_output_abi emit signature, COk(List Nat, checked_output_gc gc)]
         end
     end;
 
 def checked_output_inductive_using (resolve : Nat -> CompResult (List Nat)) (emit : CoreTerm -> CompResult (List Nat))
     (declaration : IndDecl) : CompResult (List Nat) :=
     match declaration with | MkIndDecl name parameters indices level constructors => checked_output_join
-      ([resolve name,
+      [resolve name,
        checked_output_list Param (fun (parameter : Param) => match parameter with | MkParam _ typ => emit typ end) parameters,
        checked_output_list CoreTerm emit indices, COk(List Nat, checked_output_number level),
        checked_output_list Ctor (fun (constructor : Ctor) => match constructor with | MkCtor ctor_name typ =>
-         checked_output_join ([resolve ctor_name, emit typ] : List (CompResult (List Nat))) end)
-           constructors] : List (CompResult (List Nat)))
+         checked_output_join [resolve ctor_name, emit typ] end)
+           constructors]
     end;
 
 def checked_output_role_using (resolve : Nat -> CompResult (List Nat)) (emit : CoreTerm -> CompResult (List Nat))
     (binding : PrimitiveRoleBinding) : CompResult (List Nat) :=
     match binding with | PrimitiveRoleOf role shape => match shape with
       | PrimitiveInductiveOf name parameters indices typ constructors => checked_output_join
-          ([COk(List Nat, checked_output_number (primitive_role_code role)), resolve name,
+          [COk(List Nat, checked_output_number (primitive_role_code role)), resolve name,
            COk(List Nat, checked_output_number parameters), COk(List Nat, checked_output_number indices),
-           emit typ, checked_output_list CoreTerm emit constructors] : List (CompResult (List Nat)))
+           emit typ, checked_output_list CoreTerm emit constructors]
       end
     end;
 
 def checked_output_entry_using (resolve : Nat -> CompResult (List Nat))
     (emit : CoreTerm -> CompResult (List Nat)) (entry : Entry) : CompResult (List Nat) := match entry with
     | MkEntry name typ body => checked_output_tag 0
-        ([resolve name, emit typ, checked_output_optional emit body] : List (CompResult (List Nat)))
+        [resolve name, emit typ, checked_output_optional emit body]
     | MkIndEntry name declaration => checked_output_tag 1
-        ([resolve name, checked_output_inductive_using resolve emit declaration] : List (CompResult (List Nat)))
+        [resolve name, checked_output_inductive_using resolve emit declaration]
     | MkBoundEntry name typ binding => checked_output_tag 2
-        ([resolve name, emit typ, checked_output_binding emit binding] : List (CompResult (List Nat)))
-    | MkRoleEntry binding => checked_output_tag(3, [checked_output_role_using resolve emit binding] : List (CompResult (List Nat)))
+        [resolve name, emit typ, checked_output_binding emit binding]
+    | MkRoleEntry binding => checked_output_tag(3, [checked_output_role_using resolve emit binding])
     end;
 
 def checked_output_inductive (state : InternState) (emit : CoreTerm -> CompResult (List Nat))
@@ -192,14 +192,14 @@ def checked_program_dump (fuel : Nat) (program : CheckedProgram) : CompResult (L
         let emit : CoreTerm -> CompResult (List Nat) := checked_output_term_using resolve fuel in
         literal_map (List Nat) (List Nat)
           (fun (bytes : List Nat) => append Nat
-            ([111, 117, 114, 111, 46, 99, 104, 101, 99, 107, 101, 100, 45, 112, 114, 111, 103, 114, 97, 109, 46, 118, 49, 10] : List Nat)
-            (append Nat bytes ([10] : List Nat)))
+            b"ouro.checked-program.v1\n"
+            (append Nat bytes b"\n"))
           (checked_output_join
-            ([checked_output_list Entry (checked_output_entry_using resolve emit) entries,
+            [checked_output_list Entry (checked_output_entry_using resolve emit) entries,
              checked_output_list (Pair Nat CoreTerm) (fun (pair : Pair Nat CoreTerm) => match pair with
                | MkPair name body => checked_output_join
-                   ([resolve name, emit body] : List (CompResult (List Nat))) end)
-                     cores] : List (CompResult (List Nat))))
+                   [resolve name, emit body] end)
+                     cores])
         end
     end;
 
@@ -220,7 +220,7 @@ def checked_program_type_globals_using (normalize : Nat -> CoreTerm -> Normalize
     (fuel : Nat) (program : CheckedProgram) : CompResult (List Nat) :=
     let entries : List Entry := checked_program_entries program in
     (fix collect (rest : List Entry) : CompResult (List Nat) := match rest with
-      | Nil => COk(List Nat, [] : List Nat)
+      | Nil => COk(List Nat, [])
       | Cons entry tail =>
           let include (name : Nat) (typ : CoreTerm) : CompResult (List Nat) :=
             literal_bind Bool (List Nat) (checked_type_former_using normalize fuel typ)
@@ -323,8 +323,8 @@ private def checked_c_emission_cores_using
     (type_globals : Unit -> CompResult (List Nat)) : CompResult (List (Pair Nat CoreTerm)) :=
     let (MkIntern names _ _ _) := checked_program_intern program in
     let host_entry : List Nat -> CompResult Unit := checked_c_erasure_entry fuel environment names in
-    let entries : CompResult Unit := literal_bind Unit Unit (host_entry [109, 97, 105, 110])
-        (fun (_ : Unit) => host_entry [95, 95, 111, 117, 114, 111, 95, 101, 118, 97, 108]) in
+    let entries : CompResult Unit := literal_bind Unit Unit (host_entry b"main")
+        (fun (_ : Unit) => host_entry b"__ouro_eval") in
     let types_result : CompResult (List Nat) := literal_bind Unit (List Nat) entries type_globals in
     literal_bind (List Nat) (List (Pair Nat CoreTerm)) types_result (fun (types : List Nat) =>
         let prepare_body : CoreTerm -> CheckResult CoreTerm := prepare fuel environment types in
@@ -368,92 +368,9 @@ def checked_program_c_emission_plan_indexed
 -- Checked identities select the C host's String and supported IO operations.
 -- Other native operations retain their exact keys and fail explicitly when
 -- the host has no implementation.
-def checked_c_string_key_prefix : List Nat :=
-    ([112, 114, 105, 109, 95, 115, 116, 114, 105, 110, 103, 95] : List Nat);
-
-def checked_c_runtime_pure_key : List Nat := ([105, 111, 95, 112, 117, 114, 101] : List Nat);
-
-def checked_c_runtime_bind_key : List Nat := ([105, 111, 95, 98, 105, 110, 100] : List Nat);
-
-def checked_c_stdout_write_key : List Nat :=
-    ([112, 114, 105, 109, 95, 115, 116, 100, 111, 117, 116, 95, 119, 114, 105, 116, 101] : List Nat);
-
-def checked_c_stderr_write_key : List Nat :=
-    ([112, 114, 105, 109, 95, 115, 116, 100, 101, 114, 114, 95, 119, 114, 105, 116, 101] : List Nat);
-
-def checked_c_stdout_flush_key : List Nat :=
-    ([112, 114, 105, 109, 95, 115, 116, 100, 111, 117, 116, 95, 102, 108, 117, 115, 104] : List Nat);
-
-def checked_c_process_exit_key : List Nat := ([112, 114, 105, 109, 95, 101, 120, 105, 116] : List Nat);
-
-def checked_c_argv_key : List Nat := ([112, 114, 105, 109, 95, 97, 114, 103, 118] : List Nat);
-
-def checked_c_env_get_key : List Nat :=
-    ([112, 114, 105, 109, 95, 101, 110, 118, 95, 103, 101, 116] : List Nat);
-
-def checked_c_time_now_key : List Nat :=
-    ([112, 114, 105, 109, 95, 116, 105, 109, 101, 95, 110, 111, 119] : List Nat);
-
-def checked_c_file_kind_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 107, 105, 110, 100] : List Nat);
-
-def checked_c_file_exists_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 101, 120, 105, 115, 116, 115] : List Nat);
-
-def checked_c_file_is_directory_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 105, 115, 95, 100, 105, 114] : List Nat);
-
-def checked_c_directory_create_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 109, 107, 100, 105, 114] : List Nat);
-
-def checked_c_path_remove_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 114, 101, 109, 111, 118, 101] : List Nat);
-
-def checked_c_file_copy_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 99, 111, 112, 121, 95, 102, 105, 108, 101] : List Nat);
-
-def checked_c_file_rename_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 114, 101, 110, 97, 109, 101] : List Nat);
-
-def checked_c_file_replace_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 114, 101, 112, 108, 97, 99, 101, 95, 102, 105, 108, 101] : List Nat);
-
-def checked_c_file_realpath_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 114, 101, 97, 108, 112, 97, 116, 104] : List Nat);
-
-def checked_c_file_temp_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 116, 101, 109, 112, 95, 102, 105, 108, 101] : List Nat);
-
-def checked_c_file_temp_in_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 116, 101, 109, 112, 95, 102, 105, 108, 101, 95, 105, 110] : List Nat);
-
-def checked_c_stdin_read_line_key : List Nat :=
-    ([112, 114, 105, 109, 95, 115, 116, 100, 105, 110, 95, 114, 101, 97, 100, 95, 108, 105, 110, 101] : List Nat);
-
-def checked_c_stdin_read_bytes_key : List Nat :=
-    ([112, 114, 105, 109, 95, 115, 116, 100, 105, 110, 95, 114, 101, 97, 100, 95, 98, 121, 116, 101, 115] : List Nat);
-
-def checked_c_file_read_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 114, 101, 97, 100, 95, 102, 105, 108, 101] : List Nat);
-
-def checked_c_file_read_status_key : List Nat :=
-    ([112,114,105,109,95,102,115,95,114,101,97,100,95,102,105,108,101,95,115,116,97,116,117,115] : List Nat);
-
-def checked_c_file_write_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 119, 114, 105, 116, 101, 95, 102, 105, 108, 101] : List Nat);
-
-def checked_c_directory_list_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 108, 105, 115, 116, 95, 100, 105, 114] : List Nat);
-
-def checked_c_directory_listable_key : List Nat :=
-    ([112, 114, 105, 109, 95, 102, 115, 95, 108, 105, 115, 116, 97, 98, 108, 101] : List Nat);
-
-def checked_c_extern_key : List Nat := ([111, 117, 114, 111, 46, 101, 120, 116, 101, 114, 110] : List Nat);
-
 def checked_c_binding_key (binding : PrimitiveBinding) : List Nat := match binding with
     | PrimitiveIntrinsicBinding id _ _ _ => match id with
-        | PrimitiveStringOperation operation => append Nat
-            checked_c_string_key_prefix (primitive_string_op_name operation)
+        | PrimitiveStringOperation operation => append Nat b"prim_string_" (primitive_string_op_name operation)
         | PrimitiveStringSumU32 => primitive_key id
         | PrimitiveErasedApply => Nil Nat | PrimitiveErasedFunction => Nil Nat
         | PrimitiveParallelU32Start => primitive_key id
@@ -467,45 +384,45 @@ def checked_c_binding_key (binding : PrimitiveBinding) : List Nat := match bindi
         | PrimitiveStringType => primitive_key id | PrimitiveWordOperation _ _ => primitive_key id
         | PrimitiveWordConversion _ _ _ => primitive_key id | PrimitiveWordFromNat _ => primitive_key id
         | PrimitiveWordLiteral _ => primitive_key id
-        | PrimitiveWordToNat _ => primitive_key id | PrimitiveRuntimePure => checked_c_runtime_pure_key
-        | PrimitiveRuntimeBind => checked_c_runtime_bind_key | PrimitiveRuntimeLoop => primitive_key id
+        | PrimitiveWordToNat _ => primitive_key id | PrimitiveRuntimePure => b"io_pure"
+        | PrimitiveRuntimeBind => b"io_bind" | PrimitiveRuntimeLoop => primitive_key id
         | PrimitiveRawNull => primitive_key id | PrimitiveRawLoad => primitive_key id
         | PrimitiveRawStore => primitive_key id | PrimitiveRawAddWrap => primitive_key id
         | PrimitiveRawCast => primitive_key id | PrimitiveRawToBits => primitive_key id
         | PrimitiveRawFromBits => primitive_key id | PrimitiveFnCall => primitive_key id
-        | PrimitiveStdoutWrite => checked_c_stdout_write_key
-        | PrimitiveStderrWrite => checked_c_stderr_write_key
-        | PrimitiveStdoutFlush => checked_c_stdout_flush_key
-        | PrimitiveProcessExit => checked_c_process_exit_key
-        | PrimitiveArgv => checked_c_argv_key | PrimitiveEnvGet => checked_c_env_get_key
-        | PrimitiveTimeNow => checked_c_time_now_key | PrimitiveFileKind => checked_c_file_kind_key
-        | PrimitiveFileExists => checked_c_file_exists_key
-        | PrimitiveFileIsDirectory => checked_c_file_is_directory_key
-        | PrimitiveDirectoryCreate => checked_c_directory_create_key
-        | PrimitivePathRemove => checked_c_path_remove_key
-        | PrimitiveFileCopy => checked_c_file_copy_key
-        | PrimitiveFileRename => checked_c_file_rename_key
-        | PrimitiveFileReplace => checked_c_file_replace_key
-        | PrimitiveFileRealpath => checked_c_file_realpath_key
-        | PrimitiveFileTemp => checked_c_file_temp_key
-        | PrimitiveFileTempIn => checked_c_file_temp_in_key
+        | PrimitiveStdoutWrite => b"prim_stdout_write"
+        | PrimitiveStderrWrite => b"prim_stderr_write"
+        | PrimitiveStdoutFlush => b"prim_stdout_flush"
+        | PrimitiveProcessExit => b"prim_exit"
+        | PrimitiveArgv => b"prim_argv" | PrimitiveEnvGet => b"prim_env_get"
+        | PrimitiveTimeNow => b"prim_time_now" | PrimitiveFileKind => b"prim_fs_kind"
+        | PrimitiveFileExists => b"prim_fs_exists"
+        | PrimitiveFileIsDirectory => b"prim_fs_is_dir"
+        | PrimitiveDirectoryCreate => b"prim_fs_mkdir"
+        | PrimitivePathRemove => b"prim_fs_remove"
+        | PrimitiveFileCopy => b"prim_fs_copy_file"
+        | PrimitiveFileRename => b"prim_fs_rename"
+        | PrimitiveFileReplace => b"prim_fs_replace_file"
+        | PrimitiveFileRealpath => b"prim_fs_realpath"
+        | PrimitiveFileTemp => b"prim_fs_temp_file"
+        | PrimitiveFileTempIn => b"prim_fs_temp_file_in"
         | PrimitiveProcessInherit => primitive_key id | PrimitiveProcessBounded => primitive_key id
         | PrimitiveProcessBoundedAt => primitive_key id
         | PrimitiveManagedAllocatedRequestedBytes => primitive_key id
         | PrimitiveProcessCapture => primitive_key id
         | PrimitiveHttpPost => primitive_key id | PrimitiveLoopbackServe => primitive_key id
-        | PrimitiveStdinReadLine => checked_c_stdin_read_line_key
-        | PrimitiveStdinReadBytes => checked_c_stdin_read_bytes_key
-        | PrimitiveFileRead => checked_c_file_read_key
-        | PrimitiveFileReadStatus => checked_c_file_read_status_key
-        | PrimitiveFileWrite => checked_c_file_write_key
-        | PrimitiveDirectoryList => checked_c_directory_list_key
-        | PrimitiveDirectoryListable => checked_c_directory_listable_key end
-    | PrimitiveExternBinding _ => checked_c_extern_key end;
+        | PrimitiveStdinReadLine => b"prim_stdin_read_line"
+        | PrimitiveStdinReadBytes => b"prim_stdin_read_bytes"
+        | PrimitiveFileRead => b"prim_fs_read_file"
+        | PrimitiveFileReadStatus => b"prim_fs_read_file_status"
+        | PrimitiveFileWrite => b"prim_fs_write_file"
+        | PrimitiveDirectoryList => b"prim_fs_list_dir"
+        | PrimitiveDirectoryListable => b"prim_fs_listable" end
+    | PrimitiveExternBinding _ => b"ouro.extern" end;
 
 def checked_program_c_shims (program : CheckedProgram) : List (Pair Nat (List Nat)) :=
     (fix collect (rest : List Entry) : List (Pair Nat (List Nat)) := match rest with
-      | Nil => ([] : List (Pair(Nat, List Nat)))
+      | Nil => []
       | Cons entry tail => match entry with
           | MkBoundEntry name _ binding => let key : List Nat := checked_c_binding_key binding in
               match key with | Nil => collect tail

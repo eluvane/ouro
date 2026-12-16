@@ -178,23 +178,33 @@ def induction_source(law: Equation) -> str:
     )
 
 
+def require_generated_source(path: Path, source: bytes) -> None:
+    with path.open("rb") as generated:
+        if generated.read(len(source) + 1) != source:
+            raise ValueError("generated source changed during validation")
+
+
 def prove(tools: fast.Toolchain, units: list[str], source: str) -> bool:
     path = fast.ROOT / units[-1]
-    path.write_text(source, encoding="utf-8")
+    expected = source.encode("utf-8")
+    path.write_bytes(expected)
     try:
         tools.check(units, timeout=60)
     except fast.ToolFailure as failure:
         result = failure.result
         lines = result.stderr.splitlines()
-        if (result.status == "ok" and result.returncode == 1 and not result.stdout and len(lines) >= 2
+        if not (result.status == "ok" and result.returncode == 1 and not result.stdout and len(lines) >= 2
                 and lines[0] == f"{units[-1]}: type mismatch in ouro_laws_proof"
                 and re.fullmatch(r"ouro1: CErr code=41 det=[0-9]+", lines[-1])
                 and all(line in {"", "CHECK_FAIL: front end rejected the input", "ouro1: CErr tag=0 n=1"}
                         or re.fullmatch(rf"\s*--> {re.escape(units[-1])}:\d+:\d+|\s*\d*\s*\|.*", line)
                         for line in lines[1:-1])):
-            return False
-        raise
-    return True
+            raise
+        accepted = False
+    else:
+        accepted = True
+    require_generated_source(path, expected)
+    return accepted
 
 
 def report(tools: fast.Toolchain, units: list[str], header: str, laws: list[Equation],
@@ -232,7 +242,8 @@ def explore(tools: fast.Toolchain, args: argparse.Namespace) -> list[str]:
     with tempfile.TemporaryDirectory(prefix=".ouro-laws-", dir=entry.parent) as temp:
         driver = Path(temp) / "laws.ouro"
         artifact = Path(temp) / "laws.checked"
-        driver.write_text(header + body, encoding="utf-8")
+        expected = (header + body).encode("utf-8")
+        driver.write_bytes(expected)
         source = fast.file_name(driver)
         phase = "collect"
         try:
@@ -241,6 +252,7 @@ def explore(tools: fast.Toolchain, args: argparse.Namespace) -> list[str]:
                 raise ValueError("generated driver changed the import closure")
             phase = "static evaluation"
             tools.check(units, artifact=artifact, timeout=120)
+            require_generated_source(driver, expected)
             phase = "read observations"
             rows = read_rows(artifact, list(expressions), len(samples), scoped=scoped_types(paths))
             laws = discover(signature, terms, binary, rows, samples)

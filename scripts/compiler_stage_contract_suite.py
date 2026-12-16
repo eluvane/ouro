@@ -27,7 +27,7 @@ CASES = (
         41,
         "wrong_index",
         'import "../../tools/analyze/families.ouro", "../../tools/analyze/model_types.ouro";\n'
-        'def wrong_index (decls : List ADecl) : List ARef := refs_for_file_indexed 0 [] decls;\n',
+        'def wrong_index (decls : List ADecl) : List ARef := refs_for_file_indexed 0 [] [] decls;\n',
     ),
     (
         "formatting-requires-convergence",

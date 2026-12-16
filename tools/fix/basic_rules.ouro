@@ -1,7 +1,7 @@
 -- Whole-file syntax rewrite rules for imports, aliases, binds, separators,
 -- lists, and Peano towers. Each rule proposes byte-span edits.
 
-import "scan.ouro", "../../std/format.ouro";
+import "scan.ouro", "../../std/format.ouro", "../quality/import_aliases.ouro";
 
 def fx_rule_dup_import : String := "dup-import";
 def fx_rule_do_bind : String := "do-bind";
@@ -115,14 +115,14 @@ inductive FxChain : Type :=
 
 -- One Cons/Nil recognizer serves edits and diagnostic spans. The mode changes
 -- applicability, never the meaning or shape of an automatically applied edit.
-def fx_chain_parse (bare_tail : Bool) (src : String) (ty : String) : Nat -> List FxTok -> Maybe FxChain :=
-    fun (fuel : Nat) (tokens : List FxTok) => match st_chain_parts True bare_tail src ty fuel tokens with
+def fx_chain_parse (bare_tail : Bool) (src ty : String) : Nat -> List FxTok -> Maybe FxChain :=
+    fun fuel tokens => match st_chain_parts True bare_tail src ty fuel tokens with
       | Nothing => Nothing FxChain
       | Just parts => let (MkStChainParts elements stop after) := parts in
         Just FxChain (MkFxChain (map (List FxTok) String (fx_elem_text src) elements) stop after)
       end;
 
-def fx_chain_elems (src : String) (ty : String) (fuel : Nat) (ts : List FxTok)
+def fx_chain_elems (src ty : String) (fuel : Nat) (ts : List FxTok)
     (acc : List String) : Maybe (List String) :=
     match fx_chain_parse False src ty fuel ts with
     | Nothing => Nothing (List String)
@@ -163,7 +163,7 @@ def fx_list_text (annotated : Bool) (ty : String) (elems : List String) : String
     if annotated then lit else str_cat3 "(" lit (str_cat3 " : List " ty ")");
 
 -- Span extended over enclosing parens when the rewrite is a single atom.
-def fx_strip_parens (prev : List FxTok) (after : List FxTok) (start : Nat) (stop : Nat) : Pair Nat Nat :=
+def fx_strip_parens (prev : List FxTok) (after : List FxTok) (start stop : Nat) : Pair Nat Nat :=
     match prev with
     | Nil => MkPair Nat Nat start stop
     | Cons p _ => match after with
@@ -286,10 +286,6 @@ def fx_succ_hit (t : FxTok) (rest : List FxTok) (prev : List FxTok) : List FxEdi
       else Nil FxEdit
     else Nil FxEdit;
 
--- Built-in names an import alias must not shadow.
-def fx_reserved_aliases : List String :=
-    [ "Type", "Nat", "String", "List", "IO", "Unit", "Bool", "True", "False", "Nil", "Cons" ];
-
 def fx_capitalize (s : String) : Maybe String :=
     let c : Nat := str_head s in
     if is_lower c then Just(String, str_concat(str_of_codes ([c - ch_space] : List Nat), str_tail s))
@@ -310,7 +306,7 @@ def fx_alias_taken (fixed : String) (all : List FxTok) : Bool :=
       andb (fx_is_ident t) (orb(str_eq(fx_tok_text t, fixed), str_starts(fx_tok_text t, dotted)))) all;
 
 -- Every token that spells the alias, bare or as a qualifier prefix.
-def fx_alias_refs (alias : String) (fixed : String) (all : List FxTok) : List FxEdit :=
+def fx_alias_refs (alias fixed : String) (all : List FxTok) : List FxEdit :=
     let dotted : String := str_concat alias "." in
     let alias_len : Nat := str_len alias in
     let quoted_fixed : String := fx_quote fixed in
@@ -336,7 +332,7 @@ def fx_alias_hit (all : List FxTok) (rest : List FxTok) (prev : List FxTok) : Li
       | Cons p _ => if andb(fx_is_kind p fx_k_str, fx_is_ident alias_tok) then
           let alias : String := fx_tok_text alias_tok in
           match fx_capitalize alias with | Nothing => Nil FxEdit | Just fixed =>
-              if orb (elem String str_eq fixed fx_reserved_aliases)
+              if orb (quality_reserved_import_alias fixed)
                 (orb (fx_alias_taken fixed all) (notb (fx_alias_only_qualified alias all False))) then
                 Nil FxEdit
               else fx_alias_refs alias fixed all

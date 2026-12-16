@@ -3,6 +3,7 @@
 
 import "../../std/stringx.ouro", "../../std/pathx.ouro", "../../std/map.ouro";
 import "../../compiler/source_text.ouro" as Source exposing (source_mask_literals);
+import "../quality/text.ouro" as Text exposing (qt_ident_at);
 
 -- Kind, name, signature, doc lines, and 1-based declaration line for LSP jumps.
 inductive DocDecl : Type :=
@@ -53,24 +54,51 @@ def doc_comment_text (line : String) : String := str_trim (str_drop line 2);
 
 private def doc_is_marker_text (text : String) : Bool := str_starts text "@";
 
-def doc_kind_at (line : String) : Maybe String :=
-    mapMaybe (Pair String String) String (fst String String)
+private def doc_after_word (line word : String) : Maybe String :=
+    if str_starts line word then
+      let tail := str_drop line (str_len word) in
+      if str_null tail || is_ws (str_head tail) || doc_is_comment tail then Just String (str_ltrim tail)
+      else Nothing String
+    else Nothing String;
+
+private def doc_static_tail (line : String) : Maybe String :=
+    if let Just tail := doc_after_word line "static" then doc_after_word tail "def" else Nothing String;
+
+private def doc_modifier_only (line word : String) : Bool :=
+    if let Just tail := doc_after_word line word then str_null tail || doc_is_comment tail else False;
+
+private def doc_private_prefix (line : String) : Bool :=
+    if let Just tail := doc_after_word line "private" then
+      str_null tail || doc_is_comment tail || doc_modifier_only tail "static"
+    else False;
+
+private def doc_trivia_row (line code : String) : Bool :=
+    str_null (str_trim line) || doc_is_comment (str_ltrim code);
+
+private inductive DocRow : Type :=
+  | DocRowOf : String -> String -> Bool -> DocRow;
+
+private def doc_split_static (code : String) (remaining : List DocRow) : Bool :=
+    doc_modifier_only code "static" &&
+      (fix follows (rows : List DocRow) : Bool := match rows with
+        | Nil => False
+        | Cons row rest => let (DocRowOf line masked _) := row in
+            if doc_trivia_row line masked then follows rest
+            else if let Just _ := doc_after_word (str_ltrim masked) "def" then True else False
+        end) remaining;
+
+private def doc_row_kind (line : String) (allow_static : Bool) : Maybe String :=
+    if allow_static && (if let Just _ := doc_static_tail line then True else False) then Just String "def"
+    else mapMaybe (Pair String String) String (fst String String)
       (find (Pair String String)
         (fun (entry : Pair String String) => str_starts line (snd String String entry))
         doc_kind_prefixes);
 
--- The declared name is what follows the keyword up to the first delimiter.
-def doc_name_stops : List String := [ " ", "(", ":", "{" ];
+def doc_kind_at (line : String) : Maybe String := doc_row_kind line True;
 
-def doc_first_stop (rest : String) : Nat :=
-    foldl String Nat
-      (fun (acc : Nat) (stop : String) =>
-        match str_index rest stop with | Nothing => acc | Just i => minNat acc i end)
-      (str_len rest) doc_name_stops;
-
-def doc_name_of (line : String) (kind : String) : String :=
-    let rest : String := str_drop(line, S (str_len kind)) |> str_ltrim in
-    str_trim (str_take(rest, doc_first_stop rest));
+def doc_name_of (line kind : String) : String :=
+    let rest := doc_static_tail line ?? str_ltrim (str_drop line (S (str_len kind))) in
+    Text.qt_ident_at rest Z ?? "";
 
 private def doc_signature_prefix (line : String) (assignment : Maybe Nat) : String :=
     match assignment with | Nothing => str_rtrim line | Just column => str_rtrim (str_take line column) end;
@@ -82,7 +110,16 @@ private def doc_signature_head (line : String) (assignment : Maybe Nat) : String
 private def doc_code (text : String) : String :=
     str_of_codes (Source.source_mask_literals (str_codes text));
 
-def doc_sig_of (line : String) : String := doc_signature_head line (str_index (doc_code line) ":=");
+private def doc_row_text (line code : String) : Pair String String :=
+    if let Just start := str_index code "--" then
+      let before := str_take line start in
+      if str_null (str_trim before) then MkPair String String line code
+      else MkPair String String before (str_take code start)
+    else MkPair String String line code;
+
+def doc_sig_of (line : String) : String :=
+    let (MkPair source code) := doc_row_text line (doc_code line) in
+    doc_signature_head source (str_index code ":=");
 
 -- The scanner keeps pending comments, the module header, declarations in
 -- reverse source order, and the number of the next line.
@@ -138,16 +175,18 @@ private def doc_signature_needs_tail (kind : String) (assignment : Maybe Nat) : 
     | Just _ => False
     end;
 
-private def doc_signature_rows (remaining : List (Pair String String)) (first : String) : String :=
-    (fix go (lines : List (Pair String String)) (signature : String) : String :=
+private def doc_signature_rows (remaining : List DocRow) (first : String) : String :=
+    (fix go (lines : List DocRow) (signature : String) : String :=
       match lines with
       | Nil => signature
-      | Cons row rest => let (MkPair line code) := row in
+      | Cons row rest => let (DocRowOf line code allow_static) := row in
           let width : Nat := str_len line in
           let start : Nat := doc_content_start line width in
           if start == width then signature
+          else if let Just _ := doc_after_word (str_ltrim code) "private" then signature
+          else if allow_static && doc_split_static code rest then signature
           else
-            match doc_kind_at code with
+            match doc_row_kind code allow_static with
             | Just _ => signature
             | Nothing =>
                 let comment : Bool := eq_nat (prim_string_byte_at code start) ch_minus &&
@@ -162,41 +201,79 @@ private def doc_signature_rows (remaining : List (Pair String String)) (first : 
             end
       end) remaining first;
 
-private def doc_rows (text : String) : List (Pair String String) :=
-    zip String String (str_lines text) (str_lines (doc_code text));
+-- Compare the same byte in the source and its mask to exclude quoted semicolons.
+-- A bare unfinished def header also allows the editor to resume at the next declaration.
+private def doc_static_boundary (previous : Maybe (Pair String String)) : Bool :=
+    match previous with | Nothing => True
+    | Just row => let (MkPair line code) := row in
+        let visible := str_rtrim line in
+        if str_ends visible ";" then eq_nat (prim_string_byte_at code (pred (str_len visible))) ch_semi
+        else let tail := if str_starts code "static" then doc_static_tail code else doc_after_word code "def" in
+          if let Just rest := tail then
+            if let Just name := Text.qt_ident_at rest Z then str_eq name (str_rtrim rest) else str_null rest
+          else False
+    end;
+
+private def doc_rows (text : String) : List DocRow :=
+    (fix mark (rows : List (Pair String String)) (previous : Maybe (Pair String String)) (rev : List DocRow)
+        : List DocRow := match rows with
+      | Nil => reverse_lin DocRow rev
+      | Cons row rest => let (MkPair line code) := row in
+          let allow_static := str_starts code "static" && doc_static_boundary previous in
+          let prior := if doc_trivia_row line code then previous else Just (Pair String String) row in
+          mark rest prior (Cons DocRow (DocRowOf line code allow_static) rev)
+      end) (zip_with String String (Pair String String) doc_row_text (str_lines text) (str_lines (doc_code text)))
+        (Nothing (Pair String String)) [];
 
 def doc_signature_tail (remaining : List String) (first : String) : String :=
     doc_signature_rows (doc_rows (str_join "\n" remaining)) first;
 
-private def scan_decl_line (s : Scan) (line code kind : String)
-    (remaining : List (Pair String String)) : Scan :=
+private def scan_decl_line (s : Scan) (source_line : Nat) (line code kind : String)
+    (remaining : List DocRow) : Scan :=
+    let name := doc_name_of line kind in
+    if str_starts code "static" && notb (is_ident_start (str_head name)) then scan_skip s else
     let assignment : Maybe Nat := str_index code ":=" in
     let first : String := doc_signature_head line assignment in
     let signature : String := if doc_signature_needs_tail kind assignment then
         doc_signature_rows remaining first
       else first in
     MkScan (Nil String) (scan_header s)
-      (Cons DocDecl (MkDecl kind (doc_name_of line kind) signature (scan_pending s) (scan_at s))
+      (Cons DocDecl (MkDecl kind name signature (scan_pending s) source_line)
         (scan_decls_reversed s)) (S (scan_at s));
 
-private def scan_row (s : Scan) (line code : String) (remaining : List (Pair String String)) : Scan :=
+private def scan_row (s : Scan) (line code : String) (allow_static : Bool) (remaining : List DocRow) : Scan :=
     if doc_is_comment code then scan_comment s line
     else
       let width : Nat := str_len line in
       if eq_nat (doc_content_start line width) width then scan_close s
       else
-        match doc_kind_at code with
-        | Just kind => scan_decl_line s line code kind remaining
+        match doc_row_kind code allow_static with
+        | Just kind => scan_decl_line s (scan_at s) line code kind remaining
         | Nothing => scan_skip s
         end;
 
--- Lines inspected for a signature still pass through the scanner for comments and positions.
-def doc_module (path : String) (text : String) : ModDoc :=
-    let s : Scan := (fix go (lines : List (Pair String String)) (state : Scan) : Scan :=
+private inductive DocPrefix : Type :=
+  | DocPlain : DocPrefix | DocPrivate : DocPrefix | DocStatic : Nat -> DocPrefix;
+
+-- Signature lookahead leaves each row in the scan. A split static declaration points to its modifier.
+def doc_module (path text : String) : ModDoc :=
+    let s : Scan := (fix go (lines : List DocRow) (state : Scan) (prefix : DocPrefix) : Scan :=
       match lines with
       | Nil => state
-      | Cons row rest => let (MkPair line code) := row in go rest (scan_row state line code rest)
-      end) (doc_rows text) scan_empty in
+      | Cons row rest => let (DocRowOf line code allow_static) := row in match prefix with
+          | DocPlain =>
+              if doc_private_prefix (str_ltrim code) then go rest (scan_skip state) DocPrivate
+              else if allow_static && doc_split_static code rest then go rest (scan_keep state) (DocStatic (scan_at state))
+              else go rest (scan_row state line code allow_static rest) DocPlain
+          | DocPrivate =>
+              let pending := doc_trivia_row line code || doc_modifier_only (str_ltrim code) "static" in
+              go rest (scan_skip state) (if pending then DocPrivate else DocPlain)
+          | DocStatic origin =>
+              if doc_trivia_row line code then go rest (scan_keep state) prefix
+              else go rest (scan_decl_line state origin (str_concat "static\n" line)
+                  (str_concat "static\n" code) "def" rest) DocPlain
+          end
+      end) (doc_rows text) scan_empty DocPlain in
     MkModDoc path (fromMaybe(List String, Nil String, scan_header s))
       (scan_decls s);
 

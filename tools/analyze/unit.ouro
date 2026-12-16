@@ -17,7 +17,8 @@ import "../../std/data.ouro", "../../std/listx.ouro", "../../std/string_prims.ou
   "../../compiler/lexer.ouro", "../../compiler/lexer_intern.ouro", "../../compiler/source_name_index.ouro",
   "../../compiler/parser.ouro", "../../compiler/parser_file.ouro", "../../compiler/parser_parse.ouro",
   "../../compiler/preprocess_import.ouro", "../../compiler/preprocess_record.ouro", "../quality/order.ouro",
-  "ast.ouro", "policy_ids.ouro", "expr_adapt.ouro", "../../std/collections.ouro", "../repo_gate/checker_boundary_paths.ouro";
+  "ast.ouro", "policy_ids.ouro", "expr_adapt.ouro", "extract_tokens.ouro", "../../std/collections.ouro",
+  "../repo_gate/checker_boundary_paths.ouro";
 
 -- name id, source line (1-based; Z when the scan found no `def name` line),
 -- comment lines of the block directly above the definition (line, text after
@@ -222,9 +223,9 @@ def unit_is_blank (c : Nat) : Bool := orb(eqNat c ch_space, orb(eqNat c ch_tab, 
 def unit_split_lines (src : List Nat) : List (List Nat) :=
     (fix scan (cs : List Nat) (line_rev : List Nat) : List (List Nat) := match cs with
       | Nil => match line_rev with
-          | Nil => Nil (List Nat) | Cons _ _ => Cons(List Nat, reverse Nat line_rev, Nil (List Nat))
+          | Nil => Nil (List Nat) | Cons _ _ => Cons(List Nat, reverse_lin Nat line_rev, Nil (List Nat))
           end
-      | Cons c rest => if eqNat c ch_lf then Cons(List Nat, reverse Nat line_rev, scan(rest, Nil Nat))
+      | Cons c rest => if eqNat c ch_lf then Cons(List Nat, reverse_lin Nat line_rev, scan(rest, Nil Nat))
           else scan(rest, Cons Nat c line_rev)
       end) src (Nil Nat);
 
@@ -235,27 +236,11 @@ def unit_starts_kw : List Nat -> List Nat -> Bool :=
     | Cons k kw' => match xs with | Nil => False | Cons c xs' => eqNat k c && unit_starts_kw kw' xs' end
     end;
 
-def unit_kw_def : List Nat := [100, 101, 102];
-
-def unit_kw_private : List Nat := [112, 114, 105, 118, 97, 116, 101];
-
-def unit_declaration_start (text : List Nat) : List Nat :=
-    if unit_starts_kw unit_kw_private text then
-      drop_while Nat unit_is_blank (drop Nat (length Nat unit_kw_private) text)
-    else text;
-
-def unit_kw_inductive : List Nat := [105, 110, 100, 117, 99, 116, 105, 118, 101];
-
 -- Identifier after the keyword and the blanks that follow it.
 def unit_name_after (kw : List Nat) (t : List Nat) : List Nat :=
     let (MkPair name _) :=
       span Nat source_is_ident_char (drop_while Nat unit_is_blank (drop Nat (length Nat kw) t)) in
     name;
-
-def unit_is_comment (xs : List Nat) : Bool := match xs with
-    | Nil => False
-    | Cons c rest => match rest with | Nil => False | Cons c2 _ => andb(eqNat c ch_dash, eqNat c2 ch_dash) end
-    end;
 
 -- Comment text after the dashes with leading blanks dropped.
 def unit_comment_note (line : Nat) (t : List Nat) : Pair Nat String :=
@@ -267,27 +252,33 @@ def unit_comment_note (line : Nat) (t : List Nat) : Pair Nat String :=
 -- definition breaks the association; an inductive is a code line for that
 -- purpose. Blocks are accumulated newest-first and reversed once at the end.
 def unit_scan_lines (src : List Nat) : UnitScan :=
-  (fix go (ls : List (List Nat)) (line : Nat) (block : List (Pair Nat String))
-      (defs : List DefLine) (loose : List (Pair Nat String)) (inds : List (Pair (List Nat) Nat)) : UnitScan :=
+  (fix go (ls : List (Pair (List Nat) (List Nat))) (line : Nat) (block : List (Pair Nat String))
+      (defs : List DefLine) (loose : List (Pair Nat String)) (inds : List (Pair (List Nat) Nat))
+      (previous : AnalyzeDeclContext) : UnitScan :=
     match ls with
     | Nil => MkUnitScan (reverse DefLine defs)
           (reverse(Pair Nat String, append (Pair Nat String) block loose))
           (reverse(Pair(List Nat, Nat), inds))
-    | Cons raw rest => let t : List Nat := drop_while Nat unit_is_blank raw in
-        let declaration : List Nat := unit_declaration_start t in
-        if unit_is_comment t then
-          go rest (S line) (Cons(Pair Nat String, unit_comment_note line t, block)) defs loose inds
-        else if unit_starts_kw unit_kw_def declaration then
+    | Cons row rest => let (MkPair code raw) := row in
+        let t := drop_while Nat unit_is_blank code in
+        let (MkPair context declaration) := analyze_line_head previous code raw rest in
+        let after := analyze_context_after previous code raw in
+        if source_is_comment t then
+          go rest (S line) (Cons(Pair Nat String, unit_comment_note line t, block)) defs loose inds after
+        else if unit_starts_kw token_kw_chars_def declaration then
             go rest (S line) (Nil (Pair Nat String))
-              (Cons DefLine (MkDefLine (unit_name_after unit_kw_def declaration) line
-                  (reverse(Pair Nat String, block))) defs) loose inds
+              (Cons DefLine (MkDefLine (unit_name_after token_kw_chars_def declaration) line
+                  (reverse(Pair Nat String, block))) defs) loose inds after
+          else if (nullb Nat declaration || source_is_comment declaration) &&
+              (analyze_static_head context || analyze_private_head context) then
+            go rest (S line) block defs loose inds after
           else let inds2 : List (Pair (List Nat) Nat) :=
-              if unit_starts_kw unit_kw_inductive declaration then Cons (Pair(List Nat, Nat))
-                  (MkPair(List Nat, Nat, unit_name_after unit_kw_inductive declaration, line)) inds
+              if unit_starts_kw token_kw_chars_inductive declaration then Cons (Pair(List Nat, Nat))
+                  (MkPair(List Nat, Nat, unit_name_after token_kw_chars_inductive declaration, line)) inds
               else inds in
-            go rest (S line) (Nil (Pair Nat String)) defs (append (Pair Nat String) block loose) inds2
-    end) (unit_split_lines (source_mask_literals src)) (S Z)
-      (Nil (Pair Nat String)) (Nil DefLine) (Nil (Pair Nat String)) (Nil (Pair(List Nat, Nat)));
+            go rest (S line) (Nil (Pair Nat String)) defs (append (Pair Nat String) block loose) inds2 after
+    end) (zip (List Nat) (List Nat) (unit_split_lines (source_mask_literals src)) (unit_split_lines src)) (S Z)
+      (Nil (Pair Nat String)) (Nil DefLine) (Nil (Pair Nat String)) (Nil (Pair(List Nat, Nat))) AnalyzeBoundary;
 
 def unit_scan_defs (s : UnitScan) : List DefLine := match s with | MkUnitScan defs _ _ => defs end;
 

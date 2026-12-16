@@ -1,7 +1,7 @@
 -- Small command workflow abstraction: args, config, validation, action, report.
 
 import "cli.ouro", "configx.ouro", "process.ouro",
-  "processx.ouro", "report.ouro", "workspace.ouro";
+  "processx.ouro", "report.ouro", "result.ouro", "workspace.ouro";
 
 inductive CommandError : Type :=
   | CommandUsage : String -> CommandError
@@ -42,9 +42,8 @@ def command_error_message (e : CommandError) : String := match e with
     end;
 
 def command_exit_code (e : CommandError) : Nat := match e with
-    | CommandUsage _ | CommandValidation _ => 2
-    | CommandProcess _ | CommandFs _ => 1
-    | CommandConfig _ => 2 | CommandMessage _ => 1
+    | CommandUsage _ | CommandValidation _ | CommandConfig _ => 2
+    | CommandProcess _ | CommandFs _ | CommandMessage _ => 1
     end;
 
 def command_ok (r : Report) : CommandResult := Right CommandError Report r;
@@ -58,13 +57,13 @@ def command_usage (program : String) (shape : String) : CommandResult :=
     command_fail (CommandUsage (cli_usage program shape));
 
 def command_lift_fs (A : Type) (r : Either FsError A) : Either CommandError A :=
-    match r with | Left e => Left CommandError A (CommandFs e) | Right x => Right CommandError A x end;
+    result_map_err FsError CommandError A CommandFs r;
 
 def command_lift_config (A : Type) (r : Either ConfigError A) : Either CommandError A :=
-    match r with | Left e => Left CommandError A (CommandConfig e) | Right x => Right CommandError A x end;
+    result_map_err ConfigError CommandError A CommandConfig r;
 
 def command_lift_process (A : Type) (r : Either ProcessError A) : Either CommandError A :=
-    match r with | Left e => Left CommandError A (CommandProcess e) | Right x => Right CommandError A x end;
+    result_map_err ProcessError CommandError A CommandProcess r;
 
 def command_lift_validation (v : Validation String Unit) : Either CommandError Unit := match v with
     | Left errors => Left CommandError Unit (CommandValidation errors)

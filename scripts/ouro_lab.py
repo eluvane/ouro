@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import fast_check as fast
+import lab_cost
 import lab_why
+import ouro_laws as laws
 from law_observations import read_rows
-from law_terms import scoped_types
+from law_terms import functions, scoped_types
 from structural_quality import IDENT
 
 
@@ -38,36 +40,33 @@ class Module:
         relative = Path(os.path.relpath(self.path)).as_posix()
         if any(c in relative for c in '"\\\r\n'):
             raise ValueError(f"unsupported import path {relative!r}")
-        source = f'import "{relative}";\n\n{fragment.rstrip()}\n'
-        if not fragment.strip():
+        if not fragment or fragment.isspace():
             raise ValueError("empty generated source")
+        source = f'import "{relative}";\n\n{fragment.rstrip()}\n'
+        data = source.encode("utf-8")
         # A sibling of the output preserves exactly the import spelling printed on stdout.
         handle = tempfile.NamedTemporaryFile(dir=Path.cwd(), prefix=".ouro-lab-", suffix=".ouro", delete=False)
         generated = Path(handle.name)
         try:
             with handle:
-                handle.write(source.encode("utf-8"))
+                handle.write(data)
             units = self.tools.collect(fast.file_name(generated))
             if units[:-1] != self.units:
                 raise ValueError("generated module changed the import closure")
             self.tools.check(units, artifact=artifact, timeout=60)
+            laws.require_generated_source(generated, data)
             costs = []
-            if simplify is not None:
-                from lab_cost import compare_identity
-
-                costs = compare_identity(generated, simplify, units=[fast.ROOT / path for path in units])
-            elif cost_of is not None:
-                from lab_cost import analyze
-
-                costs = analyze(generated, cost_of, units=[fast.ROOT / path for path in units])
-            if generated.read_bytes() != source.encode("utf-8"):
-                raise ValueError("generated source changed during validation")
+            name = simplify if simplify is not None else cost_of
+            if name is not None:
+                analyze = lab_cost.compare_identity if simplify is not None else lab_cost.analyze
+                costs = analyze(generated, name, units=[fast.ROOT / path for path in units])
+                laws.require_generated_source(generated, data)
             self.unchanged()
         except (ValueError, OSError) as exc:
             detail = str(exc).replace(generated.name, "<generated.ouro>")
             raise ValueError(f"generated module: {detail}") from exc
         finally:
-            generated.unlink()
+            generated.unlink(missing_ok=True)
         return source, costs
 
     def tables(self, body: str, labels: list[str], samples: int) -> list[tuple[tuple[int, ...], ...]]:
@@ -86,9 +85,6 @@ class Module:
 
 
 def identity_candidate(module: Module, name: str) -> tuple[str, str]:
-    import ouro_laws as laws
-    from law_terms import functions
-
     signature = functions([fast.ROOT / unit for unit in module.units], [name])
     fn = signature[0]
     if fn.result != laws.LIST or name in {"xs", "ys"} or name.startswith("ouro_laws_"):
@@ -176,10 +172,8 @@ def execute(module: Module, args: argparse.Namespace) -> tuple[int, list[str]]:
     if args.mode == "why":
         return diagnose(module, args)
     if args.mode == "cost":
-        from lab_cost import analyze
-
         module.tools.check(module.units, timeout=60)
-        lines = analyze(module.path, args.name, units=[fast.ROOT / path for path in module.units])
+        lines = lab_cost.analyze(module.path, args.name, units=[fast.ROOT / path for path in module.units])
         module.unchanged()
         return 0, lines
     if args.mode == "simplify":

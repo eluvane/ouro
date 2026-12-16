@@ -1,0 +1,331 @@
+import "../../tools/clippy/semantic_registry.ouro", "proof_spans.ouro",
+  "../../std/listx.ouro";
+import "nat_paths_subject.ouro" as Subject;
+
+-- A value is max(0, parameter - offset). Bounds include the lower end and
+-- exclude the upper end. A missing upper end leaves the parameter unbounded.
+private inductive NpValue : Type := | NpValueOf : Nat -> Nat -> NpValue;
+private def NpScope : Type := List (Pair Nat NpValue);
+private inductive NpBounds : Type := | NpBoundsOf : Nat -> Maybe Nat -> NpBounds;
+private inductive NpCut : Type := | NpCutOf : Nat -> Nat -> Bool -> NpCut;
+private inductive NpBinary : Type := | NpBinaryOf : Nat -> Expr -> Expr -> NpBinary;
+private inductive NpBranches : Type :=
+  | NpBranchesOf : NpCut -> Expr -> NpScope -> Expr -> NpScope -> NpBranches;
+private inductive NpPattern : Type :=
+  | NpTrue : NpPattern | NpFalse : NpPattern | NpZero : NpPattern | NpSucc : Nat -> NpPattern;
+private inductive NpVerdict : Type :=
+  | NpFixed : Bool -> NpVerdict | NpBoth : NpVerdict
+  | NpUnreachable : NpVerdict | NpUnknown : NpVerdict;
+
+private def np_lookup (scope : NpScope) (name : Nat) : Maybe NpValue :=
+    lookup Nat NpValue eq_nat name scope;
+
+private def np_bind (scope : NpScope) (name : Nat) (value : NpValue) : NpScope :=
+    Cons (Pair Nat NpValue) (MkPair Nat NpValue name value) scope;
+
+private def np_family (unit : ClippySemanticUnit) (name : Nat) (expected : String) : Bool :=
+    if let Just decl := cm_global_decl unit name then
+      let intern : InternState := cm_intern unit in
+      eq_nat (sc_decl_kind decl) 2 && cm_decl_visible (cm_entry unit) decl (cm_units unit)
+        && prim_string_eq (cm_string intern (sc_decl_module decl)) "std/types.ouro"
+        && prim_string_eq (cm_name intern (sc_decl_name decl)) expected
+        && (if let ESort level := proof_expr_core (sc_decl_type decl) then eq_nat level 0 else False)
+    else False;
+
+private def np_nat_type (unit : ClippySemanticUnit) (scope : NpScope) (term : Expr) : Bool :=
+    if let EVar name := proof_expr_core term then
+      if let Just _ := np_lookup scope name then False else np_family unit name "Nat"
+    else False;
+
+private def np_signature (unit : ClippySemanticUnit) (api : CmApi) : Bool :=
+    let contract : CmContract := cm_api_contract api in
+    let role : Nat := cm_contract_role contract in
+    let decl : ScDecl := cm_api_decl api in
+    if cm_contract_pure contract && eq_nat (cm_api_arity api) 2 && eq_nat (sc_decl_kind decl) 0
+        && elem Nat eq_nat role [26,28,32] then
+      if let EPi first _ rest := proof_expr_core (sc_decl_type decl) then
+        if let EPi second _ result := proof_expr_core rest then
+          if let EVar family := proof_expr_core result then
+            notb (orb (eq_nat family first) (eq_nat family second))
+              && np_family unit family (if eq_nat role 28 then "Nat" else "Bool")
+          else False
+        else False
+      else False
+    else False;
+
+private def np_binary (unit : ClippySemanticUnit) (apis : CmApiIndex) (scope : NpScope)
+    (term : Expr) : Maybe NpBinary :=
+    let absent : Maybe NpBinary := Nothing NpBinary in
+    if let EApp first right := proof_expr_core term then
+      if let EApp head left := proof_expr_core first then
+        if let EVar name := proof_expr_core head then
+          if let Just _ := np_lookup scope name then absent
+          else if let Just api := cm_api_lookup_global unit name apis then
+            if np_signature unit api then
+              Just NpBinary (NpBinaryOf (cm_contract_role (cm_api_contract api)) left right)
+            else absent
+          else absent
+        else absent
+      else absent
+    else absent;
+
+private def np_limit : Nat := mul 64 64;
+
+private def np_value (binary : Expr -> Maybe NpBinary) (scope : NpScope)
+    : Nat -> Expr -> Maybe NpValue :=
+  fix go (fuel : Nat) (term : Expr) : Maybe NpValue :=
+    if let S left := fuel then
+      if let EVar name := proof_expr_core term then np_lookup scope name
+      else if let Just call := binary term then
+        let (NpBinaryOf role source number) := call in
+        if eq_nat role 28 then
+          if let ENat offset := proof_expr_core number then
+            if leb_nat offset np_limit then
+              if let Just old := go left source then
+                let (NpValueOf identity delta) := old in
+                let total : Nat := add delta offset in
+                if leb_nat total np_limit then Just NpValue (NpValueOf identity total) else Nothing NpValue
+              else Nothing NpValue
+            else Nothing NpValue
+          else Nothing NpValue
+        else Nothing NpValue
+      else Nothing NpValue
+    else Nothing NpValue;
+
+private def np_threshold (role : Nat) (literal_left : Bool) (literal : Nat) (value : NpValue)
+    : Maybe NpCut :=
+    let (NpValueOf identity delta) := value in
+    if leb_nat literal np_limit then
+      let inclusive : Bool := eq_nat role 32 in
+      let next : Bool := if literal_left then notb inclusive else inclusive in
+      let cut : Nat := if next then S literal else literal in
+      -- Saturation keeps x - delta < 0 false for every x, including x < delta.
+      let shifted : Nat := if eq_nat cut 0 then 0 else add delta cut in
+      if leb_nat shifted np_limit then Just NpCut (NpCutOf identity shifted (notb literal_left))
+      else Nothing NpCut
+    else Nothing NpCut;
+
+private def np_compare (binary : Expr -> Maybe NpBinary) (scope : NpScope) (term : Expr) : Maybe NpCut :=
+    if let Just call := binary term then
+      let (NpBinaryOf role left right) := call in
+      if orb (eq_nat role 26) (eq_nat role 32) then
+        if let ENat bound := proof_expr_core right then
+          maybe_bind NpValue NpCut (np_value binary scope 8 left) (np_threshold role False bound)
+        else if let ENat bound := proof_expr_core left then
+          maybe_bind NpValue NpCut (np_value binary scope 8 right) (np_threshold role True bound)
+        else Nothing NpCut
+      else Nothing NpCut
+    else Nothing NpCut;
+
+private def np_intersect (range : NpBounds) (cut : Nat) (below : Bool) : Maybe NpBounds :=
+    let (NpBoundsOf low high) := range in
+    let first : Nat := if below then low else maxNat low cut in
+    let past : Maybe Nat := if below then Just Nat (maybe Nat Nat cut (minNat cut) high) else high in
+    if maybe Nat Bool True (ltb_nat first) past then Just NpBounds (NpBoundsOf first past)
+    else Nothing NpBounds;
+
+private def np_pattern (unit : ClippySemanticUnit) (apis : CmApiIndex) (pattern : List Nat)
+    : Maybe NpPattern :=
+    let absent : Maybe NpPattern := Nothing NpPattern in
+    if let Cons name fields := pattern then
+      if let Just api := cm_api_lookup_global unit name apis then
+        let (ScDeclOf resolved owner kind parent _ _ _) := cm_api_decl api in
+        let intern : InternState := cm_intern unit in
+        if eq_nat kind 3 && prim_string_eq (cm_string intern owner) "std/types.ouro" then
+          let family : String := cm_name intern parent in
+          let ctor : String := cm_name intern resolved in
+          match fields with
+          | Nil => if notb (eq_nat (cm_api_arity api) 0) then absent
+              else if prim_string_eq family "Bool" then
+                let role : Nat := cm_contract_role (cm_api_contract api) in
+                if eq_nat role 38 then Just NpPattern NpTrue
+                else if eq_nat role 39 then Just NpPattern NpFalse else absent
+              else if prim_string_eq family "Nat" && prim_string_eq ctor "Z" then Just NpPattern NpZero
+              else absent
+          | Cons binder rest =>
+              if nullb Nat rest && eq_nat (cm_api_arity api) 1 && prim_string_eq family "Nat"
+                  && prim_string_eq ctor "S" then Just NpPattern (NpSucc binder) else absent
+          end
+        else absent
+      else absent
+    else absent;
+
+private def np_arms (binary : Expr -> Maybe NpBinary) (scope : NpScope) (subject : Expr)
+    (first : NpPattern) (yes : Expr) (second : NpPattern) (no : Expr) : Maybe NpBranches :=
+    let absent : Maybe NpBranches := Nothing NpBranches in
+    if let NpTrue := first then
+      if let NpFalse := second then
+        mapMaybe NpCut NpBranches (fun (cut : NpCut) => NpBranchesOf cut yes scope no scope)
+          (np_compare binary scope subject)
+      else absent
+    else if let NpZero := first then
+      if let NpSucc binder := second then
+        if let Just source := np_value binary scope 8 subject then
+          let (NpValueOf identity delta) := source in
+          if ltb_nat delta np_limit then
+            let next : Nat := S delta in
+            Just NpBranches (NpBranchesOf (NpCutOf identity next True) yes scope no
+              (np_bind scope binder (NpValueOf identity next)))
+          else absent
+        else absent
+      else absent
+    else absent;
+
+private def np_branches (unit : ClippySemanticUnit) (apis : CmApiIndex) (scope : NpScope)
+    (term : Expr) : Maybe NpBranches :=
+    let binary : Expr -> Maybe NpBinary := np_binary unit apis scope in
+    let absent : Maybe NpBranches := Nothing NpBranches in
+    if let EIf cond yes no := term then
+      np_arms binary scope cond NpTrue yes NpFalse no
+    else if let EMatch cond arms := term then
+      if let EBranch pat_a body_a more := proof_expr_core arms then
+        if let EBranch pat_b body_b stop := proof_expr_core more then
+          if let ENoBranch := proof_expr_core stop then
+            if let Just first := np_pattern unit apis pat_a then
+              if let Just second := np_pattern unit apis pat_b then
+                match first with
+                | NpTrue | NpZero => np_arms binary scope cond first body_a second body_b
+                | NpFalse | NpSucc _ => np_arms binary scope cond second body_b first body_a
+                end
+              else absent
+            else absent
+          else absent
+        else absent
+      else absent
+    else absent;
+
+private def NpRanges : Type := List (Pair Nat NpBounds);
+
+private def np_decide (range : NpBounds) (cut : Nat) (below : Bool) : NpVerdict :=
+    if eq_nat cut 0 then NpUnknown
+    else if let Just _ := np_intersect range cut True then
+      if let Just _ := np_intersect range cut False then NpBoth else NpFixed below
+    else NpFixed (notb below);
+
+private def np_walk (unit : ClippySemanticUnit) (apis : CmApiIndex)
+    : Nat -> Expr -> NpScope -> NpRanges -> List Bool -> NpVerdict :=
+  fix go (fuel : Nat) (term : Expr) (scope : NpScope) (ranges : NpRanges) (path : List Bool) : NpVerdict :=
+    if let S left := fuel then
+      let expr : Expr := proof_expr_core term in
+      if let ELet name ann value body := expr then
+        if maybe Expr Bool True (np_nat_type unit scope) ann then
+          if let Just source := np_value (np_binary unit apis scope) scope 8 value then
+            go left body (np_bind scope name source) ranges path
+          else NpUnknown
+        else NpUnknown
+      else if let Just branches := np_branches unit apis scope expr then
+        let (NpBranchesOf test yes yes_scope no no_scope) := branches in
+        let (NpCutOf identity cut below) := test in
+        let range : NpBounds := lookup Nat NpBounds eq_nat identity ranges ?? NpBoundsOf 0 (Nothing Nat) in
+        match path with
+        | Nil => np_decide range cut below
+        | Cons choice rest =>
+            if let Just narrowed := np_intersect range cut (if choice then below else notb below) then
+              go left (if choice then yes else no) (if choice then yes_scope else no_scope)
+                (Cons (Pair Nat NpBounds) (MkPair Nat NpBounds identity narrowed) ranges) rest
+            else NpUnreachable
+        end
+      else NpUnknown
+    else NpUnknown;
+
+private def np_query (unit : ClippySemanticUnit) (apis : CmApiIndex) (decl : ScDecl)
+    (fuel_limit : Nat) (path : List Bool) : NpVerdict :=
+    if eq_nat (sc_decl_module decl) (cm_entry unit) && eq_nat (sc_decl_kind decl) 0 then
+      if let Just body := sc_decl_body decl then
+        (fix parameters (fuel : Nat) (ty : Expr) (value : Expr) (scope : NpScope) : NpVerdict :=
+          if let S left := fuel then
+            if let EPi name domain result := proof_expr_core ty then
+              if let ELam binder ann inner := proof_expr_core value then
+                if eq_nat name binder && np_nat_type unit scope domain
+                    && maybe Expr Bool False (np_nat_type unit scope) ann then
+                  -- Each parameter consumes one level. Its ID stays unique along this path.
+                  parameters left result inner (np_bind scope name (NpValueOf fuel 0))
+                else NpUnknown
+              else NpUnknown
+            else if np_nat_type unit scope ty then
+              np_walk unit apis fuel value scope (Nil (Pair Nat NpBounds)) path
+            else NpUnknown
+          else NpUnknown) (minNat fuel_limit 32) (sc_decl_type decl) body (Nil (Pair Nat NpValue))
+      else NpUnknown
+    else NpUnknown;
+
+private def np_same (expected : NpVerdict) (actual : NpVerdict) : Bool := match expected with
+    | NpFixed truth => if let NpFixed got := actual then compiler_bool_equal got truth else False
+    | NpBoth => if let NpBoth := actual then True else False
+    | NpUnreachable => if let NpUnreachable := actual then True else False
+    | NpUnknown => if let NpUnknown := actual then True else False
+    end;
+
+private def np_case (unit : ClippySemanticUnit) (apis : CmApiIndex) (fuel : Nat)
+    (name : String) (edge : List Bool) (expected : NpVerdict) : Bool :=
+    if let Just id := cm_registered_name (cm_intern unit) name then
+      if let Just decl := cm_global_decl unit id then np_same expected (np_query unit apis decl fuel edge)
+      else False
+    else False;
+
+private def np_mutate (name : Nat) (change : CmApi -> CmApi) : CmApiIndex -> CmApiIndex :=
+  fix go (index : CmApiIndex) : CmApiIndex := match index with
+    | CmApiEmpty => CmApiEmpty
+    | CmApiNode api left right => match compareNat name (sc_decl_name (cm_api_decl api)) with
+      | EQ => CmApiNode (change api) left right
+      | LT => CmApiNode api (go left) right
+      | GT => CmApiNode api left (go right)
+      end
+    end;
+
+private def np_weaken_comparison (role_ok : Bool) (pure_ok : Bool) (arity_ok : Bool) (api : CmApi) : CmApi :=
+    let (CmApiOf decl row arity result summary) := api in
+    let (CmContractOf owner name role pure cost policy) := row in
+    CmApiOf decl (CmContractOf owner name (if role_ok then role else 0) (andb pure pure_ok) cost policy)
+      (if arity_ok then arity else S arity) result summary;
+
+private def np_laws_for (unit : ClippySemanticUnit) (apis : CmApiIndex) : List (Pair String Bool) :=
+    let check : String -> List Bool -> NpVerdict -> Bool := np_case unit apis 32 in
+    let mutation (change : CmApi -> CmApi) : Bool :=
+      if let Just name := cm_registered_name (cm_intern unit) "ltb_nat" then
+        np_case unit (np_mutate name change apis)
+          32 "np_bucket_impossible" [True] NpUnknown
+      else False in
+    [ MkPair String Bool "nat-path-alias-and-dominating-lt" (check "np_bucket_impossible" [True] (NpFixed False))
+    , MkPair String Bool "nat-path-alias-admits-both-results" (check "np_bucket_possible" [True] NpBoth)
+    , MkPair String Bool "nat-path-else-includes-boundary" (check "np_bucket_above" [False] (NpFixed True))
+    , MkPair String Bool "nat-path-sub-saturates" (check "np_bucket_difference" [True] (NpFixed True))
+    , MkPair String Bool "nat-path-below-zero-is-unreachable" (check "np_bucket_dead" [True] NpUnreachable)
+    , MkPair String Bool "nat-path-strict-lower-bound" (check "np_bucket_first" [True] (NpFixed False))
+    , MkPair String Bool "nat-path-zero-or-one-boundary" (check "np_bucket_first" [False] (NpFixed True))
+    , MkPair String Bool "nat-path-shadow-has-independent-domain" (check "np_bucket_shadow" [True] NpBoth)
+    , MkPair String Bool "nat-path-blocked-by-unmodelled-call" (check "np_bucket_call" [True] NpUnknown)
+    , MkPair String Bool "nat-path-opaque-function-argument" (check "np_bucket_opaque" [True] NpUnknown)
+    , MkPair String Bool "nat-path-variable-divisor" (check "np_bucket_divisor" [True] NpUnknown)
+    , MkPair String Bool "nat-path-boolean-match-constructor-order" (check "np_bucket_bool" [True] (NpFixed False))
+    , MkPair String Bool "nat-path-zero-constructor" (check "np_bucket_successor" [True] (NpFixed True))
+    , MkPair String Bool "nat-path-successor-binds-predecessor" (check "np_bucket_successor" [False,True] (NpFixed False))
+    , MkPair String Bool "nat-path-no-dominating-test" (check "np_bucket_impossible" [] NpBoth)
+    , MkPair String Bool "nat-path-no-comparison-role" (mutation (np_weaken_comparison False True True))
+    , MkPair String Bool "nat-path-no-purity" (mutation (np_weaken_comparison True False True))
+    , MkPair String Bool "nat-path-mismatched-arity" (mutation (np_weaken_comparison True True False))
+    , MkPair String Bool "nat-path-unknown-comparison-result" (mutation (fun (api : CmApi) =>
+        let (CmApiOf decl row arity result summary) := api in
+        let (ScDeclOf name owner kind parent _ body prim) := decl in
+        let ty : Expr := EPi 0 (ESort 0) (EPi 0 (ESort 0) (ESort 0)) in
+        CmApiOf (ScDeclOf name owner kind parent ty body prim) row arity result summary))
+    , MkPair String Bool "nat-path-exhausted-depth"
+        (np_case unit apis 1 "np_bucket_impossible" [True] NpUnknown)
+    , MkPair String Bool "nat-path-exhausted-literal-budget"
+        (if let Nothing := np_threshold 26 False (S np_limit) (NpValueOf 1 0) then True else False)
+    , MkPair String Bool "nat-path-feasible-source-values"
+        (andb (eq_nat (Subject.np_bucket_possible 1) 2) (eq_nat (Subject.np_bucket_possible 2) 1))
+    ];
+
+def nat_path_laws : IO (List (Pair String Bool)) :=
+    let Result : Type := List (Pair String Bool) in
+    let failed (error : QualityInputError) :=
+      [MkPair String Bool (prim_string_concat "nat-path input: " (quality_input_message error)) False] in
+    match! cm_load_indexed_root False "." "tests/clippy_semantic/nat_paths_subject.ouro" empty_intern cm_cache0 with
+    | Left error => io_pure Result (failed error)
+    | Right root => let (CmIndexedRootOf unit _ _ _) := root in
+        match cm_build_indexed_checked_apis root with
+        | Left error => io_pure Result (failed error)
+        | Right apis => io_pure Result (np_laws_for unit apis)
+        end
+    end;

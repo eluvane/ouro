@@ -18,6 +18,7 @@ usage() {
 	printf '%s\n' "usage:" \
 		"  coil check FILE [fuel]" \
 		"  coil check --fast [--base REF | FILE ...] [--jobs N] [--plan | --watch] [--lint]" \
+		"  coil predict --event pull_request|push|merge_group --base REF [--head REF] [--pr-head REF] [--json] [--probe lint-changed-fast -- FILE]" \
 		"  coil laws FILE [--functions NAME,...] [--depth N] [--max-length N] [--proofs N] [--induct]" \
 		"  coil lab (collections|specialize|ornament|cost|euclid|simplify) ..." \
 		"  coil test --why FILE [--root NAME] [--against FILE | --ask]" \
@@ -60,7 +61,7 @@ suggest_command() {
 			 substr(a, i+2) == substr(b, i+2))
 	}
 	BEGIN {
-		commands = "check laws lab collect eval rebuild analyze lint fmt fix test doc lsp build run cache config clean"
+		commands = "check predict laws lab collect eval rebuild analyze lint fmt fix test doc lsp build run cache config clean"
 		count = split(commands " init add remove install lock update list verify resolve seal pkg doctor help", names)
 		for (n = 1; n <= count; ++n) {
 			if (!one_edit(ENVIRON["COIL_TYPED"], names[n])) continue
@@ -97,7 +98,7 @@ case "$cmd" in
 		shift
 		exec sh "$OURO1" doctor "$@"
 		;;
-	check|laws|lab|collect|eval|rebuild|analyze|lint|fmt|fix|test|doc|lsp|build|run|cache|config|clean)
+	check|predict|laws|lab|collect|eval|rebuild|analyze|lint|fmt|fix|test|doc|lsp|build|run|cache|config|clean)
 		exec sh "$OURO1" "$@"
 		;;
 	*)

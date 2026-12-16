@@ -42,51 +42,19 @@ fi
 mkdir -p "$OUT"
 
 collect() {
-	sh "$ROOT/scripts/ouro1.sh" collect "$1"
-}
-
-run_direct() {
-	file=$1
-	out=$2
-	units=""
-	n=0
-	first=""
-	carriage_return=$(printf '\r')
-	for u in $(collect "$file"); do
-		unit_prefix=""
-		while [ "${u#*"$carriage_return"}" != "$u" ]; do
-			unit_prefix=$unit_prefix${u%%"$carriage_return"*}
-			u=${u#*"$carriage_return"}
-		done
-		u=$unit_prefix$u
-		n=$((n + 1))
-		[ -n "$first" ] || first=$u
-		units="$units --unit $u"
-	done
-	# Same singleton rule as ouro1.sh check: seed compile_units
-	# collapses OURO-LIST-001 to CErr 2. Keep --unit for
-	# effect/perform/handle so rewrite_handlers runs.
-	if [ "$n" -le 1 ] && { [ -z "$first" ] || [ "$first" = "$file" ]; }; then
-		if ! grep -Eq '(^|[[:space:]])(effect|perform|handle)[[:space:]]' "$file"
-		then
-			units=""
-		fi
+	if [ "$mode" = smoke ] && [ "${OURO_PREPARED_COLLECTOR+x}" = x ]; then
+		"$OURO_PREPARED_COLLECTOR" "$1"
+	else
+		sh "$ROOT/scripts/ouro1.sh" collect "$1"
 	fi
-	set +e
-	# Flattened `--unit` argv built above; POSIX sh has no arrays here.
-	# shellcheck disable=SC2086
-	"$DIRECT" check "$file" "$FUEL" $units >"$out" 2>&1
-	echo $? >"$out.st"
-	set -e
 }
 
-run_host() {
-	file=$1
-	out=$2
-	set +e
-	sh "$ROOT/scripts/ouro1.sh" check "$file" "$FUEL" >"$out" 2>&1
-	echo $? >"$out.st"
-	set -e
+run_check() {
+	out=$1
+	shift
+	status=0
+	"$@" >"$out" 2>&1 || status=$?
+	printf '%s\n' "$status" >"$out.st"
 }
 
 finish_suite() {
@@ -103,34 +71,50 @@ finish_suite() {
 rows=0
 fail=0
 
-run_smoke_direct() {
+run_direct() {
 	input=$1
 	log=$2
-	shift 2
-	if [ "${OURO_PREPARED_COLLECTOR+x}" = x ]; then
-		closure=$("$OURO_PREPARED_COLLECTOR" "$input") || return 1
-	else
-		closure=$(collect "$input") || return 1
-	fi
+	stage_log=${3:-}
+	set --
+	closure=$(collect "$input") || { direct_error="collect failed status=$?"; return 1; }
+	direct_error="invalid import closure"
+	[ -n "$closure" ] || return 1
 	unit_count=0
 	last_unit=""
 	carriage_return=$(printf '\r')
 	while IFS= read -r unit; do
 		unit=${unit%"$carriage_return"}
-		[ -n "$unit" ] || continue
+		if [ ! -f "$unit" ]; then
+			direct_error="invalid unit: $unit"
+			return 1
+		fi
 		set -- "$@" --unit "$unit"
 		unit_count=$((unit_count + 1))
 		last_unit=$unit
 	done <<EOF
 $closure
 EOF
-	if [ "$unit_count" -lt 2 ] || [ "$last_unit" != "$input" ]; then
-		printf 'PARITY_FAIL %s invalid import closure\n' "$input" >&2
-		return 1
+	[ "$last_unit" = "$input" ] || return 1
+	[ "$mode" != smoke ] || [ "$unit_count" -ge 2 ] || return 1
+	direct_error="direct check setup failed"
+	# Match ouro1 check for single files. Handlers need the unit rewrite.
+	# The stage comparison always passes the same explicit units to both binaries.
+	if [ "$unit_count" -eq 1 ] && [ -z "$stage_log" ]; then
+		grep -Eq '(^|[[:space:]])(effect|perform|handle)[[:space:]]' "$input" || {
+			[ "$?" -eq 1 ] || return 1
+			set --
+		}
 	fi
-	status=0
-	"$DIRECT" check "$input" "$FUEL" "$@" >"$log" 2>&1 || status=$?
-	printf '%s\n' "$status" >"$log.st"
+	run_check "$log" "$DIRECT" check "$input" "$FUEL" "$@" || return 1
+	if [ -n "$stage_log" ]; then
+		run_check "$stage_log" "$STAGE_BIN" check "$input" "$FUEL" "$@"
+	fi
+}
+
+direct_failure() {
+	printf 'PARITY_FAIL %s %s\n' "$1" "$direct_error" >&2
+	rows=$((rows + 1))
+	fail=$((fail + 1))
 }
 
 compiler_verdict() {
@@ -152,15 +136,14 @@ smoke_case() {
 	fixture=$1
 	expected_status=$2
 	verdict_pattern=$3
-	rows=$((rows + 1))
 	host_log="$OUT/host_$expected_status.txt"
 	direct_log="$OUT/direct_$expected_status.txt"
-	if ! run_smoke_direct "$fixture" "$direct_log"; then
-		printf 'PARITY_FAIL %s direct check setup failed\n' "$fixture" >&2
-		fail=$((fail + 1))
+	if ! run_direct "$fixture" "$direct_log"; then
+		direct_failure "$fixture"
 		return
 	fi
-	run_host "$fixture" "$host_log"
+	rows=$((rows + 1))
+	run_check "$host_log" sh "$ROOT/scripts/ouro1.sh" check "$fixture" "$FUEL"
 	host_status=$(cat "$host_log.st")
 	direct_status=$(cat "$direct_log.st")
 	if [ "$host_status" != "$expected_status" ] || [ "$direct_status" != "$expected_status" ]; then
@@ -226,8 +209,11 @@ cmp_pair() {
 for f in $FILES; do
 	[ -f "$f" ] || { echo "PARITY_FAIL missing $f" >&2; exit 1; }
 	id=$(echo "$f" | tr '/.' '__')
-	run_host "$f" "$OUT/host_$id.txt"
-	run_direct "$f" "$OUT/direct_$id.txt"
+	if ! run_direct "$f" "$OUT/direct_$id.txt"; then
+		direct_failure "$f"
+		continue
+	fi
+	run_check "$OUT/host_$id.txt" sh "$ROOT/scripts/ouro1.sh" check "$f" "$FUEL"
 	cmp_pair "$f" "$OUT/host_$id.txt" "$OUT/direct_$id.txt"
 done
 
@@ -254,19 +240,11 @@ fi
 if [ -n "$STAGE_BIN" ]; then
 	f=samples/examples/nat.ouro
 	id=stage_vs_seed_nat
-	units=""
-	for u in $(collect "$f"); do
-		units="$units --unit $u"
-	done
-	set +e
-	# shellcheck disable=SC2086
-	"$DIRECT" check "$f" "$FUEL" $units >"$OUT/seed_$id.txt" 2>&1
-	echo $? >"$OUT/seed_$id.txt.st"
-	# shellcheck disable=SC2086
-	"$STAGE_BIN" check "$f" "$FUEL" $units >"$OUT/stage_$id.txt" 2>&1
-	echo $? >"$OUT/stage_$id.txt.st"
-	set -e
-	cmp_pair "stage-vs-seed:$f" "$OUT/seed_$id.txt" "$OUT/stage_$id.txt"
+	if run_direct "$f" "$OUT/seed_$id.txt" "$OUT/stage_$id.txt"; then
+		cmp_pair "stage-vs-seed:$f" "$OUT/seed_$id.txt" "$OUT/stage_$id.txt"
+	else
+		direct_failure "stage-vs-seed:$f"
+	fi
 fi
 
 finish_suite

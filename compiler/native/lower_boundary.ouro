@@ -14,7 +14,7 @@ def lower_normalize (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm)
     : Either NativeLowerError CoreTerm :=
     lower_check CoreTerm 0 (check_from_normalize(CoreTerm, normalize_checked_indexed fuel sig term));
 
-def lower_core_equal (fuel : Nat) (name : Nat) (a : CoreTerm) (b : CoreTerm) : Either NativeLowerError Unit :=
+def lower_core_equal (fuel name : Nat) (a : CoreTerm) (b : CoreTerm) : Either NativeLowerError Unit :=
     lower_bind Bool Unit (lower_check Bool name (check_from_normalize(Bool, eqTerm_checked fuel a b)))
       (fun (same : Bool) => lower_require(same, LowerMetadataMismatch name));
 
@@ -23,9 +23,8 @@ def lower_role_key (role : PrimitiveRole) : List (Pair PrimitiveRole (List Nat))
     match keys with | Nil => ([] : List Nat) | Cons pair rest => match pair with | MkPair candidate key =>
       match primitive_role_equal role candidate with | True => key | False => find rest end end end;
 
-def lower_windows_target : List Nat := ([119, 105, 110, 100, 111, 119, 115, 45, 120, 56, 54, 95, 54, 52] : List Nat);
-def lower_kernel_library : List Nat := ([107, 101, 114, 110, 101, 108, 51, 50, 46, 100, 108, 108] : List Nat);
-def lower_exit_symbol : List Nat := ([69, 120, 105, 116, 80, 114, 111, 99, 101, 115, 115] : List Nat);
+def lower_kernel_library : List Nat := b"kernel32.dll";
+def lower_exit_symbol : List Nat := b"ExitProcess";
 
 def lower_rebuild_entry (entry : Entry) : Either NativeLowerError FileItem := match entry with
     | MkEntry id typ body => Right NativeLowerError FileItem (match body with
@@ -40,8 +39,8 @@ def lower_rebuild_entry (entry : Entry) : Either NativeLowerError FileItem := ma
       | PrimitiveIntrinsicBinding primitive _ _ specialization =>
           Right NativeLowerError FileItem (FIntrinsic id typ (primitive_key primitive) specialization)
       | PrimitiveExternBinding external => match external with
-        | CheckedExternOf _ abi dll symbol _ gc => Right NativeLowerError FileItem
-            (FExtern id typ (ExternRequestOf lower_windows_target (primitive_abi_key abi) dll symbol False gc)) end end end;
+        | CheckedExternOf target abi dll symbol _ gc => Right NativeLowerError FileItem
+            (FExtern id typ (ExternRequestOf (primitive_target_key target) (primitive_abi_key abi) dll symbol False gc)) end end end;
 
 def lower_rebuild_items : Nat -> List Entry -> Either NativeLowerError (List FileItem) :=
   fix rebuild (fuel : Nat) (entries : List Entry) : Either NativeLowerError (List FileItem) :=
@@ -56,7 +55,7 @@ def lower_gc_equal (a : PrimitiveGc) (b : PrimitiveGc) : Bool := eqNat(lower_gc_
 def lower_execution_equal (a : PrimitiveExecution) (b : PrimitiveExecution) : Bool :=
     eqNat(lower_execution_code a, lower_execution_code b);
 
-def lower_abi_value_equal (fuel : Nat) (id : Nat) (a : PrimitiveAbiValue) (b : PrimitiveAbiValue)
+def lower_abi_value_equal (fuel id : Nat) (a : PrimitiveAbiValue) (b : PrimitiveAbiValue)
     : Either NativeLowerError Unit := match a, b with
     | PrimitiveAbiWord left, PrimitiveAbiWord right => lower_require(primitive_word_equal left right, LowerMetadataMismatch id)
     | PrimitiveAbiPointer left, PrimitiveAbiPointer right => lower_core_equal fuel id left right
@@ -68,7 +67,7 @@ def lower_abi_value_equal (fuel : Nat) (id : Nat) (a : PrimitiveAbiValue) (b : P
     | PrimitiveAbiFunction _, PrimitiveAbiWord _ => Left NativeLowerError Unit (LowerMetadataMismatch id)
     | PrimitiveAbiFunction _, PrimitiveAbiPointer _ => Left NativeLowerError Unit (LowerMetadataMismatch id) end;
 
-def lower_abi_args_equal (fuel : Nat) (id : Nat)
+def lower_abi_args_equal (fuel id : Nat)
     : List PrimitiveAbiValue -> List PrimitiveAbiValue -> Either NativeLowerError Unit :=
   fix compare (left : List PrimitiveAbiValue) (right : List PrimitiveAbiValue) : Either NativeLowerError Unit :=
     match left, right with | Nil, Nil => Right NativeLowerError Unit MkUnit
@@ -77,7 +76,7 @@ def lower_abi_args_equal (fuel : Nat) (id : Nat)
     | Nil, Cons _ _ => Left NativeLowerError Unit (LowerMetadataMismatch id)
     | Cons _ _, Nil => Left NativeLowerError Unit (LowerMetadataMismatch id) end;
 
-def lower_abi_equal (fuel : Nat) (id : Nat) (a : PrimitiveAbiSignature) (b : PrimitiveAbiSignature)
+def lower_abi_equal (fuel id : Nat) (a : PrimitiveAbiSignature) (b : PrimitiveAbiSignature)
     : Either NativeLowerError Unit :=
     match a, b with | PrimitiveAbiSignatureOf args result, PrimitiveAbiSignatureOf other answer =>
       lower_bind Unit Unit (lower_abi_args_equal fuel id args other) (fun (_ : Unit) =>
@@ -86,14 +85,14 @@ def lower_abi_equal (fuel : Nat) (id : Nat) (a : PrimitiveAbiSignature) (b : Pri
         | Nothing, Just _ => Left NativeLowerError Unit (LowerMetadataMismatch id)
         | Just _, Nothing => Left NativeLowerError Unit (LowerMetadataMismatch id) end) end;
 
-def lower_specialization_equal (fuel : Nat) (id : Nat) (a : Maybe CoreTerm) (b : Maybe CoreTerm)
+def lower_specialization_equal (fuel id : Nat) (a : Maybe CoreTerm) (b : Maybe CoreTerm)
     : Either NativeLowerError Unit :=
     match a, b with | Nothing, Nothing => Right NativeLowerError Unit MkUnit
     | Just left, Just right => lower_core_equal fuel id left right
     | Nothing, Just _ => Left NativeLowerError Unit (LowerMetadataMismatch id)
     | Just _, Nothing => Left NativeLowerError Unit (LowerMetadataMismatch id) end;
 
-def lower_metadata_equal (fuel : Nat) (id : Nat) (a : PrimitiveBinding) (b : PrimitiveBinding)
+def lower_metadata_equal (fuel id : Nat) (a : PrimitiveBinding) (b : PrimitiveBinding)
     : Either NativeLowerError Unit := match a, b with
     | PrimitiveIntrinsicBinding left exec gc specialization, PrimitiveIntrinsicBinding right kind other expected =>
         lower_bind Unit Unit (lower_require (andb (primitive_id_equal left right)
@@ -108,7 +107,7 @@ def lower_metadata_equal (fuel : Nat) (id : Nat) (a : PrimitiveBinding) (b : Pri
     | PrimitiveIntrinsicBinding _ _ _ _, PrimitiveExternBinding _ => Left NativeLowerError Unit (LowerMetadataMismatch id)
     | PrimitiveExternBinding _, PrimitiveIntrinsicBinding _ _ _ _ => Left NativeLowerError Unit (LowerMetadataMismatch id) end;
 
-def lower_core_list_equal (fuel : Nat) (id : Nat) : List CoreTerm -> List CoreTerm -> Either NativeLowerError Unit :=
+def lower_core_list_equal (fuel id : Nat) : List CoreTerm -> List CoreTerm -> Either NativeLowerError Unit :=
   fix compare (left : List CoreTerm) (right : List CoreTerm) : Either NativeLowerError Unit :=
     match left, right with | Nil, Nil => Right NativeLowerError Unit MkUnit
     | Cons a rest, Cons b more => lower_bind(Unit, Unit, lower_core_equal fuel id a b, fun (_ : Unit) => compare rest more)
@@ -127,14 +126,14 @@ def lower_role_equal (fuel : Nat) (a : PrimitiveRoleBinding) (b : PrimitiveRoleB
 -- Ordinary terms were supplied unchanged to exact replay. These comparisons
 -- additionally prevent an externally constructed binding from lying about ABI,
 -- GC behavior, primitive execution class, or the checked representation role.
-def lower_optional_metadata (fuel : Nat) (id : Nat) (a : Maybe PrimitiveBinding) (b : Maybe PrimitiveBinding)
+def lower_optional_metadata (fuel id : Nat) (a : Maybe PrimitiveBinding) (b : Maybe PrimitiveBinding)
     : Either NativeLowerError Unit :=
     match a, b with | Nothing, Nothing => Right NativeLowerError Unit MkUnit
     | Just left, Just right => lower_metadata_equal fuel id left right
     | Nothing, Just _ => Left NativeLowerError Unit (LowerMetadataMismatch id)
     | Just _, Nothing => Left NativeLowerError Unit (LowerMetadataMismatch id) end;
 
-def lower_optional_role (fuel : Nat) (id : Nat) (a : Maybe PrimitiveRoleBinding) (b : Maybe PrimitiveRoleBinding)
+def lower_optional_role (fuel id : Nat) (a : Maybe PrimitiveRoleBinding) (b : Maybe PrimitiveRoleBinding)
     : Either NativeLowerError Unit :=
     match a, b with | Nothing, Nothing => Right NativeLowerError Unit MkUnit
     | Just left, Just right => lower_role_equal fuel left right

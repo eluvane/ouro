@@ -322,6 +322,25 @@ def test_seal_parse() -> None:
 
     ouro_seal.self_check()
     manifest = Path("Ouro.seal")
+    for header in ("seal 001 -- version", "seal   1", "\tseal \t1 # version"):
+        assert ouro_seal.parse_seal_text(header + "\n", manifest) == (1, {})
+    invalid_digits = "seal version must contain only ASCII digits"
+    invalid_header = "first line must be `seal 1`"
+    for header, diagnostic in (
+        ("seal\t1", invalid_header),
+        ("seal\t 1", invalid_header),
+        ("seal +1", invalid_digits),
+        ("seal -1", invalid_digits),
+        ("seal 0_1", invalid_digits),
+        ("seal \uff11", invalid_digits),
+        ("seal 002", "unsupported seal version 2"),
+    ):
+        try:
+            ouro_seal.parse_seal_text(f"# project\n{header}\n", manifest)
+        except SystemExit as error:
+            assert str(error) == f"CONFIG: {manifest}:2: {diagnostic}", error
+        else:
+            raise AssertionError(f"invalid seal header accepted: {header!r}")
     longest = "a." + "x" * 126
     source = f'''seal 1
 deps {{
@@ -6191,6 +6210,8 @@ def test_collected_unit_arguments(tmp: Path) -> None:
     assert forwarded[1:] == ["2000", *expected], forwarded
     result, forwarded = invoke("check", [entry])
     assert result.returncode == 0 and forwarded == ["check", entry, "16000"], (result, forwarded)
+    result, forwarded = invoke("collect", [entry])
+    assert (result.returncode, result.stdout, result.stderr, forwarded) == (0, entry + "\n", "", None), (result, forwarded)
     result, forwarded = invoke("check", [])
     assert result.returncode == 1 and "empty source closure" in result.stderr and forwarded is None, result
     (repo / "neighbor.ouro").write_bytes(b"another root\n")
@@ -6825,13 +6846,13 @@ def test_memory_case_requires_current_watch_report(tmp: Path) -> None:
     json_path.write_text(json.dumps(previous_report), encoding="utf-8")
     md_path.write_text("previous report", encoding="utf-8")
 
-    def measure(json_text: str | None, markdown: str | None = None) -> dict:
+    def measure(json_text: str | None, markdown: str | None = None, *, watcher_rc: int = 1) -> dict:
         def watch(argv, **_kwargs):
             if json_text is not None:
                 Path(argv[argv.index("--json") + 1]).write_text(json_text, encoding="utf-8")
             if markdown is not None:
                 Path(argv[argv.index("--markdown") + 1]).write_text(markdown, encoding="utf-8")
-            return subprocess.CompletedProcess(argv, 1)
+            return subprocess.CompletedProcess(argv, watcher_rc)
 
         with patch.object(memory.subprocess, "run", side_effect=watch):
             return memory.run_case(case, out=out, budgets=budgets, sample_interval=0.05)
@@ -6851,13 +6872,29 @@ def test_memory_case_requires_current_watch_report(tmp: Path) -> None:
         assert result["suite_status"] == "fail" and result["memory_budget_met"] is False
         assert reason in result["measurement"]["note"]
 
+    result = measure(json.dumps(previous_report), "current report", watcher_rc=0)
+    assert result["suite_status"] == "pass" and result["returncode"] == 0
+    result = measure(json.dumps(previous_report), "current report", watcher_rc=1)
+    assert result["suite_status"] == "fail" and result["memory_budget_met"] is False
+    assert "memory_watch exited" in result["measurement"]["note"]
+
+    over_budget = {**previous_report, "peak_rss_kb": 129, "budget_status": "fail"}
+    result = measure(json.dumps(over_budget), "current report")
+    assert result["suite_status"] == "fail" and result["peak_rss_kb"] == 129
+
     current_report = {**previous_report, "returncode": 1, "budget_status": "fail"}
     result = measure(json.dumps(current_report), "current report")
     assert result["suite_status"] == "pass" and result["returncode"] == 1
     assert md_path.read_text(encoding="utf-8") == "current report"
 
+    result = measure(json.dumps(current_report))
+    assert result["suite_status"] == "fail" and md_path.name in result["measurement"]["note"]
+
+    result = measure(json.dumps({**current_report, "peak_rss_kb": 0}), "current report")
+    assert result["suite_status"] == "fail" and result["memory_budget_met"] is False
+
     terminated_report = {**current_report, "measurement": {"terminated_for_budget": True}}
-    result = measure(json.dumps(terminated_report))
+    result = measure(json.dumps(terminated_report), "current report")
     assert result["suite_status"] == "fail" and result["memory_budget_met"] is False
 
 

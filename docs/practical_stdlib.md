@@ -45,6 +45,9 @@ supplies the current image-path query.
 `std/utf8_scalar.ouro` provides `utf8_scalar_checked` for a scalar-to-UTF-8
 conversion that rejects surrogates and out-of-range values. Its
 `utf8_scalar_bytes` encoder requires an already validated scalar.
+`utf8_prefix_width first second` returns 1 for ASCII, 0 for an invalid prefix,
+or the expected width of a multibyte sequence (2 to 4 bytes). Callers must
+check that each remaining byte is present and in the range 128 to 191.
 
 `std/natx.ouro` provides `eq_nat_list` for elementwise equality of `List Nat`.
 It stops at the first unequal element.

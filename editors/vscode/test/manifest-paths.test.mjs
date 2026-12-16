@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { lstat, readFile } from "node:fs/promises";
 // biome-ignore lint/correctness/noNodejsModules: This test uses the built-in Node test runner.
 import { test } from "node:test";
+import { compilerKeywords } from "../../../tests/compiler-keywords.mjs";
 
 const extensionRoot = new URL("../", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("package.json", extensionRoot), "utf8"));
@@ -48,7 +49,7 @@ test("the TextMate grammar paths are files", async () => {
 
 test("the grammar matches fold headers, comparison operators and signed literals", async () => {
 	const { repository } = await ouroGrammar();
-	const symbols = ["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "..", "..=", "<-", "->", "=>", "|>", "&&", "||", "|"];
+	const symbols = ["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "..", "..=", "<-", "->", "=>", "|>", "&&", "||", "??", "|"];
 	assert.deepEqual(symbols.join(" ").match(new RegExp(repository.operator.match, "gu")), symbols);
 	const control = repository.keyword.patterns
 		.filter((rule) => rule.name === "keyword.control.ouro")
@@ -65,6 +66,42 @@ test("the grammar matches fold headers, comparison operators and signed literals
 	assert.deepEqual("x-25; f -25; x*-0.25; 0..=2; -0xFF; x-0b10_01".match(new RegExp(repository.number.match, "gu")), [
 		"25", "-25", "-0.25", "0", "2", "-0xFF", "0b10_01",
 	]);
+});
+
+test("the grammar covers the compiler keyword table and contextual forms", async () => {
+	const { repository, patterns } = await ouroGrammar();
+	const rules = repository.keyword.patterns.map(({ match }) => new RegExp(match, "uy"));
+	function wordAt(source, index = 0) {
+		for (const rule of rules) {
+			rule.lastIndex = index;
+			const match = rule.exec(source);
+			if (match) {
+				return match[0];
+			}
+		}
+		return null;
+	}
+	const qualifier = "Module.";
+	for (const word of compilerKeywords) {
+		assert.equal(wordAt(word), word);
+		assert.equal(wordAt(`${word}'`), null, word);
+		assert.equal(wordAt(qualifier + word, qualifier.length), null, word);
+	}
+	for (const [source, expected] of [
+		["open Alias in value", "open"],
+		["static def table", "static"], ["static deficit", null], ["static : Nat", null],
+		["for row in rows", "for"], ["for row instead", null], ["let? (Left, Right)", "let?"],
+		["let??", "let"], ["match! action", "match!"], ["let! result", "let!"],
+	]) {
+		assert.equal(wordAt(source), expected, source);
+	}
+	assert.deepEqual(new RegExp(repository.declaration.match, "u").exec("private static def table").slice(1),
+		["private", "static", "def", "table"]);
+	const imported = new RegExp(repository.import.match, "u").exec('import r#"pkg "part".ouro"# as Names exposing (first)');
+	assert.deepEqual(imported.slice(1), ["import", 'r#"pkg "part".ouro"#', "as", "Names", "exposing"]);
+	const priority = patterns.map(({ include }) => include);
+	assert.ok(priority.indexOf("#operator") >= 0 && priority.indexOf("#operator") < priority.indexOf("#hole"));
+	assert.equal(new RegExp(repository.hole.match, "u").exec("?if")[0], "?if");
 });
 
 test("string and character escapes follow the compiler's Unicode scalar boundaries", async () => {

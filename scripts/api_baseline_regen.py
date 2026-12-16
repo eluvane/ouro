@@ -44,9 +44,16 @@ def header_text(tokens: Sequence[Token]) -> str:
     return " ".join("".join(parts).split())
 
 
+def static_def_at(tokens: Sequence[Token], index: int) -> bool:
+    # Without a semicolon, static can be the last operand of the preceding definition.
+    return (tokens[index].value == "static" and index + 1 < len(tokens) and tokens[index + 1].value == "def"
+            and (index == 0 or tokens[index - 1].value in {";", "private"}))
+
+
 def signature_at(tokens: Sequence[Token], start: int, path: str) -> tuple[str, int]:
+    name_index = start + (2 if static_def_at(tokens, start) else 1)
     closing: list[str] = []
-    for index in range(start + 1, len(tokens)):
+    for index in range(name_index, len(tokens)):
         token = tokens[index]
         if token.value in DECLARATIONS:
             break
@@ -176,14 +183,17 @@ def rows_for(path: Path) -> list[tuple[str, str, str, str]]:
     except ValueError as error:
         raise ValueError(f"{relative}: {error}") from error
     for index, token in enumerate(tokens):
-        if token.value not in {"def", "record"} or (index and tokens[index - 1].value == "private"):
+        if token.value not in {"def", "record"}:
+            continue
+        start = index - 1 if index and static_def_at(tokens, index - 1) else index
+        if start and tokens[start - 1].value == "private":
             continue
         if token.value == "record":
             entries = record_signatures(tokens, index, relative)
         else:
             if index + 1 >= len(tokens) or not IDENT.fullmatch(tokens[index + 1].value):
                 raise ValueError(f"{relative}:{token.line}: missing API definition name")
-            signature, _ = signature_at(tokens, index, relative)
+            signature, _ = signature_at(tokens, start, relative)
             entries = [(tokens[index + 1].value, signature)]
         for name, signature in entries:
             rows.append((relative, name, f"{hash_text(signature):x}", signature))

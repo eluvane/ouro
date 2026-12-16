@@ -21,6 +21,14 @@ def mir_test_one (instruction : MirInstruction) : MirProgram := mir_test_ops ([i
 
 private def mir_test_sparse_id : Nat := add (pow_nat 2 80) 10;
 
+private def mir_test_target_chain (jumps : Nat) (finish : MirTerminator) : MirProgram :=
+    mir_test_blocks ((fix build (remaining : Nat) (id : Nat) : List MirBlock :=
+      match remaining with | Z => [MirBlockDef id [] finish]
+      | S rest =>
+        let target : Nat := match rest with | Z => mir_test_sparse_id | S _ => S id end in
+        Cons MirBlock (MirBlockDef id [] (MirJump target)) (build rest target)
+      end) jumps 0);
+
 private def mir_test_sparse_locals : List MirLocal :=
     [MirLocalDef 10 MirU32, MirLocalDef (S mir_test_sparse_id) MirU8, MirLocalDef mir_test_sparse_id MirU32];
 
@@ -276,6 +284,12 @@ def mir_validation_tests : List Test :=
            MirLocalDef 10 MirU32, MirLocalDef 10 MirU8] 20 [] mir_test_sparse_id),
       mir_test_bad "MIR unknown jump target" (MirUnknownBlock 99) (mir_test_blocks
         ([MirBlockDef(0, [] : List MirInstruction, MirJump 99)] : List MirBlock)),
+      mir_test_bad "MIR checks the first missing branch target before the condition at 32 blocks" (MirUnknownBlock 97)
+        (mir_test_target_chain 31 (MirBranch (MirUse 98) 97 96)),
+      mir_test_bad "MIR indexed targets retain the first branch error at 33 blocks" (MirUnknownBlock 97)
+        (mir_test_target_chain 32 (MirBranch (MirUse 98) 97 96)),
+      mir_test_accept "MIR indexed targets keep a wide block ID and a backedge"
+        (mir_test_target_chain 32 (MirBranch (mir_fixture_nat MirU8 1) 0 mir_test_sparse_id)),
       mir_test_bad "MIR duplicate block ID" (MirDuplicateBlock 0) (mir_test_blocks
         ([MirBlockDef 0 ([] : List MirInstruction) MirTrap, MirBlockDef 0 ([] : List MirInstruction) MirTrap] : List MirBlock)),
       mir_test_bad "MIR unreachable block is explicit" (MirUnreachableBlock 9) (mir_test_blocks

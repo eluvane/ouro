@@ -44,11 +44,11 @@ private inductive ParallelU32Input : Type :=
 private def parallel_u32_error (error : ParallelU32Error) : Runtime ParallelU32Result :=
     runtime_pure ParallelU32Result (Left ParallelU32Error ParallelU32Totals error);
 
-private def parallel_u32_zero (status : U32) : Bool := u32_equal status (u32_sub status status);
+private def parallel_u32_zero (status : U32) : Bool := u32_equal status (u32_literal 0);
 
 private def parallel_u32_null (pointer : RawPtr U8) : Runtime Bool :=
     do let! bits := raw_to_bits U8 pointer;
-       runtime_pure Bool (usize_equal bits (usize_sub bits bits));
+       runtime_pure Bool (usize_equal bits (usize_literal 0));
 
 private def parallel_u32_require (success : Bool) (phase : Nat) (one : USize) : Runtime Unit :=
     if success then runtime_pure Unit MkUnit
@@ -73,7 +73,7 @@ private def parallel_u32_with_heap (worker : ParallelU32Worker) (input : Paralle
     (body : RawPtr U8 -> Runtime ParallelU32Result) : Runtime ParallelU32Result :=
     let header : USize := parallel_thread_descriptor_bytes one in
     let payload : USize := match input with
-      | ParallelU32Transfer _ bytes => bytes | ParallelU32Share _ _ => usize_sub one one end in
+      | ParallelU32Transfer _ bytes => bytes | ParallelU32Share _ _ => usize_literal 0 end in
     let capacity : USize := usize_add header payload in
     if usize_less capacity payload then parallel_u32_error (ParallelU32InvalidExtent worker)
     else do let! heap := raw_heap_create one;
@@ -101,8 +101,8 @@ private def parallel_u32_copy_step (source : String) (target : RawPtr U8) (bytes
 
 private def parallel_u32_copy (source : String) (target : RawPtr U8) (bytes : USize)
     (one : USize) (more : U8) : Runtime Bool :=
-    do let! copied := runtime_loop USize (usize_sub one one)
-         (fun (offset : USize) => runtime_pure U8 (if usize_less offset bytes then more else u8_sub more more))
+    do let! copied := runtime_loop USize (usize_literal 0)
+         (fun (offset : USize) => runtime_pure U8 (if usize_less offset bytes then more else u8_literal 0))
          (parallel_u32_copy_step source target bytes one);
        runtime_pure Bool (usize_equal copied bytes);
 
@@ -111,7 +111,7 @@ private def parallel_u32_describe (descriptor : RawPtr U8) (source : RawPtr U8) 
     do let! ready_bits := raw_to_bits U8 ready;
        let! hold_bits := raw_to_bits U8 hold;
        let! source_bits := raw_to_bits U8 source;
-       raw_store_size_at descriptor (usize_sub one one) ready_bits;
+       raw_store_size_at descriptor (usize_literal 0) ready_bits;
        raw_store_size_at descriptor (parallel_thread_hold_offset one) hold_bits;
        raw_store_size_at descriptor (parallel_thread_data_offset one) source_bits;
        raw_store_size_at descriptor (parallel_thread_length_offset one) bytes;
@@ -250,14 +250,9 @@ private def parallel_u32_whole (source : String) : Maybe USize :=
 
 private def parallel_u32_with_constants (body : USize -> U8 -> U32 -> Runtime ParallelU32Result)
     : Runtime ParallelU32Result :=
-    match usize_from_nat 1, u8_from_nat 1 with
-    | Just one, Just more => match u32_from_nat (mul 5 (mul 10 (mul 10 10))) with
-      | Just timeout => body one more timeout
-      | Nothing => parallel_u32_error ParallelU32ConstantsFailed end
-    | Just _, Nothing => parallel_u32_error ParallelU32ConstantsFailed
-    | Nothing, Just _ => parallel_u32_error ParallelU32ConstantsFailed
-    | Nothing, Nothing => parallel_u32_error ParallelU32ConstantsFailed
-    end;
+    match u32_from_nat (mul 5 (mul 10 (mul 10 10))) with
+      | Just timeout => body (usize_literal 1) (u8_literal 1) timeout
+      | Nothing => parallel_u32_error ParallelU32ConstantsFailed end;
 
 -- Each worker owns its copy from launch through join. The caller retains both
 -- immutable Strings, and results preserve input order.
@@ -289,7 +284,7 @@ private def parallel_u32_shared_extent (source_bytes : Nat) (range : ParallelU32
 private def parallel_u32_shared_run (source : String) (bytes : USize)
     (first : Pair USize USize) (second : Pair USize USize) (one : USize) (more : U8) (timeout : U32)
     : Runtime ParallelU32Result :=
-    let capacity : USize := if usize_equal bytes (usize_sub one one) then one else bytes in
+    let capacity : USize := if usize_equal bytes (usize_literal 0) then one else bytes in
     do let! snapshot := raw_pages_allocate capacity (raw_times_eight one);
        let! missing := parallel_u32_null snapshot;
        if missing then parallel_u32_error ParallelU32SnapshotFailed

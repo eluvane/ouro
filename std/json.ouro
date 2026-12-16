@@ -45,7 +45,7 @@ private def json_scan_tree (step : Nat -> Nat) (stop : Nat) : Nat -> Nat -> Eith
         end
       end;
 
-private def json_scan_prefix (step : Nat -> Nat) (start : Nat) (fuel : Nat) : Nat := match fuel with
+private def json_scan_prefix (step : Nat -> Nat) (start fuel : Nat) : Nat := match fuel with
     | Z => start
     | S _ => match step start with
       | Z => start
@@ -60,7 +60,7 @@ private def json_scan_prefix (step : Nat -> Nat) (start : Nat) (fuel : Nat) : Na
     end;
 
 def skip_ws : Nat -> String -> Nat -> Nat :=
-    fun (fuel : Nat) => fun (s : String) => fun (i : Nat) =>
+    fun fuel => fun (s : String) => fun (i : Nat) =>
       json_scan_prefix (fun (offset : Nat) => if is_ws (json_ch_at s offset) then 1 else Z) i fuel;
 
 def starts_with_at (s : String) (i : Nat) (pat : List Nat) : Bool :=
@@ -222,13 +222,13 @@ def json_string_join (prefix : List Nat -> List Nat) (result : JsonStringProgres
     end;
 
 def json_string_scan_tree : Nat -> Pair String Nat -> Nat -> Nat -> JsonStringProgress :=
-    fun (depth : Nat) => fun (input : Pair String Nat) => fun (fuel : Nat) => fun (i : Nat) =>
+    fun depth => fun (input : Pair String Nat) => fun (fuel : Nat) => fun (i : Nat) =>
       json_string_progress (JsonScan.json_byte_scan_tree json_unicode_escape False depth input fuel i);
 
 def json_string_scan_depth (fuel : Nat) : Nat := json_scan_depth fuel;
 
 def json_string_scan : Nat -> Pair String Nat -> Nat -> List Nat -> Pair (Maybe String) Nat :=
-    fun (fuel : Nat) => fun (input : Pair String Nat) => fun (i : Nat) => fun (acc : List Nat) =>
+    fun fuel => fun (input : Pair String Nat) => fun (i : Nat) => fun (acc : List Nat) =>
       JsonScan.json_byte_scan_result (rev_append Nat acc)
         (JsonScan.json_byte_scan_tree json_unicode_escape True (json_string_scan_depth fuel) input fuel i);
 
@@ -251,7 +251,7 @@ def json_consume_digits (s : String) (start : Nat) : Nat :=
     json_scan_prefix (fun (offset : Nat) => if json_is_digit (json_ch_at s offset) then 1 else Z)
       start (sub (prim_string_length s) start);
 
-private def json_finish_number (s : String) (start : Nat) (after_mantissa : Nat) (marker : Nat) : ParseR :=
+private def json_finish_number (s : String) (start after_mantissa marker : Nat) : ParseR :=
     if orb(eqNat marker 69, eqNat marker 101) then
       let exponent_start : Nat := add 1 after_mantissa in
       let sign : Nat := json_ch_at s exponent_start in
@@ -310,13 +310,13 @@ def parse_head (fuel : Nat) (s : String) (i0 : Nat) : ParseHead :=
     else if eqNat c ch_lbrack then PHArray i
     else if orb (eqNat c ch_minus) (is_digit c) then PHReady (parse_num s i)
     else if eqNat c 110 then
-      if starts_with_at s i ([110, 117, 108, 108] : List Nat) then PHReady (POk(JNull, add i 4))
+      if starts_with_at s i b"null" then PHReady (POk(JNull, add i 4))
       else PHError i
     else if eqNat c 116 then
-      if starts_with_at s i ([116, 114, 117, 101] : List Nat) then PHReady (POk(JBool True, add i 4))
+      if starts_with_at s i b"true" then PHReady (POk(JBool True, add i 4))
       else PHError i
     else if eqNat c 102 then
-      if starts_with_at s i ([102, 97, 108, 115, 101] : List Nat) then PHReady (POk(JBool False, add i 5))
+      if starts_with_at s i b"false" then PHReady (POk(JBool False, add i 5))
       else PHError i
     else PHError i;
 
@@ -411,29 +411,18 @@ inductive JsonCodecError : Type :=
   | JsonFieldLimit : Nat -> JsonCodecError
   | JsonWorkLimit : Nat -> JsonCodecError;
 
-private def json_between (low : Nat) (byte : Nat) (high : Nat) : Bool :=
-    andb (lebNat low byte) (lebNat byte high);
+private def json_utf8_continuation_at (s : String) (index : Nat) : Bool :=
+    let byte : Nat := json_ch_at s index in
+    andb (lebNat 128 byte) (lebNat byte 191);
 
 private def json_utf8_width (s : String) (index : Nat) : Nat :=
     let first : Nat := json_ch_at s index in
     if ltb_nat first 128 then 1
     else
-      let second : Nat := json_ch_at s (add index 1) in
-      if json_between 194 first 223 then
-        if json_between 128 second 191 then 2 else Z
-      else if json_between 224 first 239 then
-        let low : Nat := if eqNat first 224 then 160 else 128 in
-        let high : Nat := if eqNat first 237 then 159 else 191 in
-        let third : Nat := json_ch_at s (add index 2) in
-        if andb (json_between low second high) (json_between 128 third 191) then 3 else Z
-      else if json_between 240 first 244 then
-        let low : Nat := if eqNat first 240 then 144 else 128 in
-        let high : Nat := if eqNat first 244 then 143 else 191 in
-        let third : Nat := json_ch_at s (add index 2) in
-        let fourth : Nat := json_ch_at s (add index 3) in
-        if andb (json_between low second high)
-            (andb (json_between 128 third 191) (json_between 128 fourth 191)) then 4
-        else Z
+      let width : Nat := utf8_prefix_width first (json_ch_at s (add index 1)) in
+      if lebNat width 2 then width
+      else if json_utf8_continuation_at s (add index 2) then
+        if eqNat width 3 then width else if json_utf8_continuation_at s (add index 3) then width else Z
       else Z;
 
 private def json_invalid_utf8 (s : String) (len : Nat) : Maybe Nat :=
@@ -451,7 +440,7 @@ private def json_check_unique_key (key : String) (offset : Nat)
         else check rest (sub work_left cost)
       end;
 
-private def json_check_token_size (string_bytes : Nat) (number_bytes : Nat)
+private def json_check_token_size (string_bytes number_bytes : Nat)
     (value : Json) (offset : Nat) : Maybe JsonCodecError := match value with
     | JStr text =>
       if ltb_nat string_bytes (prim_string_length text) then Just JsonCodecError (JsonStringLimit offset)
@@ -467,13 +456,13 @@ private inductive JsonDecoded : Type :=
 
 private def JsonParsed : Type := Either JsonCodecError JsonDecoded;
 
-private def json_codec_parsed (value : Json) (offset : Nat) (nodes_left : Nat) (work_left : Nat)
+private def json_codec_parsed (value : Json) (offset nodes_left work_left : Nat)
     : JsonParsed := Right JsonCodecError JsonDecoded (MkJsonDecoded value offset nodes_left work_left);
 
 private def json_codec_parse_error (error : JsonCodecError) : JsonParsed :=
     Left JsonCodecError JsonDecoded error;
 
-private def json_parse_bounded (input : String) (len : Nat) (string_bytes : Nat)
+private def json_parse_bounded (input : String) (len string_bytes : Nat)
     (number_bytes : Nat) (fields : Nat) : Nat -> Nat -> Nat -> Nat -> JsonParsed :=
     fix parse (depth : Nat) (start : Nat) (nodes : Nat) (work : Nat) : JsonParsed :=
       let offset : Nat := skip_ws len input start in
@@ -583,7 +572,7 @@ private def JsonPrinted : Type := Either JsonCodecError JsonPrintCursor;
 private def json_codec_print_error (error : JsonCodecError) : JsonPrinted :=
     Left JsonCodecError JsonPrintCursor error;
 
-private def json_codec_printed (offset : Nat) (nodes_left : Nat) (work_left : Nat)
+private def json_codec_printed (offset nodes_left work_left : Nat)
     (parts : JsonPrintParts) : JsonPrinted :=
     Right JsonCodecError JsonPrintCursor (MkJsonPrintCursor offset nodes_left work_left parts);
 
@@ -596,7 +585,7 @@ private def json_emit (max_bytes : Nat) (cursor : JsonPrintCursor) (fragment : S
     else if ltb_nat work_left fragment_bytes then json_codec_print_error (JsonWorkLimit (add offset work_left))
     else json_codec_printed end_offset nodes_left (sub work_left fragment_bytes) (json_print_push parts fragment);
 
-private def json_escape_slice (input : String) (start : Nat) (size : Nat) : String :=
+private def json_escape_slice (input : String) (start size : Nat) : String :=
     prim_string_of_char_codes (esc_codes (prim_string_to_char_codes (prim_string_slice input start size)));
 
 private def json_escape_checked_string (input : String) (len : Nat) : String :=
@@ -611,7 +600,7 @@ private def json_escape_checked_string (input : String) (len : Nat) : String :=
         end) (json_scan_depth len) Z len in
     prim_string_concat "\"" (prim_string_concat escaped "\"");
 
-private def json_emit_token (bytes : Nat) (string_bytes : Nat) (number_bytes : Nat)
+private def json_emit_token (bytes string_bytes number_bytes : Nat)
     (cursor : JsonPrintCursor) (value : Json) (text : String) (quoted : Bool) : JsonPrinted :=
     let (MkJsonPrintCursor offset _ work _) := cursor in
     match json_check_token_size string_bytes number_bytes value offset with
@@ -631,7 +620,7 @@ private def json_emit_token (bytes : Nat) (string_bytes : Nat) (number_bytes : N
       else json_codec_print_error (JsonInvalidNumber offset)
     end;
 
-private def json_print_bounded (bytes : Nat) (string_bytes : Nat) (number_bytes : Nat)
+private def json_print_bounded (bytes string_bytes number_bytes : Nat)
     (fields : Nat) : Nat -> JsonPrintCursor -> Json -> JsonPrinted :=
     fix render (depth : Nat) (cursor : JsonPrintCursor) (value : Json) : JsonPrinted :=
       let (MkJsonPrintCursor offset nodes work parts) := cursor in

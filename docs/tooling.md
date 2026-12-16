@@ -140,6 +140,59 @@ failure. A root can stop at its first blocking error. Run the relevant
 [CI checks](ci.md#validation-matrix) for execution, generated artifacts,
 bootstrap and platform behavior.
 
+### Preview CI before pushing
+
+Run `coil predict` in the checkout to inspect the [hosted job selection](ci.md#hosted-workflows).
+In PowerShell use `python -B scripts/ci_predict.py` with the same options.
+The preview assumes the workflow is triggered. Push and pull request events
+in this workflow target `main` or `master`. A push to a feature branch alone
+does not trigger this workflow.
+
+```sh
+sh scripts/coil.sh predict --event push --base origin/main --head HEAD
+sh scripts/coil.sh predict --event pull_request --base origin/main --worktree
+sh scripts/coil.sh predict --event pull_request --base "$BASE" --pr-head "$SOURCE" --head HEAD --json
+sh scripts/coil.sh predict --event merge_group --base "$GROUP_BASE" --head HEAD --impact
+```
+
+For push use the previous ref value as the base. For a PR check out the
+tested merge, pass its first parent as `--base` and its source parent as
+`--pr-head`. Without `--head` a PR preview estimates from the source checkout.
+For a merge group use the group base and the checked-out group head.
+All revisions must be available locally.
+
+The default diff compares commits. The JSON report lists staged, unstaged
+and untracked paths separately. A dirty checkout can change policy or import
+resolution, so this preview is approximate. Use `--worktree` to estimate
+selection for current files, including untracked files and deletions.
+It cannot reproduce the hosted text-only documentation shortcut.
+`--impact` also traces quoted imports in the base and working tree for
+production roots under `compiler/`, `std/`, `runtime/` and `tools/`.
+These additional roots do not change the hosted lint command.
+
+Planning runs no builds or CI jobs. Each invocation recomputes the selection.
+The JSON report includes the scoped commands, fixture IDs, workflow owners,
+matrix rows and dependencies. It cannot certify the host compiler or serve
+as a Kernel receipt. A planned job has no execution result.
+
+To check a single selected file in a clean checkout, request a probe.
+
+```sh
+sh scripts/coil.sh predict --event push --base origin/main --head HEAD \
+  --probe lint-changed-fast -- compiler/extract.ouro
+```
+
+Repeat `--probe lint-changed-fast` once per path after `--`. The probe
+requires an installed compiler with current bootstrap evidence and a matching
+lint bundle. It may query the system C compiler version. It never builds
+missing tools. Each file has a 60 second, 1024 MiB and 256 KiB output budget.
+A successful file check leaves the rest of the job unverified.
+
+Exit 0 means the requested preview or probes completed without a reproduced
+failure. Exit 1 means a selected file reproduced a blocking lint diagnostic.
+Exit 2 means the input, selection or requested checks are incomplete.
+Inspect `gaps` in JSON or the error output. A preview never establishes CI success.
+
 ### Experimental law discovery
 
 Use the hosted `laws` command to compare expressions over `List Nat`.

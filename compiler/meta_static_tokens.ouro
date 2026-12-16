@@ -27,6 +27,11 @@ def meta_static_contains (word : List Nat) : List Nat -> Bool :=
   fix search (source : List Nat) : Bool := match source with | Nil => False
     | Cons _ rest => if source_starts word source then True else search rest end;
 
+private def meta_static_for_loop (tail : List Nat) : Bool :=
+    match source_skip_ws tail with | Nil => False | Cons first rest =>
+      if source_is_ident_start first then source_word_at b"in" (source_skip_ws (source_skip_ident rest))
+      else False end;
+
 def meta_static_tokens (source : List Nat) : List MetaStaticToken :=
     (fix go (fuel : Nat) (bytes : List Nat) (position : Nat) (prior : Bool)
         (tokens : List MetaStaticToken) : List MetaStaticToken := match fuel with
@@ -45,7 +50,9 @@ def meta_static_tokens (source : List Nat) : List MetaStaticToken :=
         else
           let read (word tail : List Nat) (ident : Bool) : List MetaStaticToken :=
             let next := add position (length Nat word) in
-            go left tail next ident (Cons MetaStaticToken (MetaStaticTokenOf word position next []) tokens) in
+            let key := if source_bytes_equal word b"for" then
+              if meta_static_for_loop tail then b"#for" else word else word in
+            go left tail next ident (Cons MetaStaticToken (MetaStaticTokenOf key position next []) tokens) in
           if source_is_ident_char byte then
             let (MkPair word tail) := source_take_ident bytes in read word tail True
           else if source_word_at b"#eval" bytes then read b"#eval" (drop Nat 5 bytes) False
@@ -53,6 +60,8 @@ def meta_static_tokens (source : List Nat) : List MetaStaticToken :=
           else if source_starts b":=" bytes then read b":=" (drop Nat 2 bytes) False
           else if source_starts b"=>" bytes then read b"=>" (drop Nat 2 bytes) False
           else if source_starts b"<-" bytes then read b"<-" (drop Nat 2 bytes) False
+          else if source_starts b"||" bytes then read b"||" (drop Nat 2 bytes) False
+          else if source_starts b"|>" bytes then read b"|>" (drop Nat 2 bytes) False
           else read [byte] rest False
       end end) (S (length Nat source)) source Z False [];
 
@@ -120,16 +129,30 @@ def meta_static_quote (stop : List Nat) (tokens : List MetaStaticToken) : Maybe 
 
 def meta_static_identifier (word : List Nat) : Bool := match word with | Nil => False
   | Cons first _ => if source_is_ident_start first then notb (name_in word
-      [b"Type", b"fun", b"forall", b"let", b"in", b"fix", b"match", b"with", b"end",
-       b"if", b"then", b"else", b"do", b"handle", b"perform", b"for", b"open"])
+      [b"Type", b"fun", b"let", b"in", b"fix", b"match", b"with", b"end",
+       b"if", b"then", b"else", b"do", b"handle", b"perform", b"open"])
     else False end;
 
 inductive MetaStaticScope : Type := | MetaStaticOutside : MetaStaticScope
-  | MetaStaticBinder : Bool -> MetaStaticScope;
+  | MetaStaticBinder : Bool -> MetaStaticScope
+  | MetaStaticAfterIf : MetaStaticScope
+  | MetaStaticLet : Bool -> MetaStaticScope
+  | MetaStaticPatternHead : MetaStaticScope
+  | MetaStaticPatternFields : MetaStaticScope;
 
 def meta_static_scope (scope : MetaStaticScope) (word : List Nat) : MetaStaticScope :=
-    if name_in word [b"fun", b"forall", b"fix", b"let", b"for", b"with", b"|"] then MetaStaticBinder True
+    if source_bytes_equal word b"|" then MetaStaticPatternHead
+    else if source_bytes_equal word b"if" then MetaStaticAfterIf
+    else if source_bytes_equal word b"let" then MetaStaticLet (if let MetaStaticAfterIf := scope then True else False)
+    else if name_in word [b"fun", b"fix", b"#for", b"with"] then MetaStaticBinder True
     else if name_in word [b":=", b"=>", b"in", b"do", b"end"] then MetaStaticOutside
-    else match scope with | MetaStaticOutside => scope | MetaStaticBinder _ =>
-      if name_in word [b"(", b"{", b"["] then MetaStaticBinder True
-      else if name_in word [b":", b")", b"}", b"]"] then MetaStaticBinder False else scope end;
+    else match scope with
+      | MetaStaticOutside => scope
+      | MetaStaticAfterIf => MetaStaticOutside
+      | MetaStaticLet _ => if source_bytes_equal word b"(" then MetaStaticPatternHead else MetaStaticBinder True
+      | MetaStaticPatternHead => MetaStaticPatternFields
+      | MetaStaticPatternFields => if source_bytes_equal word b"," then MetaStaticPatternHead
+          else if source_bytes_equal word b"(" then MetaStaticBinder True else scope
+      | MetaStaticBinder _ =>
+          if name_in word [b"(", b"{", b"["] then MetaStaticBinder True
+          else if name_in word [b":", b")", b"}", b"]"] then MetaStaticBinder False else scope end;

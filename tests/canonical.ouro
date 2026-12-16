@@ -62,27 +62,50 @@ def canonical_test_token_boundary : Bool :=
   | CanonicalBytesOk bytes => ct_eq_nat_list bytes [120, 32, 50]
   end;
 
-def ct_quoted_boundary (source : String) (expected : String) (tags : List Nat) : Bool :=
+private def ct_token_roundtrip (lex : Nat -> List Nat -> LexResult) (source expected : String)
+    (check : List Token -> InternState -> Bool) : Bool :=
+  -- The token loop and the token reader each consume one step before scanning a word.
+  let tokenize (input : List Nat) : LexResult := lex (add 2 (length Nat input)) input in
   let codes : List Nat := prim_string_to_char_codes source in
-  if let LexOk tokens st := (lex_all (S (length Nat codes)) codes : LexResult) then
+  if let LexOk tokens st := (tokenize codes : LexResult) then
     let (MkIntern ids _ strings _) := st in
     match canonical_bytes_from ids strings (canonical_from_lexed codes tokens) with
     | CanonicalBytesErr _ _ => False
     | CanonicalBytesOk bytes =>
-        andb (ct_eq_nat_list (map Token Nat token_tag tokens) tags)
-          (andb (ct_eq_nat_list bytes (prim_string_to_char_codes expected))
-            (if let LexOk emitted _ := (lex_all (S (length Nat bytes)) bytes : LexResult) then
-              ct_eq_nat_list (map Token Nat token_tag emitted) tags
-            else False))
+        check tokens st && ct_eq_nat_list bytes (prim_string_to_char_codes expected) &&
+          (if let LexOk emitted next := (tokenize bytes : LexResult) then
+            check emitted next else False)
     end
   else False;
 
+private def ct_tag_roundtrip (source expected : String) (tags : List Nat) : Bool :=
+  ct_token_roundtrip lex_all source expected (fun (tokens : List Token) (_ : InternState) =>
+    ct_eq_nat_list (map Token Nat token_tag tokens) tags);
+
 def canonical_test_quoted_boundaries : Bool :=
-  andb (ct_quoted_boundary "b \"A\"" "b \"A\"" [tagIdent, tagString, tagEof])
-    (andb (ct_quoted_boundary "b\"A\"" "b\"A\"" [tagByteString, tagEof])
-      (andb (ct_quoted_boundary "ab \"A\"" "ab\"A\"" [tagIdent, tagString, tagEof])
-        (andb (ct_quoted_boundary "\"\" \"A\"" "\"\" \"A\"" [tagString, tagString, tagEof])
-          (ct_quoted_boundary "\"A\" \"B\"" "\"A\"\"B\"" [tagString, tagString, tagEof]))));
+  andb (ct_tag_roundtrip "b \"A\"" "b \"A\"" [tagIdent, tagString, tagEof])
+    (andb (ct_tag_roundtrip "b\"A\"" "b\"A\"" [tagByteString, tagEof])
+      (andb (ct_tag_roundtrip "ab \"A\"" "ab\"A\"" [tagIdent, tagString, tagEof])
+        (andb (ct_tag_roundtrip "\"\" \"A\"" "\"\" \"A\"" [tagString, tagString, tagEof])
+          (ct_tag_roundtrip "\"A\" \"B\"" "\"A\"\"B\"" [tagString, tagString, tagEof]))));
+
+private def canonical_test_hole_payloads : Bool :=
+  ct_token_roundtrip lex_all "_ 1 ? ?target" "_ 1? ?target"
+    (fun (tokens : List Token) (st : InternState) =>
+      let anonymous : Bool := if let Just id := tokenIsBinderName (peek tokens) then eqNat id 0 else False in
+      let named : Bool := if let Just id := token_hole_payload (nth Token TEof 3 tokens) then
+        source_bytes_equal (lexer_intern_name_bytes st id) b"target" else False in
+      ct_eq_nat_list (map Token Nat token_tag tokens) [tagHole, tagNat, tagHole, tagHole, tagEof] &&
+        anonymous && is_bare_question (nth Token TEof 2 tokens) && named);
+
+private def canonical_test_scoped_open : Bool :=
+  ct_tag_roundtrip "open" "open" [tagIdent, tagEof] &&
+    ct_token_roundtrip lex_all_import "open  Alias in  x" "open Alias in x"
+      (fun (tokens : List Token) (_ : InternState) =>
+        if let Just keyword := tokenIsKeyword (peek tokens) then
+          eqNat keyword kwOpen &&
+            ct_eq_nat_list (map Token Nat token_tag tokens) [tagKeyword, tagIdent, tagKeyword, tagIdent, tagEof]
+        else False);
 
 def ct_string_unit : CanonicalSourceUnit :=
   canonical_from_lexed [34, 45, 45, 32, 120, 34] [TString Z, TEof];
@@ -337,7 +360,8 @@ def canonical_test_intern_all : Bool :=
 
 def canonical_smoke_all : Bool :=
   andb canonical_test_compact_bytes
-    (andb (andb canonical_test_token_boundary canonical_test_quoted_boundaries)
+    (andb (canonical_test_token_boundary && canonical_test_quoted_boundaries &&
+        canonical_test_hole_payloads && canonical_test_scoped_open)
       (andb canonical_test_string_preservation
         (andb canonical_test_directive_preserved
           (andb canonical_test_multiline_directive_masked

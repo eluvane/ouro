@@ -25,7 +25,7 @@ def doc_selftest_result_issue (r : DocSelftestResult) : String :=
     match r with | MkDocSelftestResult _ _ issue => issue end;
 
 
-def doc_selftest_write (path : String) (content : String) : IO Unit :=
+def doc_selftest_write (path content : String) : IO Unit :=
     selftest_fs_require "DOC_SUITE: FAIL " (fs_write_checked path content);
 
 
@@ -53,7 +53,7 @@ def doc_selftest_success (name : String) : IO DocSelftestResult :=
        io_pure(DocSelftestResult, MkDocSelftestResult name True "")
 
 
-def doc_selftest_failure (name : String) (issue : String) (details : String)
+def doc_selftest_failure (name issue details : String)
     : IO DocSelftestResult :=
     do eprintln (str_cat4 "DOC_FAIL " name " " issue);
        if str_null details then io_unit else eprint details;
@@ -65,7 +65,7 @@ def doc_selftest_expected (probe_failure : Bool) (golden : String) : String :=
 
 private def doc_selftest_kind_boundaries : Bool :=
     list_eq String str_eq
-      (map String String (fun (line : String) => fromMaybe String "" (doc_kind_at line))
+      (map String String (fun (line : String) => doc_kind_at line ?? "")
         ["def value", "axiom value", "inductive Value", "record Value", "effect Value",
          "intrinsic value", "extern value", "def", "def\tvalue", " def value", "define value"])
       ["def", "axiom", "inductive", "record", "effect", "intrinsic", "extern", "", "", "", ""];
@@ -130,8 +130,36 @@ private def doc_selftest_literal_declarations : Bool :=
       (match last DocDecl (MkDecl "" "" "" [] 0) decls with | MkDecl _ _ sig docs _ =>
         str_eq sig "def real : Eq String \":=\" \":=\"" && list_eq String str_eq docs ["visible"] end);
 
+private def doc_selftest_static_declarations : Bool :=
+    let source := str_join "\r\n" ["-- computed width", "static\t def width", "  : Nat := 8;",
+      "def static : Nat := width;", "def unfinished", "private static def hidden := 9;",
+      "staticity def prefix := 1;", "static define ghost := 2;", "static def -- waiting for a name",
+      "static def inferred := width;", "private -- internal", "  static", "-- implementation",
+      "def internal := 10;", "def before_split", "static -- computed", "  -- declaration",
+      "  def split : Nat := width;"] in
+    let decls := mod_decls (doc_module "computed.ouro" source) in
+    list_eq String str_eq (map DocDecl String decl_name decls)
+      ["width", "static", "unfinished", "inferred", "before_split", "split"] &&
+      list_eq Nat eq_nat (map DocDecl Nat decl_line decls) [2, 4, 5, 10, 15, 16] &&
+      list_eq String str_eq (map DocDecl String decl_sig decls)
+        ["static\t def width\n  : Nat", "def static : Nat", "def unfinished", "static def inferred",
+         "def before_split", "static\n  def split : Nat"] &&
+      (if let Cons first _ := decls then list_eq String str_eq (decl_docs first) ["computed width"] else False);
 
-def doc_selftest_fixture (exe : String) (out : String) (fixtures : String)
+private def doc_selftest_static_boundaries : Bool :=
+    let source := str_join "\r\n" ["def static : Nat := 7;", "def old : Nat := -- not a terminator ;",
+      "static-- ;", "-- ordinary definition", "def next : Nat := old;", "static def width-- fake := 42",
+      "  : Nat -- fake := ;", "  := 8;", "  private -- scope", "  static", "-- detail", "def hidden := 9;",
+      "def keep'-- inline", "  : String := \"--\";", "static -- modifier", "def computed := width;"] in
+    let decls := mod_decls (doc_module "computed.ouro" source) in
+    list_eq String str_eq (map DocDecl String decl_name decls) ["static", "old", "next", "width", "keep'", "computed"] &&
+      list_eq Nat eq_nat (map DocDecl Nat decl_line decls) [1, 2, 5, 6, 13, 15] &&
+      list_eq String str_eq (map DocDecl String decl_sig decls)
+        ["def static : Nat", "def old : Nat", "def next : Nat", "static def width\n  : Nat",
+         "def keep'\n  : String", "static\ndef computed"];
+
+
+def doc_selftest_fixture (exe out fixtures : String)
     (probe_failure : Bool) : IO DocSelftestResult :=
     let fixture_out : String := fs_child out "fixture" in
     let source : String := fs_child fixtures "sample.ouro" in
@@ -153,7 +181,8 @@ def doc_selftest_fixture (exe : String) (out : String) (fixtures : String)
             if all Bool (fun (boundary_passed : Bool) => boundary_passed)
                 [doc_selftest_kind_boundaries, doc_selftest_name_boundaries, doc_selftest_signature_boundaries,
                  doc_selftest_whitespace_boundaries, doc_selftest_assignment_boundaries,
-                 doc_selftest_comment_boundaries, doc_selftest_literal_declarations] then
+                 doc_selftest_comment_boundaries, doc_selftest_literal_declarations, doc_selftest_static_declarations,
+                 doc_selftest_static_boundaries] then
               doc_selftest_success "fixture"
             else
               doc_selftest_failure "fixture" "signatures" "declaration signatures or lines differ\n"
@@ -170,19 +199,19 @@ private def doc_selftest_missing (exe : String) (run_args : List String) (log : 
         else if str_contains output diagnostic then doc_selftest_success name
         else doc_selftest_failure name "no report" output)
 
-def doc_selftest_missing_file (exe : String) (out : String) : IO DocSelftestResult :=
+def doc_selftest_missing_file (exe out : String) : IO DocSelftestResult :=
     doc_selftest_missing exe
       ["--out", fs_child out "missing", fs_child out "does-not-exist.ouro"]
       (fs_child out "missing.log") "missing-file" "no such file"
 
 
-def doc_selftest_missing_list (exe : String) (out : String) : IO DocSelftestResult :=
+def doc_selftest_missing_list (exe out : String) : IO DocSelftestResult :=
     doc_selftest_missing exe
       ["--out", fs_child out "badlist", "--files-from", fs_child out "no-such.list"]
       (fs_child out "badlist.log") "missing-files-from" "could not read file list"
 
 
-private def doc_selftest_missing_option (exe : String) (out : String) (source : String)
+private def doc_selftest_missing_option (exe out source : String)
     (option : String) : IO DocSelftestResult :=
     let name : String := str_concat "missing-value-" (str_drop option 2) in
     let preview : String := fs_child out name in
@@ -200,7 +229,7 @@ private def doc_selftest_missing_option (exe : String) (out : String) (source : 
        else doc_selftest_failure name "expected usage error" (doc_selftest_output run)
 
 
-def doc_selftest_files_from (exe : String) (out : String) (fixtures : String) : IO DocSelftestResult :=
+def doc_selftest_files_from (exe out fixtures : String) : IO DocSelftestResult :=
     let list_path : String := fs_child out "one.list" in
     let source : String := fs_child fixtures "sample.ouro" in
     let from_out : String := fs_child out "fromlist" in
@@ -227,7 +256,7 @@ def doc_selftest_std_files : IO (List String) :=
        io_pure(List String, str_sort files)
 
 
-def doc_selftest_api (exe : String) (out : String) (regen : Bool)
+def doc_selftest_api (exe out : String) (regen : Bool)
     (files : List String) : IO DocSelftestResult :=
     let list_path : String := fs_child out "std.list" in
     let nfiles : Nat := length String files in
@@ -284,7 +313,7 @@ def doc_selftest_failure_count (results : List DocSelftestResult) : Nat :=
       (fun (r : DocSelftestResult) => notb (doc_selftest_result_pass r)) results;
 
 
-def doc_selftest_finish (out : String) (display_out : String)
+def doc_selftest_finish (out display_out : String)
     (results : List DocSelftestResult) : IO Unit :=
     do doc_selftest_write (fs_child out "selftest-report.tsv") (doc_selftest_report results);
        selftest_suite_exit "DOC_SUITE" display_out (length DocSelftestResult results)

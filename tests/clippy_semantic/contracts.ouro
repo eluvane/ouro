@@ -1,6 +1,7 @@
 -- @entry main
 import "../quality_test_support.ouro",
   "imported_contracts.ouro",
+  "../../tools/clippy/semantic_calls.ouro",
   "../../tools/clippy/semantic_contracts.ouro",
   "../../std/io.ouro";
 
@@ -196,10 +197,67 @@ private def ct_qualified_members (entry : String) (expected : List String)
              end)
        end);
 
+private def ct_registry_call (root : CmIndexedRoot) (apis : CmApiIndex) (spelling : String)
+    (arity : Nat) (required : Bool) : Bool :=
+    let (CmIndexedRootOf unit indexed _ _) := root in
+    let (LexerInternOf _ names _) := indexed in
+    match source_name_index_lookup (prim_string_to_char_codes spelling) names with
+    | Nothing => False
+    | Just name => match cm_api_lookup_global unit name apis with
+      | Nothing => False
+      | Just api =>
+          let action : CmValue := cm_call_result 1 api (replicate CmValue (cm_unknown 0) arity) in
+          let obligation : Bool := cm_checked (cm_unwrap_io 2 action) in
+          let registered : Bool := cs_required (cm_api_summary api) in
+          prim_string_eq (cm_contract_module (cm_api_contract api)) "tools/quality/registry.ouro"
+            && eq_nat (cm_api_arity api) arity && notb (cm_checked action)
+            && (if required then eq_nat (cm_api_result api) 11 && registered && obligation
+                else notb (registered || obligation))
+      end
+    end;
+
+private def ct_registry_results (root : CmIndexedRoot)
+    : Either QualityInputError (List (Pair String Bool)) :=
+    let? (Left, Right) : Either QualityInputError (List (Pair String Bool)) do
+      let apis : CmApiIndex := (cm_build_indexed_checked_apis root)?;
+      [ MkPair String Bool "imported-text-write-activates-on-execution"
+          (ct_registry_call root apis "qr_write_text" 2 True)
+      , MkPair String Bool "imported-json-write-activates-on-execution"
+          (ct_registry_call root apis "qr_write_json" 2 True)
+      , MkPair String Bool "unregistered-checked-read-has-no-obligation"
+          (ct_registry_call root apis "qr_read_object" 1 False)
+      , MkPair String Bool "report-handler-has-no-returned-obligation"
+          (ct_registry_call root apis "qr_require_report" 1 False)
+      ]
+    end;
+
+private def ct_registry_reuse (root : CmIndexedRoot) : IO Bool :=
+    let (CmIndexedRootOf unit _ cache _) := root in
+    let path := "tools/quality/registry.ouro" in
+    if let Just row := cm_cache_get cache path then
+      let (MkCmCachedFile _ _ _ source _) := row in
+      let stale := match cm_cache_lookup cache path (prim_string_concat source " ") with
+        | CmCacheStale => True | CmCacheMiss => False | CmCacheHit _ => False end in
+      if stale && ci_cache_hit cache path source then
+        match! cm_load_indexed_root True "." "tests/clippy_semantic/fixtures/registry-json-return.ouro"
+            (cm_intern unit) cache with
+        | Left error => do eprintln (quality_input_message error); io_pure Bool False
+        | Right warm => match ct_registry_results warm with
+          | Left error => do eprintln (quality_input_message error); io_pure Bool False
+          | Right rows => io_pure Bool (all (Pair String Bool) (snd String Bool) rows)
+          end
+        end
+      else io_pure Bool False
+    else io_pure Bool False;
+
 def ct_laws : List (Pair String Bool) :=
     let incomplete_value (target : CmApi) : Bool :=
       notb (cs_complete (ct_value_run target (ct_value_family 2) ct_constructor_body 8 10)) in
     [ MkPair String Bool "import-origin-cache-hit-growth-and-callee-edit" ci_cache_law
+    , MkPair String Bool "required-api-imports-retain-result-spines"
+        (all CmContract (fun (contract : CmContract) =>
+          notb (cm_contract_observe contract) || cm_keep_result_spine (cm_contract_module contract))
+          cm_contracts)
     , MkPair String Bool "imported-two-wrappers-retain-required-Result"
         (cs_required (ct_get(1, ct_import_run 8 10)))
     , MkPair String Bool "imported-depth-exhaustion-blocks-proof"
@@ -309,4 +367,16 @@ def main : IO Unit :=
          , MkPair String Bool "qualified-members-retain-target-declaration-order" aliased
          , MkPair String Bool "qualified-members-exclude-nonaliased-transitive-owner" transitive
          ];
-       exit (match members_ok with | True => 0 | False => 1 end)
+       let! loaded := cm_load_indexed_root True "." "tests/clippy_semantic/fixtures/registry-write-discard.ouro"
+         empty_intern cm_cache0;
+       match loaded with
+       | Left error => do eprintln (quality_input_message error); exit 1
+       | Right root => match ct_registry_results root with
+         | Left error => do eprintln (quality_input_message error); exit 1
+         | Right rows =>
+             do let! reused := ct_registry_reuse root;
+                let! passed := io_fold (Pair String Bool) Bool quality_test_print members_ok
+                  (Cons (Pair String Bool) (MkPair String Bool "registry-spines-shared-across-roots" reused) rows);
+                exit (if passed then 0 else 1)
+         end
+       end

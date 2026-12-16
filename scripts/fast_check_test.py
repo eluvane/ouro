@@ -266,6 +266,23 @@ class FastCheckTests(unittest.TestCase):
         self.assertIn("OURO-LINT041 type required use List Nat", self.err.getvalue())
         self.assertIn("PLAN tools/check.ouro", self.out.getvalue())
 
+    def test_explicit_aliases_cannot_skip_production_lint(self):
+        source = self.root / "tools" / "check.ouro"
+        source.parent.mkdir()
+        source.write_text("def n : Nat := 1;", encoding="utf-8")
+        aliases = [self.root / "tools" / ".." / "tools" / "check.ouro",
+                   self.root / ".." / self.root.name / "tools" / "check.ouro"]
+        if os.name == "nt":
+            aliases.append(self.root / "Tools" / "check.ouro")
+        for alias in aliases:
+            with (self.subTest(alias=alias), patch.object(fast, "binary", return_value=self.compiler),
+                  patch.object(fast, "verify_tool"),
+                  patch("strict_quality_firewall.scan_source", side_effect=ValueError("blocked")) as scan):
+                self.assertEqual(self.run_cli("--plan", "--lint", str(alias)), 1)
+                self.assertEqual(scan.call_args.args[0], Path("tools/check.ouro"))
+        with patch("strict_quality_firewall.scan_source", side_effect=AssertionError):
+            self.assertEqual(fast.preflight(["tools/../a.ouro"], self.compiler), [])
+
     def test_options_are_checked_before_selection(self):
         self.assertEqual(fast.arguments(["--fuel", "0"]).fuel, 0)
         for args in (["--base", "main", "a.ouro"], ["--watch"], ["--jobs", "0"], ["--fuel", "-1"]):

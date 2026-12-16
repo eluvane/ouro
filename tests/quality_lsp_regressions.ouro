@@ -132,6 +132,30 @@ private def quality_lsp_scoped_names : Bool :=
       (if let Just _ := lsp_symbol_at path text 6 25 "choice" candidates then False else True) &&
       quality_lsp_declaration_at "choice" 1 (lsp_symbol_at path text 6 25 "choice" symbols);
 
+private def quality_lsp_static_names : Bool :=
+    let path := "computed.ouro" in
+    let text := str_join "\n" ["static def width : Nat := 8;", "def identity (width : Nat) : Nat := width;",
+      "static def table := width;", "private static def hidden := 9;", "def value : Nat := hidden;"] in
+    let symbols := syms_of_module path text in
+    let imported := MkSym "other.ouro" (MkDecl "def" "hidden" "def hidden : Nat" [] 1) in
+    quality_lsp_declaration_at "width" 1 (lsp_symbol_at path text 2 22 "width" symbols) &&
+      quality_lsp_declaration_at "table" 3 (sym_find "table" symbols) &&
+      (if let Just _ := sym_find "hidden" symbols then False else True) &&
+      (if let Just _ := lsp_symbol_at path text 4 22 "hidden" (Cons Sym imported symbols) then False else True);
+
+private def quality_lsp_static_boundaries : Bool :=
+    let path := "computed.ouro" in
+    let text := str_join "\n" ["import \"other.ouro\";", "def static : Nat := 7;", "def old : Nat :=",
+      "static", "def next : Nat := old;", "static def width-- inline", "  : Nat := next;",
+      " private", "static", "def hidden : Nat := 9;", "def use : Nat := width;", "def value : Nat := hid"] in
+    let symbols := syms_of_module path text in
+    let imported := MkSym "other.ouro" (MkDecl "def" "hidden" "def hidden : Nat" [] 1) in
+    let names := map Json String (fun item => json_field_str item "label" "")
+      (json_items (completion_result text 11 99 (Cons Sym imported symbols))) in
+    quality_lsp_declaration_at "next" 5 (lsp_symbol_at path text 6 13 "next" symbols) &&
+      quality_lsp_declaration_at "width" 6 (lsp_symbol_at path text 10 18 "width" symbols) &&
+      (if let Just _ := sym_find "hidden" symbols then False else True) && nullb String names;
+
 private def quality_lsp_imported_meta : Bool :=
     let entry := MkLspModuleIndex "meta.ouro" quality_lsp_meta_text quality_lsp_meta_symbols [] in
     let exported := lsp_imported_module_symbols entry in
@@ -301,8 +325,21 @@ private def quality_lsp_cache_weight_boundary : Bool :=
         (andb (eq_nat (length Sym (lsp_module_symbols exact)) 107)
           (eq_nat (length Sym (lsp_module_symbols over)) 107)));
 
+private def quality_lsp_navigation_cursor : Bool :=
+    let text := "first\r\n雪😀 Mod.target\r\nother" in
+    if let Just cursor := lsp_cursor text 1 10 then
+      let (LspCursorOf source row column) := cursor in
+      if let Just owner := lsp_qualifier_at cursor then
+        str_eq source "雪😀 Mod.target" && row == 2 && column == 14 &&
+          str_eq owner "Mod" && str_eq (lsp_cursor_word cursor) "target" &&
+          str_null (lsp_bare_word_at text cursor)
+      else False
+    else False;
+
 def quality_lsp_regression_laws : List Test :=
-    [ assert_true "ASCII positions past the line clamp to its content"
+    [ assert_true "navigation shares the UTF-16 position of a qualified name after CRLF"
+        quality_lsp_navigation_cursor
+    , assert_true "ASCII positions past the line clamp to its content"
         (quality_lsp_column_is 6 (lsp_byte_column "target" 99))
     , assert_true "raw byte conversion retains an isolated CR"
         (quality_lsp_column_is 7 (lsp_byte_column "target\r" 99))
@@ -379,6 +416,9 @@ def quality_lsp_regression_laws : List Test :=
         (notb (lsp_message_valid (rpc_notify "initialized" JNull)))
     , assert_true "symbol groups retain file order and duplicate declarations" quality_lsp_symbol_group_order
     , assert_true "navigation excludes shadowed names, literal bodies and comments" quality_lsp_scoped_names
+    , assert_true "public static definitions resolve and private values hide imported names" quality_lsp_static_names
+    , assert_true "a trailing static identifier preserves declaration positions and private visibility"
+        quality_lsp_static_boundaries
     , assert_true "macro use and declaration resolve to the file-local macro"
         (quality_lsp_meta_definition 5 19 "#twice" 2 && quality_lsp_meta_definition 1 8 "#twice" 2)
     , assert_true "a bare name beside its macro resolves to the ordinary definition"
@@ -413,6 +453,10 @@ def quality_lsp_regression_laws : List Test :=
         (quality_lsp_ctor_completion "def chosen : Color Re" ["Result"])
     , assert_true "constructor completion retains precedence after assignment"
         (quality_lsp_ctor_completion "def chosen : Color := Re" ["Red", "Result"])
+    , assert_true "a static definition suggests constructors for its explicit result type"
+        (quality_lsp_ctor_completion "static  def chosen : Color := Re" ["Red", "Result"])
+    , assert_true "an ordinary identifier starting with static gives only prefix completions"
+        (quality_lsp_ctor_completion "staticity def chosen : Color := Re" ["Result"])
     , assert_true "leading spaces and tabs preserve constructor context"
         (quality_lsp_ctor_completion " \t def chosen : Color := Re" ["Red", "Result"])
     , assert_true "an assignment after a longer name keeps prefix-only results"

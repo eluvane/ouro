@@ -1116,6 +1116,14 @@ host, and peak RSS. Declaration-aware root checking adds a bounded second
 frontend pass to native check cases; its budgets include that measured cost.
 Raising a budget is not a substitute for fixing lifetime or growth bugs.
 
+A budgeted run needs a positive RSS measurement. A zero reading fails the
+budget check even if the command exits successfully. On Windows the monitor
+uses the larger of the sampled process tree total and the root process's
+peak working set. On POSIX a new high-water mark from `RUSAGE_CHILDREN`
+also counts toward the peak. Short-lived child processes can still fall
+between samples. The suite requires both JSON and Markdown reports and
+checks the monitor's exit status against the command's result.
+
 The memory suite first builds the selected native tools with the separate
 3 GiB, 900-second preparation limit and records each build in
 `preparation.json`. Compilation failure blocks the suite. Existing execution

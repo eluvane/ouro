@@ -1,6 +1,7 @@
 import "../std/utf8_scalar.ouro",
   "../std/collections.ouro",
   "../std/test.ouro";
+import "../std/process.ouro" as Process exposing (process_directory_utf8_valid);
 
 def quality_utf8_accepts (value : Nat) (expected : List Nat) : Bool :=
     match utf8_scalar_checked value with
@@ -16,6 +17,12 @@ def quality_utf8_rejects (value : Nat) : Bool :=
     | Nothing => notb (utf8_scalar_valid value)
     | Just _ => False
     end;
+
+private def quality_utf8_prefix_range (lead width low high : Nat) : Bool :=
+    andb (eq_nat (utf8_prefix_width lead low) width)
+      (andb (eq_nat (utf8_prefix_width lead high) width)
+        (andb (eq_nat (utf8_prefix_width lead (sub low 1)) 0)
+          (eq_nat (utf8_prefix_width lead (add high 1)) 0)));
 
 def quality_utf8_laws : List Test :=
     let byte_group : Nat := mul 16 16 in
@@ -66,6 +73,21 @@ def quality_utf8_laws : List Test :=
         quality_utf8_rejects scalar_limit)
     , assert_true("larger values rejected",
         quality_utf8_rejects (mul 2 scalar_limit))
+    , assert_true("ASCII ignores the second byte", eq_nat (utf8_prefix_width 127 256) 1)
+    , assert_true("invalid leading bytes",
+        all Nat (fun (lead : Nat) => eq_nat (utf8_prefix_width lead 128) 0) [128,191,192,193,245,255,256])
+    , assert_true("two-byte prefixes", andb (quality_utf8_prefix_range 194 2 128 191)
+        (quality_utf8_prefix_range 223 2 128 191))
+    , assert_true("three-byte prefixes", andb (quality_utf8_prefix_range 224 3 160 191)
+        (andb (quality_utf8_prefix_range 237 3 128 159) (quality_utf8_prefix_range 239 3 128 191)))
+    , assert_true("four-byte prefixes", andb (quality_utf8_prefix_range 240 4 144 191)
+        (andb (quality_utf8_prefix_range 241 4 128 191) (quality_utf8_prefix_range 244 4 128 143)))
+    , assert_true("process directory accepts maximum scalar",
+        Process.process_directory_utf8_valid [67, 58, 92, 244, 143, 191, 191])
+    , assert_true("process directory rejects missing fourth byte",
+        notb (Process.process_directory_utf8_valid [67, 58, 92, 244, 143, 191]))
+    , assert_true("process directory rejects a non-octet continuation",
+        notb (Process.process_directory_utf8_valid [240, 144, 128, 256]))
     ];
 
 -- @entry main

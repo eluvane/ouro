@@ -16,36 +16,30 @@ def raw_windows_directory_prefix (path : RawPtr U8) (index : USize) (one : USize
       if separator then
         runtime_bind (RawPtr U8) USize (raw_add U8 path (usize_add index index)) (fun (first : RawPtr U8) =>
           runtime_bind U8 USize (raw_load_u8 first) (fun (saved : U8) =>
-            runtime_bind Unit USize (raw_store_u8(first, u8_sub saved saved)) (fun (_terminated : Unit) =>
+            runtime_bind Unit USize (raw_store_u8(first, u8_literal 0)) (fun (_terminated : Unit) =>
               runtime_bind U32 USize (windows_create_directory(path, raw_null U8)) (fun (_prefix_status : U32) =>
                 runtime_bind Unit USize (raw_store_u8 first saved)
                   (fun (_restored : Unit) => runtime_pure USize next)))))
       else runtime_pure USize next);
 
 def raw_windows_directory_parents (path : RawPtr U8) (units : USize) : Runtime U32 :=
-    match usize_from_nat 1 with
-    | Nothing => runtime_bind Unit U32 (raw_windows_panic_code (raw_size_to_u32 units))
-        (fun (_unexpected : Unit) => runtime_pure(U32, raw_size_to_u32 units))
-    | Just one => runtime_bind Bool U32 (raw_windows_path_valid path units one) (fun (valid : Bool) =>
-        if valid then match u8_from_nat 1 with
-          | Nothing => runtime_pure(U32, raw_windows_parameter_error one)
-          | Just running => runtime_bind USize U32 (runtime_loop USize one
-              (fun (index : USize) => runtime_pure U8 (if usize_less index units then running else u8_sub running running))
+    let one := usize_literal 1 in
+    runtime_bind Bool U32 (raw_windows_path_valid path units one) (fun (valid : Bool) =>
+        if valid then runtime_bind USize U32 (runtime_loop USize one
+              (fun (index : USize) => runtime_pure U8 (if usize_less index units then u8_literal 1 else u8_literal 0))
               (fun (index : USize) => raw_windows_directory_prefix path index one))
               (fun (_finished : USize) => runtime_bind U32 U32 (windows_create_directory(path, raw_null U8))
-                (fun (status : U32) => raw_windows_bool_status status one)) end
-        else runtime_pure(U32, raw_windows_parameter_error one)) end;
+                (fun (status : U32) => raw_windows_bool_status status one))
+        else runtime_pure(U32, raw_windows_parameter_error one));
 
 -- DeleteFileW handles file entries; RemoveDirectoryW handles empty directories
 -- and directory links. This operation never enumerates or deletes children.
 def raw_windows_path_remove (path : RawPtr U8) (units : USize) : Runtime U32 :=
-    match usize_from_nat 1 with
-    | Nothing => runtime_bind Unit U32 (raw_windows_panic_code (raw_size_to_u32 units))
-        (fun (_unexpected : Unit) => runtime_pure(U32, raw_size_to_u32 units))
-    | Just one => runtime_bind Bool U32 (raw_windows_path_valid path units one) (fun (valid : Bool) =>
+    let one := usize_literal 1 in
+    runtime_bind Bool U32 (raw_windows_path_valid path units one) (fun (valid : Bool) =>
         match valid with | False => runtime_pure(U32, raw_windows_parameter_error one)
         | True => runtime_bind U32 U32 (windows_delete_file path) (fun (status : U32) =>
-            match u32_equal(status, raw_size_to_u32 (usize_sub one one)) with
+            match u32_equal(status, u32_literal 0) with
             | False => raw_windows_bool_status status one
             | True => runtime_bind U32 U32 (windows_remove_directory path)
-                (fun (directory_status : U32) => raw_windows_bool_status directory_status one) end) end) end;
+                (fun (directory_status : U32) => raw_windows_bool_status directory_status one) end) end);

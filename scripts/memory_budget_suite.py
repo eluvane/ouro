@@ -417,6 +417,16 @@ def run_case(case: Case, *, out: Path, budgets: dict[str, Any], sample_interval:
         or type(measurement.get("terminated_for_budget")) is not bool
     ):
         report_error = f"memory_watch report {rel(json_path)} has invalid fields"
+    elif not md_path.is_file():
+        report_error = f"missing memory_watch report {rel(md_path)}"
+    memory_budget_met = (
+        report_error is None
+        and 0 < report["peak_rss_kb"] <= budget
+        and not report["measurement"]["terminated_for_budget"]
+    )
+    if memory_budget_met and proc.returncode != report["returncode"]:
+        report_error = f"memory_watch exited {proc.returncode} but {rel(json_path)} reports exit {report['returncode']}"
+        memory_budget_met = False
     if report_error is not None:
         report = {
             "kind": WATCH_REPORT_KIND,
@@ -434,11 +444,6 @@ def run_case(case: Case, *, out: Path, budgets: dict[str, Any], sample_interval:
     except OSError:
         log_text = ""
     output_ok = case.required_output is None or case.required_output in log_text
-    memory_budget_met = (
-        report_error is None
-        and report["peak_rss_kb"] <= budget
-        and not report["measurement"]["terminated_for_budget"]
-    )
     status = (
         "pass"
         if case.accepts_returncode(report.get("returncode"))

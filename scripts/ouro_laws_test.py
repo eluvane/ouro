@@ -7,6 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import law_observations_test as observations
 import ouro_laws as laws
 from law_terms import Function
 from ourosmith.limits import RunResult
@@ -103,6 +104,22 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn("PROVED", self.out.getvalue())
         self.tools.check.assert_called_once()
         self.assertEqual(list(self.root.iterdir()), [self.entry])
+
+    def test_trailing_observations_cannot_mask_a_mismatch(self):
+        body = observations.table(laws.inputs(1))
+        first, last = "ouro_laws_row_0", "ouro_laws_row_1"
+        tokens = observations.dump([(first, body), (last, body)])
+        original = observations.emitted(last, body)
+        changed = observations.emitted(last, observations.table([[], [], []]))
+        tokens[-len(original):] = [*changed, *observations.emitted(first, body), *original]
+
+        def capture(_units, *, artifact, **_kwargs):
+            artifact.write_bytes(observations.snapshot(tokens))
+
+        self.tools.check.side_effect = capture
+        self.assertEqual(self.run_cli("--proofs", "0"), 1)
+        self.assertIn("read observations of same xs", self.err.getvalue())
+        self.assertFalse(self.out.getvalue())
 
     def test_proof_checks_open_terms_and_strict_dependencies(self):
         sources = []
@@ -222,6 +239,33 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(self.run_cli(), 1)
         self.assertIn("input changed", self.err.getvalue())
         self.assertFalse(self.out.getvalue())
+
+    def test_changed_driver_invalidates_observations_and_proofs(self):
+        for marker, phase in [(b"ouro_laws_observe", "static evaluation"), (b"ouro_laws_proof", "check proof")]:
+            def replace(units, *, target=marker, **_kwargs):
+                path = self.root / units[-1]
+                source = path.read_bytes()
+                if target in source:
+                    path.write_bytes(source.replace(b"same xs", b"xs     "))
+
+            with self.subTest(phase=phase), patch.object(laws, "read_rows", return_value=[tuple(laws.inputs(1))] * 2):
+                self.tools.check.side_effect = replace
+                self.assertEqual(self.run_cli(), 1, self.out.getvalue())
+                self.assertIn(f"{phase}: generated source changed", self.err.getvalue())
+                self.assertFalse(self.out.getvalue())
+
+    def test_changed_proof_cannot_trigger_induction(self):
+        def reject(units, **_kwargs):
+            with self.entry.open("ab") as generated:
+                generated.write(b" ")
+            diag = f"{units[-1]}: type mismatch in ouro_laws_proof\nouro1: CErr code=41 det=50\n"
+            raise laws.fast.ToolFailure("ouro1", RunResult("ok", 1, "", diag, 0, 0))
+
+        self.tools.check.side_effect = reject
+        law = laws.Equation(laws.Term("same xs"), laws.Term("xs"))
+        with self.assertRaisesRegex(ValueError, "generated source changed"):
+            laws.report(self.tools, [self.entry.as_posix()], "", [law], 1, induct=True)
+        self.tools.check.assert_called_once()
 
 
 if __name__ == "__main__":

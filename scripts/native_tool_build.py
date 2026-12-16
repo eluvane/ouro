@@ -1347,7 +1347,8 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
 
 
 def verify_published_tool(args: argparse.Namespace, *,
-                          parse_bytes: frontend.ImportBytesParser | None = None) -> dict:
+                          parse_bytes: frontend.ImportBytesParser | None = None,
+                          lint_companions: str | None = None) -> dict:
     cfg = build.load_config(args)
     compiler = args.compiler.resolve()
     if os.name == "nt" and not compiler.is_file():
@@ -1358,7 +1359,8 @@ def verify_published_tool(args: argparse.Namespace, *,
         parse_bytes = cached_import_parser()
 
     def verify(entry: str, output: Path) -> str:
-        _, inputs = tool_inputs(entry, compiler, args.fuel, cfg, parse_bytes=parse_bytes)
+        bundle = lint_companions if entry == LINT_ENTRY else None
+        _, inputs = tool_inputs(entry, compiler, args.fuel, cfg, parse_bytes=parse_bytes, lint_companions=bundle)
         key = hash_json(inputs)
         binary = output.with_name(output.name + ".exe") if os.name == "nt" and output.suffix != ".exe" else output
         if output != binary and output.exists():
@@ -1368,7 +1370,7 @@ def verify_published_tool(args: argparse.Namespace, *,
         if (not complete_binary(binary, receipt, key, inputs=inputs)
                 or manifest.read_text(encoding="utf-8") != manifest_text):
             raise ValueError(f"prepared tool receipt differs from current {entry}: {output}")
-        for companion_entry, name in tool_companions(entry):
+        for companion_entry, name in _selected_companions(entry, bundle):
             verify(companion_entry, output.parent / name)
         return key
 

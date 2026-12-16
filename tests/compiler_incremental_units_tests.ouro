@@ -87,6 +87,34 @@ private def incremental_test_reuse : List Test :=
      (let (MkPair _ parsed_hits) := source_unit_cache_hits moved in
       eqNat parsed_hits 0 && agrees reordered True reverse_files)];
 
+private def incremental_test_paths : List Test :=
+  let token := compiler_test_unit "token.ouro" "inductive Token : Type := | Hit : Token;" in
+  let label := compiler_test_unit "label.ouro" "inductive Label : Type := | Tag : Label;" in
+  let entry := compiler_test_unit "main.ouro" "import \"token.ouro\"; import \"label.ouro\"; def item : Token := Hit;" in
+  let extra := compiler_test_unit "extra.ouro" "inductive Flag : Type := | Set : Flag;" in
+  let duplicate := compiler_test_unit "token.ouro" "inductive Other : Type := | Miss : Other;" in
+  let run (cache : SourceUnitCache) := incremental_test_request cache "main.ouro" incremental_test_fuel in
+  let agrees (result : SourceOriginCompilation) (accepted : Bool) :=
+    incremental_test_agrees result accepted "main.ouro" incremental_test_fuel in
+  let initial : List (Pair (List Nat) (List Nat)) := [token, label, entry] in
+  let shifted : List (Pair (List Nat) (List Nat)) := [extra, token, label, entry] in
+  let reordered : List (Pair (List Nat) (List Nat)) := [extra, label, token, entry] in
+  let repeated : List (Pair (List Nat) (List Nat)) := [token, duplicate, label, entry] in
+  let (MkPair baseline _) := run empty_source_unit_cache initial in
+  let (MkPair inserted added) := run baseline shifted in
+  let (MkPair swapped moved) := run inserted reordered in
+  let (MkPair removed restored) := run swapped initial in
+  let (MkPair invalid rejected) := run baseline repeated in
+  let (MkPair repaired fixed) := run invalid reordered in
+  [assert_true "an inserted file shifts prepared modules and changes every incoming intern table"
+     (incremental_test_hits inserted 3 0 && agrees added True shifted),
+   assert_true "a permutation preserves the parsed prefix and invalidates the dependent suffix"
+     (incremental_test_hits swapped 4 1 && agrees moved True reordered),
+   assert_true "removal and reordering match a fresh compilation"
+     (incremental_test_hits removed 3 0 && agrees restored True initial),
+   assert_true "duplicate paths are rejected and a later lookup uses the first prior row"
+     (agrees rejected False repeated && incremental_test_hits repaired 3 0 && agrees fixed True reordered)];
+
 private def incremental_test_failures : List Test :=
   let root := "import \"dep.ouro\"; def item : Token := Hit;" in
   let valid := "inductive Token : Type := | Hit : Token; def hidden : Token := Hit;" in
@@ -112,6 +140,8 @@ private def incremental_test_failures : List Test :=
    assert_true "a complete cache hit still rejects an invalid imported body"
      (incremental_test_hits again 2 2 && agrees same_error False broken),
    assert_true "replacing a rejected dependency restores acceptance" (agrees repaired True files),
+   assert_true "a syntax failure keeps only the successfully parsed prefix"
+     (eqNat (length (Pair SrcUnit ImpReg) (source_unit_cache_modules parse_failed)) 1),
    assert_true "syntax failure preserves the original error and allows a later repair"
      (agrees parse_error False malformed && agrees after_syntax_error True files),
    assert_true "an old dependency cannot satisfy a removed import" (agrees missing_error False missing),
@@ -148,6 +178,9 @@ private def incremental_test_packets : List Test :=
   let (MkPair first _) := run empty_source_unit_cache files in
   let (MkPair warm repeated) := run first files in
   let (MkPair edited packet) := run warm changed in
+  let qualified := reverse_lin (Pair (List Nat) (List Nat)) (incremental_test_files
+    "import \"dep.ouro\" as D; def other : D.Token := D.Hit;" dependency) in
+  let (MkPair aliased resolved) := run edited qualified in
   let (MkPair mapped annotated) := compile_source_units_cached edited incremental_test_fuel path files in
   let (MkPair switched plain) := run mapped files in
   let agrees (result : Pair (SourceResult CheckedSourcePacket) InternState)
@@ -162,6 +195,8 @@ private def incremental_test_packets : List Test :=
       (incremental_test_hits warm 2 2 && agrees repeated files),
    assert_true "a changed packet root keeps the checked dependency syntax"
       (incremental_test_hits edited 1 1 && agrees packet changed),
+   assert_true "a changed alias resolves against the reused dependency"
+      (incremental_test_hits aliased 1 1 && agrees resolved qualified),
    assert_true "a source map request cannot reuse a parse without locations"
       (incremental_test_hits mapped 0 0 && incremental_test_span annotated "main.ouro" "item" 19 43),
    assert_true "packet checks can resume after mapping a source"
@@ -240,6 +275,6 @@ private def incremental_test_io_edit : List Test :=
          (incremental_session_rejection saved fuel rejected)]
   end;
 
-def main : IO Unit := test_run (flatten Test [incremental_test_reuse, incremental_test_failures,
+def main : IO Unit := test_run (flatten Test [incremental_test_reuse, incremental_test_paths, incremental_test_failures,
   incremental_test_packets, incremental_test_session, incremental_test_io_edit,
   [assert_true "a changed record owner invalidates the importer's preprocessing" incremental_test_records]]);

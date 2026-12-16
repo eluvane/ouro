@@ -4,7 +4,8 @@
 -- live in ouro-analyze-drive, not here.
 
 import "../../std/data.ouro", "../../std/listx.ouro", "../../std/pathx.ouro",
-  "../../compiler/source_name_index.ouro", "policy.ouro", "model_types.ouro", "model.ouro";
+  "../../compiler/source_name_index.ouro", "../../compiler/token.ouro",
+  "policy.ouro", "model_types.ouro", "model.ouro";
 
 -- Skip to the closing quote of a string literal whose opening quote was
 -- consumed, honouring backslash escapes.
@@ -27,7 +28,7 @@ def skip_raw_cs : List Nat -> List Nat :=
 
 def last_code (cs : List Nat) : Nat := last Nat Z cs;
 
-def fmt_tabs (sev : String) (wit : String) (file : Nat) (line : Nat)
+def fmt_tabs (sev wit : String) (file line : Nat)
     (codes : List Nat) (acc : List ADiag) : List ADiag :=
   (fix go (xs : List Nat) (col : Nat) (a : List ADiag) : List ADiag := match xs with
     | Nil => a
@@ -40,7 +41,7 @@ def fmt_tabs (sev : String) (wit : String) (file : Nat) (line : Nat)
         else go rest (S col) a
     end) codes (S Z) acc;
 
-def fmt_scan (sev : String) (crlf_w : String) (trail_w : String)
+def fmt_scan (sev crlf_w trail_w : String)
     (tab_w : String) (want_final : Bool) (file : Nat) (lines : List (List Nat)) : List ADiag :=
   (fix go (ls : List (List Nat)) (line : Nat) (saw_crlf : Bool) (acc : List ADiag) : List ADiag :=
     match ls with
@@ -119,7 +120,7 @@ private def arm_header (cursor : ArmCursor) : Maybe (Pair String (Maybe ArmCurso
     end) (Cons (List Nat) after_pipe following) line True [];
 
 -- A wildcard consumes one field, including a parenthesized constructor tree.
-def arm_after_group : Nat -> List String -> Maybe (List String) := fun (depth : Nat) (tokens : List String) =>
+def arm_after_group : Nat -> List String -> Maybe (List String) := fun depth tokens =>
     (fix go (xs : List String) (d : Nat) : Maybe (List String) := match xs with
       | Nil => Nothing (List String)
       | Cons token rest => if str_eq token "(" then go(rest, S d)
@@ -213,35 +214,40 @@ def analyze_prepare_references (decls : List ADecl) : AnalyzeReferences :=
           (source_name_index_insert (Cons Nat (ADecl_file decl) name) ordinal locals)
     end) decls Z SourceNameIndexEmpty SourceNameIndexEmpty;
 
-def refs_for_file_indexed (file : Nat) (lines : List (List Nat)) (index : AnalyzeReferences) : List ARef :=
+def refs_for_file_indexed (file : Nat) (lines raw_lines : List (List Nat)) (index : AnalyzeReferences) : List ARef :=
   let (MkAnalyzeReferences globals locals) := index in
   let local_slot (name : List Nat) : Nat := source_name_index_lookup (Cons Nat file name) locals ?? no_idx in
-  (fix go (ls : List (List Nat)) (cur : Nat) (acc : List ARef) : List ARef := match ls with
+  let add_reference (owner : Nat) (refs : List ARef) (name : String) : List ARef :=
+    if eq_nat owner no_idx || kw_token name then refs else
+    let codes := str_codes name in
+    let local := local_slot codes in
+    if eq_nat local owner then refs else
+    -- The text pass has no import-resolution facts.
+    let target := if eq_nat local no_idx then source_name_index_lookup codes globals ?? no_idx else local in
+    if eq_nat target no_idx then refs else Cons ARef (MkARef owner target) refs in
+  (fix go (ls : List (Pair (List Nat) (List Nat))) (cur : Nat) (acc : List ARef)
+      (previous : AnalyzeDeclContext) : List ARef := match ls with
     | Nil => acc
-    | Cons cs rest => let kind : Nat := line_kind (drop_while Nat is_ws cs) in
-        let source_slot : Nat := if orb(eq_nat kind 2, eq_nat kind 3) then
-            let parsed : Maybe (Pair String Nat) :=
-              if eq_nat kind 3 then parse_kw_name_cs cs kw_axiom_cs else parse_kw_name_cs cs kw_def_cs in
-            if let Just p := parsed then let (MkPair nm _) := p in local_slot (str_codes nm)
-            else cur
+    | Cons row rest => let (MkPair cs raw) := row in
+        let trimmed := skip_ws_line cs in
+        let (MkPair context declaration) := analyze_line_head previous cs raw rest in
+        let after := analyze_context_after previous cs raw in
+        let parsed := maybe_bind LineRule (Pair String Nat) (line_rule declaration)
+          (fun rule => match rule with
+            | LineKw word _ step => if let DsNamed _ := step then parse_kw_name_cs cs declaration word
+                else Nothing (Pair String Nat)
+            | LineChar _ _ => Nothing (Pair String Nat)
+            end) in
+        let source_slot := if let Just p := parsed then
+            let (MkPair nm _) := p in if analyze_private_head context then no_idx else local_slot (str_codes nm)
           else cur in
-        if eq_nat source_slot no_idx then go rest source_slot acc
-        else let toks : List String := idents_in_cs cs in
-          let acc2 : List ARef :=
-            (fix tk (ts : List String) (a : List ARef) : List ARef := match ts with
-              | Nil => a
-              | Cons nm ts' => let name : List Nat := str_codes nm in
-                  let local_target : Nat := local_slot name in
-                  if orb(kw_token nm, eq_nat local_target source_slot) then tk ts' a
-                  else if eq_nat local_target no_idx then
-                    -- The text pass has no import-resolution facts.
-                    let global_target : Nat := source_name_index_lookup name globals ?? no_idx in
-                    if eq_nat global_target no_idx then tk ts' a
-                    else tk(ts', Cons ARef (MkARef source_slot global_target) a)
-                  else tk(ts', Cons ARef (MkARef source_slot local_target) a)
-              end) toks acc in
-          go rest source_slot acc2
-    end) lines no_idx (Nil ARef);
+        let old_operand := (if let AnalyzeBody := (context : AnalyzeDeclContext) then True else False) &&
+          source_word_at token_kw_chars_static trimmed && source_word_at token_kw_chars_def declaration in
+        let prior_refs := if old_operand then add_reference cur acc "static" else acc in
+        if eq_nat source_slot no_idx then go rest source_slot prior_refs after
+        else let words := if old_operand || analyze_static_head context then declaration else cs in
+          go rest source_slot (foldl String (List ARef) (add_reference source_slot) prior_refs (idents_in_cs words)) after
+    end) (zip (List Nat) (List Nat) lines raw_lines) no_idx (Nil ARef) AnalyzeBoundary;
 
 def head_seen (stk : List (List String)) : List String := head(List String, Nil String, stk);
 
@@ -255,9 +261,6 @@ def pop_frame (stk : List (List String)) : List (List String) := tail(List Strin
 def shadow_result (stk : List (List String)) (acc : List (Pair String Nat))
     : Pair (List (List String)) (List (Pair String Nat)) :=
   MkPair(List (List String), List (Pair String Nat), stk, acc);
-
-def kw_match_cs : List Nat := [109, 97, 116, 99, 104];
-def kw_end_cs : List Nat := [101, 110, 100];
 
 def shadowed_line (codes : List Nat) (following : List (List Nat)) (n : Nat) (stk : List (List String))
     (acc : List (Pair String Nat)) : Pair (List (List String)) (List (Pair String Nat)) :=
@@ -280,9 +283,9 @@ def shadowed_line (codes : List Nat) (following : List (List Nat)) (n : Nat) (st
                     end
                 | False => if is_ident_start c then
                     let after : List Nat := drop_while Nat is_ident_cont xs in
-                    if codes_start_word kw_match_cs xs then
+                    if codes_start_word token_kw_chars_match xs then
                       go fuel' after (Cons(List String, Nil String, stk0)) acc0
-                    else if codes_start_word kw_end_cs xs then go fuel' after (pop_frame stk0) acc0
+                    else if codes_start_word token_kw_chars_end xs then go fuel' after (pop_frame stk0) acc0
                     else go fuel' after stk0 acc0
                   else if codes_start_pair ch_pipe ch_pipe c rest then go fuel' (tail Nat rest) stk0 acc0
                   else if arm_pipe c rest then match arm_header (ArmCursorAt n rest following) with

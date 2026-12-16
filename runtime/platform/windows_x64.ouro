@@ -14,14 +14,10 @@ extern windows_exit_process : U32 -> Runtime Unit :=
 
 -- Panic uses a nonzero exit status even if the caller supplied zero. The
 -- adapter allocates no Ouro memory; Windows owns process/DLL termination.
--- The checked conversion of literal 1 always yields Just under its registry
--- contract, so its Nothing branch cannot execute on the supported native path.
 def raw_windows_panic_code (code : U32) : Runtime Unit :=
-    match u32_equal(code, u32_sub code code) with
+    match u32_equal(code, u32_literal 0) with
     | False => windows_exit_process code
-    | True => match u32_from_nat 1 with
-      | Just one => windows_exit_process one
-      | Nothing => windows_exit_process (u32_sub code code) end end;
+    | True => windows_exit_process (u32_literal 1) end;
 
 -- Only the original live allocation base may be released. A null base is
 -- rejected; False preserves ownership and reports OS failure. True consumes
@@ -31,13 +27,12 @@ def raw_windows_panic_code (code : U32) : Runtime Unit :=
 -- unsafe API's contract, even if VirtualFree happens to report success.
 def raw_pages_release (base : RawPtr U8) : Runtime Bool :=
     runtime_bind USize Bool (raw_to_bits U8 base) (fun (address : USize) =>
-      let zero : USize := usize_sub address address in
+      let zero := usize_literal 0 in
       match usize_equal address zero with | True => runtime_pure Bool False | False =>
-        match u32_from_nat 1 with | Nothing => runtime_pure Bool False | Just one =>
-          match u32_from_nat 15 with | Nothing => runtime_pure Bool False | Just shift =>
-            runtime_bind U32 Bool (windows_virtual_free base zero (u32_shift_left one shift))
+        match u32_from_nat 15 with | Nothing => runtime_pure Bool False | Just shift =>
+            runtime_bind U32 Bool (windows_virtual_free base zero (u32_shift_left (u32_literal 1) shift))
               (fun (released : U32) => runtime_pure Bool
-                (raw_bool_not (u32_equal(released, u32_sub released released)))) end end end);
+                (raw_bool_not (u32_equal(released, u32_literal 0)))) end end);
 
 -- Internal rejection path: consumes the original owner base after a failed
 -- post-allocation check. A cleanup failure terminates instead of losing the
@@ -58,19 +53,17 @@ def raw_pages_reject (base : RawPtr U8) (code : U32) : Runtime (RawPtr U8) :=
 -- Failure to release that rejected reservation panics, never loses ownership
 -- while pretending that cleanup succeeded.
 def raw_pages_allocate (bytes : USize) (alignment : USize) : Runtime (RawPtr U8) :=
-    let zero : USize := usize_sub bytes bytes in
+    let zero := usize_literal 0 in
     let rounded : USize := raw_size_round_up bytes alignment in
     match usize_equal rounded zero with | True => runtime_pure(RawPtr U8, raw_null U8)
     | False => match u32_from_nat 3 with | Nothing => runtime_pure(RawPtr U8, raw_null U8)
       | Just flags => match u32_from_nat 12 with | Nothing => runtime_pure(RawPtr U8, raw_null U8)
         | Just shift => match u32_from_nat 4 with | Nothing => runtime_pure(RawPtr U8, raw_null U8)
-          | Just writable => match usize_from_nat 1 with | Nothing => runtime_pure(RawPtr U8, raw_null U8)
-            | Just one => runtime_bind (RawPtr U8) (RawPtr U8)
+          | Just writable => runtime_bind (RawPtr U8) (RawPtr U8)
               (windows_virtual_alloc(raw_null U8, rounded, u32_shift_left flags shift, writable))
               (fun (base : RawPtr U8) => runtime_bind USize (RawPtr U8) (raw_to_bits U8 base)
                 (fun (address : USize) => match usize_equal address zero with
                   | True => runtime_pure(RawPtr U8, raw_null U8)
-                  | False => match usize_equal(usize_and(address, usize_sub alignment one), zero) with
+                  | False => match usize_equal(usize_and(address, usize_sub alignment (usize_literal 1)), zero) with
                     | True => runtime_pure(RawPtr U8, base)
-                    | False => raw_pages_reject base flags end end))
-            end end end end end;
+                    | False => raw_pages_reject base flags end end)) end end end end;

@@ -418,6 +418,9 @@ def pe_test_table_checks : List Test :=
 def pe_test_import_checks : List Test :=
     let exit_imports : List PeImport := [pe_test_exit_import] in
     let other_import : PeImport := PeNamedImport(2, str_codes "Other") in
+    let distinct : List PeImport := (fix build (count : Nat) : List PeImport :=
+      match count with | Z => []
+      | S rest => Cons PeImport (PeNamedImport count [65, add 32 count]) (build rest) end) 94 in
     [ pe_test_error PeImportTable "empty DLL name" PeInvalidName
         (pe_build_imports(pe_section_alignment, [PeImportLibrary([] : List Nat, exit_imports)] : List PeLibrary))
     , pe_test_error PeImportTable "NUL in imported symbol" PeInvalidName
@@ -429,6 +432,10 @@ def pe_test_import_checks : List Test :=
     , pe_test_error PeImportTable "DLL duplicates are case insensitive" PeDuplicateLibrary
         (pe_build_imports pe_section_alignment ([pe_test_kernel32 exit_imports,
           PeImportLibrary(str_codes "KERNEL32.DLL", [other_import] : List PeImport)] : List PeLibrary))
+    , pe_test_error Unit "an empty DLL precedes its case-insensitive duplicate" PeEmptyLibrary
+        (pe_validate_libraries [PeImportLibrary [65] [], PeImportLibrary [97] exit_imports])
+    , pe_test_error Unit "a DLL conflict precedes invalid imports in its first row" PeDuplicateLibrary
+        (pe_validate_libraries [PeImportLibrary [65] [PeNamedImport 3 [0]], PeImportLibrary [97] exit_imports])
     , assert_true "DLL comparison keeps values below uppercase ASCII distinct"
         (notb (pe_library_equal [64] [96]))
     , assert_true "DLL comparison keeps values above uppercase ASCII distinct"
@@ -444,6 +451,19 @@ def pe_test_import_checks : List Test :=
     , pe_test_error PeImportTable "duplicate imported name" (PeDuplicateImport 1)
         (pe_build_imports pe_section_alignment ([pe_test_kernel32 ([pe_test_exit_import,
           PeNamedImport(2, str_codes "ExitProcess")] : List PeImport)] : List PeLibrary))
+    , pe_test_error Unit "import name conflict reports the first repeated row" (PeDuplicateImport 1)
+        (pe_validate_import_names [pe_test_exit_import, other_import, PeNamedImport 3 (str_codes "Other"),
+          PeNamedImport 4 (str_codes "ExitProcess")])
+    , pe_test_error Unit "a repeated import precedes an intervening invalid name" (PeDuplicateImport 2)
+        (pe_validate_import_names [other_import, PeNamedImport 3 [0], PeNamedImport 4 (str_codes "Other")])
+    , pe_test_error Unit "an earlier invalid import precedes a later duplicate" PeInvalidName
+        (pe_validate_import_names [PeNamedImport 3 [0], other_import, PeNamedImport 4 (str_codes "Other")])
+    , assert_true "ordered import names with the same prefix remain distinct"
+        (match pe_validate_import_names distinct with | Left _ => False | Right _ => True end)
+    , assert_true "import names remain case-sensitive and local to each DLL"
+        (match pe_validate_libraries [PeImportLibrary [65] [PeNamedImport 1 [65], PeNamedImport 2 [97]],
+            PeImportLibrary [66] [PeNamedImport 3 [65]]] with
+          | Left _ => False | Right _ => True end)
     , pe_test_error PeImportTable "duplicate import ID across DLLs" (PeDuplicateImport 1)
         (pe_build_imports pe_section_alignment ([pe_test_kernel32 exit_imports,
           PeImportLibrary(str_codes "ntdll.dll", [PeNamedImport(1, str_codes "Other")] : List PeImport)] : List PeLibrary))

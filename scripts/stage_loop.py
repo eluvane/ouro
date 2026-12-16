@@ -396,7 +396,7 @@ def emit_backend(prev: Path, out: Path, err: Path, cfg: StageConfig, stage: int)
     for u in units:
         cmd.extend(["--unit", u])
     with tmp.open("wb") as stdout, tmp_err.open("wb") as stderr:
-        p = subprocess.run(cmd, cwd=str(ROOT), stdout=stdout, stderr=stderr, env=cfg.env)
+        p = subprocess.run(cmd, cwd=str(ROOT), stdout=stdout, stderr=stderr, env=freg.module_emission_env(cfg.env))
     if p.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
         err.parent.mkdir(parents=True, exist_ok=True)
         if tmp_err.exists():

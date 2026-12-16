@@ -515,13 +515,22 @@ def native_origin_map_refusal_order : Bool := native_origin_map_probe
       let incomplete : List NativeFunctionOrigin :=
         [NativeFunctionOriginOf 801 (NativeFunctionSource source True), NativeFunctionOriginOf 900 NativeFunctionUnknown,
          NativeFunctionOriginOf 801 NativeFunctionUnknown] in
-      andb (match native_debug_build_map packet state metadata native_origin_map_image incomplete [] with
+      let overlap (seen : List Nat) : Either NativeDebugError (List NativeFunctionSourceRange) :=
+        native_debug_addresses packet state metadata [] incomplete 101 seen [PeFunctionAt 800 100 110 []] in
+      let range_order : Bool := andb
+        (if let Left error := overlap [800] then
+          if let NativeDebugDuplicateFunction id := error then eqNat id 800 else False
+        else False)
+        (if let Left error := overlap [] then
+          if let NativeDebugInvalidRange id := error then eqNat id 800 else False
+        else False) in
+      andb range_order (andb (match native_debug_build_map packet state metadata native_origin_map_image incomplete [] with
         | Left error => if let NativeDebugMissingFunction id := (error : NativeDebugError) then eqNat id 800 else False
         | Right _ => False end)
         (match native_debug_build_map packet state metadata native_origin_map_image
             (append NativeFunctionOrigin incomplete [NativeFunctionOriginOf 999 NativeFunctionUnknown]) [] with
           | Left error => if let NativeDebugUnexpectedFunction id := (error : NativeDebugError) then eqNat id 999 else False
-          | Right _ => False end));
+          | Right _ => False end)));
 
 def native_origin_transport_source : String :=
     "inductive Token : Type := | Here : Token; def make (saved : Token) : Token -> Token := fun (other : Token) => saved; def identity (value : Token) : Token := value;";

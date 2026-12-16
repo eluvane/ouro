@@ -402,6 +402,7 @@ class PreludeArithmeticControls(unittest.TestCase):
 
             def emit_mock(command, **kwargs):
                 calls.append(command)
+                self.assertIsNone(kwargs["env"].get("OURO_EMIT_EVAL_TYPE"))
                 self.assertEqual(kwargs["env"]["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
                 self.assertIn("OURO_EMIT_SCOPED_ARITHMETIC", kwargs["env"]["WSLENV"].split(":"))
                 kwargs["stdout"].write(arithmetic_source(module).encode())
@@ -418,7 +419,10 @@ class PreludeArithmeticControls(unittest.TestCase):
                                tu_cache=repo / "cache", tag="pa", mod=module, root=root,
                                file_name="pa.c", units=units, digests=inputs)
                 stack.enter_context(patch.object(regen.subprocess, "run", side_effect=emit_mock))
-                cold, warm = regen.emit_one(**options), regen.emit_one(**options)
+                with patch.dict(os.environ, {"OURO_EMIT_EVAL_TYPE": "1"}):
+                    cold = regen.emit_one(**options)
+                    self.assertEqual(os.environ["OURO_EMIT_EVAL_TYPE"], "1")
+                warm = regen.emit_one(**options)
                 self.assertEqual((cold.cache, warm.cache, len(calls)), ("miss", "hit", 1))
                 cache = repo / "cache" / (module + "_" + cold.key + ".c")
                 cache.write_text(arithmetic_source(module), encoding="utf-8")
@@ -509,10 +513,11 @@ class PreludeArithmeticControls(unittest.TestCase):
 
                 def emit_mock(_command, **kwargs):
                     self.assertNotIn("OURO_EMIT_SCOPED_ARITHMETIC", kwargs["env"])
+                    self.assertIsNone(kwargs["env"].get("OURO_EMIT_EVAL_TYPE"))
                     kwargs["stdout"].write(arithmetic_source(module, qualified=False, fast=True).encode())
                     return SimpleNamespace(returncode=0)
 
-                with patch.dict(os.environ, {"OURO_EMIT_SCOPED_ARITHMETIC": "1"}), \
+                with patch.dict(os.environ, {"OURO_EMIT_SCOPED_ARITHMETIC": "1", "OURO_EMIT_EVAL_TYPE": "0"}), \
                         patch.object(regen, "ouro1_cmd", return_value=["SOURCE-mocked-historical-compiler"]), \
                         patch.object(regen.subprocess, "run", side_effect=emit_mock) as calls:
                     cold, warm = regen.emit_one(**options), regen.emit_one(**options)
@@ -787,9 +792,12 @@ class CanonicalNatCompareControls(unittest.TestCase):
             with self.subTest(duplicate=name), self.assertRaises(RuntimeError):
                 comparison_hook(raw, sources={**COMPARE_SOURCES,
                     owner: COMPARE_SOURCES[owner] + expected})
-        for owner, extra in (("std/types.ouro", '\nrepresentation Ordering := "ouro.bool";\n'),
-                             ("std/data.ouro", '\nimport "types.ouro";\n')):
-            with self.subTest(extra=extra), self.assertRaises(RuntimeError):
+        representation = '\nrepresentation Ordering := "ouro.bool";\n'
+        for owner, extra, error in (
+                ("std/types.ouro", representation, "Ordering representation changed"),
+                ("std/types.ouro", representation * 2, "Ordering representation changed"),
+                ("std/data.ouro", '\nimport "types.ouro";\n', "source imports changed")):
+            with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, f"^Nat comparison {error}$"):
                 comparison_hook(raw, sources={**COMPARE_SOURCES,
                     owner: COMPARE_SOURCES[owner] + extra})
         for owner in COMPARE_UNITS[:-1]:

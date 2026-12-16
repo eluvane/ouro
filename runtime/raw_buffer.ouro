@@ -7,34 +7,31 @@ import "native_types.ouro";
 -- Nonempty ranges reject null and all address/size arithmetic overflow.
 def raw_buffer_range (base : RawPtr U8) (capacity : USize) (start : USize) (count : USize)
     : Runtime Bool :=
-    let zero : USize := usize_sub capacity capacity in
+    let zero := usize_literal 0 in
     match usize_less capacity start with | True => runtime_pure Bool False | False =>
       match usize_less(usize_sub capacity start, count) with | True => runtime_pure Bool False | False =>
         match usize_equal count zero with | True => runtime_pure Bool True | False =>
-          match usize_from_nat 1 with | Nothing => runtime_pure Bool False | Just one =>
-            runtime_bind USize Bool (raw_to_bits U8 base) (fun (address : USize) =>
+          runtime_bind USize Bool (raw_to_bits U8 base) (fun (address : USize) =>
               match usize_equal address zero with | True => runtime_pure Bool False | False =>
                 let first : USize := usize_add address start in
                 match usize_less first address with | True => runtime_pure Bool False | False =>
-                  let last : USize := usize_add(first, usize_sub count one) in
-                  runtime_pure(Bool, raw_bool_not (usize_less last first)) end end)
-          end end end end;
+                  let last : USize := usize_add(first, usize_sub count (usize_literal 1)) in
+                  runtime_pure(Bool, raw_bool_not (usize_less last first)) end end) end end end;
 
 -- Failure leaves storage unchanged. U8 has alignment one.
 def raw_buffer_write (base : RawPtr U8) (capacity : USize) (index : USize) (value : U8) : Runtime Bool :=
-    match usize_from_nat 1 with | Nothing => runtime_pure Bool False | Just one =>
-      runtime_bind Bool Bool (raw_buffer_range base capacity index one) (fun (valid : Bool) =>
+    runtime_bind Bool Bool (raw_buffer_range base capacity index (usize_literal 1)) (fun (valid : Bool) =>
         match valid with | False => runtime_pure Bool False | True =>
           runtime_bind (RawPtr U8) Bool (raw_add U8 base index) (fun (address : RawPtr U8) =>
             runtime_bind Unit Bool (raw_store_u8 address value)
-              (fun (_unused : Unit) => runtime_pure Bool True)) end) end;
+              (fun (_unused : Unit) => runtime_pure Bool True)) end);
 
 -- Output must be a live writable byte. It may alias the source. Failure
 -- leaves output unchanged; True means exactly one byte was read and written.
 def raw_buffer_read (base : RawPtr U8) (capacity : USize) (index : USize) (output : RawPtr U8)
     : Runtime Bool :=
-    match usize_from_nat 1 with | Nothing => runtime_pure Bool False | Just one =>
-      let zero : USize := usize_sub one one in
+    let one := usize_literal 1 in
+      let zero := usize_literal 0 in
       runtime_bind Bool Bool (raw_buffer_range base capacity index one) (fun (valid : Bool) =>
         match valid with | False => runtime_pure Bool False | True =>
           runtime_bind Bool Bool (raw_buffer_range output one zero one) (fun (writable : Bool) =>
@@ -42,35 +39,35 @@ def raw_buffer_read (base : RawPtr U8) (capacity : USize) (index : USize) (outpu
               runtime_bind (RawPtr U8) Bool (raw_add U8 base index) (fun (address : RawPtr U8) =>
                 runtime_bind U8 Bool (raw_load_u8 address) (fun (value : U8) =>
                   runtime_bind Unit Bool (raw_store_u8 output value)
-                    (fun (_unused : Unit) => runtime_pure Bool True))) end) end) end;
+                    (fun (_unused : Unit) => runtime_pure Bool True))) end) end);
 
 private def raw_buffer_u32_range (base : RawPtr U8) (capacity : USize) (index : USize)
     (width : USize) (mask : USize) : Runtime Bool :=
     runtime_bind Bool Bool (raw_buffer_range base capacity index width) (fun (valid : Bool) =>
       if valid then runtime_bind USize Bool (raw_to_bits U8 base) (fun (bits : USize) =>
         let address : USize := usize_add bits index in
-        runtime_pure(Bool, usize_equal(usize_and address mask, usize_sub index index)))
+        runtime_pure(Bool, usize_equal(usize_and address mask, usize_literal 0)))
       else runtime_pure Bool False);
 
 -- The index is in bytes. Alignment applies to the effective address.
 -- A rejected write leaves storage unchanged.
 def raw_buffer_write_u32 (base : RawPtr U8) (capacity : USize) (index : USize) (value : U32)
     : Runtime Bool :=
-    match usize_from_nat 1 with | Nothing => runtime_pure Bool False | Just one =>
+    let one := usize_literal 1 in
         let two : USize := usize_add one one in
         let width : USize := usize_add two two in
         let mask : USize := usize_sub width one in
         runtime_bind Bool Bool (raw_buffer_u32_range base capacity index width mask) (fun (valid : Bool) =>
           if valid then runtime_bind Unit Bool (raw_store_word_at base index value)
             (fun (_stored : Unit) => runtime_pure Bool True)
-          else runtime_pure Bool False) end;
+          else runtime_pure Bool False);
 
 -- Output must name a live writable U32. It may alias the source.
 -- Both ranges must pass validation before any access.
 def raw_buffer_read_u32 (base : RawPtr U8) (capacity : USize) (index : USize) (output : RawPtr U32)
     : Runtime Bool :=
-    match usize_from_nat 1 with | Nothing => runtime_pure Bool False | Just one =>
-        let zero : USize := usize_sub one one in
+    let one := usize_literal 1 in
+        let zero := usize_literal 0 in
         let two : USize := usize_add one one in
         let width : USize := usize_add two two in
         let mask : USize := usize_sub width one in
@@ -81,22 +78,20 @@ def raw_buffer_read_u32 (base : RawPtr U8) (capacity : USize) (index : USize) (o
                 runtime_bind Unit Bool (raw_store_u32 output value)
                   (fun (_stored : Unit) => runtime_pure Bool True))
               else runtime_pure Bool False))
-          else runtime_pure Bool False) end;
+          else runtime_pure Bool False);
 
 -- Fill exactly capacity bytes. An empty fill succeeds without touching base.
 def raw_buffer_fill (base : RawPtr U8) (capacity : USize) (value : U8) : Runtime Bool :=
-    let zero : USize := usize_sub capacity capacity in
+    let zero := usize_literal 0 in
     runtime_bind Bool Bool (raw_buffer_range base capacity zero capacity) (fun (valid : Bool) =>
       match valid with | False => runtime_pure Bool False | True =>
-        match usize_from_nat 1 with | Nothing => runtime_pure Bool False | Just one =>
-          match u8_from_nat 1 with | Nothing => runtime_pure Bool False | Just running =>
-            runtime_bind USize Bool (runtime_loop USize zero
+        runtime_bind USize Bool (runtime_loop USize zero
               (fun (index : USize) => runtime_pure U8 (match usize_less index capacity with
-                | True => running | False => u8_sub running running end))
+                | True => u8_literal 1 | False => u8_literal 0 end))
               (fun (index : USize) => runtime_bind (RawPtr U8) USize (raw_add U8 base index)
                 (fun (address : RawPtr U8) => runtime_bind Unit USize (raw_store_u8 address value)
-                  (fun (_unused : Unit) => runtime_pure(USize, usize_add index one)))))
-              (fun (finished : USize) => runtime_pure(Bool, usize_equal finished capacity)) end end end);
+                  (fun (_unused : Unit) => runtime_pure(USize, usize_add index (usize_literal 1))))))
+              (fun (finished : USize) => runtime_pure(Bool, usize_equal finished capacity)) end);
 
 -- These addresses describe nonempty ranges that have already passed
 -- raw_buffer_range. Subtraction avoids overflow at an exclusive end address.
@@ -110,7 +105,7 @@ def raw_buffer_disjoint (first : USize) (first_count : USize) (second : USize) (
 -- not memmove. Empty copies allow null pointers and perform no raw access.
 def raw_buffer_copy (destination : RawPtr U8) (destination_capacity : USize)
     (source : RawPtr U8) (source_capacity : USize) (count : USize) : Runtime Bool :=
-    let zero : USize := usize_sub count count in
+    let zero := usize_literal 0 in
     runtime_bind Bool Bool (raw_buffer_range destination destination_capacity zero count)
       (fun (destination_valid : Bool) => match destination_valid with
         | False => runtime_pure Bool False
@@ -122,15 +117,12 @@ def raw_buffer_copy (destination : RawPtr U8) (destination_capacity : USize)
                   match usize_equal destination_bits source_bits with | True => runtime_pure Bool True | False =>
                     match raw_buffer_disjoint destination_bits count source_bits count with
                     | False => runtime_pure Bool False
-                    | True => match usize_from_nat 1 with | Nothing => runtime_pure Bool False | Just one =>
-                      match u8_from_nat 1 with | Nothing => runtime_pure Bool False | Just running =>
-                        runtime_bind USize Bool (runtime_loop USize zero
+                    | True => runtime_bind USize Bool (runtime_loop USize zero
                           (fun (index : USize) => runtime_pure U8 (match usize_less index count with
-                            | True => running | False => u8_sub running running end))
+                            | True => u8_literal 1 | False => u8_literal 0 end))
                           (fun (index : USize) => runtime_bind (RawPtr U8) USize (raw_add U8 source index)
                             (fun (source_address : RawPtr U8) => runtime_bind U8 USize (raw_load_u8 source_address)
                               (fun (value : U8) => runtime_bind (RawPtr U8) USize (raw_add U8 destination index)
                                 (fun (destination_address : RawPtr U8) => runtime_bind Unit USize (raw_store_u8 destination_address value)
-                                  (fun (_unused : Unit) => runtime_pure(USize, usize_add index one)))))))
-                          (fun (finished : USize) => runtime_pure(Bool, usize_equal finished count))
-                      end end end end)) end end) end);
+                                  (fun (_unused : Unit) => runtime_pure(USize, usize_add index (usize_literal 1))))))))
+                          (fun (finished : USize) => runtime_pure(Bool, usize_equal finished count)) end end)) end end) end);

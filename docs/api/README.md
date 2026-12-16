@@ -77,7 +77,7 @@ typechecking the source.
 - [std/test.ouro](std_test.md) — 9 declarations
 - [std/text.ouro](std_text.md) — 19 declarations
 - [std/types.ouro](std_types.md) — 8 declarations
-- [std/utf8_scalar.ouro](std_utf8_scalar.md) — 3 declarations
+- [std/utf8_scalar.ouro](std_utf8_scalar.md) — 4 declarations
 - [std/validation.ouro](std_validation.md) — 20 declarations
 - [std/vec_demo.ouro](std_vec_demo.md) — 4 declarations
 - [std/wf.ouro](std_wf.md) — 7 declarations

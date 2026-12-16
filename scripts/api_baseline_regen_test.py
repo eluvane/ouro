@@ -27,6 +27,11 @@ class SignatureContracts(unittest.TestCase):
         many = "def continued (x : Nat) -- comment\n\t-- another comment\n : Nat\n := x;"
         self.assertEqual(self.signature(one), self.signature(many))
 
+    def test_static_modifier_is_part_of_the_public_header(self):
+        signature = self.signature("static -- constant\n def table : Nat := 9;")
+        self.assertEqual(signature, "static def table : Nat")
+        self.assertEqual(f"{api.hash_text(signature):x}", "df6378caf14f6343")
+
     def test_same_first_line_changed_result_changes_hash(self):
         first = "def continued (x : Nat)\n"
         before = self.signature(first + " : Nat := x;")
@@ -135,6 +140,20 @@ class InventoryContracts(unittest.TestCase):
                                'def raw : String := r#"\nrecord Fake : Type where x : Nat; end;\n"#;\n'
                                '-- def comment : Nat := Z;\ndef visible : Nat := Z;\n', encoding="utf-8")
         self.assertEqual([row[1] for row in api.rows_for(self.module)], ["text", "raw", "visible"])
+
+    def test_static_visibility_and_ordinary_identifier(self):
+        self.module.write_text(
+            "static def first := 9;\n"
+            "private -- internal\n static -- computed\n def hidden := 9;\n"
+            "static -- public\n def total : Nat := first;\n"
+            "def static : Nat := first;\n"
+            "def alias : Nat := static -- final operand\n def next : Nat := alias;\n",
+            encoding="utf-8",
+        )
+        self.assertEqual([(row[1], row[3]) for row in api.rows_for(self.module)], [
+            ("first", "static def first"), ("total", "static def total : Nat"),
+            ("static", "def static : Nat"), ("alias", "def alias : Nat"), ("next", "def next : Nat"),
+        ])
 
     def test_record_projection_binders_and_comments_match_the_generated_header(self):
         self.module.write_text("record Datum : Type where constructor p; value : -- pick a binder\n _p; end;\n"

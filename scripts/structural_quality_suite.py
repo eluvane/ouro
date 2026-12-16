@@ -678,13 +678,18 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
     def test_encoded_native_symbol_roots(self):
         helper = 'def raw_helper (value : Nat) : Nat := add value 1;'
         encoded = ','.join(str(ord(char)) for char in 'raw_helper')
-        files = {'runtime/helper.ouro': helper,
-                 'compiler/names.ouro': f'def selected : List Nat := [{encoded}];'}
-        self.assertFalse(any(f['rule_id'] == 'STRUCT_UNUSED_DEF' and
-                             f['symbol'] == 'raw_helper' for f in scan(files)['findings']))
+        files = {'runtime/helper.ouro': helper}
+        for value in (f'[{encoded}]', 'b"raw_helper"', r'b"raw\x5Fhelper"'):
+            with self.subTest(value=value):
+                files['compiler/names.ouro'] = f'def selected : List Nat := {value};'
+                self.assertFalse(any(f['rule_id'] == 'STRUCT_UNUSED_DEF' and
+                                     f['symbol'] == 'raw_helper' for f in scan(files)['findings']))
         for source in (f'-- [{encoded}]', f'def text : String := "[{encoded}]";',
                        f'def broken : List Nat := [{encoded},999];',
-                       f'def broken : List Nat := [{encoded}, other];'):
+                       f'def broken : List Nat := [{encoded}, other];',
+                       '-- b"raw_helper"', 'def text : List Nat := b"use raw_helper";',
+                       r'def text : List Nat := b"raw_helper\x00";',
+                       r'def text : List Nat := b"raw\\x5Fhelper";'):
             files['compiler/names.ouro'] = source
             findings = scan(files)['findings']
             self.assertTrue(any(f['rule_id'] == 'STRUCT_UNUSED_DEF' and

@@ -61,6 +61,8 @@ inductive Value : Type :=
   | VListHandleClause : List (Pair Nat (Pair (List Nat) Expr)) -> Value
   | VMatchRows : Nat -> SourceNameIndex -> Maybe (List Nat) -> Value;
 
+def ParserStep : Type := Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value;
+
 def peek (toks : List Token) : Token := if let Cons t _ := toks then t else TEof;
 
 def bump (toks : List Token) (pos : Nat) : Pair (List Token) Nat :=
@@ -140,32 +142,30 @@ def token_nat_payload (t : Token) : Nat := match t with
 def token_hole_payload (t : Token) : Maybe Nat := if let THole m := (t : Token) then m else Nothing Nat;
 
 def tokenIsIdent (t : Token) : Maybe Nat :=
-    if eqNat(token_tag t, tagIdent) then Just(Nat, token_nat_payload t) else Nothing Nat;
+    if let TIdent id := t then Just Nat id else Nothing Nat;
 
 def tokenIsNat (t : Token) : Maybe Nat :=
-    if eqNat(token_tag t, tagNat) then Just(Nat, token_nat_payload t) else Nothing Nat;
+    if let TNat n := t then Just Nat n else Nothing Nat;
 
 def tokenIsType (t : Token) : Maybe Nat :=
-    if eqNat(token_tag t, tagType) then Just(Nat, token_nat_payload t) else Nothing Nat;
+    if let TType level := t then Just Nat level else Nothing Nat;
 
 def tokenIsHole (t : Token) : Maybe (Maybe Nat) :=
-    if eqNat(token_tag t, tagHole) then Just(Maybe Nat, token_hole_payload t) else Nothing (Maybe Nat);
+    if let THole name := t then Just (Maybe Nat) name else Nothing (Maybe Nat);
 
 -- Interned names start at one: Just 0 is the bare `?` token, while Nothing
 -- remains `_` and Just n (n > 0) remains a named hole.
 def is_bare_question (t : Token) : Bool :=
-    if let Just payload := tokenIsHole t then
-      match payload with | Just n => eqNat n Z | Nothing => False end
-    else False;
+    if let Just name := token_hole_payload t then eqNat name Z else False;
 
 def tokenIsString (t : Token) : Maybe Nat :=
-    if eqNat(token_tag t, tagString) then Just(Nat, token_nat_payload t) else Nothing Nat;
+    if let TString id := t then Just Nat id else Nothing Nat;
 
 def tokenIsByteString (t : Token) : Maybe (List Nat) :=
     if let TByteString bytes := (t : Token) then Just (List Nat) bytes else Nothing (List Nat);
 
 def tokenIsKeyword (t : Token) : Maybe Nat :=
-    if eqNat(token_tag t, tagKeyword) then Just(Nat, token_nat_payload t) else Nothing Nat;
+    if let TKeyword key := t then Just Nat key else Nothing Nat;
 
 def tokenIsOperator (t : Token) : Maybe Nat :=
     if let TOperator op _ := t then Just Nat op else Nothing Nat;
@@ -256,7 +256,7 @@ def expect_string (toks : List Token) (pos : Nat) : ParseResult Nat :=
       if let Just n := tokenIsString t then POk Nat n rest (S pos) else PErr Nat pos
     else PErr Nat pos;
 
-def bindParseResult (A : Type) (B : Type) (r : ParseResult A) (f : A -> List Token -> Nat -> ParseResult B) : ParseResult B :=
+def bindParseResult (A B : Type) (r : ParseResult A) (f : A -> List Token -> Nat -> ParseResult B) : ParseResult B :=
     match r with | POk a toks pos => f a toks pos | PErr pos => PErr B pos end;
 
 -- The seed elaborator needs an explicit `List T` type for polymorphic list literals.
@@ -376,7 +376,7 @@ def desugar_match_rows (scruts : List Expr) (rows : List (Pair (List (Pair Nat (
 
 def parse_min_ok : Nat := Z;
 
-def parse_b_local_value (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_local_value (parse : ParserStep)
     (name : Nat) (fuel' : Nat) (params : List (Pair Nat Expr))
     (finish : Nat -> Maybe Expr -> Expr -> List Token -> Nat -> ParseResult Value)
     (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value := match is_colon (peek toks) with
@@ -399,7 +399,7 @@ def parse_b_local_value (parse : Nat -> Mode -> List Token -> Nat -> Value -> Pa
 
 -- Parameters have exactly the declaration telescope's scope. The local name
 -- itself is not in scope in its value; recursion still requires explicit fix.
-def parse_b_binding (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_binding (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value)
     (finish : Nat -> Maybe Expr -> Expr -> List Token -> Nat -> ParseResult Value) : ParseResult Value :=
   bindParseResult Nat Value (expect_ident toks pos)
@@ -414,7 +414,7 @@ def parse_b_binding (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseR
       end);
 
 -- Where helpers keep the same non-recursive, sequential scope as local lets.
-def parse_b_where_body (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_where_body (parse : ParserStep)
     (fuel : Nat) (body : Expr) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   (fix helpers (remaining : Nat) (items : List Token) (position : Nat) : ParseResult Value :=
     match remaining with | Z => PErr Value position
@@ -436,7 +436,7 @@ def parse_b_where_body (parse : Nat -> Mode -> List Token -> Nat -> Value -> Par
                     end)))
     end) fuel toks pos;
 
-def parse_b_where_tail (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_where_tail (parse : ParserStep)
     (fuel : Nat) (body : Expr) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   if let Cons first after := toks then
     if let Just keyword := tokenIsKeyword first then

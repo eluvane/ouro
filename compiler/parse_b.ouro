@@ -2,7 +2,7 @@
 
 import "parser_min.ouro", "token.ouro", "../std/listx.ouro", "parse_match_alternatives.ouro";
 
-def parse_b_fun (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_fun (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindValue (List (Pair(Nat, Maybe Expr))) asListPairNatMaybeExpr (parse fuel' MFunBinders toks pos extra)
     (fun (bs : List (Pair Nat (Maybe Expr))) (toks2 : List Token) (pos2 : Nat) =>
@@ -19,7 +19,7 @@ def parse_b_distinct_pattern_vars : List Nat -> Bool :=
       andb (orb(eqNat name Z, notb(elem Nat eqNat name rest))) (distinct rest)
     else True;
 
-def parse_b_destructure (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_destructure (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value)
     (finish : Pair Nat (List Nat) -> Expr -> List Token -> Nat -> ParseResult Value) : ParseResult Value :=
   bindParseResult Unit Value (expect_lparen toks pos)
@@ -41,14 +41,14 @@ def parse_b_destructure_match (pattern : Pair Nat (List Nat))
     (subject body : Expr) : Expr :=
   let (MkPair ctor vars) := pattern in EMatch subject (EBranch (Cons Nat ctor vars) body ENoBranch);
 
-def parse_b_block_final (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_block_final (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindValue Expr asExpr (parse fuel' MExpr toks pos extra)
     (fun (value : Expr) (after : List Token) (position : Nat) =>
       bindParseResult Unit Value (expect_brace_r after position)
         (fun (_close : Unit) (rest : List Token) (end_pos : Nat) => okExpr value rest end_pos));
 
-def parse_b_block_binding_tail (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_block_binding_tail (parse : ParserStep)
     (fuel' : Nat) (continue : List Token -> Nat -> ParseResult Value)
     (wrap : Expr -> Expr) (after_value : List Token) (end_pos : Nat) (extra : Value) : ParseResult Value :=
   if is_semi (peek after_value) then bindParseResult Unit Value (expect_tag tagSemi after_value end_pos)
@@ -62,7 +62,7 @@ def parse_b_block_binding_tail (parse : Nat -> Mode -> List Token -> Nat -> Valu
 
 -- The braces identify a pure expression scope. Each semicolon introduces an
 -- ordinary ELet; the final expression is mandatory and has no semicolon.
-def parse_b_block_body (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_block_body (parse : ParserStep)
     (fuel : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   (fix go (remaining : Nat) (items : List Token) (position : Nat) : ParseResult Value :=
     if let S next := remaining then
@@ -97,7 +97,7 @@ def parse_b_is_propagate (e : Expr) : Bool := if let Just _ := fallible_postfix 
 
 -- A fallible block keeps its explicit container and constructor roles until
 -- lowering can verify them against the declaration environment.
-def parse_b_fallible_body (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_fallible_body (parse : ParserStep)
     (fuel : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   (fix go (remaining : Nat) (items : List Token) (position : Nat) : ParseResult Value :=
     if let S next := remaining then
@@ -133,7 +133,7 @@ def parse_b_fallible_body (parse : Nat -> Mode -> List Token -> Nat -> Value -> 
       else final_or_statement MkUnit
     else PErr Value position) fuel toks pos;
 
-def parse_b_fallible (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_fallible (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindParseResult Unit Value (expect_tag tagHole toks pos)
     (fun (_question : Unit) (after_question : List Token) (question_pos : Nat) =>
@@ -160,7 +160,7 @@ def parse_b_fallible (parse : Nat -> Mode -> List Token -> Nat -> Value -> Parse
                                             (EFallible container failure success body)
                                             rest past))))))))));
 
-def parse_b_let (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_let (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   match is_bare_question (peek toks) with | True => parse_b_fallible parse fuel' toks pos extra
   | False => match eqNat(token_tag (peek toks), tagBraceL) with
@@ -188,7 +188,7 @@ def parse_b_let (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResul
   end
   end;
 
-def parse_b_iflet (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_iflet (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindValue (Pair Nat (List Nat)) asPairNatListNat (parse fuel' MPattern toks pos extra)
     (fun (pattern : Pair Nat (List Nat)) (after_pattern : List Token) (assign_pos : Nat) =>
@@ -207,7 +207,7 @@ def parse_b_iflet (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseRes
                               let (MkPair ctor vars) := pattern in
                               okExpr (EIfLet (Cons Nat ctor vars) subject yes no) rest past)))))));
 
-def parse_b_if_plain (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_if_plain (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindValue Expr asExpr (parse fuel' MExpr toks pos extra)
     (fun (condition : Expr) (after_condition : List Token) (then_pos : Nat) =>
@@ -221,7 +221,7 @@ def parse_b_if_plain (parse : Nat -> Mode -> List Token -> Nat -> Value -> Parse
                     (fun (no : Expr) (rest : List Token) (past : Nat) =>
                       okExpr (EIf condition yes no) rest past)))));
 
-def parse_b_if (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_if (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   if let Just keyword := tokenIsKeyword (peek toks) then
     if eqNat keyword kwLet then match parse_b_if_plain parse fuel' toks pos extra with
@@ -233,7 +233,7 @@ def parse_b_if (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult
     else parse_b_if_plain parse fuel' toks pos extra
   else parse_b_if_plain parse fuel' toks pos extra;
 
-def parse_b_match (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_match (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   let arms (scruts : List Expr) (after_subject : List Token) (with_pos : Nat)
       (finish : Expr -> List Token -> Nat -> ParseResult Value) : ParseResult Value :=
@@ -263,7 +263,7 @@ def parse_b_match (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseRes
                   okExpr (EDo (Cons Expr (EDoBind Z action) (list1_expr body))) after_match match_end)))
   end;
 
-def parse_b_fix (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_fix (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   let cont13 (n : Nat) (toks2 : List Token) (pos2 : Nat) : ParseResult Value :=
       bindValue (List (Pair Nat Expr)) asListPairNatExpr (parse fuel' MTypedBinders toks2 pos2 extra)
@@ -283,14 +283,14 @@ def parse_b_fix (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResul
     in bindParseResult Nat Value (expect_ident toks pos)
     cont13;
 
-def parse_b_pattern (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_pattern (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindParseResult Nat Value (expect_ident toks pos) (fun (ctor : Nat) (toks2 : List Token) (pos2 : Nat) =>
       bindValue (List Nat) asListNat (parse fuel' MPatternVars toks2 pos2 extra)
         (fun (vars : List Nat) (toks3 : List Token) (pos3 : Nat) =>
           okPairNatListNat (MkPair Nat (List Nat) ctor vars) toks3 pos3));
 
-def parse_b_pattern_vars (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_pattern_vars (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   match toks with
   | Nil => okListNat (Nil Nat) toks pos
@@ -302,7 +302,7 @@ def parse_b_pattern_vars (parse : Nat -> Mode -> List Token -> Nat -> Value -> P
       end
   end;
 
-def parse_b_patterns (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_patterns (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindValue (Pair(Nat, List Nat)) asPairNatListNat (parse fuel' MPattern toks pos extra)
     (fun (p : Pair Nat (List Nat)) (toks2 : List Token) (pos2 : Nat) =>
@@ -314,11 +314,11 @@ def parse_b_patterns (parse : Nat -> Mode -> List Token -> Nat -> Value -> Parse
         else PErr Value pos2
       else okListPairNatListNat (Cons(Pair(Nat, List Nat), p, Nil (Pair(Nat, List Nat)))) toks2 pos2);
 
-def parse_b_multi_branches (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_multi_branches (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   parse_match_branch_rows parse fuel' toks pos extra;
 
-def parse_b_scrut_list (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_scrut_list (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   let cont5 (e : Expr) (toks2 : List Token) (pos2 : Nat) : ParseResult Value :=
     if is_comma (peek toks2) then
@@ -329,7 +329,7 @@ def parse_b_scrut_list (parse : Nat -> Mode -> List Token -> Nat -> Value -> Par
     else okListExpr (list1_expr e) toks2 pos2 in
   bindValue Expr asExpr (parse fuel' MExpr toks pos extra) cont5;
 
-def parse_b_do_stmt (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_do_stmt (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   if let Cons t1 rest1 := toks then match tokenIsKeyword t1 with
     | Just k =>
@@ -357,7 +357,7 @@ def parse_b_do_stmt (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseR
     end
   else parse fuel' MExpr toks pos extra;
 
-def parse_b_do_exprs (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_do_exprs (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   let cont4 (e : Expr) (toks2 : List Token) (pos2 : Nat) : ParseResult Value :=
     if is_semi (peek toks2) then
@@ -378,7 +378,7 @@ def parse_b_do_has_next_stmt (after_stmt : List Token) : Bool :=
       (if let Just keyword := tokenIsKeyword (peek tail) then eqNat keyword kwOpen else False)
   else False;
 
-def parse_b_do_pure (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_do_pure (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) (failed : Nat) (earlier_rev : List Expr)
     (continue : List Token -> Nat -> ParseResult Value) : ParseResult Value :=
   if let Cons first after_let := toks then
@@ -396,7 +396,7 @@ def parse_b_do_pure (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseR
     else PErr Value failed
   else PErr Value failed;
 
-def parse_b_do_items (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_do_items (parse : ParserStep)
     (fuel : Nat) (toks : List Token) (pos : Nat) (extra : Value)
     (earlier_rev : List Expr) : ParseResult Value :=
   let finish (stmt : Expr) (prior : List Expr) (rest : List Token) (end_pos : Nat) : ParseResult Value :=
@@ -418,7 +418,7 @@ def parse_b_do_items (parse : Nat -> Mode -> List Token -> Nat -> Value -> Parse
       end
     else PErr Value position) fuel toks pos earlier_rev;
 
-def parse_b_perform (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_perform (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindParseResult Nat Value (expect_ident toks pos) (fun (op : Nat) (toks2 : List Token) (pos2 : Nat) =>
       if is_lparen (peek toks2) then bindParseResult Unit Value (expect_lparen toks2 pos2)
@@ -430,11 +430,11 @@ def parse_b_perform (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseR
                     okExpr (EPerform op args) toks5 pos5)))
       else okExpr (EPerform(op, Nil Expr)) toks2 pos2);
 
-def parse_b_do (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_do (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   parse_b_do_items parse fuel' toks pos extra (Nil Expr);
 
-def parse_b_handle (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_handle (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   bindValue Expr asExpr (parse fuel' MExpr toks pos extra)
     (fun (comp : Expr) (toks2 : List Token) (pos2 : Nat) =>
@@ -451,7 +451,7 @@ def parse_b_handle (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseRe
 
 -- Continuation-passing clause parser: few branches, many small lambdas.
 -- @bound(cyclo <= 7)
-def parse_b_handle_clauses (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_b_handle_clauses (parse : ParserStep)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
   match is_bar (peek toks) with
   | False => okListHandleClause (Nil (Pair(Nat, Pair(List Nat, Expr)))) toks pos
@@ -486,9 +486,8 @@ def parse_b_handle_clauses (parse : Nat -> Mode -> List Token -> Nat -> Value ->
               end))
   end;
 
-def parse_b (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
-    : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value :=
-  fun (fuel : Nat) (mode : Mode) (toks : List Token) (pos : Nat) (extra : Value) => match fuel with
+def parse_b (parse : ParserStep) : ParserStep :=
+  fun fuel mode toks pos extra => match fuel with
     | Z => PErr Value pos
     | S fuel' => match mode with
         | MExpr => parse fuel mode toks pos extra | MCoalesce => parse fuel mode toks pos extra

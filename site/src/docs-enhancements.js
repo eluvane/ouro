@@ -1,27 +1,71 @@
-// Update these display tokens when docs/syntax.md adds syntax used in examples.
-const OURO_TOKENS_RE = /(?<comment>--[^\r\n]*)|(?<string>"(?:\\.|[^"\\])*")|(?<keyword>\b(?:def|axiom|inductive|record|effect|import|where|match|with|end|do|handle|perform|let|in|fix|fun|as|open|intrinsic|extern|representation)\b!?)|(?<type>\b[A-Z][\w']*\b)|(?<number>\b\d+\b)|(?<operator>:=|->|=>|<-|\|>|[|:;,])/gu;
+const OURO_LAYOUT = /(?:[ \t\r\n]|--[^\n]*\n)+/u.source;
+const OURO_KEYWORDS = [
+  /#(?:derive|reflect|macro|assert|eval)(?![A-Za-z0-9_'])/u.source,
+  /(?:let|match)!|let\?(?![?A-Za-z_])/u.source,
+  /(?:def|axiom|inductive|record|effect|intrinsic|extern|representation|private|import|open|where|if|then|else|match|with|end|do|handle|perform|let|in|fix|fun)(?![A-Za-z0-9_'])/u.source,
+  `static(?=${OURO_LAYOUT}def(?![A-Za-z0-9_']))`,
+  `for(?=${OURO_LAYOUT}[A-Za-z_][A-Za-z0-9_']*${OURO_LAYOUT}in(?![A-Za-z0-9_']))`,
+].join('|');
+
+const OURO_TOKENS_RE = new RegExp([
+  /(?<comment>--[^\n]*)/u.source,
+  /(?<string>(?<![A-Za-z0-9_'])(?:r#"[\s\S]*?"#|b"(?:\\.|[^"\\])*"|'(?:\\u\{[A-Fa-f0-9]+\}|\\.|[^'\\\r\n])')|"""(?=\r?\n)[\s\S]*?^[ \t]*"""|"(?:\\.|[^"\\])*")/u.source,
+  `(?<keyword>(?<![A-Za-z0-9_'.#])(?:${OURO_KEYWORDS}))`,
+  /(?<clause>(?<![A-Za-z0-9_'.#])(?:as|exposing)(?![A-Za-z0-9_']))/u.source,
+  /(?<type>(?<![A-Za-z0-9_'])[A-Z][A-Za-z0-9_']*)/u.source,
+  /(?<number>(?:(?<![A-Za-z0-9_'"#?)\]}])-|(?<![A-Za-z0-9_']))(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*|0[bB][01](?:_?[01])*|[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?)(?![A-Za-z0-9_']))/u.source,
+  /(?<operator>\?\?|:=|->|=>|<-|\|>|\|\||&&|\.\.=?|<=|>=|==|[+*/%<>|:;,-])/u.source,
+  /\??[A-Za-z_][A-Za-z0-9_']*|[^ \t\r\n]/u.source,
+].join('|'), 'gmu');
 const TERMINAL_TOKENS_RE = /(?<string>"(?:\\.|[^"\\])*"|'[^']*')|(?<comment>^\s*#[^\r\n]*)|(?<keyword>^(?:git|cd|sh)\b)|(?<option>--[\w-]+)/gmu;
 const REGEXP_SPECIAL_RE = /[.*+?^${}()|[\]\\]/gu;
 
-function highlight_code(code, language) {
+function token_kind(groups, head, at_declaration_start) {
+  if (groups.keyword === 'static' && !at_declaration_start) {
+    return null;
+  }
+  if (groups.clause) {
+    if (head === 'import' || (groups.clause === 'as' && (head === '#reflect' || head === '#derive'))) {
+      return 'keyword';
+    }
+    return null;
+  }
+  return Object.keys(groups).find((name) => groups[name] !== undefined);
+}
+
+function* code_tokens(source, language) {
   let pattern = OURO_TOKENS_RE;
   if (language === 'terminal') {
     pattern = TERMINAL_TOKENS_RE;
   }
+  let head = '';
+  let at_declaration_start = true;
+  for (const match of source.matchAll(pattern)) {
+    const [text] = match;
+    const kind = token_kind(match.groups, head, at_declaration_start);
+    if (kind !== 'comment') {
+      at_declaration_start = text === ';' || match.groups.keyword === 'private';
+    }
+    if (text === ';' || (kind === 'keyword' && !match.groups.clause)) {
+      head = text;
+    }
+    if (kind) {
+      yield { kind, index: match.index, text };
+    }
+  }
+}
+
+function highlight_code(code, language) {
   const source = code.textContent;
   const fragment = document.createDocumentFragment();
   let offset = 0;
-
-  for (const match of source.matchAll(pattern)) {
-    fragment.append(source.slice(offset, match.index));
+  for (const { kind, index, text } of code_tokens(source, language)) {
+    fragment.append(source.slice(offset, index));
     const token = document.createElement('span');
-    const kind = Object.keys(match.groups).find(
-      (name) => match.groups[name] !== undefined,
-    );
     token.className = `syntax-${kind}`;
-    token.textContent = match[0];
+    token.textContent = text;
     fragment.append(token);
-    offset = match.index + match[0].length;
+    offset = index + text.length;
   }
 
   fragment.append(source.slice(offset));
@@ -119,4 +163,4 @@ async function copy_text(text) {
   }
 }
 
-export { highlight_code, highlight_search, copy_text };
+export { code_tokens, highlight_code, highlight_search, copy_text };
