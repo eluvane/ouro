@@ -1976,8 +1976,7 @@ static int unit_prepass_incremental(ouro_v *root, ouro_v *files, ouro_v **out_fi
 			if (r != 0 && r->tag == 0 && r->n >= 2) {
 				unsigned long code = as_nat(pair_fst(r));
 				*out_error = ouro_clone_perm_deep(cerr(code, as_nat(pair_snd(r))));
-				if (is_directive_error(code))
-					*out_error_file = in_items[i];
+				*out_error_file = in_items[i];
 			}
 			fe_phase_done("frontend-after-preprocess-unit-error");
 			free(alias_items);

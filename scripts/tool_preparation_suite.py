@@ -985,14 +985,17 @@ class BuildContracts(unittest.TestCase):
 
         def snapshot(executable):
             with (patch.object(native.build.shutil, "which", side_effect={"cc": None, "gcc": str(executable)}.__getitem__) as locate,
-                  patch.object(native.build, "output_or_empty", return_value="line one\nline two\nignored\n") as version):
+                  patch.object(native.build, "output_or_empty", return_value="line one\nline two\nignored\n") as version,
+                  patch.dict(os.environ, {"CPATH": "fixture/include"}, clear=True)):
                 _, inputs = native.tool_inputs(self.args.entry, self.compiler, self.args.fuel, self.cfg)
             self.assertEqual(locate.call_args_list, [call("cc"), call("gcc")])
             version.assert_called_once_with(["gcc", "--version"])
+            digest = native.sha256_file(executable)
             self.assertEqual(json.loads(inputs["cc"]), {
                 "cc": "gcc", "path": str(executable), "version": ["line one", "line two"],
+                "environment": {"CPATH": "fixture/include"}, "executable_sha256": digest,
             })
-            self.assertEqual(inputs["cc_sha256"], native.sha256_file(executable))
+            self.assertEqual(inputs["cc_sha256"], digest)
             return inputs
 
         self.assertNotEqual(snapshot(self.cc), snapshot(other_cc))

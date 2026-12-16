@@ -162,8 +162,15 @@ def probe_cases():
             "  hint: Add a declaration/ascription such as : List Nat.\n"
         ) if mode == "typed-failure" else ""
         if mode == "prepass-failure-order":
-            stderr = re.escape("OURO-IMP-002 error probe.ouro:1:1 duplicate import alias\n"
-                               "hint: Each import alias name may appear only once in a file.\n")
+            dependency_error = (
+                "OURO-IMP-001 error bad.ouro:1:1 malformed import alias or local open\n"
+                'hint: Use: import "path.ouro" as Alias;  open Alias;  open Alias in expr;  Alias.name\n'
+            )
+            stderr = re.escape(
+                dependency_error * 2
+                + "OURO-IMP-002 error probe.ouro:1:1 duplicate import alias\n"
+                "hint: Each import alias name may appear only once in a file.\n"
+            )
         cases.append(("frontend-link-selftest", argv, 0, f"FRONTEND_LINK_SELFTEST: passed {mode}\n", stderr))
     cases.append(("frontend-codegen-meta-selftest", ["metadata-parity"], 0,
                   "FRONTEND_CODEGEN_META: passed metadata-parity\n", ""))

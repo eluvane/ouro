@@ -937,6 +937,8 @@ def _verify_generated_tool_source_snapshot(source_snapshot: _GeneratedToolSource
                                             expected_sources: dict, *,
                                             parse_bytes: frontend.ImportBytesParser | None = None) -> None:
     text, digest = source_snapshot
+    # Release the installed C text once the export projection replaces it.
+    del source_snapshot
     if expected_sources != {"backend": digest}:
         raise RuntimeError("generated tool source digest changed")
     if text is None:
@@ -966,10 +968,12 @@ def _verify_generated_tool_source_snapshot(source_snapshot: _GeneratedToolSource
 
 
 def verify_generated_tool_source(generated: Path, inputs: dict, expected_sources: dict, *,
+                                 expected_raw_sha256: str | None = None,
                                  parse_bytes: frontend.ImportBytesParser | None = None) -> None:
     """Recheck the retained source and installed export view."""
-    snapshot = _read_generated_tool_source(generated, inputs["sources"])
-    _verify_generated_tool_source_snapshot(snapshot, inputs, expected_sources, parse_bytes=parse_bytes)
+    _verify_generated_tool_source_snapshot(
+        _read_generated_tool_source(generated, inputs["sources"], expected_raw_sha256=expected_raw_sha256),
+        inputs, expected_sources, parse_bytes=parse_bytes)
 
 
 def build_artifacts_current(directory: Path, cfg: build.ResolvedConfig, inputs: dict,
@@ -989,16 +993,15 @@ def build_artifacts_current(directory: Path, cfg: build.ResolvedConfig, inputs: 
                 or hash_json(shards["settings"]) != hash_json(SHARD_SETTINGS)
                 or shards["generator_hash"] != build.GCS.generator_digest(SHARD_SETTINGS)):
             return False
-        source_snapshot = _read_generated_tool_source(generated, inputs["sources"], expected_raw_sha256=generated_hash)
         ok, _reason = build.GCS.manifest_valid(read_current_shard_manifest(manifest, manifest_hash),
             generator_hash=shards["generator_hash"], source_digests=shards["sources"], plan_meta=shards["shards"])
         if not ok:
             return False
         try:
-            _verify_generated_tool_source_snapshot(source_snapshot, inputs, shards["sources"], parse_bytes=parse_bytes)
+            verify_generated_tool_source(generated, inputs, shards["sources"],
+                                         expected_raw_sha256=generated_hash, parse_bytes=parse_bytes)
         except RuntimeError:
             return False
-        del source_snapshot
         sources = []
         for item in shards["shards"]:
             path = (ROOT / item["path"]).resolve()

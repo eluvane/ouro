@@ -608,6 +608,7 @@ EOF
 		[ "$#" -eq 1 ] || { echo "usage: ouro1 collect FILE.ouro" >&2; exit 2; }
 		file=$(host_source_spelling "$1") || exit 1
 		collect_entry_lines "$file"
+		exit $?
 		;;
 	build)
 		shift

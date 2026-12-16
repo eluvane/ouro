@@ -853,6 +853,15 @@ class ScopedHostExports(unittest.TestCase):
             with self.subTest(label=bad), self.assertRaisesRegex(RuntimeError, "NUL in export label"):
                 _cstring(bad)
 
+    def test_long_escaped_export_survives_alias_round_trip(self):
+        label = "long" * 4096 + r'\"middle\\end'
+        original = source((("_ouro_m_0_target", 7), (label, 2)))
+        installed = normalize(original)
+        self.assertEqual(scoped_host_export_original(installed, UNITS, UNITS, UNITS[-1], SOURCES, ROUTES),
+                         original)
+        with self.assertRaises(RuntimeError):
+            normalize(original.replace(label, label + "\\"))
+
     def test_multiple_getter_declarations_keep_exact_output(self):
         names = ("target_zero", "target_short", "target_prefix", "target_long")
         gids = (0, 7, 71, 713)
@@ -931,6 +940,12 @@ class ScopedHostExports(unittest.TestCase):
             for low, high, replacement in sorted(edits, reverse=True):
                 expected = expected[:low] + replacement + expected[high:]
             self.assertEqual(_edit_export_table_spans(text, edits), expected)
+
+    def test_export_tail_edits_leave_earlier_identical_text_intact(self):
+        for prefix in ("body" * 100, "table" + "body" * 100):
+            start = len(prefix)
+            edits = [(start, start + 1, "T"), (start + 5, start + 5, "!")]
+            self.assertEqual(_edit_export_table_spans(prefix + "table", edits), prefix + "Table!")
 
     def test_original_projection_keeps_installed_refusals_and_error_order(self):
         original = source((("_ouro_m_0_target", 7), ("main", 2)))
