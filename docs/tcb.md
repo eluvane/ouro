@@ -622,10 +622,21 @@ declarations. The emitter validates the erased signatures again.
 The [kernel profile](../compiler/native/kernel_profile.ouro) checks all MIR
 functions after typed validation. It permits integers, raw pointers and
 direct noncollecting calls. It rejects data objects, managed operations,
-indirect calls, symbol addresses, division, remainder, explicit traps and
+indirect calls, MIR symbol addresses, division, remainder, explicit traps and
 recursion. The longest call path may consume at most 1024 bytes including
 frame allocations and return addresses. Inline memory operations add no
 callee frame. This budget excludes the caller's existing stack use.
+
+A local `DriverUnload` requires one opaque byte pointer and a `Runtime Unit`
+result. The profile checks the erased signature and uniqueness and rejects
+direct calls to the registering entry. The emitter obtains the callback
+address with a RIP-relative LEA. Before spilling the entry arguments it
+stores the address in the x64
+[`DRIVER_OBJECT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_driver_object)
+at byte 104. This compiler-generated write trusts Windows to supply the
+driver object in RCX. The [WDK assertions](../tests/windows_kernel_layout.c)
+check the field offset and width. The compiler does not verify driver-owned
+resources or cleanup.
 
 The [kernel emitter](../compiler/native/codegen_kernel.ouro) skips managed
 startup and general optimization. It uses the Win64 argument registers,

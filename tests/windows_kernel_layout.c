@@ -7,6 +7,9 @@
 
 _Static_assert(sizeof(void *) == 8 && sizeof(WCHAR) == 2, "Win64 pointer and UTF-16 widths");
 
+_Static_assert(offsetof(DRIVER_OBJECT, DriverUnload) == 104 &&
+               sizeof(((DRIVER_OBJECT *)0)->DriverUnload) == 8, "DriverUnload slot");
+
 _Static_assert(sizeof(UNICODE_STRING) == 16 && _Alignof(UNICODE_STRING) == 8, "UNICODE_STRING layout");
 _Static_assert(offsetof(UNICODE_STRING, Length) == 0 && sizeof(((UNICODE_STRING *)0)->Length) == 2, "Length");
 _Static_assert(offsetof(UNICODE_STRING, MaximumLength) == 2 && sizeof(((UNICODE_STRING *)0)->MaximumLength) == 2,

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Build kernel fixtures and inspect their PE images offline."""
 from __future__ import annotations
 
@@ -185,7 +184,8 @@ def inspect_image(path):
         expected[index] = (rva, len(data))
     require(directories == expected, "expected only exception and base relocation directories")
     check_relocations(sections)
-    return function_bodies(sections, entry)
+    functions, addresses = function_bodies(sections, entry)
+    return functions, addresses, sections[b".text"]
 
 
 def check_memory(functions):
@@ -218,7 +218,45 @@ def check_memory(functions):
         check(f"kernel_atomic_update_u{width}", [f"xadd{width}", f"cmpxchg{width}"])
 
 
-def build(producer, work, fixture, target=KERNEL, error=None):
+def check_lifecycle(functions, addresses):
+    entry = functions[b"DriverEntry"]
+    require(b"DriverUnload" in functions, "missing local unload callback")
+    require(entry[7:10] == bytes.fromhex("48 8d 05"), "missing RIP-relative unload address")
+    offset, = struct.unpack_from("<i", entry, 10)
+    require(addresses[b"DriverEntry"] + 14 + offset == addresses[b"DriverUnload"],
+            "registered address does not select DriverUnload")
+    store = bytes.fromhex("48 89 41 68")
+    require(entry[14:18] == store and entry.count(store) == 1, "expected one write to DRIVER_OBJECT.DriverUnload")
+    require(entry.endswith(bytes.fromhex("b8 00 00 00 00 48 81 c4 38 00 00 00 c3")),
+            "DriverEntry must return STATUS_SUCCESS")
+    require(functions[b"DriverUnload"].endswith(bytes.fromhex("48 81 c4 28 00 00 00 c3")),
+            "DriverUnload must restore its frame and return")
+
+
+def emulate_lifecycle(work, tools, addresses, text):
+    nasm, qemu = tools
+    start, code = text
+    require(len(code) < 60 * 1024, "fixture exceeds the test ROM capacity")
+    (work / "image.bin").write_bytes(code)
+    source = ROOT / "tests/native_kernel/lifecycle.asm"
+    assembly = run_bounded([str(nasm), "-f", "bin", "-Werror",
+                            f"-DENTRY={addresses[b'DriverEntry'] - start}",
+                            f"-DUNLOAD={addresses[b'DriverUnload'] - start}",
+                            "-o", "test.rom", str(source)], work, timeout_seconds=10, memory_mib=256)
+    require(assembly["status"] == "ok" and (work / "test.rom").stat().st_size == 65536,
+            f"NASM {assembly['status']}: {assembly['stderr'][:1000]}")
+    guest = run_bounded([str(qemu), "-machine", "pc", "-accel", "tcg,tb-size=16", "-cpu", "qemu64",
+                         "-smp", "1", "-m", "32M", "-nodefaults", "-no-user-config", "-display", "none",
+                         "-nic", "none", "-serial", "none", "-parallel", "none", "-monitor", "none",
+                         "-no-reboot", "-bios", "test.rom", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"],
+                        work, timeout_seconds=15, memory_mib=768)
+    # The runner classifies every nonzero exit as failed. QEMU encodes the guest result in that exit.
+    require(guest["status"] == "failed" and guest["returncode"] == (42 << 1 | 1),
+            f"emulated lifecycle {guest['status']} exit {guest['returncode']}: {guest['stderr'][:1000]}")
+    print("WINDOWS_KERNEL_EMULATION: OK entry status, callback address, unload return, stack and object guards")
+
+
+def build(producer, work, fixture, target=KERNEL, error=None, emulator=None):
     source = f"tests/native_kernel/{fixture}.ouro"
     output = work / (fixture + (".sys" if target == KERNEL else ".exe"))
     logical = output.relative_to(ROOT).as_posix()
@@ -233,12 +271,18 @@ def build(producer, work, fixture, target=KERNEL, error=None):
         return
     require(result["stdout"] == logical + "\n" and result["stderr"] == "", f"{source}: invalid producer output")
     try:
-        functions, addresses = inspect_image(output)
-        if fixture == "memory":
-            check_memory(functions)
-            check_records(functions, addresses)
+        functions, addresses, text = inspect_image(output)
+        if fixture == "lifecycle":
+            check_lifecycle(functions, addresses)
+            if emulator:
+                emulate_lifecycle(work, emulator, addresses, text)
         else:
-            require(bytes.fromhex("b8 01 00 00 c0") in functions[b"DriverEntry"], "expected STATUS_UNSUCCESSFUL")
+            require(bytes.fromhex("48 89 41 68") not in functions[b"DriverEntry"], "unexpected callback registration")
+            if fixture == "memory":
+                check_memory(functions)
+                check_records(functions, addresses)
+            else:
+                require(bytes.fromhex("b8 01 00 00 c0") in functions[b"DriverEntry"], "expected STATUS_UNSUCCESSFUL")
     except (OSError, ValueError, struct.error) as exc:
         raise ValueError(f"{output.name}: {exc}") from exc
 
@@ -246,6 +290,8 @@ def build(producer, work, fixture, target=KERNEL, error=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--producer", type=Path, required=True, help="existing ouro-native-build command")
+    parser.add_argument("--emulate", nargs=2, type=Path, metavar=("NASM", "QEMU"),
+                        help="also exercise the two callbacks in an isolated x64 CPU emulator")
     args = parser.parse_args()
     try:
         producer = args.producer.resolve(strict=True)
@@ -253,16 +299,19 @@ def main():
         root.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="kernel-artifact-", dir=root) as directory:
             work = Path(directory)
+            emulator = [path.resolve(strict=True) for path in args.emulate] if args.emulate else None
+            build(producer, work, "lifecycle", emulator=emulator)
             build(producer, work, "entry")
             build(producer, work, "memory")
             build(producer, work, "wrong_entry", error="entry")
             build(producer, work, "wrong_pointer", error="entry")
+            build(producer, work, "wrong_unload", error="entry")
             build(producer, work, "unused_import", error="call")
             build(producer, work, "memory", target="x86_64-windows", error="call")
     except (OSError, ValueError) as error:
         print(f"WINDOWS_KERNEL_ARTIFACT: FAIL {error}", file=sys.stderr)
         return 1
-    print("WINDOWS_KERNEL_ARTIFACT: OK 2 inspected kernel images, 6 memory functions, 7 field readers, 4 rejected builds")
+    print("WINDOWS_KERNEL_ARTIFACT: OK 3 inspected kernel images, 6 memory functions, 7 field readers, 5 rejected builds")
     return 0
 
 

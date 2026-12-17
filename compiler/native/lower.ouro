@@ -171,30 +171,36 @@ def native_rechecked_program (rechecked : NativeRecheckedProgram) : CheckedProgr
 def native_rechecked_fuel (rechecked : NativeRecheckedProgram) : Nat :=
     match rechecked with | MkNativeRecheckedProgram fuel _ => fuel end;
 
--- MIR erases pointer element types. Check both opaque byte pointers here.
-private def lower_kernel_entry (fuel : Nat) (sig : CheckEnvironment) (entry : Nat) (contracts : List LowerContract)
-    : Either NativeLowerError Unit :=
-    let invalid := Left NativeLowerError Unit (LowerInvalidEntry entry) in
-    match lower_find_contract entry contracts with
-    | Nothing => invalid
+-- MIR erases pointer element types. Check opaque byte pointers before emission.
+private def lower_kernel_callback (fuel : Nat) (pointer : LowerType) (id : Nat) (unload : Bool)
+    (contracts : List LowerContract) : Either NativeLowerError Unit :=
+    -- An interned name can be a local binder with no function contract.
+    match lower_find_contract id contracts with
+    | Nothing => if unload then Right NativeLowerError Unit MkUnit
+        else Left NativeLowerError Unit (LowerInvalidEntry id)
     | Just contract =>
         let (LowerContractOf _ _ args result binding) := contract in
-        if let Just _ := binding then invalid
-        else if let Cons first rest := args then
-          if let Cons second tail := rest then
-            if nullb LowerType tail && lower_type_action result then
-              if let Just MirI32 := lower_type_mir result then
-                let? (Left, Right) : Either NativeLowerError Unit do
-                  let byte : LowerType := (lower_word_type fuel sig PrimitiveWordU8)?;
-                  let pointer : LowerType := (lower_pointer_type fuel sig (lower_type_core byte))?;
-                  let valid : LowerType -> Bool := fun (arg : LowerType) =>
-                    if let Right _ := lower_type_same fuel arg pointer then True else False;
-                  (lower_require (valid first && valid second) (LowerInvalidEntry entry))?
-                end
-              else invalid
-            else invalid
-          else invalid
-        else invalid
+        let valid : LowerType -> Bool := fun (arg : LowerType) =>
+          if let Right _ := lower_type_same fuel arg pointer then True else False in
+        let output : Bool := match lower_type_mir result with
+          | Nothing => unload
+          | Just ty => notb unload && mir_type_equal ty MirI32 end in
+        let count : Nat := if unload then 1 else 2 in
+        if let Just _ := binding then Left NativeLowerError Unit (LowerInvalidEntry id)
+        else lower_require (lower_type_action result && output && eq_nat (length LowerType args) count &&
+          all LowerType valid args) (LowerInvalidEntry id)
+    end;
+
+private def lower_kernel_entry (fuel : Nat) (sig : CheckEnvironment) (program : CheckedProgram)
+    (entry : Nat) (contracts : List LowerContract) : Either NativeLowerError Unit :=
+    let (MkIntern names _ _ _) := checked_program_intern program in
+    let? (Left, Right) : Either NativeLowerError Unit do
+      let byte : LowerType := (lower_word_type fuel sig PrimitiveWordU8)?;
+      let pointer : LowerType := (lower_pointer_type fuel sig (lower_type_core byte))?;
+      let _entry : Unit := (lower_kernel_callback fuel pointer entry False contracts)?;
+      match source_lookup_id names b"DriverUnload" with
+      | Nothing => Right NativeLowerError Unit MkUnit
+      | Just id => lower_kernel_callback fuel pointer id True contracts end?
     end;
 
 private def lower_scalar_parts_for (target : PrimitiveTarget) (entry : Nat) (rechecked : NativeRecheckedProgram)
@@ -205,7 +211,7 @@ private def lower_scalar_parts_for (target : PrimitiveTarget) (entry : Nat) (rec
     let sig : CheckEnvironment := check_environment_from_entries entries in
     let check_entry := match target with
       | PrimitiveWindowsX64 => lower_check_entry entry
-      | PrimitiveWindowsKernelX64 => lower_kernel_entry fuel sig entry end in
+      | PrimitiveWindowsKernelX64 => lower_kernel_entry fuel sig program entry end in
     lower_bind (List LowerContract) LowerScalarParts (lower_collect_contracts_indexed sig fuel (reverse Entry entries))
       (fun (contracts : List LowerContract) => lower_bind Unit LowerScalarParts (check_entry contracts)
         (fun (_ : Unit) => lower_bind (List MirFunction) LowerScalarParts (lower_functions_from_environment fuel program sig contracts contracts)

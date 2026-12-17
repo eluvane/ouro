@@ -256,7 +256,21 @@ private def mir_test_kernel_profile_cases : List Test :=
     let pair (slots : Nat) : MirProgram := MirProgramDef [mir_test_kernel_function 2 slots [] finish, caller] [] [] 1 in
     let single (ops : List MirInstruction) (term : MirTerminator) : MirProgram :=
       MirProgramDef [mir_test_kernel_function 1 0 ops term] [] [] 1 in
-    [mir_test_kernel_profile "kernel accepts a direct call using exactly 1024 bytes of stack" "accepted" (pair 56),
+    let unload (id : Nat) (ty : MirType) : MirFunction :=
+      MirFunctionDef id b"DriverUnload" [MirLocalDef 0 ty] [] (Nothing MirType) 0
+        [MirBlockDef 0 [] (MirReturn mir_fixture_no_value)] in
+    let driver : MirFunction := mir_test_kernel_function 1 0 [] finish in
+    let callbacks (extra : List MirFunction) : MirProgram :=
+      MirProgramDef (Cons MirFunction driver extra) [] [] 1 in
+    [mir_test_kernel_profile "kernel accepts a local unload callback" "accepted"
+       (callbacks [unload 2 MirRawPtr]),
+     mir_test_kernel_profile "kernel rejects a non-pointer unload argument" (mir_test_error_text (MirInvalidEntry 2))
+       (callbacks [unload 2 MirUSize]),
+     mir_test_kernel_profile "kernel rejects ambiguous unload callbacks" (mir_test_error_text (MirInvalidEntry 3))
+       (callbacks [unload 2 MirRawPtr, unload 3 MirRawPtr]),
+     mir_test_kernel_profile "kernel rejects an internal call to a registering entry" (mir_test_error_text (MirInvalidCall 1))
+       (callbacks [unload 2 MirRawPtr, mir_test_kernel_function 3 0 [call 1] finish]),
+     mir_test_kernel_profile "kernel accepts a direct call using exactly 1024 bytes of stack" "accepted" (pair 56),
      mir_test_kernel_profile "kernel rejects a longer path to a previously checked callee" "frame:2" (pair 57),
      mir_test_kernel_profile "kernel rejects mutual recursion" (mir_test_error_text (MirInvalidCall 1))
        (MirProgramDef [caller, mir_test_kernel_function 2 0 [call 1] finish] [] [] 1),

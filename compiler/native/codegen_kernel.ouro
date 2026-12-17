@@ -1,6 +1,6 @@
 import "codegen.ouro", "codegen_kernel_memory.ouro", "kernel_profile.ouro",
   "codegen_ops.ouro", "codegen_model.ouro", "mir_model.ouro", "mir.ouro",
-  "errors_model.ouro", "image_types.ouro", "pe.ouro", "pe_model.ouro";
+  "errors_model.ouro", "image_types.ouro", "pe.ouro", "pe_model.ouro", "x64.ouro";
 
 -- Select every instruction in order. Even unused device reads have effects.
 private def kernel_block (program : MirProgram) (slots : List CodegenSlot) (allocation : Nat)
@@ -15,12 +15,20 @@ private def kernel_block (program : MirProgram) (slots : List CodegenSlot) (allo
     mapRight NativeCodegenError (List CodegenAtom) (List CodegenAtom)
       (Cons CodegenAtom (CodegenMark (CodegenBlockLabel id))) body;
 
-private def kernel_body (program : MirProgram) (table : KernelMemoryTable)
+private def kernel_body (program : MirProgram) (table : KernelMemoryTable) (unload : Maybe Nat)
     (function : MirFunction) (frame : CodegenFrame) : Either NativeCodegenError (List CodegenAtom) :=
-    let (MirFunctionDef _ _ args _ _ entry blocks) := function in
+    let (MirFunctionDef id _ args _ _ entry blocks) := function in
+    let (MirProgramDef _ _ _ root) := program in
+    -- RCX still holds PDRIVER_OBJECT. The x64 WDK puts DriverUnload at byte 104.
+    let registration : List CodegenAtom := match unload with | Nothing => []
+      | Just callback => if eq_nat id root then
+          [CodegenSymbolAddress callback False,
+           CodegenInstruction (X64Store X64Bits64 (X64Base X64Rcx (codegen_disp 104)) X64Rax)]
+        else [] end in
     let (CodegenFrameOf allocation slots) := frame in
     let body := codegen_parts
-      [ codegen_spill_args_with (codegen_index_slots slots) allocation args 0
+      [ codegen_ready registration
+      , codegen_spill_args_with (codegen_index_slots slots) allocation args 0
       , codegen_ready [CodegenJump (CodegenBlockLabel entry)]
       , codegen_parts (map MirBlock (Either NativeCodegenError (List CodegenAtom))
           (kernel_block program slots allocation) blocks) ] in
@@ -43,7 +51,7 @@ def codegen_kernel_program (limits : MirLimits) (program : MirProgram) : Either 
       let _checked : MirCheckedProgram := (mapLeft MirError MirCheckedProgram NativeCodegenError NativeMirError
         (mir_kernel_validate limits program))?;
       let table : KernelMemoryTable := (kernel_memory_table libraries)?;
-      let _profile : Unit := (kernel_check_program program)?;
-      let encoded : CodegenFunctions := (codegen_functions_with (kernel_body program table) functions 0)?;
+      let unload : Maybe Nat := (kernel_check_program program)?;
+      let encoded : CodegenFunctions := (codegen_functions_with (kernel_body program table unload) functions 0)?;
       (kernel_image entry encoded)?
     end;
