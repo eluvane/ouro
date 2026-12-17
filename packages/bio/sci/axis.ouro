@@ -1,0 +1,121 @@
+import "fault.ouro";
+
+private inductive AxisStorage (size : Nat) : Type :=
+  | AxisValue : List String -> AxisStorage size;
+
+def Axis (size : Nat) : Type := AxisStorage size;
+
+private def axis_key_error (key : String) (seen : List String) : Maybe String :=
+    if notb (bio_key_valid key) then Just String "E_SCHEMA"
+    else if elem String str_eq key seen then Just String "E_DUPLICATE"
+    else Nothing String;
+
+private def axis_check_keys (columns : Bool) (keys : List String) : Either BioFault Nat :=
+    (fix scan (pending : List String) (seen : List String) (index : Nat) : Either BioFault Nat :=
+      let reject (code : String) : Either BioFault Nat :=
+        Left BioFault Nat (if columns then BioProblem code "counts" 1 (S (S index))
+                           else BioProblem code "samples" (S (S index)) 1) in
+      match pending with
+      | Nil => if let Z := index then reject "E_SCHEMA" else Right BioFault Nat index
+      | Cons key rest =>
+          if eq_nat index bio_sample_limit then reject "E_RANGE"
+          else if let Just code := axis_key_error key seen then reject code
+          else scan rest (Cons String key seen) (S index)
+      end) keys [] Z;
+
+def checkAxis (size : Nat) (keys : List String) : Either BioFault (Axis size) :=
+    match axis_check_keys True keys with
+    | Left fault => Left BioFault (Axis size) fault
+    | Right count =>
+        if eq_nat size count then Right BioFault (Axis size) (AxisValue size keys)
+        else Left BioFault (Axis size) (BioProblem "E_RANGE" "counts" 1 (S (S (minNat size count))))
+    end;
+
+def axisKeys (size : Nat) (axis : Axis size) : List String :=
+    let (AxisValue keys) := axis in keys;
+
+private inductive AssignmentStorage : Type :=
+  | AssignmentValue : List String -> List String -> List Nat -> AssignmentStorage;
+
+def Assignment : Type := AssignmentStorage;
+
+def assignmentKeys (assignment : Assignment) : List String :=
+    let (AssignmentValue _ keys _) := assignment in keys;
+
+def assignmentIndices (assignment : Assignment) : List Nat :=
+    let (AssignmentValue _ _ indices) := assignment in indices;
+
+private def axis_check_aliases (source files : List String) (aliases : List (Pair String String))
+    : Maybe BioFault :=
+    (fix scan (pending : List (Pair String String)) (names targets : List String) (index : Nat)
+        : Maybe BioFault :=
+      match pending with
+      | Nil => Nothing BioFault
+      | Cons entry rest =>
+          let (MkPair file key) := entry in
+          let reject (code : String) (field : Nat) : Maybe BioFault :=
+            Just BioFault (BioProblem code "aliases" (S (S index)) field) in
+          if eq_nat index bio_sample_limit then reject "E_RANGE" 1
+          else if let Just code := axis_key_error file names then reject code 1
+          else if let Just code := axis_key_error key targets then reject code 2
+          else if notb (elem String str_eq file files) then reject "E_KEY_SET" 1
+          else if notb (elem String str_eq key source) then reject "E_KEY_SET" 2
+          else scan rest (Cons String file names) (Cons String key targets) (S index)
+      end) aliases [] [] Z;
+
+private def axis_assign (source files : List String) (aliases : Maybe (List (Pair String String)))
+    : Either BioFault Assignment :=
+    let resolve (file : String) : Maybe String :=
+      match aliases with
+      | Nothing => Just String file
+      | Just pairs => lookup String String str_eq file pairs
+      end in
+    (fix assign (pending keys : List String) (indices : List Nat) (row : Nat)
+        : Either BioFault Assignment :=
+      match pending with
+      | Nil => Right BioFault Assignment
+          (AssignmentValue source (reverse_lin String keys) (reverse_lin Nat indices))
+      | Cons file rest =>
+          let missing : Either BioFault Assignment :=
+            Left BioFault Assignment (BioProblem "E_KEY_SET" "samples" row 1) in
+          if let Just key := resolve file then
+            if let Just index := index_of String str_eq key source then
+              assign rest (Cons String key keys) (Cons Nat index indices) (S row)
+            else missing
+          else missing
+      end) files [] [] 2;
+
+def matchAxes (source files : List String) (aliases : Maybe (List (Pair String String)))
+    : Either BioFault Assignment :=
+    match axis_check_keys True source with
+    | Left fault => Left BioFault Assignment fault
+    | Right columns => match axis_check_keys False files with
+        | Left fault => Left BioFault Assignment fault
+        | Right rows =>
+            let issue : Maybe BioFault :=
+              if let Just pairs := aliases then axis_check_aliases source files pairs else Nothing BioFault in
+            if let Just fault := issue then Left BioFault Assignment fault
+            else if eq_nat columns rows then axis_assign source files aliases
+            else Left BioFault Assignment (BioProblem "E_KEY_SET" "samples" (S (S (minNat columns rows))) 1)
+        end
+    end;
+
+inductive OrderPolicy : Type :=
+  | StrictOrder : OrderPolicy
+  | AllowReorder : OrderPolicy;
+
+def checkOrder (policy : OrderPolicy) (assignment : Assignment) : Either BioFault Unit :=
+    if let AllowReorder := policy then Right BioFault Unit MkUnit
+    else
+      let (AssignmentValue source keys indices) := assignment in
+      (fix compare (expected actual : List String) (index : Nat) : Either BioFault Unit :=
+        let missing : Either BioFault Unit :=
+          Left BioFault Unit (BioProblem "E_KEY_SET" "samples" (S (S index)) 1) in
+        match expected with
+        | Nil => if let Nil := actual then Right BioFault Unit MkUnit else missing
+        | Cons key rest =>
+            if let Cons current more := actual then
+              if str_eq key current then compare rest more (S index)
+              else Left BioFault Unit (BioOrder index key current indices)
+            else missing
+        end) keys source Z;

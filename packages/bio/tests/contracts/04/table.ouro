@@ -1,0 +1,60 @@
+import "../../../sci/table.ouro";
+import "../../../../../std/collections.ouro" exposing (list_eq);
+
+private def table_accepts (csv : Bool) (source : String) (expected : List (List String)) : Bool :=
+    match bio_table_rows "input" csv source with
+    | Left _ => False
+    | Right rows => list_eq (List String) (list_eq String str_eq) rows expected
+    end;
+
+private def table_rejects (csv : Bool) (source : String) (row field : Nat) : Bool :=
+    match bio_table_rows "input" csv source with
+    | Right _ => False
+    | Left fault =>
+      if let BioProblem code role line column := fault then
+        str_eq code "E_SCHEMA" && str_eq role "input" && line == row && column == field
+      else False
+    end;
+
+private def table_records_tests : Bool :=
+    let rows : List (List String) := [["a", "b", "c"], ["x", "", "2"], ["", "3", ""]] in
+    table_accepts False "a\tb\tc\nx\t\t2\n\t3\t\n" rows &&
+    table_accepts False "a\tb\tc\r\nx\t\t2\r\n\t3\t" rows &&
+    table_accepts False "a\tb\nx" [["a", "b"], ["x"]] &&
+    table_accepts True "a,b\n  ,  " [["a", "b"], ["  ", "  "]] &&
+    table_rejects False "" 1 1 &&
+    table_rejects False "\nx\ty" 1 1 &&
+    table_rejects True "a,b\r\n\r\nx,y" 2 1 &&
+    table_rejects False "a\tb\nx\ty\n\n" 3 1 &&
+    table_rejects False "a\tb\nx\ty\r\n" 2 2 &&
+    table_rejects True "a,b\r\n\"x,y\",z\n" 2 2 &&
+    table_rejects True "a,b\nx,y\r" 2 2 &&
+    table_rejects False "a\tb\nx\r\ty" 2 1 &&
+    table_rejects False "a\tb\r\r\n" 1 2;
+
+private def table_quotes_tests : Bool :=
+    table_accepts True "\"a\",b,c\r\n\"x,y\",\"w\"\"z\",\"\"\r\n,,"
+      [["a", "b", "c"], ["x,y", "w\"z", ""], ["", "", ""]] &&
+    table_accepts True "\"\"\"\"" [["\""]] &&
+    table_rejects True "a,b,c\n\"x,y\",z,\"open" 2 3 &&
+    table_rejects True "a,b\nx,\"multi\nline\"" 2 2 &&
+    table_rejects True "a,b\nx,\"multi\r\nline\"" 2 2 &&
+    table_rejects True "a,b\nx,\"ok\" " 2 2 &&
+    table_rejects True "a,b\nx, \"ok\"" 2 2 &&
+    table_rejects True "a,b\nx,y\"z" 2 2 &&
+    table_rejects True "\"\"\"" 1 1 &&
+    table_rejects False "a\tb\nx\t\"y\"" 2 2;
+
+private def table_encoding_tests : Bool :=
+    let invalid (bytes : List Nat) : Bool :=
+      table_rejects True (str_cat3 "\"x,y\"," (str_of_codes bytes) ",ok") 1 2 in
+    table_accepts True "a,b\nα,\"字,😀\"" [["a", "b"], ["α", "字,😀"]] &&
+    table_rejects False "\u{FEFF}a\tb" 1 1 &&
+    table_rejects True "a,b\nx,\"\u{FEFF}\"" 2 2 &&
+    table_rejects False "a\tb\nx\t\u{0}y" 2 2 &&
+    table_rejects True "\"x,y\",\"z\u{0}w\"" 1 2 &&
+    invalid [128] && invalid [192, 128] && invalid [224, 159, 128] &&
+    invalid [237, 160, 128] && invalid [226, 130] && invalid [240, 159, 152] &&
+    invalid [244, 144, 128, 128];
+
+def bio_table_tests : Bool := table_records_tests && table_quotes_tests && table_encoding_tests;

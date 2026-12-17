@@ -1,0 +1,72 @@
+import "fault.ouro", "../../../std/collections.ouro", "../../../runtime/checked_words.ouro";
+import "../../../runtime/word_u64_ops.ouro" as Wide exposing (u64_equal);
+
+private intrinsic count_bits : U64 -> Nat := "ouro.u64.to_nat.bits";
+
+def count_decimal (value : U64) : String := str_of_nat (count_bits value);
+
+private def append_count_digit (value : U32) (code : Nat) : Maybe U32 :=
+    let? (Nothing, Just) : Maybe U32 do
+      let scaled : U32 := (u32_mul_checked value 10)?;
+      let digit : U32 := (u32_from_nat (sub code ch_zero))?;
+      (u32_add_checked scaled digit)?
+    end;
+
+def parse_count (row field : Nat) (text : String) : Either BioFault U64 :=
+    let reject (code : String) : Either BioFault U64 :=
+      Left BioFault U64 (BioProblem code "counts" row field) in
+    let bytes : List Nat := str_codes text in
+    match bytes with
+    | Nil => reject "E_SCHEMA"
+    | Cons first rest =>
+        let negative : Bool := eq_nat first ch_minus in
+        let digits : List Nat := if negative then rest else bytes in
+        if let Nil := digits then reject "E_SCHEMA"
+        else if notb (all Nat is_digit digits) then reject "E_SCHEMA"
+        else if negative then reject "E_RANGE"
+        else match list_try_fold_maybe Nat U32 append_count_digit (u32_literal 0) digits with
+          | Nothing => reject "E_RANGE"
+          | Just value => Right BioFault U64 (u32_to_u64 value)
+          end
+    end;
+
+private def reduce_count_row (row : Nat)
+    : List U64 -> List (Pair U64 Nat) -> Nat -> Either BioFault (List (Pair U64 Nat)) :=
+    fix step (values : List U64) (columns : List (Pair U64 Nat)) (field : Nat)
+        : Either BioFault (List (Pair U64 Nat)) :=
+      let reject (code : String) : Either BioFault (List (Pair U64 Nat)) :=
+        Left BioFault (List (Pair U64 Nat)) (BioProblem code "counts" row field) in
+      match values, columns with
+      | Nil, Nil => Right BioFault (List (Pair U64 Nat)) []
+      | Nil, Cons _ _ => reject "E_SCHEMA"
+      | Cons _ _, Nil => reject "E_SCHEMA"
+      | Cons value rest, Cons column later =>
+          let (MkPair sum nonzero) := column in
+          match u64_add_checked sum value with
+          | Nothing => reject "E_RANGE"
+          | Just total =>
+              let? (Left, Right) : Either BioFault (List (Pair U64 Nat)) do
+                let tail : List (Pair U64 Nat) := (step rest later (S field))?;
+                let hits : Nat := if Wide.u64_equal value (u64_literal 0) then nonzero else S nonzero;
+                Cons (Pair U64 Nat) (MkPair U64 Nat total hits) tail
+              end
+          end
+      end;
+
+def reduce_counts (width : Nat) (rows : List (Pair String (List U64)))
+    : Either BioFault (List (Pair U64 Nat)) :=
+    if eq_nat width 0 then Left BioFault (List (Pair U64 Nat)) (BioProblem "E_SCHEMA" "counts" 1 2)
+    else if let Nil := rows then Left BioFault (List (Pair U64 Nat)) (BioProblem "E_SCHEMA" "counts" 2 1)
+    else
+      let empty : Pair U64 Nat := MkPair U64 Nat (u64_literal 0) 0 in
+      (fix scan (pending : List (Pair String (List U64))) (row : Nat) (columns : List (Pair U64 Nat))
+          : Either BioFault (List (Pair U64 Nat)) :=
+        match pending with
+        | Nil => Right BioFault (List (Pair U64 Nat)) columns
+        | Cons entry rest =>
+            let (MkPair _ values) := entry in
+            match reduce_count_row row values columns 2 with
+            | Left fault => Left BioFault (List (Pair U64 Nat)) fault
+            | Right updated => scan rest (S row) updated
+            end
+        end) rows 2 (replicate (Pair U64 Nat) empty width);

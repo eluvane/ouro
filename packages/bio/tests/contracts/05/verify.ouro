@@ -1,0 +1,69 @@
+import "../../../bio/qc.ouro", "../../../../../std/json_types.ouro";
+import "../../../../../std/json.ouro" exposing
+  (JsonCodecLimits, MkJsonCodecLimits, parse_json_checked, json_lookup);
+
+private def verify_pin (doc : Json) (section name : String) (size : Nat) (digest : String)
+    : Either BioFault Unit :=
+    let malformed := Left BioFault Unit (BioProblem "E_MANIFEST" name 0 0) in
+    let group := json_lookup doc section ?? JNull in
+    let fields := json_lookup group name ?? JNull in
+    let bytes := json_lookup fields "bytes" ?? JNull in
+    let hash := json_lookup fields "sha256" ?? JNull in
+    if let JNum length_text := bytes then
+      if let JStr expected := hash then
+        if str_eq length_text (str_of_nat size) && str_eq expected digest then Right BioFault Unit MkUnit
+        else Left BioFault Unit (BioProblem "E_DIGEST" name 0 0)
+      else malformed
+    else malformed;
+
+private def pinned_input (doc : Json) (name role source : String) : Either BioFault Snapshot :=
+    let? (Left, Right) : Either BioFault Snapshot do
+      let input : Snapshot := (snapshot_make role source)?;
+      let verified : Unit := (verify_pin doc "inputs" name (snapshot_length input) (snapshot_sha256 input))?;
+      input
+    end;
+
+private def pinned_output (doc : Json) (name source : String) : Either BioFault Unit :=
+    match snapshot_digest source with
+    | Left _ => Left BioFault Unit (BioProblem "E_DIGEST" name 0 0)
+    | Right digest => verify_pin doc "outputs" name (str_len source) digest
+    end;
+
+private def verify_policy (matrix : ParsedCounts) (annotation : ParsedSamples) (plan : MatchingPlan)
+    : Either BioFault Unit :=
+    let missing : Bool := if let Left issue := planCounts matrix annotation (Nothing Snapshot) then
+      str_eq (bio_fault_code issue) "E_KEY_SET" else False in
+    let strict : Bool := if let Left issue := alignCounts StrictOrder plan then
+      if let BioOrder index expected actual indices := issue then
+        eq_nat index 0 && str_eq expected "treated1" && str_eq actual "untreated1" &&
+        eq_nat_list indices [4, 5, 6, 0, 1, 2, 3]
+      else False
+    else False in
+    if missing && strict then Right BioFault Unit MkUnit
+    else Left BioFault Unit (BioProblem "E_POLICY" "samples" 0 0);
+
+private def verify_outputs (doc : Json) (tables : BioTables) : Either BioFault Unit :=
+    let (BioTablesOf data metadata summary) := tables in
+    let? (Left, Right) : Either BioFault Unit do
+      let matrix : Unit := (pinned_output doc "counts.tsv" data)?;
+      let samples : Unit := (pinned_output doc "samples.csv" metadata)?;
+      (pinned_output doc "summary.tsv" summary)?
+    end;
+
+def verify_pasilla (manifest counts samples aliases : String) : Either BioFault Unit :=
+    match parse_json_checked (MkJsonCodecLimits 16384 8 512 512 16 64 65536) manifest with
+    | Left _ => Left BioFault Unit (BioProblem "E_MANIFEST" "manifest.json" 0 0)
+    | Right doc =>
+      let? (Left, Right) : Either BioFault Unit do
+        let c : Snapshot := (pinned_input doc "pasilla_gene_counts.tsv" "counts" counts)?;
+        let s : Snapshot := (pinned_input doc "pasilla_sample_annotation.csv" "samples" samples)?;
+        let a : Snapshot := (pinned_input doc "aliases.tsv" "aliases" aliases)?;
+        let matrix : ParsedCounts := (parseCounts c)?;
+        let annotation : ParsedSamples := (parseSamples s)?;
+        let plan : MatchingPlan := (planCounts matrix annotation (Just Snapshot a))?;
+        let policy : Unit := (verify_policy matrix annotation plan)?;
+        let aligned : AlignedBundle := (alignCounts AllowReorder plan)?;
+        let tables : BioTables := (renderCounts aligned)?;
+        (verify_outputs doc tables)?
+      end
+    end;

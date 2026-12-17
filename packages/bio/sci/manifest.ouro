@@ -1,0 +1,30 @@
+import "snapshot.ouro", "../../../std/json_types.ouro";
+import "../../../std/json.ouro" exposing
+  (JsonCodecLimits, MkJsonCodecLimits, parse_json_checked, json_lookup);
+
+private def receipt_limits : JsonCodecLimits :=
+    MkJsonCodecLimits bio_byte_limit 2 5 64 Z 4 2097152;
+
+private def receipt_text (doc : Json) (name : String) (error : BioFault) : Either BioFault String :=
+    if let Just node := json_lookup doc name then
+      if let JStr value := node then Right BioFault String value else Left BioFault String error
+    else Left BioFault String error;
+
+def manifest_expect (input : Snapshot) (receipt : String) : Either BioFault Snapshot :=
+    let role : String := snapshot_role input in
+    let malformed : BioFault := BioProblem "E_MANIFEST" role Z Z in
+    match parse_json_checked receipt_limits receipt with
+    | Left _ => Left BioFault Snapshot malformed
+    | Right doc =>
+      let? (Left, Right) : Either BioFault Snapshot do
+        let profile : String := (receipt_text doc "profile" malformed)?;
+        let expected_role : String := (receipt_text doc "role" malformed)?;
+        let size : String := (receipt_text doc "bytes" malformed)?;
+        let digest : String := (receipt_text doc "sha256" malformed)?;
+        (if notb (str_eq profile (snapshot_profile input)) then Left BioFault Snapshot malformed
+         else if notb (str_eq expected_role role) then Left BioFault Snapshot (BioProblem "E_ROLE" role Z Z)
+         else if andb (str_eq size (str_of_nat (snapshot_length input))) (str_eq digest (snapshot_sha256 input))
+           then Right BioFault Snapshot input
+         else Left BioFault Snapshot (BioProblem "E_DIGEST" role Z Z))?
+      end
+    end;

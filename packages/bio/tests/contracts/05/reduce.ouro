@@ -1,0 +1,55 @@
+import "../../../sci/reduce.ouro";
+import "../../../../../runtime/word_u64_ops.ouro" as Wide exposing (u64_equal);
+
+private def count_failure (A : Type) (code : String) (row field : Nat) (result : Either BioFault A) : Bool :=
+    match result with
+    | Right _ => False
+    | Left fault =>
+        if let BioProblem actual role line column := fault then
+          str_eq code actual && str_eq role "counts" && eq_nat row line && eq_nat field column
+        else False
+    end;
+
+private def count_input_tests : Bool :=
+    let accepts (text canonical : String) : Bool :=
+      if let Right value := parse_count 7 3 text then str_eq (count_decimal value) canonical else False in
+    let rejects (text code : String) : Bool :=
+      count_failure U64 code 7 3 (parse_count 7 3 text) in
+    all Bool (fun (ok : Bool) => ok)
+      [accepts "0" "0", accepts "00000000000000042" "42", accepts "4294967295" "4294967295",
+       rejects "4294967296" "E_RANGE", rejects "5000000000" "E_RANGE", rejects "-1" "E_RANGE",
+       rejects "" "E_SCHEMA", rejects "-" "E_SCHEMA", rejects "NA" "E_SCHEMA",
+       rejects "+1" "E_SCHEMA", rejects " 2" "E_SCHEMA", rejects "2 " "E_SCHEMA",
+       rejects "1.0" "E_SCHEMA", rejects "4294967296x" "E_SCHEMA"];
+
+private def count_summary_is (width : Nat) (rows : List (Pair String (List U64)))
+    (expected : List (Pair U64 Nat)) : Bool :=
+    let same (a b : Pair U64 Nat) : Bool :=
+      let (MkPair sum hits) := a in
+      let (MkPair total nonzero) := b in
+      Wide.u64_equal sum total && eq_nat hits nonzero in
+    if let Right actual := reduce_counts width rows then list_eq (Pair U64 Nat) same actual expected
+    else False;
+
+def bio_reduce_tests : Bool :=
+    let row (key : String) (cells : List U64) : Pair String (List U64) := MkPair String (List U64) key cells in
+    let fails := count_failure (List (Pair U64 Nat)) in
+    let zero : U64 := 0 in
+    let one : U64 := 1 in
+    let max32 : U64 := 0xFFFF_FFFF in
+    let above32 : U64 := 0x1_0000_0000 in
+    let max64 : U64 := 0xFFFF_FFFF_FFFF_FFFF in
+    let first := row "g1" [max32, zero, one] in
+    let second := row "g2" [one, zero, zero] in
+    all Bool (fun (ok : Bool) => ok)
+      [count_input_tests,
+       count_summary_is 1 [row "g" [one]] [MkPair U64 Nat one 1],
+       count_summary_is 3 [first, second]
+         [MkPair U64 Nat above32 2, MkPair U64 Nat zero 0, MkPair U64 Nat one 1],
+       str_eq (count_decimal max64) "18446744073709551615",
+       count_summary_is 1 [row "g" [max64]] [MkPair U64 Nat max64 1],
+       fails "E_RANGE" 3 3 (reduce_counts 2 [row "a" [one, max64], row "b" [zero, one]]),
+       fails "E_SCHEMA" 1 2 (reduce_counts 0 [row "g" []]),
+       fails "E_SCHEMA" 2 1 (reduce_counts 1 []),
+       fails "E_SCHEMA" 3 3 (reduce_counts 3 [first, row "g2" [one]]),
+       fails "E_SCHEMA" 2 4 (reduce_counts 2 [second])];

@@ -1,0 +1,22 @@
+import "verify.ouro", "../../../../../std/fs_bounded.ouro", "../../../../../std/io.ouro";
+
+private def with_input (path : String) (next : String -> IO Unit) : IO Unit :=
+    match! fs_read_bounded_checked bio_byte_limit path with
+    | Left issue => do eprintln (str_cat3 path " " (fs_bounded_read_error_message issue)); exit 3
+    | Right source => next source
+    end;
+
+private def verify_files (manifest counts samples aliases : String) : IO Unit :=
+    match verify_pasilla manifest counts samples aliases with
+    | Left issue =>
+        let name := if let BioProblem _ role _ _ := issue then role else "order" in
+        do eprintln (str_cat3 name " " (bio_fault_code issue)); exit 2
+    | Right _ => println "PASS pasilla input pins, order policy and three output pins"
+    end;
+
+-- @entry main
+def main : IO Unit :=
+    with_input "packages/bio/tests/contracts/01/manifest.json" (fun (manifest : String) =>
+      with_input "_build/bio/pasilla/pasilla_gene_counts.tsv" (fun (counts : String) =>
+        with_input "_build/bio/pasilla/pasilla_sample_annotation.csv" (fun (samples : String) =>
+          with_input "packages/bio/tests/contracts/01/aliases.tsv" (verify_files manifest counts samples))));
