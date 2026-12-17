@@ -3,7 +3,7 @@
 -- deletion-span policy that removes whole lines only when a construct owns them.
 
 import "../strict/literals.ouro", "../../compiler/base.ouro", "lex.ouro", "../../std/pathx.ouro",
-  "../../std/collections.ouro", "../quality/order.ouro";
+  "../../std/collections.ouro", "../quality/order.ouro", "../quality/string_chunks.ouro";
 
 -- start, end, replacement, rule id, line, message
 inductive FxEdit : Type :=
@@ -49,31 +49,12 @@ def fx_plan_edits (es : List FxEdit) : List FxEdit := fx_disjoint(fx_sort_edits 
 
 def fx_slice (src : String) (from : Nat) (to : Nat) : String := str_slice src from (to - from);
 
--- Slots hold runs of 1, 2, 4, and more pieces. Older runs occupy higher slots.
-private def fx_push_apply_chunk : List (Maybe String) -> String -> List (Maybe String) :=
-  fix push (chunks : List (Maybe String)) (piece : String) : List (Maybe String) := match chunks with
-    | Nil => [Just String piece]
-    | Cons slot rest => match slot with
-      | Nothing => Cons (Maybe String) (Just String piece) rest
-      | Just earlier => Cons (Maybe String) (Nothing String) (push rest (str_concat earlier piece))
-      end
-    end;
-
-private def fx_join_apply_chunks : List (Maybe String) -> String -> String :=
-  fix join (chunks : List (Maybe String)) (suffix : String) : String := match chunks with
-    | Nil => suffix
-    | Cons slot rest => match slot with
-      | Nothing => join rest suffix
-      | Just earlier => join rest (if str_null suffix then earlier else str_concat earlier suffix)
-      end
-    end;
-
 def fx_apply_go (es : List FxEdit) (src : String) (pos : Nat) (out : String) : String :=
     (fix go (edits : List FxEdit) (start : Nat) (chunks : List (Maybe String)) : String := match edits with
-      | Nil => str_concat (fx_join_apply_chunks chunks "") (fx_slice src start (str_len src))
+      | Nil => string_chunks_join chunks (fx_slice src start (str_len src))
       | Cons edit rest =>
           let piece : String := str_concat (fx_slice src start (fx_edit_start edit)) (fx_edit_rep edit) in
-          go rest (fx_edit_end edit) (fx_push_apply_chunk chunks piece)
+          go rest (fx_edit_end edit) (string_chunks_push chunks piece)
       end) es pos (if str_null out then [] else [Just String out]);
 
 -- Edits must already be sorted and disjoint (fx_plan_edits).

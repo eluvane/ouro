@@ -1,0 +1,66 @@
+import "../../../sci/axis.ouro";
+
+private def axis_test_problem (A : Type) (result : Either BioFault A)
+    (code role : String) (row field : Nat) : Bool :=
+    if let Left fault := result then
+      if let BioProblem actual owner line column := fault then
+        str_eq actual code && str_eq owner role && eq_nat line row && eq_nat column field
+      else False
+    else False;
+
+private def axis_test_factory : Bool :=
+    let keys : List String := ["b", "B"] in
+    if let Right axis := checkAxis 2 keys then
+      str_eq (str_join "," (axisKeys 2 axis)) "b,B" &&
+      axis_test_problem (Axis 3) (checkAxis 3 keys) "E_RANGE" "counts" 1 4 &&
+      axis_test_problem (Axis 0) (checkAxis 0 []) "E_SCHEMA" "counts" 1 2 &&
+      axis_test_problem (Axis 2) (checkAxis 2 ["a", ""]) "E_SCHEMA" "counts" 1 3 &&
+      axis_test_problem (Axis 3) (checkAxis 3 ["a", "b", "a"]) "E_DUPLICATE" "counts" 1 4
+    else False;
+
+private def axis_test_exact : Bool :=
+    if let Right assignment := matchAxes ["a"] ["a"] (Nothing (List (Pair String String))) then
+      str_eq (str_join "," (assignmentKeys assignment)) "a" &&
+      eq_nat_list (assignmentIndices assignment) [0] &&
+      (if let Right _ := checkOrder StrictOrder assignment then True else False)
+    else False;
+
+private def axis_test_permutation : Bool :=
+    let pairs : List (Pair String String) :=
+      [MkPair String String "z" "b", MkPair String String "x" "a",
+       MkPair String String "w" "c", MkPair String String "y" "d"] in
+    let result := matchAxes ["a", "b", "c", "d"] ["x", "y", "z", "w"]
+        (Just (List (Pair String String)) pairs) in
+    if let Right assignment := result then
+      if let Left fault := checkOrder StrictOrder assignment then
+        if let BioOrder index expected actual indices := fault then
+          eq_nat index 1 && str_eq expected "d" && str_eq actual "b" &&
+          eq_nat_list indices [0, 3, 1, 2] &&
+          eq_nat_list (assignmentIndices assignment) indices &&
+          str_eq (str_join "," (assignmentKeys assignment)) "a,d,b,c" &&
+          (if let Right _ := checkOrder AllowReorder assignment then True else False)
+        else False
+      else False
+    else False;
+
+private def axis_test_failures : Bool :=
+    let none := Nothing (List (Pair String String)) in
+    let source : List String := ["a", "b"] in
+    let files : List String := ["x", "y"] in
+    let mapped (pairs : List (Pair String String)) : Either BioFault Assignment :=
+      matchAxes source files (Just (List (Pair String String)) pairs) in
+    let first := MkPair String String "x" "a" in
+    let problem := axis_test_problem Assignment in
+    problem (matchAxes source files none) "E_KEY_SET" "samples" 2 1 &&
+    problem (matchAxes source ["a"] none) "E_KEY_SET" "samples" 3 1 &&
+    problem (matchAxes source ["a", "a"] none) "E_DUPLICATE" "samples" 3 1 &&
+    problem (mapped []) "E_KEY_SET" "samples" 2 1 &&
+    problem (mapped [first]) "E_KEY_SET" "samples" 3 1 &&
+    problem (mapped [first, MkPair String String "z" "b"]) "E_KEY_SET" "aliases" 3 1 &&
+    problem (mapped [first, MkPair String String "y" "c"]) "E_KEY_SET" "aliases" 3 2 &&
+    problem (mapped [first, MkPair String String "x" "b"]) "E_DUPLICATE" "aliases" 3 1 &&
+    problem (mapped [first, MkPair String String "y" "a"]) "E_DUPLICATE" "aliases" 3 2 &&
+    problem (mapped [first, MkPair String String "y" "bad key"]) "E_SCHEMA" "aliases" 3 2;
+
+def bio_axis_tests : Bool :=
+    axis_test_factory && axis_test_exact && axis_test_permutation && axis_test_failures;

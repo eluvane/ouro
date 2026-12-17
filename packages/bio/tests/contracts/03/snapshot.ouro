@@ -1,0 +1,93 @@
+import "../../../sci/manifest.ouro";
+import "../../../../../std/crypto.ouro" exposing
+  (Sha256Stream, Sha256StreamError, sha256_stream_init, sha256_stream_update, sha256_stream_final);
+
+private def snapshot_rejected (code role : String) (result : Either BioFault Snapshot) : Bool :=
+    match result with
+    | Right _ => False
+    | Left fault => match fault with
+      | BioOrder _ _ _ _ => False
+      | BioProblem reason source row field =>
+        str_eq reason code && str_eq source role && row == 0 && field == 0
+      end
+    end;
+
+private def snapshot_empty : Bool :=
+    if let Right input := snapshot_make "aliases" "" then
+      snapshot_length input == 0 && str_null (snapshot_bytes input) &&
+      str_eq (snapshot_role input) "aliases" &&
+      str_eq (snapshot_sha256 input) "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    else False;
+
+private def snapshot_limits : Bool :=
+    let maximum : String :=
+      (fix grow (steps : Nat) (text : String) : String :=
+        if let S rest := steps then grow rest (str_concat text text) else text) 20 "x" in
+    let size : Nat := str_len maximum in
+    size == bio_byte_limit && snapshot_size_allowed size &&
+    snapshot_rejected "E_BYTE_LIMIT" "counts" (snapshot_make "counts" (str_concat maximum "x"));
+
+private def snapshot_split_digest (prefix suffix : String) : Either Sha256StreamError String :=
+    let? (Left, Right) : Either Sha256StreamError String do
+      let first : Sha256Stream := (sha256_stream_update sha256_stream_init prefix)?;
+      let second : Sha256Stream := (sha256_stream_update first suffix)?;
+      (sha256_stream_final second)?
+    end;
+
+private def snapshot_binary : Bool :=
+    let prefix : String := str_of_codes (replicate Nat 120 63) in
+    let suffix : String := "\u{0}\r\n" in
+    let source : String := str_concat prefix suffix in
+    if let Right input := snapshot_make "samples" source then
+      if let Right digest := snapshot_split_digest prefix suffix then
+        snapshot_length input == 66 && str_eq (snapshot_bytes input) source &&
+        str_eq (snapshot_sha256 input) digest &&
+        str_eq digest "0aba40dc503ff0689720712de0d7b8d3bc36887f58f6804873e833e6d107e367"
+      else False
+    else False;
+
+private def snapshot_abc_receipt (fields : String) : String :=
+    str_cat3 r#"{"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","# fields "}";
+
+private def snapshot_receipts : Bool :=
+    let fields := r#""profile":"ouro.bio.counts.v1","role":"counts","bytes":"3""# in
+    let receipt := snapshot_abc_receipt fields in
+    if let Right input := snapshot_make "counts" "abc" then
+      let rejects (code attributes : String) : Bool :=
+        snapshot_rejected code "counts" (manifest_expect input (snapshot_abc_receipt attributes)) in
+      let accepts : Bool :=
+        if let Right accepted := manifest_expect input receipt then
+          str_eq (snapshot_profile accepted) "ouro.bio.counts.v1" &&
+          str_eq (snapshot_bytes accepted) "abc" && snapshot_length accepted == 3
+        else False in
+      let replaced : Bool :=
+        if let Right changed := snapshot_make "counts" "abd" then
+          snapshot_rejected "E_DIGEST" "counts" (manifest_expect changed receipt)
+        else False in
+      accepts && replaced &&
+      rejects "E_ROLE" r#""profile":"ouro.bio.counts.v1","role":"samples","bytes":"3""# &&
+      rejects "E_DIGEST" r#""profile":"ouro.bio.counts.v1","role":"counts","bytes":"4""# &&
+      rejects "E_DIGEST" r#""profile":"ouro.bio.counts.v1","role":"counts","bytes":"03""# &&
+      all String (rejects "E_MANIFEST")
+        [ str_concat fields r#","r\u006fle":"counts""#
+        , str_concat fields r#","extra":"unknown""#
+        , r#""profile":"ouro.bio.counts.v2","role":"counts","bytes":"3""#
+        , r#""profile":"ouro.bio.counts.v1","role":"counts","bytes":3"#
+        , r#""profile":"ouro.bio.counts.v1","role":"counts""#
+        ]
+    else False;
+
+private def snapshot_padding : Bool :=
+    let check (size : Nat) (expected : String) : Bool :=
+      let source := str_of_codes (replicate Nat 97 size) in
+      if let Right hash := snapshot_digest source then str_eq hash expected else False in
+    check 55 "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318" &&
+    check 56 "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a" &&
+    check 63 "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34" &&
+    check 64 "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb" &&
+    check 65 "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0" &&
+    check 120 "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c";
+
+def bio_snapshot_tests : Bool :=
+    snapshot_empty && snapshot_limits && snapshot_binary && snapshot_receipts && snapshot_padding &&
+    snapshot_rejected "E_ROLE" "other" (snapshot_make "other" "abc");

@@ -1,0 +1,45 @@
+import "counts.ouro", "../../../tools/quality/string_chunks.ouro";
+
+inductive BioTables : Type :=
+  | BioTablesOf : String -> String -> String -> BioTables;
+
+private def render_table (A : Type) (path header : String) (encode : A -> String) (rows : List A)
+    : Either BioFault String :=
+    let first := str_concat header "\n" in
+    (fix emit (pending : List A) (size : Nat) (slots : List (Maybe String)) : Either BioFault String :=
+      match pending with
+      | Nil => Right BioFault String (string_chunks_join slots "")
+      | Cons row rest =>
+          let line := str_concat (encode row) "\n" in
+          let next := size + str_len line in
+          if next <= bio_byte_limit then emit rest next (string_chunks_push slots line)
+          else Left BioFault String (BioProblem "E_BYTE_LIMIT" path 0 0)
+      end) rows (str_len first) [Just String first];
+
+private def quote_field (text : String) : String :=
+    str_cat3 "\"" (str_replace text "\"" "\"\"") "\"";
+
+private def sample_line (fields : List String) : String :=
+    str_join "," (map String String quote_field fields);
+
+private def counts_line (row : Pair String (List U64)) : String :=
+    let (MkPair gene values) := row in
+    str_join "\t" (Cons String gene (map U64 String count_decimal values));
+
+private def summary_line (row : Pair String (Pair U64 Nat)) : String :=
+    let (MkPair key stats) := row in
+    let (MkPair total nonzero) := stats in
+    str_join "\t" [key, count_decimal total, str_of_nat nonzero];
+
+def renderCounts (bundle : AlignedBundle) : Either BioFault BioTables :=
+    let? (Left, Right) : Either BioFault BioTables do
+      let totals : List (Pair String (Pair U64 Nat)) := (summarize bundle)?;
+      let header : String := str_join "\t" (Cons String "gene_id" (assignmentKeys (aligned_assignment bundle)));
+      let counts : String := (render_table (Pair String (List U64)) "counts.tsv" header
+        counts_line (aligned_rows bundle))?;
+      let samples : String := (render_table (List String) "samples.csv"
+        (sample_line (Cons String "sample_id" samples_header)) sample_line (aligned_samples bundle))?;
+      let summary : String := (render_table (Pair String (Pair U64 Nat)) "summary.tsv"
+        "sample_id\ttotal\tnonzero" summary_line totals)?;
+      BioTablesOf counts samples summary
+    end;

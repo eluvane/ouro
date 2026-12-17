@@ -1,0 +1,80 @@
+import "fault.ouro";
+import "../../../std/csv.ouro" exposing (csv_split_row, tsv_split_row);
+import "../../../std/utf8_scalar.ouro" exposing (utf8_prefix_width);
+
+private def table_plain_ascii (line : String) : Bool :=
+    if str_contains line "\"" || str_contains line "\r" || str_contains line "\u{0}" then False
+    else (fix scan (size : Nat) : Bool := match size with
+      | Z => True
+      | S index => if is_ascii (prim_string_byte_at line index) then scan index else False
+      end) (str_len line);
+
+private def table_utf8_width (line : String) (index first : Nat) : Nat :=
+    let continuation (offset : Nat) : Bool :=
+      let byte := prim_string_byte_at line (index + offset) in
+      128 <= byte && byte <= 191 in
+    let width := utf8_prefix_width first (prim_string_byte_at line (index + 1)) in
+    if first == 239 && str_eq (str_slice line index 3) "\u{FEFF}" then Z
+    else if width <= 2 then width
+    else if continuation 2 && (width == 3 || continuation 3) then width
+    else Z;
+
+private def table_invalid_field (csv : Bool) (line : String) : Maybe Nat :=
+    let separator := if csv then ch_comma else ch_tab in
+    let size := str_len line in
+    (fix scan (fuel index field : Nat) (at_start quoted : Bool) : Maybe Nat :=
+      if index == size then if quoted then Just Nat field else Nothing Nat
+      else match fuel with
+      | Z => Just Nat field
+      | S rest =>
+        let byte := prim_string_byte_at line index in
+        let next := index + 1 in
+        if is_nul byte || is_cr byte then Just Nat field
+        else if byte == ch_quote then
+          if quoted then
+            let after := prim_string_byte_at line next in
+            if after == ch_quote then scan rest (next + 1) field False True
+            else if next == size || after == separator then scan rest next field False False
+            else Just Nat field
+          else if csv && at_start then scan rest next field False True
+          else Just Nat field
+        else if byte == separator && notb quoted then scan rest next (field + 1) True False
+        else if is_ascii byte then scan rest next field False quoted
+        else
+          let width := table_utf8_width line index byte in
+          if width == 0 then Just Nat field else scan rest (index + width) field False quoted
+      end) size Z 1 True False;
+
+private def table_fields (csv : Bool) (line : String) : Either Nat (List String) :=
+    if str_null line then Left Nat (List String) 1
+    else if table_plain_ascii line then
+      Right Nat (List String) (if csv then str_split line ch_comma else tsv_split_row line)
+    else if let Just field := table_invalid_field csv line then Left Nat (List String) field
+    else Right Nat (List String) (if csv then csv_split_row line else tsv_split_row line);
+
+def bio_table_rows (role : String) (csv : Bool) (source : String) : Either BioFault (List (List String)) :=
+    if str_len source > bio_byte_limit then
+      Left BioFault (List (List String)) (BioProblem "E_BYTE_LIMIT" role Z Z)
+    else
+      let lines := str_lines source in
+      let crlf := if let Cons first _ := lines then str_ends first "\r" else False in
+      (fix read (pending : List String) (row : Nat) (rows : List (List String))
+          : Either BioFault (List (List String)) :=
+        let reject (field : Nat) : Either BioFault (List (List String)) :=
+          Left BioFault (List (List String)) (BioProblem "E_SCHEMA" role row field) in
+        match pending with
+        | Nil => Right BioFault (List (List String)) (reverse_lin (List String) rows)
+        | Cons raw rest =>
+          let terminated := if let Nil := rest then False else True in
+          if notb terminated && str_null raw && row > 1 then
+            Right BioFault (List (List String)) (reverse_lin (List String) rows)
+          else
+            let has_cr := terminated && str_ends raw "\r" in
+            let line := if has_cr then str_slice raw Z (pred (str_len raw)) else raw in
+            match table_fields csv line with
+            | Left field => reject field
+            | Right fields =>
+              if terminated && (if crlf then notb has_cr else has_cr) then reject (length String fields)
+              else read rest (row + 1) (Cons (List String) fields rows)
+            end
+        end) lines 1 [];

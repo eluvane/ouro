@@ -1,0 +1,184 @@
+import "../sci/axis.ouro", "../sci/table.ouro", "../sci/snapshot.ouro", "../sci/reduce.ouro",
+  "../../../std/collections.ouro", "../../../runtime/native_types.ouro";
+import "../../../tools/quality/order.ouro" exposing (quality_sort);
+
+private inductive CountsStorage : Type :=
+  | CountsOf : Snapshot -> List String -> List (Pair String (List U64)) -> CountsStorage;
+
+def ParsedCounts : Type := CountsStorage;
+
+def counts_keys (counts : ParsedCounts) : List String :=
+    let (CountsOf _ keys _) := counts in keys;
+
+def counts_rows (counts : ParsedCounts) : List (Pair String (List U64)) :=
+    let (CountsOf _ _ rows) := counts in rows;
+
+private inductive SamplesStorage : Type :=
+  | SamplesOf : Snapshot -> List (List String) -> SamplesStorage;
+
+def ParsedSamples : Type := SamplesStorage;
+
+def samples_rows (samples : ParsedSamples) : List (List String) :=
+    let (SamplesOf _ rows) := samples in rows;
+
+private def profile_rows (role : String) (csv : Bool) (input : Snapshot)
+    : Either BioFault (List (List String)) :=
+    if str_eq role (snapshot_role input) then bio_table_rows role csv (snapshot_bytes input)
+    else Left BioFault (List (List String)) (BioProblem "E_ROLE" (snapshot_role input) Z Z);
+
+-- Stable sorting keeps the first occurrence of each key ahead of its repeats.
+-- The lowest repeat position identifies the first duplicate in the input.
+private def unordered_duplicate (A : Type) (key : A -> String) (items : List A) : Maybe Nat :=
+    let positions := map_indexed A (Pair String Nat)
+      (fun (index : Nat) (item : A) => MkPair String Nat (key item) (S (S index))) items in
+    let before (left right : Pair String Nat) :=
+      prim_string_le (fst String Nat left) (fst String Nat right) in
+    (fix scan (pending : List (Pair String Nat)) (previous : String) (first : Maybe Nat) : Maybe Nat :=
+      match pending with
+      | Nil => first
+      | Cons entry rest =>
+          let (MkPair current position) := entry in
+          if str_eq previous current then
+            scan rest current (Just Nat (minNat position (first ?? position)))
+          else scan rest current first
+      end) (quality_sort (Pair String Nat) before positions) "" (Nothing Nat);
+
+private def first_duplicate (A : Type) (key : A -> String) (items : List A) : Maybe Nat :=
+    (fix scan (pending : List A) (previous : String) (position : Nat) : Maybe Nat :=
+      match pending with
+      | Nil => Nothing Nat
+      | Cons item rest =>
+          let current := key item in
+          if str_eq current previous then Just Nat position
+          else if prim_string_le current previous then unordered_duplicate A key items
+          else scan rest current (S position)
+      end) items "" 2;
+
+private def decode_rows (A : Type) (role : String) (limit : Nat)
+    (decode : Nat -> List String -> Either BioFault A) (rows : List (List String))
+    : Either BioFault (List A) :=
+    if let Nil := rows then Left BioFault (List A) (BioProblem "E_SCHEMA" role 2 1)
+    else
+      (fix scan (pending : List (List String)) (budget row : Nat) (acc : List A)
+          : Either BioFault (List A) :=
+        match pending with
+        | Nil => Right BioFault (List A) (reverse_lin A acc)
+        | Cons fields rest =>
+            if let S remaining := budget then
+              match decode row fields with
+              | Left fault => Left BioFault (List A) fault
+              | Right item => scan rest remaining (S row) (Cons A item acc)
+              end
+            else Left BioFault (List A) (BioProblem "E_RANGE" role row 1)
+        end) rows limit 2 [];
+
+private def counts_header (header : List String) : Either BioFault (List String) :=
+    if notb (str_eq (head String "" header) "gene_id") then
+      Left BioFault (List String) (BioProblem "E_SCHEMA" "counts" 1 1)
+    else
+      let keys := tail String header in
+      let size := length String (take String (S bio_sample_limit) keys) in
+      mapRight BioFault (Axis size) (List String) (axisKeys size) (checkAxis size keys);
+
+private def counts_row (keys : List String) (row : Nat) (fields : List String)
+    : Either BioFault (Pair String (List U64)) :=
+    let reject (field : Nat) : Either BioFault (Pair String (List U64)) :=
+      Left BioFault (Pair String (List U64)) (BioProblem "E_SCHEMA" "counts" row field) in
+    let gene := head String "" fields in
+    if notb (bio_key_valid gene) then reject 1
+    else
+      (fix scan (columns cells : List String) (field : Nat) (acc : List U64)
+          : Either BioFault (Pair String (List U64)) :=
+        match columns, cells with
+        | Nil, Nil => Right BioFault (Pair String (List U64))
+            (MkPair String (List U64) gene (reverse_lin U64 acc))
+        | Nil, Cons _ _ => reject field
+        | Cons _ _, Nil => reject field
+        | Cons _ rest, Cons text more =>
+            match parse_count row field text with
+            | Left fault => Left BioFault (Pair String (List U64)) fault
+            | Right value => scan rest more (S field) (Cons U64 value acc)
+            end
+        end) keys (tail String fields) 2 [];
+
+def parseCounts (input : Snapshot) : Either BioFault ParsedCounts :=
+    let? (Left, Right) : Either BioFault ParsedCounts do
+      let table : List (List String) := (profile_rows "counts" False input)?;
+      let keys : List String := (counts_header (head (List String) [] table))?;
+      let rows : List (Pair String (List U64)) :=
+        (decode_rows (Pair String (List U64)) "counts" bio_feature_limit (counts_row keys)
+          (tail (List String) table))?;
+      let duplicate : Maybe Nat := first_duplicate (Pair String (List U64)) (fst String (List U64)) rows;
+      (if let Just row := duplicate then
+         Left BioFault ParsedCounts (BioProblem "E_DUPLICATE" "counts" row 1)
+       else Right BioFault ParsedCounts (CountsOf input keys rows))?
+    end;
+
+private def fixed_header (role : String) (expected : List String) (table : List (List String))
+    : Either BioFault (List (List String)) :=
+    (fix scan (names fields : List String) (field : Nat) : Either BioFault (List (List String)) :=
+      let reject : Either BioFault (List (List String)) :=
+        Left BioFault (List (List String)) (BioProblem "E_SCHEMA" role 1 field) in
+      match names, fields with
+      | Nil, Nil => Right BioFault (List (List String)) (tail (List String) table)
+      | Nil, Cons _ _ => reject
+      | Cons _ _, Nil => reject
+      | Cons name rest, Cons text more => if str_eq name text then scan rest more (S field) else reject
+      end) expected (head (List String) [] table) 1;
+
+def samples_header : List String :=
+    ["file", "condition", "type", "number of lanes", "total number of reads", "exon counts"];
+
+private def samples_row (row : Nat) (fields : List String) : Either BioFault (List String) :=
+    let reject (field : Nat) : Either BioFault (List String) :=
+      Left BioFault (List String) (BioProblem "E_SCHEMA" "samples" row field) in
+    if list_eq String str_eq samples_header fields then reject 1
+    else if notb (bio_key_valid (head String "" fields)) then reject 1
+    else if str_null (nth String "" 1 fields) then reject 2
+    else if str_null (nth String "" 2 fields) then reject 3
+    else
+      let width := length String (take String 7 fields) in
+      if eq_nat width 6 then Right BioFault (List String) fields else reject (S (minNat width 6));
+
+def parseSamples (input : Snapshot) : Either BioFault ParsedSamples :=
+    let? (Left, Right) : Either BioFault ParsedSamples do
+      let table : List (List String) := (profile_rows "samples" True input)?;
+      let body : List (List String) := (fixed_header "samples" samples_header table)?;
+      let rows : List (List String) :=
+        (decode_rows (List String) "samples" bio_sample_limit samples_row body)?;
+      let duplicate : Maybe Nat := first_duplicate (List String) (head String "") rows;
+      (if let Just row := duplicate then
+         Left BioFault ParsedSamples (BioProblem "E_DUPLICATE" "samples" row 1)
+       else Right BioFault ParsedSamples (SamplesOf input rows))?
+    end;
+
+private def alias_row (row : Nat) (fields : List String) : Either BioFault (Pair String String) :=
+    let reject (field : Nat) : Either BioFault (Pair String String) :=
+      Left BioFault (Pair String String) (BioProblem "E_SCHEMA" "aliases" row field) in
+    let file := head String "" fields in
+    let target := nth String "" 1 fields in
+    if notb (bio_key_valid file) then reject 1
+    else if notb (bio_key_valid target) then reject 2
+    else if let Cons _ _ := drop String 2 fields then reject 3
+    else Right BioFault (Pair String String) (MkPair String String file target);
+
+private def unique_aliases (pairs : List (Pair String String)) : Either BioFault (List (Pair String String)) :=
+    let reject (row field : Nat) : Either BioFault (List (Pair String String)) :=
+      Left BioFault (List (Pair String String)) (BioProblem "E_DUPLICATE" "aliases" row field) in
+    let names := first_duplicate (Pair String String) (fst String String) pairs in
+    let targets := first_duplicate (Pair String String) (snd String String) pairs in
+    match names, targets with
+    | Nothing, Nothing => Right BioFault (List (Pair String String)) pairs
+    | Just row, Nothing => reject row 1
+    | Nothing, Just row => reject row 2
+    | Just left, Just right => if leb_nat left right then reject left 1 else reject right 2
+    end;
+
+def parseAliases (input : Snapshot) : Either BioFault (List (Pair String String)) :=
+    let? (Left, Right) : Either BioFault (List (Pair String String)) do
+      let table : List (List String) := (profile_rows "aliases" False input)?;
+      let body : List (List String) := (fixed_header "aliases" ["file", "sample_id"] table)?;
+      let pairs : List (Pair String String) :=
+        (decode_rows (Pair String String) "aliases" bio_sample_limit alias_row body)?;
+      (unique_aliases pairs)?
+    end;

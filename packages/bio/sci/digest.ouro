@@ -1,0 +1,110 @@
+import "../../../runtime/native_types.ouro", "../../../std/bytes.ouro";
+import "../../../std/crypto.ouro" exposing
+  (Sha256StreamError, Sha256StreamInvalidState, Sha256StreamByteLimitExceeded, sha256_stream_byte_limit,
+   sha256_h0_hex, sha256_k_hex, be64_len);
+
+private intrinsic digest_add : U32 -> U32 -> U32 := "ouro.u32.add.wrap";
+private intrinsic digest_xor : U32 -> U32 -> U32 := "ouro.u32.xor";
+private intrinsic digest_and : U32 -> U32 -> U32 := "ouro.u32.and";
+private intrinsic digest_shr : U32 -> U32 -> U32 := "ouro.u32.shr";
+private intrinsic digest_nat : U32 -> Nat := "ouro.u32.to_nat.bits";
+
+private def digest_rotr (x n : U32) : U32 :=
+    digest_xor (digest_shr x n) (u32_shift_left x (u32_sub 32 n));
+
+private def digest_words (source : String) (start count : Nat) : Maybe (List U32) :=
+    let byte (i : Nat) := u32_from_nat (prim_string_byte_at source i) in
+    (fix pack (left offset : Nat) : Maybe (List U32) :=
+      match left with
+      | Z => Just (List U32) []
+      | S rest =>
+          let? (Nothing, Just) : Maybe (List U32) do
+            let a : U32 := (byte offset)?;
+            let b : U32 := (byte (offset + 1))?;
+            let c : U32 := (byte (offset + 2))?;
+            let d : U32 := (byte (offset + 3))?;
+            let high : U32 := digest_add (u32_shift_left a 24) (u32_shift_left b 16);
+            let low : U32 := digest_add (u32_shift_left c 8) d;
+            let words : List U32 := (pack rest (offset + 4))?;
+            Cons U32 (digest_add high low) words
+          end
+      end) count start;
+
+-- The newest word comes first while the schedule grows. Each input block supplies exactly 16 words.
+private def digest_schedule (words : List U32) : List U32 :=
+    (fix extend (left : Nat) (recent : List U32) : List U32 :=
+      match left with
+      | Z => reverse_lin U32 recent
+      | S rest =>
+          let at := nth U32 (u32_literal 0) in
+          let x := at 14 recent in
+          let y := at 1 recent in
+          let s0 := digest_xor (digest_xor (digest_rotr x 7) (digest_rotr x 18)) (digest_shr x 3) in
+          let s1 := digest_xor (digest_xor (digest_rotr y 17) (digest_rotr y 19)) (digest_shr y 10) in
+          let w := digest_add (digest_add (at 15 recent) s0) (digest_add (at 6 recent) s1) in
+          extend rest (Cons U32 w recent)
+      end) 48 (reverse_lin U32 words);
+
+private inductive DigestState : Type :=
+  | DigestOf : U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> DigestState;
+
+private def digest_compress (constants words : List U32) (state : DigestState) : DigestState :=
+    let (DigestOf a0 b0 c0 d0 e0 f0 g0 h0) := state in
+    (fix rounds (ks ws : List U32) (a b c d e f g h : U32) : DigestState :=
+      match ks with
+      | Nil =>
+          DigestOf (digest_add a0 a) (digest_add b0 b) (digest_add c0 c) (digest_add d0 d)
+            (digest_add e0 e) (digest_add f0 f) (digest_add g0 g) (digest_add h0 h)
+      | Cons k rest =>
+          let w := head U32 (u32_literal 0) ws in
+          let big0 := digest_xor (digest_xor (digest_rotr a 2) (digest_rotr a 13)) (digest_rotr a 22) in
+          let big1 := digest_xor (digest_xor (digest_rotr e 6) (digest_rotr e 11)) (digest_rotr e 25) in
+          let ch := digest_xor g (digest_and e (digest_xor f g)) in
+          let maj := digest_xor (digest_and a b) (digest_and c (digest_xor a b)) in
+          let t1 := digest_add (digest_add h big1) (digest_add ch (digest_add k w)) in
+          let t2 := digest_add big0 maj in
+          rounds rest (tail U32 ws) (digest_add t1 t2) a b c (digest_add d t1) e f g
+      end) constants (digest_schedule words) a0 b0 c0 d0 e0 f0 g0 h0;
+
+private def digest_blocks (constants : List U32) (source : String) (blocks : Nat)
+    (initial : DigestState) : Maybe DigestState :=
+    (fix feed (left offset : Nat) (state : DigestState) : Maybe DigestState :=
+      match left with
+      | Z => Just DigestState state
+      | S rest =>
+          if let Just words := digest_words source offset 16 then
+            feed rest (offset + 64) (digest_compress constants words state)
+          else Nothing DigestState
+      end) blocks 0 initial;
+
+private def digest_hex (state : DigestState) : String :=
+    let (DigestOf a b c d e f g h) := state in
+    let octet (word n : U32) := digest_nat (digest_and (digest_shr word n) 255) in
+    let bytes (w : U32) : List Nat := [octet w 24, octet w 16, octet w 8, octet w 0] in
+    str_of_codes (hex_encode (concat_map U32 Nat bytes [a, b, c, d, e, f, g, h]));
+
+private def digest_bytes (source : String) (size : Nat) : Maybe String :=
+    let (MkPair blocks left) := divmod_nat size 64 in
+    let zeros := if left < 56 then 55 - left else 119 - left in
+    let suffix := str_of_codes (Cons Nat 128 (append Nat (replicate Nat 0 zeros) (be64_len (mul 8 size)))) in
+    let final := str_concat (str_slice source (size - left) left) suffix in
+    let? (Nothing, Just) : Maybe String do
+      let iv : String := (hex_decode_str sha256_h0_hex)?;
+      let ks : String := (hex_decode_str sha256_k_hex)?;
+      let seeds : List U32 := (digest_words iv 0 8)?;
+      let constants : List U32 := (digest_words ks 0 64)?;
+      let word : Nat -> U32 := fun (index : Nat) => nth U32 (u32_literal 0) index seeds;
+      let initial : DigestState := DigestOf (word 0) (word 1) (word 2) (word 3) (word 4) (word 5) (word 6) (word 7);
+      let state : DigestState := (digest_blocks constants source blocks initial)?;
+      let result : DigestState := (digest_blocks constants final (if left < 56 then 1 else 2) state)?;
+      digest_hex result
+    end;
+
+def snapshot_digest (source : String) : Either Sha256StreamError String :=
+    let size := str_len source in
+    if notb (size < sha256_stream_byte_limit) then
+      Left Sha256StreamError String (Sha256StreamByteLimitExceeded size)
+    else match digest_bytes source size with
+      | Nothing => Left Sha256StreamError String Sha256StreamInvalidState
+      | Just hash => Right Sha256StreamError String hash
+      end;

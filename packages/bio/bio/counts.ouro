@@ -1,0 +1,86 @@
+import "parse.ouro";
+
+-- A plan owns its inputs. Callers cannot apply it to a different matrix.
+private inductive PlanData : Type :=
+  | PlanOf : ParsedCounts -> ParsedSamples -> Maybe Snapshot -> Assignment -> PlanData;
+
+def MatchingPlan : Type := PlanData;
+
+def planCounts (matrix : ParsedCounts) (samples : ParsedSamples) (aliases : Maybe Snapshot)
+    : Either BioFault MatchingPlan :=
+    let files := map (List String) String (head String "") (samples_rows samples) in
+    let match_keys (mapping : Maybe (List (Pair String String))) : Either BioFault MatchingPlan :=
+      mapRight BioFault Assignment MatchingPlan (PlanOf matrix samples aliases)
+        (matchAxes (counts_keys matrix) files mapping) in
+    match aliases with
+    | Nothing => match_keys (Nothing (List (Pair String String)))
+    | Just input => match parseAliases input with
+        | Left issue => Left BioFault MatchingPlan issue
+        | Right pairs => match_keys (Just (List (Pair String String)) pairs)
+        end
+    end;
+
+private inductive AlignedData : Type :=
+  | MkAligned : MatchingPlan -> List (Pair String (List U64)) -> AlignedData;
+
+def AlignedBundle : Type := AlignedData;
+
+private def reorder_row (indices : List Nat) (row : Pair String (List U64))
+    : Either BioFault (Pair String (List U64)) :=
+    let (MkPair gene values) := row in
+    (fix gather (pending : List Nat) (offset : Nat) (cursor result : List U64)
+        : Either BioFault (Pair String (List U64)) := match pending with
+      | Nil => Right BioFault (Pair String (List U64))
+          (MkPair String (List U64) gene (reverse_lin U64 result))
+      | Cons index rest =>
+          -- Reuse the tail inside each ascending run of source indices.
+          let selected := if index < offset then drop U64 index values else drop U64 (index - offset) cursor in
+          match selected with
+          | Nil => Left BioFault (Pair String (List U64)) (BioProblem "E_KEY_SET" "counts" 1 (S (S index)))
+          | Cons value more => gather rest (S index) more (Cons U64 value result)
+          end
+      end) indices 0 values [];
+
+def alignCounts (policy : OrderPolicy) (plan : MatchingPlan) : Either BioFault AlignedBundle :=
+    let (PlanOf matrix _ _ assignment) := plan in
+    match checkOrder policy assignment with
+    | Left issue => Left BioFault AlignedBundle issue
+    | Right _ =>
+        let rows := counts_rows matrix in
+        if list_eq String str_eq (counts_keys matrix) (assignmentKeys assignment) then
+          Right BioFault AlignedBundle (MkAligned plan rows)
+        else
+          let reorder := reorder_row (assignmentIndices assignment) in
+          let step (acc : List (Pair String (List U64))) (row : Pair String (List U64)) :=
+            mapRight BioFault (Pair String (List U64)) (List (Pair String (List U64)))
+              (fun (item : Pair String (List U64)) => Cons (Pair String (List U64)) item acc) (reorder row) in
+          mapRight BioFault (List (Pair String (List U64))) AlignedBundle
+            (fun (result : List (Pair String (List U64))) => MkAligned plan (reverse_lin (Pair String (List U64)) result))
+            (list_try_fold_result BioFault (Pair String (List U64)) (List (Pair String (List U64))) step [] rows)
+    end;
+
+def checkPair (policy : OrderPolicy) (counts samples : Snapshot) (aliases : Maybe Snapshot)
+    : Either BioFault AlignedBundle :=
+    let? (Left, Right) : Either BioFault AlignedBundle do
+      let matrix : ParsedCounts := (parseCounts counts)?;
+      let annotation : ParsedSamples := (parseSamples samples)?;
+      let plan : MatchingPlan := (planCounts matrix annotation aliases)?;
+      (alignCounts policy plan)?
+    end;
+
+def aligned_rows (bundle : AlignedBundle) : List (Pair String (List U64)) :=
+    let (MkAligned _ rows) := bundle in rows;
+
+def aligned_assignment (bundle : AlignedBundle) : Assignment :=
+    let (MkAligned plan _) := bundle in
+    let (PlanOf _ _ _ assignment) := plan in assignment;
+
+def aligned_samples (bundle : AlignedBundle) : List (List String) :=
+    let (MkAligned plan _) := bundle in
+    let (PlanOf _ samples _ assignment) := plan in
+    zip_with String (List String) (List String) (Cons String) (assignmentKeys assignment) (samples_rows samples);
+
+def summarize (bundle : AlignedBundle) : Either BioFault (List (Pair String (Pair U64 Nat))) :=
+    let keys := assignmentKeys (aligned_assignment bundle) in
+    mapRight BioFault (List (Pair U64 Nat)) (List (Pair String (Pair U64 Nat)))
+      (zip String (Pair U64 Nat) keys) (reduce_counts (length String keys) (aligned_rows bundle));

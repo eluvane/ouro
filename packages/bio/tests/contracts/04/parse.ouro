@@ -1,0 +1,106 @@
+import "../../../bio/parse.ouro";
+import "../../../../../runtime/word_u64_ops.ouro" as Wide exposing (u64_equal);
+
+private def parse_rejected (A : Type) (parse : Snapshot -> Either BioFault A)
+    (role source code : String) (row field : Nat) : Bool :=
+    if let Right input := snapshot_make role source then
+      if let Left fault := parse input then
+        if let BioProblem actual owner line column := fault then
+          str_eq code actual && str_eq role owner && eq_nat row line && eq_nat field column
+        else False
+      else False
+    else False;
+
+private def counts_accepted (newline : String) : Bool :=
+    let source := str_join newline ["gene_id\tX\tx", "z.1\t0\t4294967295", "a-2\t007\t1"] in
+    let equal_rows (left right : Pair String (List U64)) : Bool :=
+      let (MkPair first xs) := left in
+      let (MkPair second ys) := right in
+      str_eq first second && list_eq U64 (fun (a : U64) => fun (b : U64) => Wide.u64_equal a b) xs ys in
+    let expected : List (Pair String (List U64)) :=
+      [MkPair String (List U64) "z.1" [u64_literal 0, u32_to_u64 0xFFFF_FFFF],
+       MkPair String (List U64) "a-2" [u64_literal 7, u64_literal 1]] in
+    if let Right input := snapshot_make "counts" source then
+      if let Right counts := parseCounts input then
+        list_eq String str_eq (counts_keys counts) ["X", "x"] &&
+          list_eq (Pair String (List U64)) equal_rows (counts_rows counts) expected
+      else False
+    else False;
+
+private def counts_rejected : Bool :=
+    let reject := parse_rejected ParsedCounts parseCounts "counts" in
+    let extra := map_indexed String String (fun (index : Nat) (_ : String) => str_of_nat index)
+      (replicate String "" (S bio_sample_limit)) in
+    reject "" "E_SCHEMA" 1 1 &&
+    reject "feature\tX\ng\t1" "E_SCHEMA" 1 1 &&
+    reject "sample_id\tg1\tg2\nx\t1\t0\ny\t0\t1" "E_SCHEMA" 1 1 &&
+    reject "gene_id\ng" "E_SCHEMA" 1 2 &&
+    reject "gene_id\tX\n" "E_SCHEMA" 2 1 &&
+    reject "gene_id\tX\t\ng\t1\t2" "E_SCHEMA" 1 3 &&
+    reject "gene_id\tX\tY\tX\ng\t1\t2\t3" "E_DUPLICATE" 1 4 &&
+    reject (str_concat "gene_id\t" (str_join "\t" extra)) "E_RANGE" 1 130 &&
+    reject "gene_id\tX\nbad key\t1" "E_SCHEMA" 2 1 &&
+    reject "gene_id\tX\tY\ng\t1\t2\nh\t3" "E_SCHEMA" 3 3 &&
+    reject "gene_id\tX\ng\t1\t2" "E_SCHEMA" 2 3 &&
+    reject "gene_id\tX\tY\ng\t1\t" "E_SCHEMA" 2 3 &&
+    reject "gene_id\tX\ng\tNA" "E_SCHEMA" 2 2 &&
+    reject "gene_id\tX\ng\t 2" "E_SCHEMA" 2 2 &&
+    reject "gene_id\tX\ng\t-1" "E_RANGE" 2 2 &&
+    reject "gene_id\tX\tY\ng\t0\t4294967296" "E_RANGE" 2 3 &&
+    reject "gene_id\tX\ng\t1\ng\t2" "E_DUPLICATE" 3 1 &&
+    reject "gene_id\tX\nz\t1\na\t2\nz\t3\na\t4" "E_DUPLICATE" 4 1;
+
+private def annotation_header : String :=
+    "file,condition,type,number of lanes,total number of reads,exon counts";
+
+private def samples_accepted (newline : String) : Bool :=
+    let source := str_join newline
+      [annotation_header, "\"b_fb\",\"A,B\",\"paired \"\"end\"\"\",,001,abc", "A,t,single,1,2,"] in
+    let expected : List (List String) :=
+      [["b_fb", "A,B", "paired \"end\"", "", "001", "abc"], ["A", "t", "single", "1", "2", ""]] in
+    if let Right input := snapshot_make "samples" source then
+      if let Right samples := parseSamples input then
+        list_eq (List String) (list_eq String str_eq) (samples_rows samples) expected
+      else False
+    else False;
+
+private def samples_rejected : Bool :=
+    let reject (body code : String) (row field : Nat) :=
+      parse_rejected ParsedSamples parseSamples "samples"
+        (str_cat3 annotation_header "\n" body) code row field in
+    parse_rejected ParsedSamples parseSamples "samples" "file,condition,other,1,2,3" "E_SCHEMA" 1 3 &&
+    reject annotation_header "E_SCHEMA" 2 1 &&
+    reject "x,t,s,1,2" "E_SCHEMA" 2 6 &&
+    reject "x,t,s,1,2,3," "E_SCHEMA" 2 7 &&
+    reject "x,,s,1,2,3" "E_SCHEMA" 2 2 &&
+    reject "x,t,\"\",1,2,3" "E_SCHEMA" 2 3 &&
+    reject "x,t,\"unterminated" "E_SCHEMA" 2 3 &&
+    reject "x,t,s,1,2,3\nx,u,p,4,5,6" "E_DUPLICATE" 3 1;
+
+private def aliases_accepted : Bool :=
+    let equal (left right : Pair String String) : Bool :=
+      let (MkPair file target) := left in
+      let (MkPair name key) := right in
+      str_eq file name && str_eq target key in
+    if let Right input := snapshot_make "aliases" "file\tsample_id\r\nx_fb\tx\r\nBfb\tB\r\n" then
+      if let Right aliases := parseAliases input then
+        list_eq (Pair String String) equal aliases
+          [MkPair String String "x_fb" "x", MkPair String String "Bfb" "B"]
+      else False
+    else False;
+
+private def aliases_rejected : Bool :=
+    let reject := parse_rejected (List (Pair String String)) parseAliases "aliases" in
+    reject "file\tid\nx\tX" "E_SCHEMA" 1 2 &&
+    reject "file\tsample_id\nx\t" "E_SCHEMA" 2 2 &&
+    reject "file\tsample_id\nx\tX\ty" "E_SCHEMA" 2 3 &&
+    reject "file\tsample_id\nx\tX\nx\tY" "E_DUPLICATE" 3 1 &&
+    reject "file\tsample_id\nx\tX\ny\tX\nx\tY" "E_DUPLICATE" 3 2;
+
+def bio_parse_tests : Bool :=
+    counts_accepted "\n" && counts_accepted "\r\n" && counts_rejected &&
+    samples_accepted "\n" && samples_accepted "\r\n" && samples_rejected &&
+    aliases_accepted && aliases_rejected &&
+    parse_rejected ParsedCounts parseCounts "samples" "gene_id\tX\ng\t1" "E_ROLE" 0 0 &&
+    parse_rejected ParsedSamples parseSamples "aliases" annotation_header "E_ROLE" 0 0 &&
+    parse_rejected (List (Pair String String)) parseAliases "counts" "file\tsample_id\nx\tX" "E_ROLE" 0 0;

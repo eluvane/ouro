@@ -1,0 +1,52 @@
+import "../../../bio/qc.ouro";
+
+private def pair_bytes (bundle : AlignedBundle) : Bool :=
+    if let Right tables := renderCounts bundle then
+      let (BioTablesOf counts samples summary) := tables in
+      str_eq counts "gene_id\ta\tb\nr1\t2\t7\nr2\t3\t0\n" &&
+      str_eq samples (str_join "\n"
+        [ r#""sample_id","file","condition","type","number of lanes","total number of reads","exon counts""#
+        , r#""a","afb","t,one","single","1","2","3""#
+        , r#""b","bfb","c","paired ""end""","","5","6""#
+        , "" ]) &&
+      str_eq summary "sample_id\ttotal\tnonzero\na\t5\t2\nb\t7\t1\n"
+    else False;
+
+private def pair_checks (counts samples aliases : Snapshot) : Bool :=
+    let unmapped : Bool := if let Left issue := checkPair AllowReorder counts samples (Nothing Snapshot) then
+      str_eq (bio_fault_code issue) "E_KEY_SET" else False in
+    let mapped : Maybe Snapshot := Just Snapshot aliases in
+    let strict : Bool := if let Left issue := checkPair StrictOrder counts samples mapped then
+      if let BioOrder index expected actual indices := issue then
+        eq_nat index 0 && str_eq expected "a" && str_eq actual "b" && eq_nat_list indices [1, 0]
+      else False
+    else False in
+    unmapped && strict &&
+      (if let Right aligned := checkPair AllowReorder counts samples mapped then pair_bytes aligned else False);
+
+private def pair_single : Bool :=
+    let source := "gene_id\tx\ng\t0\n" in
+    let annotation := str_concat (str_join "," samples_header) "\nx,t,s,,,\n" in
+    if let Right counts := snapshot_make "counts" source then
+      if let Right samples := snapshot_make "samples" annotation then
+        if let Right bundle := checkPair StrictOrder counts samples (Nothing Snapshot) then
+          if let Right tables := renderCounts bundle then
+            let (BioTablesOf matrix _ summary) := tables in
+            str_eq source matrix && str_eq summary "sample_id\ttotal\tnonzero\nx\t0\t0\n"
+          else False
+        else False
+      else False
+    else False;
+
+def bio_pair_tests : Bool :=
+    let annotation := str_join "\r\n"
+      [ "file,condition,type,number of lanes,total number of reads,exon counts"
+      , r#"afb,"t,one",single,1,2,3"#
+      , r#"bfb,c,"paired ""end""",,5,6"# ] in
+    if let Right counts := snapshot_make "counts" "gene_id\tb\ta\nr1\t007\t2\nr2\t0\t3\n" then
+      if let Right samples := snapshot_make "samples" annotation then
+        if let Right aliases := snapshot_make "aliases" "file\tsample_id\nbfb\tb\nafb\ta" then
+          pair_checks counts samples aliases && pair_single
+        else False
+      else False
+    else False;
