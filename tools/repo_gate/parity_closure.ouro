@@ -31,14 +31,15 @@ def parity_markdown_paths (root : String) : IO (List String) :=
 
 
 def parity_count_markdown_lines (lines : List String) : Nat :=
-  count_if String (fun (line : String) => path_has_ext line ".md") lines;
+  count_if String parity_markdown_path lines;
 
 
 def parity_git_markdown_count (root : String) (ref_name : String) : IO (Maybe Nat) :=
     match str_null ref_name with
     | True => io_pure(Maybe Nat, Nothing Nat)
     | False =>
-        do let! r := process_run_spec (command_spec("git", [ "-C", root, "ls-tree", "-r", "--name-only", ref_name ] : List String));
+        do let! r := process_run_spec (command_spec("git",
+             [ "-C", root, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "--end-of-options", ref_name ] : List String));
            match proc_ok r with
            | True => io_pure(Maybe Nat, Just(Nat, parity_count_markdown_lines (str_lines (proc_stdout r))))
            | False => io_pure(Maybe Nat, Nothing Nat)
@@ -64,14 +65,17 @@ def parity_try_base_candidates (root : String) (a : String) (b : String) : IO (P
 
 def parity_base_markdown_count (root : String) : IO (Pair String (Maybe Nat)) :=
     do let! explicit := parity_env_trim "OURO_REPO_GATE_BASE_REF";
-       match str_null explicit with
-       | False => do let! c := parity_git_markdown_count root explicit;
-            io_pure(Pair(String, Maybe Nat), MkPair String (Maybe Nat) explicit c)
-       | True => do let! base := parity_env_trim "GITHUB_BASE_REF";
-            match str_null base with
-            | True => io_pure(Pair(String, Maybe Nat), MkPair(String, Maybe Nat, "", Nothing Nat))
-            | False => parity_try_base_candidates root (str_concat "origin/" base) base
-            end
+       match! fs_exists (repo_join root ".git") with
+       | False => io_pure(Pair(String, Maybe Nat), MkPair(String, Maybe Nat, explicit, Nothing Nat))
+       | True => match str_null explicit with
+         | False => do let! c := parity_git_markdown_count root explicit;
+              io_pure(Pair(String, Maybe Nat), MkPair String (Maybe Nat) explicit c)
+         | True => do let! base := parity_env_trim "GITHUB_BASE_REF";
+              match str_null base with
+              | True => parity_try_base_candidates root "HEAD" ""
+              | False => parity_try_base_candidates root (str_concat "origin/" base) base
+              end
+         end
        end
 
 
@@ -93,7 +97,8 @@ def parity_markdown_inventory_result (docs : List String) (base_pair : Pair Stri
       ] in
     let issues : List GateIssue :=
       match base_count with
-      | Nothing => Nil GateIssue
+      | Nothing => if str_null base_ref then Nil GateIssue
+        else [gate_issue "cannot read requested Markdown inventory base" base_ref]
       | Just base => if gtb_nat current base then
           [ gate_issue "Markdown inventory grew relative to base ref" "docs/README.md" ]
         else Nil GateIssue

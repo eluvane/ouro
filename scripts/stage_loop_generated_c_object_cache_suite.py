@@ -523,8 +523,58 @@ def test_stage_status_publication(tmp: Path) -> None:
     ):
         mod.write_status(cfg, report)
     serialize.assert_called_once()
-    assert [call.args[1] for call in replace.call_args_list] == [cfg.result, cfg.status_pub]
+    assert [call.args[1] for call in replace.call_args_list] == [cfg.status_pub, cfg.result]
     assert cfg.result.read_bytes() == cfg.status_pub.read_bytes() == expected
+
+    pending = {"pass": False, "pending": "preparation"}
+    mod.write_status(cfg, pending)
+    cfg.status_pub = tmp / "public"
+    try:
+        mod.write_status(cfg, report)
+    except OSError:
+        assert mod.load_json(cfg.result) == pending
+    else:
+        raise AssertionError("publishing to a directory succeeded")
+
+
+def test_stage_status_isolation(tmp: Path) -> None:
+    import stage_loop as mod
+
+    public = tmp / "public"
+    public.mkdir(parents=True)
+    shared = public / "bootstrap-status.json"
+    shared.write_bytes(b"unrelated")
+    for name in ("left", "right"):
+        root = tmp / name
+        values = {**mod.OB.DEFAULTS, "build_dir": str(root / "build")}
+        with (patch.object(mod, "ROOT", root),
+              patch.object(mod.OB, "load_config", return_value=mod.OB.ResolvedConfig(values, {}))):
+            cfg = make_cfg(mod, root)
+        mod.write_status(cfg, {"checkout": name, "pass": True})
+    assert shared.read_bytes() == b"unrelated"
+    for name in ("left", "right"):
+        work = tmp / name / "build/stage_loop"
+        for path in (work / "result.json", work / "bootstrap-status.json"):
+            assert mod.load_json(path) == {"checkout": name, "pass": True}
+
+
+def test_stage_startup_failure(tmp: Path) -> None:
+    import stage_loop as mod
+
+    cfg = SimpleNamespace(work=tmp, cache_root=tmp / "cache", cache_enabled=True, promote=False,
+                          result=tmp / "result.json", status_pub=tmp / "bootstrap-status.json")
+    mod.write_status(cfg, {"gate": "stage_loop", "pass": True})
+
+    def reject_seed(_cfg):
+        for path in (cfg.result, cfg.status_pub):
+            assert mod.load_json(path)["pass"] is False
+        raise SystemExit("fixture seed unavailable")
+
+    with patch.object(mod, "ensure_seed", side_effect=reject_seed):
+        assert mod.run_loop(cfg) == 1
+    for path in (cfg.result, cfg.status_pub):
+        result = mod.load_json(path)
+        assert result["pass"] is False and result["failed_at"] == "preparation"
 
 
 def test_stage_stamp_artifacts(tmp: Path) -> None:
@@ -594,6 +644,8 @@ def main() -> int:
         test_stage_toolchain_signature(tmp / "identity")
         test_stage_artifact_comparison(tmp / "comparison")
         test_stage_status_publication(tmp / "status")
+        test_stage_status_isolation(tmp / "siblings")
+        test_stage_startup_failure(tmp / "startup")
         test_stage_stamp_artifacts(tmp / "stamp")
         test_generated_c_object_cache(tmp)
         test_stage_promotion(tmp)

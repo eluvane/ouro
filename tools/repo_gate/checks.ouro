@@ -98,6 +98,49 @@ def md_link_step (line : String) : Maybe (Pair String String) :=
     end;
 
 
+private def md_reference_value (line : String) : Maybe String :=
+    if let Just parts := str_split_first line "]:" then
+      let (MkPair prefix raw) := parts in
+      if any String (str_starts prefix) ["[", " [", "  [", "   ["] then
+        let label : String := str_tail (str_ltrim prefix) in
+        if str_null label || str_starts label "^" || str_contains label "]" then Nothing String
+        else Just String (str_trim raw)
+      else Nothing String
+    else Nothing String;
+
+private def md_reference_title_valid (title : String) : Bool :=
+    if str_null title then True
+    else let size : Nat := str_len title in
+      let opening : String := str_take title 1 in
+      let closing : String := if str_eq opening "(" then ")" else opening in
+      let body : String := str_slice title 1 (size - 2) in
+      size >= 2 && elem String str_eq opening ["\"", "'", "("] &&
+        str_ends title closing && notb (str_contains body opening || str_contains body closing);
+
+private def md_reference_destination (raw : String) : Maybe String :=
+    match str_tokens raw with
+    | Nil => Nothing String
+    | Cons first rest =>
+      let angled : Bool := str_starts first "<" && str_ends first ">" in
+      let target : String := if angled then str_slice first 1 (str_len first - 2) else first in
+      if str_null target || str_contains target "<" || str_contains target ">" ||
+        (notb angled && (str_contains target "(" || str_contains target ")")) ||
+        notb (md_reference_title_valid (str_unwords rest)) then Nothing String
+      else Just String target
+    end;
+
+private def markdown_link_target_issues (root doc raw : String) (issues : List GateIssue)
+    : IO (List GateIssue) :=
+    let target : String := link_path_part raw in
+    if str_null target || link_external target then io_pure(List GateIssue, issues)
+    else let candidate : String := path_resolve_from_file doc target in
+      if link_escapes_repo candidate then io_pure (List GateIssue)
+        (issue_add (str_concat "relative Markdown link escapes repository: " target) doc issues)
+      else match! fs_exists (repo_join root candidate) with
+        | True => io_pure(List GateIssue, issues)
+        | False => io_pure (List GateIssue) (issue_add (str_concat "broken Markdown link: " target) doc issues)
+        end;
+
 def markdown_line_link_issues (root : String) (doc : String)
     (initial_line : String) (initial_issues : List GateIssue) : IO (List GateIssue) :=
   (fix scan (fuel : Nat) (line : String) (issues : List GateIssue) : IO (List GateIssue) :=
@@ -105,22 +148,17 @@ def markdown_line_link_issues (root : String) (doc : String)
     | Z => io_pure (List GateIssue)
         (issue_add "Markdown link scan exhausted its input-length bound" doc issues)
     | S next => match md_link_step line with
-      | Nothing => io_pure(List GateIssue, issues)
-      | Just pair => let (MkPair raw rest) := pair in
-        let target : String := link_path_part raw in
-        match orb(str_null target, link_external target) with
-        | True => scan next rest issues
-        | False => let candidate : String := if path_is_abs target then path_normalize target
-              else path_join_normalized ([path_dirname doc, target] : List String) in
-            match link_escapes_repo candidate with
-            | True => scan next rest
-                (issue_add (str_concat "relative Markdown link escapes repository: " target) doc issues)
-            | False => match! fs_exists (repo_join root candidate) with
-                | True => scan next rest issues
-                | False => scan next rest (issue_add (str_concat "broken Markdown link: " target) doc issues)
-                end
-            end
+      | Nothing => match md_reference_value initial_line with
+        | Nothing => io_pure(List GateIssue, issues)
+        | Just raw => match md_reference_destination raw with
+          | Just target => markdown_link_target_issues root doc target issues
+          | Nothing => io_pure (List GateIssue)
+              (issue_add (str_concat "unrecognized Markdown link destination: " raw) doc issues)
+          end
         end
+      | Just pair => let (MkPair raw rest) := pair in
+        do let! checked := markdown_link_target_issues root doc raw issues;
+           scan next rest checked
       end
     -- Each link consumes input, so the line length bounds recursion fuel.
     end) (S (str_len initial_line)) initial_line initial_issues;

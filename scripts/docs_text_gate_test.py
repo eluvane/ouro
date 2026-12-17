@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import os
 import re
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import docs_text_gate as gate
+from ourosmith.limits import clean_env
 
 
 class RoutingTests(unittest.TestCase):
@@ -89,13 +91,16 @@ class RoutingTests(unittest.TestCase):
 
 
 class DocumentationTests(unittest.TestCase):
-    def test_broken_links_and_documented_paths_fail(self):
-        with tempfile.TemporaryDirectory() as work:
+    def test_broken_links_and_documented_paths_before_and_after_staging(self):
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, clean_env(), clear=True):
             root = Path(work).resolve()
+            subprocess.run(["git", "init", "--quiet", "--template="], cwd=root, check=True, timeout=15)
             policy = root / gate.POLICY
             policy.parent.mkdir(parents=True)
             policy.write_bytes((gate.ROOT / gate.POLICY).read_bytes())
             (root / "present.md").write_text("# Present\n", encoding="utf-8")
+            (root / ".gitignore").write_text("ignored.md\n", encoding="utf-8")
+            (root / "ignored.md").write_text("[ignored](missing.md)\n", encoding="utf-8")
             lines = [
                 "[Valid](../present.md#present)",
                 "[External](https://ouro.example/a)",
@@ -107,15 +112,27 @@ class DocumentationTests(unittest.TestCase):
             ]
             page = root / "docs/page.md"
             page.parent.mkdir()
+            generated = root / "docs/api/generated.md"
+            generated.parent.mkdir()
+            generated.write_text("[generated](missing.md)\n", encoding="utf-8")
             page.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            with patch.object(gate, "_git", return_value=b"docs/page.md\x00"):
-                issues = [issue for issue in gate.documentation_issues(root) if issue.startswith("docs/page.md:")]
-            self.assertEqual(issues, [
+            expected = [
                 "docs/page.md:3: broken Markdown link: ../missing.md",
                 "docs/page.md:4: relative Markdown link escapes repository: ../../outside.md",
                 "docs/page.md:5: broken Markdown link: ../ref.md",
                 "docs/page.md:7: documented path does not exist: runtime/missing.c",
-            ])
+            ]
+            for staged in (False, True):
+                with self.subTest(staged=staged):
+                    if staged:
+                        subprocess.run(["git", "add", "--", "docs/page.md"], cwd=root, check=True, timeout=15)
+                    checked = ("docs/page.md:", "ignored.md:", "docs/api/generated.md:")
+                    self.assertEqual([issue for issue in gate.documentation_issues(root) if issue.startswith(checked)], expected)
+            page.write_text("[Valid](../present.md)\n", encoding="utf-8")
+            self.assertFalse(any(issue.startswith("docs/page.md:") for issue in gate.documentation_issues(root)))
+            page.unlink()
+            with self.assertRaises(FileNotFoundError):
+                list(gate.documentation_issues(root))
 
     def test_canonical_contracts_fail_when_only_prose_or_markers_change(self):
         changes = {

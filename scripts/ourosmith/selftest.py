@@ -1321,7 +1321,7 @@ class HarnessTests(unittest.TestCase):
     def test_parity_reads_each_checked_snapshot_once(self):
         from ourosmith.surface import parity
         from ourosmith.surface.run import StepFailure, SurfaceRunner
-        from repo_support import sha256_bytes
+        from repo_support import sha256_bytes, sha256_file
 
         core = "ouro.checked-program.v1\n1 0 \n"
         changed = "ouro.checked-program.v1\n1 1 \n"
@@ -1333,12 +1333,18 @@ class HarnessTests(unittest.TestCase):
             staged.parent.mkdir(parents=True)
             image = b"s" * (1024 * 1024) + b"1"
             staged.write_bytes(image)
+            copies = []
             staged.with_name("result.json").write_text(json.dumps({
-                "stages": 2, "pass": True, "frontend_eq": True, "backend_eq": True,
+                "gate": "stage_loop", "stages": 2, "pass": True, "fixpoint": True, "frontend_eq": True, "backend_eq": True,
                 "artifacts": {"binary_sha256": sha256_bytes(image)},
             }), encoding="utf-8")
 
             def command(argv, _work, prop):
+                if prop == "parity-host" and failure is None:
+                    staged.write_bytes(b"replaced stage")
+                if prop == "parity-stage":
+                    copies.append(Path(argv[0]))
+                    self.assertEqual(sha256_file(copies[-1]), sha256_bytes(image))
                 path = Path(argv[-1])
                 path.write_text(changed if prop == failure else core, encoding="ascii")
                 return RunResult("ok", 0, "CHECK_OK", "", 0, 0)
@@ -1357,13 +1363,17 @@ class HarnessTests(unittest.TestCase):
                         ("parity-stage", "parity-stage-core", ["host.checked", "stage.checked"]),
                     ):
                         with self.subTest(failure=failure):
+                            staged.write_bytes(image)
                             reads.reset_mock()
                             with self.assertRaises(StepFailure) as error:
-                                parity.run_checks(runner, root, saved=saved)
+                                parity.run_checks(runner, root / "cases", saved=saved)
                             self.assertEqual(error.exception.prop, expected)
                             if failure is not None:
                                 self.assertEqual((error.exception.expected, error.exception.actual), (core, changed))
                             self.assertEqual([call.args[0].name for call in reads.call_args_list], paths)
+                            self.assertEqual(runner.report.sections["stage_parity"]["binary"],
+                                             staged.relative_to(root).as_posix())
+                            self.assertFalse(any(copy.exists() for copy in copies))
 
                 timestamp = staged.stat()
                 staged.write_bytes(image[:-1] + b"2")
@@ -1371,6 +1381,33 @@ class HarnessTests(unittest.TestCase):
                 with self.assertRaises(StepFailure) as error:
                     parity.stage(runner)
                 self.assertEqual(error.exception.prop, "stage-fixpoint-proof")
+                proof = staged.with_name("result.json")
+                proof.unlink()
+                self.assertIsNone(parity.stage(runner))
+                self.assertEqual(runner.report.sections["stage_parity"]["status"], "unavailable")
+                runner.report.profile = "nightly"
+                with self.assertRaisesRegex(StepFailure, "stage-fixpoint-required"):
+                    parity.stage(runner)
+                proof.mkdir()
+                runner.report.profile = "pr"
+                with self.assertRaisesRegex(StepFailure, "stage-fixpoint-proof"):
+                    parity.stage(runner)
+
+    def test_stage_verification_rejects_unproven_fixpoints(self):
+        from ourosmith.surface import parity
+        from repo_support import sha256_bytes
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(parity, "ROOT", Path(temporary)):
+            directory = Path(temporary) / "_build/stage_loop"
+            directory.mkdir(parents=True)
+            for number in (1, 2):
+                (directory / f"ouro1_stage{number}").write_bytes(b"stage")
+            record = {"gate": "stage_loop", "pass": True, "fixpoint": True, "frontend_eq": True, "backend_eq": True,
+                      "stages": 2, "artifacts": {"binary_sha256": sha256_bytes(b"stage")}}
+            for change in ({"gate": "other"}, {"fixpoint": False}, {"stages": 1}):
+                (directory / "result.json").write_text(json.dumps({**record, **change}), encoding="utf-8")
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "stage-fixpoint-proof"):
+                    parity.verified_stage()
 
     def test_saved_io_freezes_source_helper_and_process_inputs(self):
         from ourosmith.surface.run import SurfaceRunner
@@ -1526,6 +1563,61 @@ class HarnessTests(unittest.TestCase):
         self.assertTrue(any("journal" in problem for problem in problems))
         self.assertTrue(any("entire catalogue" in problem for problem in problems))
         self.assertTrue(any("aggregate" in problem for problem in problems))
+
+    def test_retirement_requires_the_recorded_stage_for_each_profile(self):
+        from ourosmith.evidence import profile_problems
+        from repo_support import sha256_bytes
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            directory = root / "_build/stage_loop"
+            directory.mkdir(parents=True)
+            proof = directory / "result.json"
+            selected = directory / "ouro1_stage3"
+            other = directory / "ouro1_stage2"
+            outside = root / "outside"
+            for path in (selected, other, outside):
+                path.write_bytes(b"stage")
+            digest = sha256_bytes(b"stage")
+            record = {"gate": "stage_loop", "pass": True, "fixpoint": True, "frontend_eq": True, "backend_eq": True,
+                      "stages": 3, "artifacts": {"binary_sha256": digest}}
+            exercised = {"status": "exercised", "binary": selected.relative_to(root).as_posix(), "sha256": digest}
+            unavailable = {"status": "unavailable"}
+            missing = "stage parity or fixpoint proof is missing"
+            invalid = "stage parity binary is invalid"
+            different = "stage parity binary differs from the recorded fixpoint"
+
+            def problems(stage, profile="pr"):
+                value = report().body()
+                value["sections"]["stage_parity"] = stage
+                return [p for p in profile_problems(value, profile, {}, root=root) if p.startswith("stage parity")]
+
+            self.assertEqual(problems(unavailable), [])
+            self.assertEqual(problems(unavailable, "nightly"), [missing])
+            self.assertEqual(problems(exercised), [missing])
+            proof.mkdir()
+            self.assertEqual(problems(unavailable), [missing])
+            proof.rmdir()
+            for malformed in (b"{", b"[]", b"{}"):
+                proof.write_bytes(malformed)
+                with self.subTest(malformed=malformed):
+                    self.assertEqual(problems(unavailable), [missing])
+                    self.assertEqual(problems(exercised), [missing])
+            for change in ({"gate": "other"}, {"fixpoint": False}, {"stages": 1}):
+                proof.write_text(json.dumps({**record, **change}), encoding="utf-8")
+                with self.subTest(change=change):
+                    self.assertEqual(problems(exercised), [missing])
+            proof.write_text(json.dumps(record), encoding="utf-8")
+            self.assertEqual(problems(exercised), [])
+            self.assertEqual(problems(exercised, "nightly"), [])
+            self.assertEqual(problems(unavailable), [missing])
+            self.assertEqual(problems({**exercised, "binary": other.relative_to(root).as_posix()}), [different])
+            self.assertEqual(problems({**exercised, "binary": outside.name}), [invalid])
+            self.assertEqual(problems({**exercised, "sha256": "0" * 64}), [different])
+            selected.write_bytes(b"changed")
+            self.assertEqual(problems(exercised), [different])
+            selected.unlink()
+            self.assertEqual(problems(exercised), [invalid])
 
     def test_ci_pr_reuse_requires_current_executed_evidence(self):
         from ci_gate import REPORT_KIND as CI_KIND
