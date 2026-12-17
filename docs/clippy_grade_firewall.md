@@ -73,10 +73,18 @@ for focused suites.
 imports for each requested root. To limit memory, it retains function bodies
 and expression spans only for the selected root. Direct imports are loaded.
 For indirect imports, `cm_skip_import_path` identifies platform sources,
-`std/process.ouro`, `std/collections.ouro`, `std/pathx.ouro` and selected
-analyzer and implementation modules to stub. A root under `runtime/` also
-keeps indirect `runtime/platform/` imports. Missing required imports and
-exhausted queue, file or graph budgets produce input errors.
+`std/process.ouro` and selected implementation modules to stub. The loader
+retains collection, path, format and JSON access helpers and the bounded Windows file
+adapter. A root under `runtime/` also keeps indirect `runtime/platform/`
+imports. Missing required imports and exhausted queue, file or graph
+budgets produce input errors.
+
+If short names collide, Shed uses the compiler's module exports and scope
+decisions to select a unique visible owner. Ambiguous names still fail.
+Local record expansion uses the file's canonical path and requires a grant
+for the generated name. For a static definition with an inferred type,
+Shed visits the body and skips the parser's placeholder for the omitted
+annotation. Explicit holes in annotations or bodies still fail.
 
 Imported declarations retain names and arities. Imports under `std/` and
 the exact module `tools/quality/registry.ouro` also retain the result spine.
@@ -92,9 +100,11 @@ without token-span wrappers.
 A worker shares an intern table and an import cache across
 [allocation epochs](#session-lifetime-boundary). A cache hit requires a
 canonical relative path, byte length, exact source and content hash match.
-The worker can then reuse signatures and compact source origins bound to
-declaration identities and compiler-owned private names. The cache omits
-parameter domains, parsed function bodies and completed contracts.
+The worker can then reuse import rules, signatures and compact source origins bound to
+declaration identities and compiler-owned private names. For small definitions
+it can also retain a [structural key](#shared-implementations) with type and
+body tokens. The cache omits parsed parameter domains, function bodies and
+completed contracts. A structural key grants no effect or result contract.
 Each root resolves origins against its current import graph and recomputes
 summaries and proofs within the inference limits.
 
@@ -117,6 +127,7 @@ range is a position, not an automatic edit. Shed findings remain
 manual suggestions.
 
 Each definition is traversed once into shared call/value/binder/flow facts.
+Import comparisons also use a bounded projection of the signature and body.
 Repeated-work rules compare all argument identities, resolved callee, branch,
 effect epoch, registered purity and relevant cost. Higher-order arguments are
 part of the key. Constant inputs do not establish expensive repeated work.
@@ -167,12 +178,104 @@ constructors. Explicit registered default policies and successful checked retry
 branches invalidate the unrecovered-failure proof. This is conservative local
 reasoning, not path-complete validation or interprocedural error tracking.
 
-Clone detection sorts token streams by the numeric order of their normalized
-base-131 keys, then compares complete structural token streams. A key match
-alone never proves a clone. Only local binders may be alpha-renamed. Global
-identities, literals and constructors remain significant. Small, unknown-purity,
-effectful and registered-boundary implementations are excluded. There is no
-general near-clone or wrapper-removal proof, and no automatic public API deletion.
+### Shared implementations
+
+Shed reports findings only in the selected source file. It can compare
+definitions there and look for matching implementations in direct imports.
+Review each suggestion. Preserve public names, independent checks and error
+behavior.
+
+- `MAINT-007` sorts candidates by their normalized base-131 keys and compares
+  the complete token streams. Local binders may be renamed. Global identities,
+  constructors and literal values must agree. A key match alone is insufficient.
+- `MAINT-009` uses the same eligibility checks as `MAINT-007`. Both require
+  at least 120 structural tokens and two calls with known pure contracts.
+  The [comparison](../tools/clippy/semantic_templates.ouro) holds the signature,
+  operation order and every other literal fixed. A single differing natural
+  number or string in the body can become a parameter. The diagnostic names
+  the other definition and the one-based position among those body literals.
+  Exact copies stay with `MAINT-007`. Named calls, interpolation, list spreads,
+  fallible blocks and effect operations are excluded from this comparison.
+- `MAINT-010` compares single-call definitions with the same normalized
+  signature. Each must forward every parameter once, in order, to the same
+  pure target. The resolver follows at most 16 declarations, including
+  the target. An incomplete contract, reordered arguments or a changed
+  arity stops the proof. A single forwarding definition is insufficient.
+- `MAINT-011` compares a definition with the loaded implementation of a
+  registered standard library operation. For example, a recursive copy of
+  `length` can match after renaming its parameters and recursive binder.
+  Changing the base case or recursive step breaks the match.
+- `MAINT-012` compares a definition with a public definition from a direct
+  project import. Both must use the same operations in the same order.
+  Each call needs a known pure contract or a constructor. A private target,
+  a transitive import or a name excluded by `exposing` cannot supply a match.
+- `MAINT-013` checks a single private forwarder. Its immediate target must
+  be a pure definition in the same file with the same signature. The
+  forwarding checks from `MAINT-010` apply. If that rule reports a pair,
+  neither member receives an additional private forwarding report.
+- `MAINT-014` compares compound Nat formulas across definitions with the
+  same signature. Each call must contribute to the returned value. A
+  separate computation in either body prevents the match.
+- `MAINT-015` checks direct aliases of public functions in the same file,
+  such as `def successor : Nat -> Nat := increment`. The two signatures
+  must agree. A public entry point for a private function is excluded.
+- `MAINT-016` names a visible standard operation. For example,
+  `if leb_nat x y then x else y` selects `minNat x y`. The rule also
+  recognizes `maxNat` and the standard order of bounds in
+  `maxNat lo (minNat hi x)`. Reversing the nesting can change the result
+  for inverted bounds. The suggested operation must be directly imported.
+- `MAINT-017` follows a local forwarder through a directly imported
+  forwarder to a visible pure standard operation. It identifies both
+  the intermediate function and the standard target. An imported adapter
+  with distinct call labels or implicit parameters blocks this advice.
+
+`MAINT-011` and `MAINT-012` require at least two calls and compare complete
+[structural keys](../tools/clippy/semantic_shape.ouro). These encode types,
+local binding positions, global identities, arguments, literals and control
+flow. The key budget is 64 steps across signature and body, with up to eight
+binders per pattern. Unsupported syntax or exhaustion yields no key.
+The private forwarding rule uses the same limit for each signature.
+Rules `MAINT-009` through `MAINT-013` skip definitions with explicit label
+changes, implicit type parameters, defaults or static evaluation markers.
+The same exclusion applies to the definition comparisons in `MAINT-014`,
+`MAINT-015` and `MAINT-017`.
+
+The comparison excludes registered policy and boundary definitions. A group
+of copies produces adjacent witnesses in sorted order. The rules establish
+specific structural relationships and cannot decide arbitrary program
+equivalence or authorize deletion.
+
+The [Nat formula comparison](../tools/clippy/semantic_formulas.ouro) also
+detects repeated work within one execution region (`PERF-025`). It compares
+registered calls to `add`, `mul`, `sub`, `minNat` and `maxNat`. Only commutative
+operations may exchange operands. For example, `add (mul x y) x` and
+`add x (mul y x)` agree. Subtracting in the opposite order does not.
+The comparison requires dynamic input and at least two operations. It keeps
+up to 16 recent formulas and 64 tokens per formula. Unknown calls, effects
+and branch changes break the chain. The comparison never reassociates terms.
+
+[Branch checks](../tools/clippy/semantic_guards.ouro) use the nearest
+enclosing `if`. `REDUNDANT-027` recognizes the same local Boolean value
+or a Nat comparison fixed by the selected arm. For example, `x < y` implies
+`x ≤ y`. The reverse implication fails when the values are equal. A new
+execution region or effect invalidates the fact. `REDUNDANT-028` recognizes
+`if test then True else False`. Keep the original evaluation of `test`.
+
+`REDUNDANT-029` recognizes `append A (Nil A) xs`. The constructor must
+be fresh, unbound and of the same element type. A shared prefix is excluded.
+
+The [analyzer families](../tools/analyze/README.md#analyzer-families)
+cover unused parameters (`OURO-DF001`), unreachable definitions
+(`OURO-DEAD001`), changes to the public API (`OURO-API`) and module
+dependencies (`OURO-ARCH`). Shed findings do not establish that an export
+has no external callers.
+
+`REDUNDANT-026` checks a fully applied `std/prelude.ouro` list `map`.
+The input and output types must have the same known identity. The callback
+must be a lambda returning its own parameter or a unary function with a
+complete, pure contract that proves the same result. This includes resolved
+aliases. A captured outer value, a local function named `map`, an unknown
+callback or a partial application supplies no such proof.
 
 ## Active rules
 
@@ -203,9 +306,23 @@ and [collection composition](#collection-composition-laws).
 | `OURO-CLIPPY-ERROR-003` | `deny` | A failure arm of a registered must-observe checked result returns the resolved success constructor. |
 | `OURO-CLIPPY-ERROR-004` | `deny` | A fully applied registered pure parser result has no observation or escape through any alias. |
 | `OURO-CLIPPY-MAINT-007` | `deny` | Eligible declarations have identical structural token streams after local binder normalization. Global identities, callees and literals must match. |
+| `OURO-CLIPPY-MAINT-009` | `deny` | Two eligible implementations differ at one body literal. Review a shared helper with that parameter. |
+| `OURO-CLIPPY-MAINT-010` | `deny` | Two matching signatures forward the same arguments to one pure operation. Review the extra entry point. |
+| `OURO-CLIPPY-MAINT-011` | `deny` | A local implementation matches a directly imported standard library operation. |
+| `OURO-CLIPPY-MAINT-012` | `deny` | A local definition duplicates a visible implementation from a direct project import. |
+| `OURO-CLIPPY-MAINT-013` | `deny` | A private definition only forwards its parameters to a matching pure definition in the same file. |
+| `OURO-CLIPPY-MAINT-014` | `deny` | Two matching signatures compute the same pure Nat formula. |
+| `OURO-CLIPPY-MAINT-015` | `deny` | Two public names expose the same local function value and signature. |
+| `OURO-CLIPPY-MAINT-016` | `deny` | A selection or composition implements an available standard operation. |
+| `OURO-CLIPPY-MAINT-017` | `deny` | An imported forwarder and its caller pass all arguments unchanged to a visible standard operation. |
+| `OURO-CLIPPY-REDUNDANT-026` | `deny` | A list map applies a pure identity with unchanged element type. Reuse the input list. |
+| `OURO-CLIPPY-REDUNDANT-027` | `deny` | An enclosing branch already establishes the outcome of this test. |
+| `OURO-CLIPPY-REDUNDANT-028` | `deny` | The two arms return True and False respectively. |
+| `OURO-CLIPPY-REDUNDANT-029` | `deny` | List append consumes a fresh empty list as its left input. |
 | `OURO-CLIPPY-PERF-001` | `deny` | Repeated registered pure conversion, parse or normalization with identical value identities. |
 | `OURO-CLIPPY-PERF-002` | `deny` | Repeated identical registered pure traversal, including callback and all argument identities. |
 | `OURO-CLIPPY-PERF-024` | `warn` | Canonical `take` and `drop` scan the same list prefix with identical type, count, and list identities in one branch and effect epoch. |
+| `OURO-CLIPPY-PERF-025` | `deny` | The same nonconstant compound Nat calculation occurs twice in one effect-free region. |
 | `OURO-CLIPPY-LOGIC-001` | `deny` | Registered reflexive Nat/String equality compares one semantic value with itself. |
 | `OURO-CLIPPY-LOGIC-002` | `deny` | Registered strict Nat ordering compares one semantic value with itself. |
 | `OURO-CLIPPY-REDUNDANT-008` | `deny` | A resolved Nat arithmetic operation has a proven neutral operand and returns its other argument unchanged. |

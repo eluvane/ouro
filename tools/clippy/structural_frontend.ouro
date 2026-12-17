@@ -152,14 +152,15 @@ inductive CmParsedSource : Type :=
 
 -- Compare the selected source inside the preprocessing arena. Span lookup needs
 -- only the result of that comparison after the arena releases its byte lists.
-def cm_prepare_expanded (source : String) (spanned : Bool) : Either QualityInputError CmPreparedSource :=
+def cm_prepare_expanded (request : Pair String String) (spanned : Bool) : Either QualityInputError CmPreparedSource :=
+    let (MkPair path source) := request in
     let codes : List Nat := prim_string_to_char_codes source in
     let (MkPair aliases imported) := preprocess_imports_reg empty_imp_reg codes in
     match imported with
     | ImpErr _code position => Left QualityInputError CmPreparedSource
         (QualityInvalidInput (prim_string_concat("import preprocessing failed: ", prim_string_of_nat position)))
     | ImpOk prepared => let (MkPair _ tagged) :=
-        preprocess_records_reg (Nil Nat) aliases empty_rec_reg prepared in
+        preprocess_records_reg (prim_string_to_char_codes path) aliases empty_rec_reg prepared in
       let (MkPair recorded result) := tagged in
       match result with
       | PrepErr _code position => Left QualityInputError CmPreparedSource
@@ -184,9 +185,9 @@ def cm_lex_expanded (expanded : List Nat) (intern : LexerIntern)
 -- Span wrappers are only for the selected root. An import's signature harvest
 -- does not read token ranges, and wrapping every subexpression retains the
 -- position comparisons for the whole file.
-def cm_parse_indexed (spanned : Bool) (source : String) (intern : LexerIntern)
+def cm_parse_file_indexed (spanned : Bool) (request : Pair String String) (intern : LexerIntern)
     : Either QualityInputError CmParsedSource :=
-    match cm_prepare_expanded source spanned with
+    match cm_prepare_expanded request spanned with
     | Left error => Left QualityInputError CmParsedSource error
     | Right prepared => let (CmPreparedSourceOf expanded recorded original) := prepared in
       let fuel : Nat := add(length Nat expanded, cg_s_lex_fuel_pad) in
@@ -205,6 +206,10 @@ def cm_parse_indexed (spanned : Bool) (source : String) (intern : LexerIntern)
         end
         end
         end;
+
+def cm_parse_indexed (spanned : Bool) (source : String) (intern : LexerIntern)
+    : Either QualityInputError CmParsedSource :=
+    cm_parse_file_indexed spanned (MkPair String String "" source) intern;
 
 def cm_parse_with_aliases (source : String) (intern : InternState)
     : Either QualityInputError (Pair ParsedFile (Pair InternState ImpReg)) :=

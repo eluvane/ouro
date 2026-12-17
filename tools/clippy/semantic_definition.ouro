@@ -19,6 +19,16 @@ def cm_definition_has_policy (unit : ClippySemanticUnit) (apis : CmApiIndex) (de
     | Nothing => cm_contract_policy (cm_contract_for unit decl)
     end;
 
+private def cm_inferred_signature (unit : ClippySemanticUnit) (decl : ScDecl) : Bool :=
+    if let EHole marker := (sc_decl_type decl : Expr) then match marker with
+      | Just _ => False
+      | Nothing => any Decl (fun (item : Decl) =>
+          if let DDef name _ _ _ metadata := item then
+            eq_nat name (sc_decl_name decl) && static_def_infers_type metadata
+          else False) (cm_root_decls unit)
+      end
+    else False;
+
 -- A definition's events are owned by its consumer, not by a module-wide
 -- list. Keep the same visits, fuel, error context and observation boundary.
 def cm_build_definition (unit : ClippySemanticUnit) (apis : CmApiIndex)
@@ -28,12 +38,13 @@ def cm_build_definition (unit : ClippySemanticUnit) (apis : CmApiIndex)
       | Nothing => Right(QualityInputError, Maybe CmDefinition, Nothing CmDefinition)
       | Just body => let ctx : CmContext := CmContextOf decl [] 0 False (Nothing Nat)
             (cm_definition_has_policy unit apis decl) False 0 in
-          match cm_visit unit apis cm_visit_fuel ctx True False (sc_decl_type decl) cm_state0 with
+          match (if cm_inferred_signature unit decl then cm_return (cm_unknown 0) cm_state0
+                 else cm_visit unit apis cm_visit_fuel ctx True False (sc_decl_type decl) cm_state0) with
           | Left error => Left QualityInputError (Maybe CmDefinition)
               (QualityInvalidInput (prim_string_concat (cm_name (cm_intern unit)
                 (sc_decl_name decl)) (prim_string_concat ": signature: " (quality_input_message error))))
           | Right signature => let (MkPair _ typed) := signature in
-            match cm_visit unit apis cm_visit_fuel ctx False True body (cm_tag cm_body_tag typed) with
+            match cm_visit unit apis cm_visit_fuel ctx False True body (cm_event CmBodyStart typed) with
             | Left error => Left QualityInputError (Maybe CmDefinition)
                 (QualityInvalidInput (prim_string_concat (cm_name (cm_intern unit)
                   (sc_decl_name decl)) (prim_string_concat ": " (quality_input_message error))))

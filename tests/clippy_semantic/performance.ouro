@@ -23,9 +23,13 @@ def cp_flow_ids_reference (kinds : List Nat) (events : List CmEvent) : List Nat 
       else []) events);
 
 def cp_tokens_reference (exact : Bool) (events : List CmEvent) : List Nat :=
-    concat_map CmEvent Nat (fun (event : CmEvent) => if let CmToken alpha spelling := event then
-        [match exact with | True => spelling | False => alpha end]
-      else []) events;
+    concat_map CmEvent Nat (fun (event : CmEvent) => match event with
+      | CmToken alpha spelling => [match exact with | True => spelling | False => alpha end]
+      | CmBodyLiteral value => [value]
+      | CmBodyStart => [cm_body_tag]
+      | CmCallEvent _ | CmBindEvent _ | CmUseEvent _ | CmFlowEvent _ | CmTraversalEvent _
+      | CmRecursionEvent _ | CmWrapperEvent _ | CmFinding _ | CmTemplateBarrier => []
+      end) events;
 
 def cp_clone_call_known_reference (apis : CmApiIndex) (call : ClippyCallFact) : Bool :=
     andb (cm_call_pure call) (match cm_api_lookup(cm_call_callee call, apis) with
@@ -212,10 +216,10 @@ def cp_reference (unit : ClippySemanticUnit) (apis : CmApiIndex)
 def cp_root_at (source : String) (path : String) : Either QualityInputError CmIndexedRoot :=
     match cm_parse_indexed True source (lexer_intern_from empty_intern) with
     | Left error => Left QualityInputError CmIndexedRoot error
-    | Right parsed => let (CmParsedSourceOf file indexed _ original) := parsed in
+    | Right parsed => let (CmParsedSourceOf file indexed aliases original) := parsed in
       let (MkPair entry keyed) := lexer_intern_string indexed (prim_string_to_char_codes path) in
-      let (MkPair harvest updated) := cm_after_parse_indexed path entry True file keyed in
-      let (MkHarvest intern symbols _ canonical origins) := harvest in
+      let (MkPair harvest updated) := cm_after_parse_indexed path entry True file keyed aliases in
+      let (MkHarvest intern symbols _ canonical origins _) := harvest in
       match sc_index_sorted (quality_sort ScDecl
           (fun (a : ScDecl) (b : ScDecl) =>
             leb_nat(sc_decl_name a, sc_decl_name b)) symbols) with
@@ -641,7 +645,11 @@ def cp_laws : List (Pair String Bool) :=
     , MkPair String Bool "all-event-kinds-projection-parity"
         (andb (cp_projection_parity cp_mixed_events)
           (cp_projection_parity (reverse_lin CmEvent cp_mixed_events)))
-    , MkPair String Bool "projection-preserves-payload-order-and-duplicates" cp_projection_expected
+    , MkPair String Bool "projection-preserves-payload-order-and-duplicates"
+        (let events : List CmEvent := [CmToken 7 11, CmBodyStart, CmToken 104 104, CmBodyLiteral 300, CmTemplateBarrier] in
+          cp_projection_expected && cp_projection_parity events && cm_has_tokens 4 events && notb (cm_has_tokens 5 events)
+            && cp_list_eq Nat eq_nat (cm_tokens False events) [7, 300, 104, 300]
+            && cp_list_eq Nat eq_nat (cm_tokens True events) [11, 300, 104, 300])
     , MkPair String Bool "result-flow-buckets-match-independent-projections"
         (andb (cp_result_flow_parity []) (andb (cp_result_flow_parity cp_mixed_events)
           (cp_result_flow_parity (reverse_lin CmEvent cp_mixed_events))))

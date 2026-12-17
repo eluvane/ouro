@@ -1,0 +1,123 @@
+import "semantic_definition.ouro", "semantic_guards.ouro", "semantic_shape.ouro",
+  "../../compiler/source_name_index.ouro", "../../std/collections.ouro";
+
+private inductive CmFormula : Type :=
+  | CmFormulaOf : Nat -> Bool -> List Nat -> CmFormula;
+
+private def cm_operand_formula (recent : List CmFormula) (value : CmValue) : Maybe CmFormula :=
+    let kind := cm_value_kind value in
+    let id := cm_value_id value in
+    if cm_scalar value then Just CmFormula (CmFormulaOf 0 (eq_nat kind 1) [kind,id])
+    else if eq_nat kind 6 && notb (cm_value_io value) then
+      find CmFormula (fun (item : CmFormula) => let (CmFormulaOf node _ _) := item in eq_nat id node) recent
+    else Nothing CmFormula;
+
+-- Leaves have a kind and ID. Each operation has two children. Only
+-- subtraction keeps its original order among the admitted operations.
+private def cm_binary_formula (recent : List CmFormula) (call : ClippyCallFact) : Maybe CmFormula :=
+    let args := cm_call_args call in
+    match cm_operand_formula recent (cm_arg_at 0 args), cm_operand_formula recent (cm_arg_at 1 args) with
+    | Just first, Just second =>
+        let (CmFormulaOf _ x left) := first in
+        let (CmFormulaOf _ y right) := second in
+        let role := cm_call_role call in
+        if leb_nat (add (length Nat left) (length Nat right)) 63 then
+          let swap := notb (eq_nat role 28) && (if let GT := source_name_compare left right then True else False) in
+          Just CmFormula (CmFormulaOf (cm_call_node call) (x || y)
+            (Cons Nat role (if swap then append Nat right left else append Nat left right)))
+        else Nothing CmFormula
+    | Nothing, Nothing => Nothing CmFormula
+    | Nothing, Just _ => Nothing CmFormula
+    | Just _, Nothing => Nothing CmFormula
+    end;
+
+private def cm_formula_result (decl : ScDecl) (call : ClippyCallFact) : Bool :=
+    match sc_decl_body decl with
+    | Nothing => False
+    | Just body =>
+        let simple := cs_shape_key [body] in
+        let supported := (fix valid (key : List Nat) : Bool := match key with
+          | Nil => True
+          | Cons tag rest => match rest with
+              | Nil => False
+              | Cons _ tail => elem Nat eq_nat tag [1,2,4,6,8,9] && valid tail end
+          end) simple in
+        notb (nullb Nat simple) && supported &&
+          (fix result (fuel : Nat) (term : Expr) : Bool := match fuel with
+            | Z => False
+            | S less => let core := expr_unspan term in
+                let application := if let EApp _ _ := core then True else False in
+                let step := if let ELet _ _ _ rest := core then Just Expr rest else Nothing Expr in
+                let next := if let ELam _ _ rest := core then Just Expr rest else step in
+                match next with
+                | Just rest => result less rest
+                | Nothing => if application then
+                    let (MkPair head args) := sc_spine core [] in
+                    eq_nat (length Expr args) 2 && cg_s_returns (cm_call_callee call) head
+                  else False
+                end
+            end) 64 body
+    end;
+
+-- Call edges point to earlier producers. If every other result is used,
+-- the final call is the only sink in this bounded expression.
+private def cm_all_contribute (calls : List ClippyCallFact) (result : Nat) : Bool :=
+    let used := concat_map ClippyCallFact Nat (fun (call : ClippyCallFact) =>
+      filter_map CmValue Nat (fun (value : CmValue) =>
+        if eq_nat (cm_value_kind value) 6 then Just Nat (cm_value_id value) else Nothing Nat)
+        (cm_call_args call)) calls in
+    all ClippyCallFact (fun (call : ClippyCallFact) =>
+      eq_nat (cm_call_node call) result || memNat (cm_call_node call) used) calls;
+
+def cm_formulas (unit : ClippySemanticUnit) (apis : CmApiIndex) (decl : ScDecl)
+    (calls : List ClippyCallFact) (index : SourceNameIndex) (compare_body : Bool)
+    : Pair SourceNameIndex (List CgSProof) :=
+    let name := sc_decl_name decl in
+    let owner := cm_name (cm_intern unit) name in
+    let done (keys : SourceNameIndex) (out : List CgSProof) : Pair SourceNameIndex (List CgSProof) :=
+      MkPair SourceNameIndex (List CgSProof) keys (reverse_lin CgSProof out) in
+    (fix scan (pending : List ClippyCallFact) (recent : List CmFormula) (branch epoch : Nat)
+        (whole : Bool) (out : List CgSProof) : Pair SourceNameIndex (List CgSProof) :=
+      match pending with
+      | Nil => done index out
+      | Cons call rest =>
+          let region := cm_call_branch call in
+          let stamp := cm_call_epoch call in
+          let same := eq_nat branch region && eq_nat epoch stamp in
+          let prior := if same then recent else [] in
+          let eligible := cm_direct_binary apis [27,28,29,44,45] call in
+          match (if eligible then cm_binary_formula prior call else Nothing CmFormula) with
+          | Nothing => scan rest [] region stamp False out
+          | Just formula =>
+              let (CmFormulaOf node dynamic key) := formula in
+              let compound := dynamic && ltb_nat 5 (length Nat key) in
+              let repeated := compound && any CmFormula (fun (old : CmFormula) =>
+                let (CmFormulaOf _ _ other) := old in eq_nat_list key other) prior in
+              let reports := if repeated then
+                  append CgSProof (cm_render_proof decl owner (cm_proof_for CmFormulaReuseProof decl node region stamp
+                    [cm_known_fact CmSameFormula True, cm_known_fact CmSameRegion True,
+                     cm_known_fact CmDynamicInput True, cm_known_fact CmPureExpression True,
+                     cm_known_fact CmCalleeResolved True]
+                    "This Nat expression was already computed in this region. Review reuse of the earlier value.")) out
+                else out in
+              let complete := whole && (same || nullb CmFormula recent) in
+              match rest with
+              | Cons _ _ => scan rest (Cons CmFormula formula (take CmFormula 15 prior)) region stamp complete reports
+              | Nil => if complete && compound && cm_formula_result decl call && cm_all_contribute calls node then
+                  let signature := cs_shape_key [sc_decl_type decl] in
+                  let full := Cons Nat (length Nat signature) (append Nat signature key) in
+                  if nullb Nat signature then done index reports
+                  else match source_name_index_lookup full index with
+                    | Nothing => done (source_name_index_insert full name index) reports
+                    | Just first => done index (append CgSProof (cm_render_proof decl owner
+                        (cm_proof_for CmFormulaCopyProof decl 0 0 0
+                          [cm_known_fact CmSameFormula True, cm_known_fact CmContractAgreement True,
+                           cm_known_fact CmSameStructure True, cm_known_fact CmPureExpression True]
+                          (prim_string_concat "Same pure Nat calculation and signature as "
+                            (prim_string_concat (cm_name (cm_intern unit) first) ". Review a shared implementation."))))
+                        reports)
+                    end
+                else done index reports
+              end
+          end
+      end) calls [] 0 0 compare_body [];

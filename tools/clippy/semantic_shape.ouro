@@ -1,0 +1,82 @@
+import "../../compiler/ast.ouro", "../../std/listx.ouro";
+
+def cs_plain_parameter (item : DefParam) : Bool := match item with
+    | DefStaticEvaluation _ => False
+    | DefParamOf label binder fallback => match fallback with
+        | Just _ => False | Nothing => eq_nat label binder end
+    end;
+
+-- Only pending steps borrow syntax. Keys contain reversed tag and payload
+-- pairs. Tag 1 always denotes a global ID. Local references use binder depth.
+inductive CsShapeStep : Type :=
+  | CsTerm : Expr -> List Nat -> CsShapeStep
+  | CsTelescope : Expr -> Expr -> Expr -> List Nat -> CsShapeStep;
+
+-- An empty key excludes the definition. Never compare a truncated prefix.
+def cs_shape_key (terms : List Expr) : List Nat :=
+    let initial := map Expr CsShapeStep (fun (term : Expr) => CsTerm term []) terms in
+    (fix collect (fuel : Nat) (pending : List CsShapeStep) (key : List Nat) : List Nat :=
+      match pending with
+      | Nil => key
+      | Cons step rest => match fuel with
+        | Z => []
+        | S less =>
+          let emit (tag value : Nat) (children : List CsShapeStep) : List Nat :=
+            collect less (append CsShapeStep children rest) (Cons Nat tag (Cons Nat value key)) in
+          match step with
+          | CsTelescope raw result body env =>
+              let binders : Expr := expr_unspan raw in
+              let done : Bool := if let ENoBinder := binders then True else False in
+              if let EBinder name ty more := binders then
+                emit 12 0 [CsTerm ty env, CsTelescope more result body (Cons Nat name env)]
+              else if done then emit 13 0 [CsTerm result env, CsTerm body env]
+              else []
+          | CsTerm term env =>
+              let child (value : Expr) : CsShapeStep := CsTerm value env in
+              let bound (name : Nat) (value : Expr) : CsShapeStep := CsTerm value (Cons Nat name env) in
+              match expr_unspan term with
+              | EVar name => match index_of Nat eq_nat name env with
+                  | Nothing => emit 1 name [] | Just depth => emit 2 depth [] end
+              | ESort level => emit 3 level []
+              | ENat value => emit 4 value []
+              | EStr value => emit 5 value []
+              | EApp fn arg => emit 6 0 [child fn, child arg]
+              | EPi name ty body => emit 7 0 [child ty, bound name body]
+              | ELam name ann body => match ann with
+                  | Nothing => emit 8 0 [bound name body]
+                  | Just ty => emit 8 1 [child ty, bound name body] end
+              | ELet name ann value body => match ann with
+                  | Nothing => emit 9 0 [child value, bound name body]
+                  | Just ty => emit 9 1 [child ty, child value, bound name body] end
+              | EIf test yes no => emit 10 0 [child test, child yes, child no]
+              | EFix name binders result body =>
+                  emit 11 0 [CsTelescope binders result body (Cons Nat name env)]
+              | EMatch subject branches => emit 14 0 [child subject, child branches]
+              | EBranch pattern body more => match pattern with
+                  | Nil => []
+                  | Cons ctor names =>
+                      let count := length Nat names in
+                      if leb_nat count 8 then
+                        collect less (Cons CsShapeStep (CsTerm body (append Nat names env))
+                          (Cons CsShapeStep (child more) rest))
+                          (Cons Nat 1 (Cons Nat ctor (Cons Nat 15 (Cons Nat count key))))
+                      else []
+                  end
+              | ENoBranch => emit 16 0 []
+              | EHole _ | EAscribe _ _ | EEffectRow _ _ | EPerform _ _ | EDo _ | EHandle _ _
+              | EBinder _ _ _ | ENoBinder | EMultiMatch _ _ | EDoBind _ _ | EList _ | ESpan _ _ _
+              | EFallible _ _ _ _ | EOpen _ _ | EListSpread _ _ | ENamedCall _ _ | ERange _ _ _
+              | EIfLet _ _ _ _ | ECoalesce _ _ | ENumeric _ _ _ | EInterpolate _ _ _ | EOperator _ _ => []
+              end
+          end
+        end
+      end) 64 initial [];
+
+def cs_shape_globals (known : Nat -> Bool) : List Nat -> Bool :=
+    fix go (key : List Nat) : Bool := match key with
+      | Nil => True
+      | Cons tag rest => match rest with
+          | Nil => False
+          | Cons value tail => if eq_nat tag 1 then known value && go tail else go tail
+          end
+      end;

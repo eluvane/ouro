@@ -1,6 +1,6 @@
 -- Compact source origins captured before an imported body leaves its parse arena.
--- Only declaration identities, parameter positions and literal IDs escape.
-import "semantic_contract_model.ouro", "structural_model.ouro", "../../compiler/semantic_scope.ouro";
+import "semantic_contract_model.ouro", "semantic_shape.ouro", "structural_model.ouro",
+  "../../compiler/semantic_scope.ouro", "../../compiler/source_name_index.ouro";
 
 -- Resolve local aliases to parameter positions. Only unchanged local values
 -- enter delegation proofs; call arguments, literals, branches and casts do not.
@@ -85,24 +85,42 @@ def cs_ordered_arguments : List Nat -> Nat -> Bool :=
   fix go (args : List Nat) (expected : Nat) : Bool := match args with
     | Nil => True | Cons arg rest => andb(eq_nat arg expected, go(rest, add expected 1)) end;
 
+-- ScDecl drops call labels, defaults and implicit parameter counts.
+def cs_special_signatures (decls : List Decl) : SourceNameIndex :=
+    foldl Decl SourceNameIndex (fun (keys : SourceNameIndex) (decl : Decl) =>
+      if let DDef name _ _ implicit_count params := decl then
+        if eq_nat implicit_count 0 && all DefParam cs_plain_parameter params then keys
+        else source_name_index_insert [name] 1 keys
+      else keys) SourceNameIndexEmpty decls;
+
+def cs_plain_signature (special : SourceNameIndex) (name : Nat) : Bool :=
+    match source_name_index_lookup [name] special with | Nothing => True | Just _ => False end;
+
 -- A global name is only a candidate; current registry metadata must prove it.
 -- No completed summary crosses the imported body's allocation epoch.
-def cs_capture_origins (decls : List ScDecl) : List CsOriginFact :=
+def cs_capture_origins (special : SourceNameIndex) (decls : List ScDecl) : List CsOriginFact :=
     concat_map ScDecl CsOriginFact (fun (decl : ScDecl) =>
       match eq_nat(sc_decl_kind decl, 0) with
       | False => []
       | True => match sc_decl_body decl with
         | Nothing => []
-        | Just body => let origin : CsOrigin := cs_local_origin cm_type_alias_fuel
-              (sc_pi_arity (sc_decl_type decl)) 0 [] body in
+        | Just body => let arity := sc_pi_arity (sc_decl_type decl) in
+            let origin : CsOrigin := cs_local_origin cm_type_alias_fuel arity 0 [] body in
             match origin with
-            | CsUnknownOrigin => []
+            | CsUnknownOrigin =>
+                if eq_nat arity 0 || notb (cs_plain_signature special (sc_decl_name decl)) then []
+                else let key := cs_shape_key [sc_decl_type decl, body] in
+                  if nullb Nat key then [] else [CsImplementationOf (sc_decl_module decl) (sc_decl_name decl) key]
             | CsArgumentOrigin _ | CsLiteralOrigin _ _ | CsGlobalValueOrigin _ =>
                 [CsOriginOf(sc_decl_module decl, sc_decl_name decl, origin)]
             | CsDelegateOrigin _ positions => match andb
-                (eq_nat(length Nat positions, sc_pi_arity (sc_decl_type decl)))
+                (eq_nat(length Nat positions, arity))
                 (cs_ordered_arguments positions 0) with
-              | True => [CsOriginOf(sc_decl_module decl, sc_decl_name decl, origin)] | False => [] end
+              | True => let owner := sc_decl_module decl in
+                  let name := sc_decl_name decl in
+                  Cons CsOriginFact (CsOriginOf owner name origin)
+                    (if cs_plain_signature special name then [] else [CsProtectedDelegate owner name])
+              | False => [] end
             end
         end
       end) decls;

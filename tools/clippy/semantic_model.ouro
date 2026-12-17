@@ -6,7 +6,7 @@ import "semantic_contracts.ouro", "semantic_proof.ouro", "structural_rules.ouro"
 -- Values: 0 unknown, 1 local value, 2 global value, 3 Nat, 4 String,
 -- 5 small list, 6 call result, 7 failure, 8 success, 9 lambda, 10 recursion.
 -- 14 must-observe checked result, 15 registered pure parser result,
--- 16 Nothing, 17 Just. Their IDs are the producers, shared by aliases. Checked IO obligations
+-- 16 Nothing, 17 Just, 18 identity lambda. Their IDs are the producers, shared by aliases. Checked IO obligations
 -- activate on execution; pure parser obligations activate on a full call.
 inductive CmValue : Type :=
   | CmValueOf : Nat -> Nat -> Nat -> Bool -> Bool -> Bool -> CmValue
@@ -124,7 +124,12 @@ inductive CmEvent : Type :=
   | CmRecursionEvent : ClippyRecursionFact -> CmEvent
   | CmWrapperEvent : ClippyWrapperFact -> CmEvent
   | CmFinding : CmSemanticProof -> CmEvent
-  | CmToken : Nat -> Nat -> CmEvent;
+  | CmToken : Nat -> Nat -> CmEvent
+  | CmBodyStart : CmEvent
+  -- The exact stream omits details such as named argument labels. Do not
+  -- infer that a literal is the only change across such an expression.
+  | CmTemplateBarrier : CmEvent
+  | CmBodyLiteral : Nat -> CmEvent;
 
 -- The last two fields are the innermost enclosing token span and the span
 -- recorded for each ordinal allocated inside one.
@@ -166,6 +171,8 @@ def cm_io_barrier (value : CmValue) (state : CmState) : CmState :=
     match value with | CmPureIO _ => state | CmValueOf _ _ _ _ _ _ => cm_barrier state end;
 def cm_token (alpha : Nat) (exact : Nat) (state : CmState) : CmState := cm_event(CmToken alpha exact, state);
 def cm_tag (tag : Nat) (state : CmState) : CmState := cm_token tag tag state;
+def cm_literal (type_only : Bool) (tag value : Nat) (state : CmState) : CmState :=
+    cm_event (if type_only then CmToken value value else CmBodyLiteral value) (cm_tag tag state);
 def cm_finding (proof : CmSemanticProof) (state : CmState) : CmState :=
     match cm_proof_valid proof with | True => cm_event(CmFinding proof, state) | False => state end;
 
