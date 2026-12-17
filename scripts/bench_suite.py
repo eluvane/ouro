@@ -35,12 +35,11 @@ Run --core-conversion EXECUTABLE to measure the prebuilt Core conversion probe.
 Use --rounds and --samples to set the fixture rounds and measured pairs.
 
 Quality cases use one warmup and five fresh-process measurements by default.
-The JSON report retains all samples and median wall/CPU/peak memory, with
-unavailable counters represented as null. POSIX RSS is the maximum descendant
-high-water mark, NOT simultaneous process-tree RSS; Windows records Job commit,
-NOT RSS. Wall/CPU include the bounded process launcher. Captured text parity
-normalizes UTF-8 errors and CRLF exactly as the existing bounded runner does;
-it is not raw-byte, fixer-output, rule-coverage or semantic-correctness proof.
+The JSON report retains all samples, median wall and CPU time, and median and
+maximum memory peaks. Unavailable counters are null. POSIX reports the largest
+descendant RSS high-water mark. Windows reports peak Job commit. Wall and CPU
+time include the bounded process launcher. Only unpaired quality runs normalize
+UTF-8 errors and CRLF. Check rule coverage and fix results separately.
 Timeout/OOM/spawn failures and changed ordered output are never valid speedups.
 Run --quality-selftest for host protocol tests without running Ouro.
 """
@@ -564,8 +563,11 @@ def quality_summary(case: dict[str, Any], rows: list[dict[str, Any]], warmups: i
         "deterministic": deterministic, "signature": list(quality_signature(rows[0])), "samples": rows}
     for key in ("elapsed_s", "cpu_s", "peak_rss_mib", "peak_commit_mib"):
         values = [row[key] for row in samples]
+        if any(value is not None and not finite_number(value) for value in values):
+            raise ValueError(f"{case['name']}: invalid {key} measurement")
         result[key] = statistics.median(values) if all(value is not None for value in values) else None
-    result["max_peak_rss_mib"] = max(row["peak_rss_mib"] for row in samples) if result["peak_rss_mib"] is not None else None
+        if key in ("peak_rss_mib", "peak_commit_mib"):
+            result[f"max_{key}"] = max(values) if result[key] is not None else None
     if "oracle" in case:
         result["oracle"] = case["oracle"]
     else:
@@ -590,8 +592,9 @@ def quality_compare(before: dict[str, Any], after: dict[str, Any]) -> list[dict[
         row: dict[str, Any] = {"name": new["name"]}
         if after["kind"] == QUALITY_KIND:
             row.update(diagnostics_before=None, diagnostics_after=None)
-        for key in ("elapsed_s", "peak_rss_mib", "peak_commit_mib"):
-            before_value, after_value = old[key], new[key]
+        for key in ("elapsed_s", "peak_rss_mib", "peak_commit_mib", "max_peak_rss_mib", "max_peak_commit_mib"):
+            before_value = old.get(key) if key.startswith("max_") else old[key]
+            after_value = new[key]
             for value in (before_value, after_value):
                 if value is not None and (type(value) not in {int, float} or not math.isfinite(value) or value < 0):
                     raise ValueError("invalid measurement")
@@ -779,8 +782,10 @@ def quality_selftest() -> int:
             return dict(status="ok", returncode=0, stdout_sha256="a", stderr_sha256="b",
                         elapsed_s=2.0, cpu_s=1.0, peak_rss_mib=30.0, peak_commit_mib=None)
 
-        def report(self):
-            case = quality_summary(dict(name="small", expected_returncode=0), [self.sample() for _ in range(4)], 1)
+        def report(self, rows=None):
+            if rows is None:
+                rows = [self.sample() for _ in range(4)]
+            case = quality_summary(dict(name="small", expected_returncode=0), rows, 1)
             return dict(kind=QUALITY_KIND, manifest_sha256="m", inputs_sha256="i", host={}, settings={},
                         **{"pass": True}, cases=[case])
 
@@ -792,12 +797,32 @@ def quality_selftest() -> int:
             self.assertTrue(result["ok"])
             self.assertEqual(result["elapsed_s"], 2)
             self.assertIsNone(result["peak_commit_mib"])
+            self.assertIsNone(result["max_peak_commit_mib"])
             self.assertIsNone(result["diagnostics"])
 
+        def test_maximum_peak_excludes_warmup_and_requires_all_samples(self):
+            def measured(key, last):
+                return self.report([{**self.sample(), key: peak} for peak in (999, 10, 20, last)])
+
+            for key in ("peak_rss_mib", "peak_commit_mib"):
+                before, after = measured(key, 30), measured(key, 45)
+                self.assertEqual(before["cases"][0][key], 20)
+                self.assertEqual(before["cases"][0][f"max_{key}"], 30)
+                comparison = quality_compare(before, after)[0]
+                self.assertEqual(comparison[key]["delta_percent"], 0)
+                self.assertEqual(comparison[f"max_{key}"]["delta_percent"], 50)
+                self.assertIsNone(measured(key, None)["cases"][0][f"max_{key}"])
+
+        def test_previous_report_without_commit_maximum(self):
+            before, after = self.report(), self.report()
+            del before["cases"][0]["max_peak_commit_mib"]
+            self.assertIsNone(quality_compare(before, after)[0]["max_peak_commit_mib"]["delta_percent"])
+
         def test_warmup_output_must_match(self):
-            rows = [self.sample() for _ in range(4)]
-            rows[0]["stdout_sha256"] = "different"
-            self.assertFalse(quality_summary(dict(name="small", expected_returncode=0), rows, 1)["ok"])
+            for key in ("stdout_sha256", "stderr_sha256"):
+                rows = [self.sample() for _ in range(4)]
+                rows[0][key] = "different"
+                self.assertFalse(quality_summary(dict(name="small", expected_returncode=0), rows, 1)["ok"])
 
         def test_resources_fail_even_with_expected_exit(self):
             for status in ("memory", "timeout", "spawn-error"):
@@ -815,10 +840,11 @@ def quality_selftest() -> int:
                 after[key] = "changed"
                 with self.assertRaises(ValueError):
                     quality_compare(before, after)
-            after = copy.deepcopy(before)
-            after["cases"][0]["signature"][1] = "changed"
-            with self.assertRaises(ValueError):
-                quality_compare(before, after)
+            for index in (0, 1, 2):
+                after = copy.deepcopy(before)
+                after["cases"][0]["signature"][index] = "changed"
+                with self.assertRaises(ValueError):
+                    quality_compare(before, after)
 
         def test_comparison_and_null(self):
             before, after = self.report(), self.report()
@@ -834,6 +860,10 @@ def quality_selftest() -> int:
                 after["cases"][0]["elapsed_s"] = value
                 with self.assertRaises(ValueError):
                     quality_compare(before, after)
+                rows = [self.sample() for _ in range(4)]
+                rows[1]["peak_commit_mib"] = value
+                with self.assertRaises(ValueError):
+                    self.report(rows)
 
         def test_content_fingerprint_rejects_source_and_dependency_changes(self):
             import tempfile
@@ -987,6 +1017,16 @@ def quality_selftest() -> int:
                             dict(valid, inputs=["../escape"]), dict(valid, cases=[dict(case, argv="sh command")])):
                 with self.assertRaises(ValueError):
                     quality_manifest(invalid)
+
+        def test_lint_cases_use_the_same_files_across_families(self):
+            manifest = quality_manifest(json.loads((ROOT / "quality/linter_bench.json").read_text(encoding="utf-8")))
+            commands = {case["name"]: case["argv"] for case in manifest["cases"]}
+            prefix = ["{bin}/ouro-lint{exe}", "--deny", "--profile", "project"]
+            for name, files in (("small", ["std/args.ouro"]),
+                                ("shared-imports", ["std/args.ouro", "std/config.ouro", "std/table.ouro"])):
+                self.assertEqual(commands[f"lint-{name}"], [*prefix, *files])
+                for family in ("language", "style", "semantic"):
+                    self.assertEqual(commands[f"{family}-{name}"], [*prefix, "--family", family, *files])
 
         def test_case_selection_and_comparison(self):
             import json

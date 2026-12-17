@@ -50,7 +50,7 @@ def cs_laws : List (Pair String Bool) :=
 
 def cs_empty_harvest : CmHarvest :=
     MkHarvest(empty_intern, Nil ScDecl, Nil Nat,
-      MkParsedFile (Nil Decl) (Nil Nat), Nil CsOriginFact);
+      MkParsedFile (Nil Decl) (Nil Nat), Nil CsOriginFact, empty_imp_reg);
 
 def cs_cache_count (cache : CmParseCache) : Nat :=
     match cache with | MkCmParseCache rows => length CmCachedFile rows end;
@@ -99,17 +99,23 @@ def cs_mode_law : Bool :=
         (cm_content_hash "x") "x" cs_empty_harvest] in
     if let CmCacheMiss := (cm_cache_lookup cache "dep.ouro" "x" : CmCacheLookup) then True else False;
 
+def cs_recycle_cache_law : Bool :=
+    let cold := cg_s_retain_imports cm_cache0 in
+    let warm := cg_s_retain_imports (cm_cache_put cm_cache0 "dep.ouro" "x" cs_empty_harvest) in
+    let full := MkIntern [] 513 [] 512 in
+    cold (MkIntern [] 512 [] 512) && notb (cold full) && warm full;
+
 def cs_signature_law : Bool :=
     match cm_load_file_flat(MkPair String String "dep.ouro" "def before : Nat := 0;", empty_intern) with
     | Left _ => False
-    | Right first => let (MkHarvest intern _ _ _ _) := first in
+    | Right first => let (MkHarvest intern _ _ _ _ _) := first in
       let cache : CmParseCache := cm_cache_put cm_cache0 "dep.ouro"
         "def before : Nat := 0;" first in
       match cm_load_file_cached_flat (MkPair String String "dep.ouro"
           "def after : Nat := 1;") intern cache with
       | Left _ => False
       | Right replaced => let (MkPair harvest next) := replaced in
-        let (MkHarvest updated symbols _ _ _) := harvest in
+        let (MkHarvest updated symbols _ _ _ _) := harvest in
         andb (eq_nat(cs_cache_count next, 1))
           (andb (andb (eq_nat(length ScDecl symbols, 1))
             (ci_cache_hit next "dep.ouro" "def after : Nat := 1;"))
@@ -127,7 +133,7 @@ def cs_reuse_law : Nat -> InternState -> CmParseCache -> Bool :=
         (MkPair String String "dep.ouro" "def shared : Nat := 0;") intern cache with
       | Left _ => False
       | Right loaded => let (MkPair harvest next) := loaded in
-        let (MkHarvest updated symbols _ _ _) := harvest in
+        let (MkHarvest updated symbols _ _ _ _) := harvest in
         andb
           (andb (eq_nat(length ScDecl symbols, 1))
             (all ScDecl (fun (decl : ScDecl) =>
@@ -135,7 +141,7 @@ def cs_reuse_law : Nat -> InternState -> CmParseCache -> Bool :=
           (match cm_load_file_flat (MkPair String String "root.ouro"
               "def local : Nat := 1;") updated with
            | Left _ => False
-           | Right root => let (MkHarvest next_intern _ _ _ _) := root in
+           | Right root => let (MkHarvest next_intern _ _ _ _ _) := root in
              go remaining next_intern next
            end)
       end
@@ -168,6 +174,7 @@ def cs_more_laws : List (Pair String Bool) :=
         (MkIntern [] 1 [] cg_session_intern_limit))
     , MkPair String Bool "combined-vocabulary-boundary"
         (andb(notb (cg_session_intern_full 512 511), cg_session_intern_full 512 512))
+    , MkPair String Bool "cold-root-stops-filling-at-recycle-boundary" cs_recycle_cache_law
     ];
 
 def cs_all_laws : List (Pair String Bool) :=
@@ -186,7 +193,7 @@ def cs_cached_symbol (state : CgSessionState) (source : String) : Maybe Nat :=
     let (MkCgSessionState _ cache _ _ _) := state in
     if let CmCacheHit harvest :=
       (cm_cache_lookup cache "dep.ouro" source : CmCacheLookup) then
-      let (MkHarvest _ symbols _ _ _) := harvest in
+      let (MkHarvest _ symbols _ _ _ _) := harvest in
       match symbols with
       | Nil => Nothing Nat
       | Cons decl rest => match rest with
@@ -240,10 +247,26 @@ def cs_epoch_lifetime_test (root : String) : IO Bool :=
                   end
                 end)))))
 
+private def cs_cold_session (root : String) : IO Bool :=
+    let intern := MkIntern [] 512 [] 512 in
+    do let! epoch := cg_s_epoch_request (MkPair String (List (Pair Nat String)) root
+         (cg_s_number_requests ["a.ouro", "b.ouro"] 0)) (MkCgSessionState intern cm_cache0 0 True False);
+       let! snapshot := cg_s_snapshot_request (MkPair String String root "a.ouro")
+         (MkPair InternState CmParseCache intern cm_cache0);
+       let (MkCgSessionState next cache count passed _) := epoch in
+       io_pure Bool (passed && eq_nat count 1 && cg_s_intern_full next && eq_nat (cs_cache_count cache) 0 &&
+         match snapshot with
+         | Left _ => False
+         | Right result => let (MkPair _ state) := result in let (MkPair _ saved) := state in
+             eq_nat (cs_cache_count saved) 1
+         end)
+
 def cs_run_laws (root : String) : IO Unit :=
     do let! lifetime := cs_epoch_lifetime_test root;
+       let! cold := cs_cold_session root;
        let laws : List (Pair String Bool) := append (Pair String Bool) cs_all_laws
-         [MkPair String Bool "cache-survives-epochs-edits-and-error-root" lifetime] in
+         [MkPair String Bool "cache-survives-epochs-edits-and-error-root" lifetime,
+          MkPair String Bool "cold-epoch-recycles-without-saving-unused-imports" cold] in
        do let! _p := io_foreach (Pair String Bool) (fun (law : Pair String Bool) =>
             let (MkPair name passed) := law in
             println (prim_string_concat

@@ -214,7 +214,8 @@ def native_lint_alias_ctor_identity : Bool :=
               let found : List String := map (Pair (List Nat) Nat) String
                 (fun (p : Pair (List Nat) Nat) =>
                   match p with | MkPair cs _ => nstr cs end) identifiers in
-              let ctor_ids : List Nat := imported_ctor_ids st b_ctors in
+              let (LexerInternOf _ names _) := lexer_intern_from st in
+              let ctor_ids : List Nat := imported_ctor_ids names b_ctors in
               andb(precision_strings a_names ["A@Ctor"],
                 andb(precision_strings b_ctors ["B@Ctor"],
                   andb(mem_str "A@Ctor" found,
@@ -234,6 +235,22 @@ def native_lint_alias_ctor_identity : Bool :=
                           end) identifiers))))
             else False
         end
+    end;
+
+private def native_lint_imported_pattern_slots : Bool :=
+    let source := prim_string_concat
+      "import \"a.ouro\" as A; import \"b.ouro\" as B;\n"
+      "def inspect (x : Type) : Type := match x with\n| Pair A.Ctor B.Ctor Plain => Type\nend;" in
+    match prep_codes (ncodes source) with
+    | LintPrepErr _ => False
+    | LintPrepOk codes =>
+        let check (ctors : List String) : List String :=
+          lint_lines "main.ouro" source ["A@Ctor", "B@Ctor", "Plain"] ctors codes in
+        let first := "main.ouro:3:8: warning[OURO-LINT003] lint/unused: unused local binder" in
+        let second := "main.ouro:3:15: warning[OURO-LINT003] lint/unused: unused local binder" in
+        andb (nullb String (check ["B@Ctor", "Plain", "A@Ctor", "B@Ctor", "Absent"]))
+          (andb (precision_strings (check ["Plain", "B@Ctor", "B@Ctor"]) [first])
+            (precision_strings (check ["Ctor", "Plain", "A.Ctor"]) [first, second]))
     end;
 
 private def native_lint_record_exports : Bool :=
@@ -487,6 +504,12 @@ def native_lint_laws : List (Pair String Bool) :=
         native_lint_record_owner_marker
     , MkPair String Bool "native-lint/direct-alias-constructor-identity"
         native_lint_alias_ctor_identity
+    , MkPair String Bool "native-lint/imported-pattern-slots-require-exact-constructor-names"
+        native_lint_imported_pattern_slots
+    , MkPair String Bool "native-lint/malformed-literal-keeps-lexer-diagnostic"
+        (precision_strings (lint_lines "bad.ouro" "\"" [] [] (ncodes "\"")) ["bad.ouro: lex-malformed"])
+    , MkPair String Bool "native-lint/incomplete-declaration-keeps-parser-diagnostic"
+        (precision_strings (lint_lines "bad.ouro" "def" [] [] (ncodes "def")) ["bad.ouro: parse-fail"])
     , MkPair String Bool "native-import/operand-byte-locations"
         native_import_offsets
     , MkPair String Bool "native-import/rejects-missing-path"

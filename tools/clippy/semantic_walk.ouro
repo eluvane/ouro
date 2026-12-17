@@ -1,7 +1,7 @@
 -- One bounded semantic traversal per declaration. Pure/type expressions are
 -- kept separate from execution effects. Tokens preserve literals, globals,
 -- constructors, argument order, annotations and alpha-renamable local IDs.
-import "semantic_walk_helpers.ouro", "structural_model.ouro", "../../std/natx.ouro",
+import "semantic_walk_helpers.ouro", "semantic_guards.ouro", "structural_model.ouro", "../../std/natx.ouro",
   "../../compiler/semantic_scope.ouro", "../../compiler/source_spans.ouro";
 
 def cm_parameter (unit : ClippySemanticUnit) (ctx : CmContext) (name : Nat)
@@ -17,7 +17,8 @@ def cm_parameter (unit : ClippySemanticUnit) (ctx : CmContext) (name : Nat)
 
 def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext -> Bool
     -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
-  fix walk (fuel : Nat) (ctx : CmContext) (type_only : Bool) (terminal : Bool)
+  fun (initial_fuel : Nat) =>
+  (fix walk (fuel : Nat) (guard : CmGuard) (ctx : CmContext) (type_only : Bool) (terminal : Bool)
       (term : Expr) (state : CmState) : Either QualityInputError (Pair CmValue CmState) :=
     match fuel with
     | Z => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "semantic expression traversal exhausted")
@@ -27,20 +28,20 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
         let s : CmState := cm_next state in
         let visit : CmContext -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
           fun (scope : CmContext) => fun (tail : Bool) => fun (child : Expr) => fun (next : CmState) =>
-            walk remaining scope type_only tail child next in
+            walk remaining guard scope type_only tail child next in
         let types : CmContext -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
           fun (scope : CmContext) => fun (child : Expr) => fun (next : CmState) =>
-            walk remaining scope True False child next in
+            walk remaining CmNoGuard scope True False child next in
         match term with
         | EVar name => cm_variable unit apis ctx name s
         | EHole _ => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "unresolved expression hole in semantic input")
         | ESort level => cm_return(CmValueOf 13 level 0 False False True, cm_tag(level, cm_tag 103 s))
-        | ENat literal => cm_return(CmValueOf 3 literal 0 False False True, cm_tag(literal, cm_tag 104 s))
+        | ENat literal => cm_return(CmValueOf 3 literal 0 False False True, cm_literal type_only 104 literal s)
         | ENumeric sign magnitude places => cm_return (CmValueOf 0 node 0 False False True)
             (cm_tag places (cm_tag magnitude (cm_tag (if sign then 1 else 0) (cm_tag 125 s))))
         | EOperator op _ => cm_return (CmValueOf 0 node 0 False False True) (cm_tag op (cm_tag 127 s))
         | EInterpolate _ _ parts =>
-            match cm_visit_args visit ctx parts (cm_tag (length Expr parts) (cm_tag 126 s)) [] with
+            match cm_visit_args visit ctx parts (cm_tag (length Expr parts) (cm_tag 126 (cm_event CmTemplateBarrier s))) [] with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right step => let (MkPair values updated) := step in
                 cm_return (CmValueOf 0 node 0 False (any CmValue cm_value_taint values)
@@ -49,7 +50,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
                     cm_observe 4 node value next) updated values)
             end
         | ERange start stop inclusive => cm_return(cm_unknown node, cm_tag(start, cm_tag(stop, cm_tag((match inclusive with | False => 0 | True => 1 end), cm_tag(117, s)))))
-        | EStr literal => cm_return(CmValueOf 4 literal 0 False False True, cm_tag(literal, cm_tag 105 s))
+        | EStr literal => cm_return(CmValueOf 4 literal 0 False False True, cm_literal type_only 105 literal s)
         | EApp _ _ => let (MkPair head args) := sc_spine term [] in
           match visit ctx False head (cm_tag(length Expr args, cm_tag 106 s)) with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
@@ -76,7 +77,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
             end
           end
         | ENamedCall head rows =>
-            match visit ctx False head (cm_tag(length (Pair Nat Expr) rows, cm_tag 121 s)) with
+            match visit ctx False head (cm_tag(length (Pair Nat Expr) rows, cm_tag 121 (cm_event CmTemplateBarrier s))) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right head_step => let (MkPair callee next) := head_step in
                 let values : List Expr := map (Pair Nat Expr) Expr (snd Nat Expr) rows in
@@ -107,7 +108,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
                 | Left error => Left QualityInputError (Pair CmValue CmState) error
                 | Right body_step => let (MkPair returned s4) := body_step in
                   -- Keep body facts in their own region. Creating a closure does not run it.
-                  cm_return (CmValueOf 9 node 0 False False False)
+                  cm_return (CmValueOf (if cg_s_returns name body then 18 else 9) node 0 False False False)
                     (cm_with_epoch (cm_epoch s3) (cm_tag(207, cm_observe 4 node returned s4)))
                 end
               end
@@ -149,13 +150,20 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right condition_step => let (MkPair value s2) := condition_step in
               let arm_ctx : CmContext := cm_context_subject ctx value in
-              match visit arm_ctx terminal yes (cm_barrier (cm_observe 3 node value s2)) with
+              let test := if type_only then CmNoPredicate else cm_predicate apis condition value s2 in
+              let arm (truth : Bool) (expr : Expr) (next : CmState) : Either QualityInputError (Pair CmValue CmState) :=
+                let entered := cm_barrier next in
+                walk remaining (CmGuardOf test truth (cm_branch arm_ctx) (cm_epoch entered))
+                  arm_ctx type_only terminal expr entered in
+              match arm True yes (cm_observe 3 node value s2) with
               | Left error => Left QualityInputError (Pair CmValue CmState) error
               | Right yes_step => let (MkPair yes_value s3) := yes_step in
-                match visit arm_ctx terminal no (cm_barrier (cm_observe 4 node yes_value s3)) with
+                match arm False no (cm_observe 4 node yes_value s3) with
                 | Left error => Left QualityInputError (Pair CmValue CmState) error
                 | Right no_step => let (MkPair no_value s4) := no_step in
-                  cm_return (cm_unknown node) (cm_barrier (cm_observe 4 node no_value s4))
+                  let done := cm_barrier (cm_observe 4 node no_value s4) in
+                  cm_return (cm_unknown node) (if type_only then done else
+                    cm_selection unit apis ctx node guard test s yes no yes_value no_value done)
                 end
               end
             end
@@ -241,7 +249,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
             let tagged : CmState := foldl Nat CmState (fun (next : CmState) (effect_id : Nat) => cm_tag effect_id next)
               (cm_tag(length Nat effects, cm_tag 113 s)) effects in
             types ctx value tagged
-        | EPerform operation args => match cm_variable unit apis ctx operation (cm_tag 114 s) with
+        | EPerform operation args => match cm_variable unit apis ctx operation (cm_tag 114 (cm_event CmTemplateBarrier s)) with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
           | Right head => let (MkPair callee s2) := head in
             match cm_visit_args visit ctx args s2 [] with
@@ -251,7 +259,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
             end
           end
         | EDo statements =>
-            match cm_visit_do visit terminal statements ctx (cm_tag(length Expr statements, cm_tag 115 s)) with
+            match cm_visit_do visit terminal statements ctx (cm_tag(length Expr statements, cm_tag 115 (cm_event CmTemplateBarrier s))) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right step => match step with
               | MkPair value updated => match eq_nat(cm_epoch s, cm_epoch updated) with
@@ -265,7 +273,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
                 end
               end
             end
-        | EHandle value handlers => match visit ctx False value (cm_tag 116 s) with
+        | EHandle value handlers => match visit ctx False value (cm_tag 116 (cm_event CmTemplateBarrier s)) with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
           | Right step => match step with
             | MkPair _ s2 => cm_visit_handlers unit visit ctx handlers (cm_barrier s2) end
@@ -305,14 +313,15 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
               (andb(leb_nat(length CmValue values, 8), all CmValue cm_value_constant values)))
               (foldl CmValue CmState (fun (next : CmState) (value : CmValue) => cm_observe 4 node value next) s2 values)
           end
-        | EListSpread elements tail => match cm_visit_args visit ctx (append Expr elements [tail]) (cm_tag(S (length Expr elements), cm_tag 120 s)) [] with
+        | EListSpread elements tail => match cm_visit_args visit ctx (append Expr elements [tail])
+            (cm_tag(S (length Expr elements), cm_tag 120 (cm_event CmTemplateBarrier s))) [] with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
           | Right step => let (MkPair values s2) := step in
             cm_return (CmValueOf 5 node 0 False (any CmValue cm_value_taint values)
               (andb(leb_nat(length CmValue values, 8), all CmValue cm_value_constant values)))
               (foldl CmValue CmState (fun (next : CmState) (value : CmValue) => cm_observe 4 node value next) s2 values)
           end
-        | EFallible container _ _ body => match types ctx container s with
+        | EFallible container _ _ body => match types ctx container (cm_event CmTemplateBarrier s) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right typed => let (MkPair _ after_type) := typed in
               match visit ctx terminal (fallible_analysis_body remaining body) after_type with
@@ -325,13 +334,13 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext 
         -- Nested wrappers share one visit so fuel stays the unwrapped tree's.
         | ESpan first past inner => let (MkPair span core) :=
               span_peel remaining (Just(Pair Nat Nat, MkPair Nat Nat first past)) inner in
-            match walk remaining ctx type_only terminal core (cm_with_span span state) with
+            match walk remaining guard ctx type_only terminal core (cm_with_span span state) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right stepped => let (MkPair value next) := stepped in
               Right QualityInputError (Pair CmValue CmState)
                 (MkPair CmValue CmState value (cm_with_span(cm_span state, next)))
             end
-        | EOpen _ inner => walk remaining ctx type_only terminal inner state
+        | EOpen _ inner => walk remaining guard ctx type_only terminal inner state
         end
       end
-    end;
+    end) initial_fuel CmNoGuard;

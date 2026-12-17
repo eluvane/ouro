@@ -1,5 +1,6 @@
 import "../tools/enum_list/provenance.ouro", "../std/test.ouro";
-import "../tools/analyze/hash.ouro" as Analyzer exposing (fnv1a64_codes, hex64_show);
+import "../tools/analyze/hash.ouro" as Analyzer exposing (fnv1a64_codes, hex64_show, w64_eq);
+import "../tools/quality/fingerprint.ouro" as Fingerprint exposing (quality_fingerprint_bytes);
 import "../std/num.ouro" as Numbers exposing (nat_range_count);
 
 private def enum_report_reply (request expected : String) (process : ProcResult) : Bool :=
@@ -22,9 +23,18 @@ def enum_report_tests : List Test :=
     let inventory (dependency : String) := enum_list_inventory "build" [
       MkPair String String "dep.ouro" dependency, MkPair String String "local.ouro" "abc"] "abc" in
     let known := inventory "one" in
+    let bytes := Numbers.nat_range_count 0 256 in
+    let source := str_of_codes bytes in
+    let reference := Analyzer.fnv1a64_codes bytes in
     [ assert_true "machine fingerprints agree with the analyzer on every byte"
-        (let bytes := Numbers.nat_range_count 0 256 in str_eq (enum_list_fingerprint (str_of_codes bytes))
-          (Analyzer.hex64_show (Analyzer.fnv1a64_codes bytes)))
+        (str_eq (enum_list_fingerprint source) (Analyzer.hex64_show reference))
+    , assert_true "cache fingerprints match canonical byte order on every byte"
+        (Analyzer.w64_eq (Fingerprint.quality_fingerprint_bytes source) reference)
+    , assert_true "empty input preserves the canonical fingerprint seed"
+        (Analyzer.w64_eq (Fingerprint.quality_fingerprint_bytes "") (Analyzer.fnv1a64_codes []))
+    , assert_true "cache fingerprints include UTF-8 and CRLF after NUL"
+        (Analyzer.w64_eq (Fingerprint.quality_fingerprint_bytes "\u{0}\u{20AC}\r\n")
+          (Analyzer.fnv1a64_codes [0, 226, 130, 172, 13, 10]))
     , assert_true "a complete worker frame belongs to the requested root" (enum_report_reply request body output)
     , assert_true "valid framing cannot replace the compiler verdict" (refuses (message (enum_list_frame header)))
     , assert_true "a missing candidate verdict cannot publish a stale edit"

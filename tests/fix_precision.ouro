@@ -137,11 +137,37 @@ def fp_mixed_trivia : Bool :=
       (list_eq FxEdit fx_same_edit [peer, suggested, blocked, other_suggestion]
         (fx_review_proposals src edits));
 
-def fp_literal_spans (src : String) (expected : List (Pair Nat Nat)) : Bool :=
+private def fp_same_spans (expected actual : List (Pair Nat Nat)) : Bool :=
     list_eq (Pair Nat Nat)
       (fun (a : Pair Nat Nat) (b : Pair Nat Nat) =>
         andb (eq_nat(fst Nat Nat a, fst Nat Nat b)) (eq_nat(snd Nat Nat a, snd Nat Nat b)))
-      expected (st_closed_literal_spans src);
+      expected actual;
+
+def fp_literal_spans (src : String) (expected : List (Pair Nat Nat)) : Bool :=
+    fp_same_spans expected (st_closed_literal_spans src);
+
+private def fp_literal_facts (src : String) (expected : List (Pair Nat Nat)) (lines : List Nat) : Bool :=
+    let (MkPair reported closed) := st_closed_literal_facts src in
+    andb (list_eq Nat eq_nat lines closed)
+      (andb (fp_same_spans expected reported) (fp_literal_spans src expected));
+
+private def fp_nested_chain : Bool :=
+    let src : String := "Cons Nat 1 (Cons Nat 2 (Cons Nat 3 (Nil Nat))); next" in
+    match fx_chain_parse False src "Nat" 4 (fx_lex src) with
+    | Nothing => False
+    | Just parsed => let (MkFxChain elements stop after) := parsed in
+        andb (list_eq String str_eq ["1", "2", "3"] elements)
+          (andb (eq_nat stop 46)
+            (andb (list_eq String str_eq [";", "next"] (map FxTok String fx_tok_text after))
+              (fp_literal_facts src [MkPair Nat Nat 0 46] [1])))
+    end;
+
+private def fp_bare_chain : Bool :=
+    let src : String := "Cons Nat 1 Nil Nat;" in
+    match fx_chain_parse False src "Nat" 2 (fx_lex src) with
+    | Just _ => False
+    | Nothing => fp_literal_spans src [MkPair Nat Nat 0 18]
+    end;
 
 def fp_token_equal (a : FxTok) (b : FxTok) : Bool :=
     let (MkFxTok kind start stop line column bol text code) := a in
@@ -283,6 +309,16 @@ def fp_laws : List (Pair String Bool) :=
     , MkPair String Bool "strict-literals-empty-source" (fp_literal_spans "" [])
     , MkPair String Bool "strict-literals-nil-only" (fp_literal_spans
         "def a := Nil Nat;\n" [MkPair Nat Nat 6 17])
+    , MkPair String Bool "nested-list-keeps-elements-end-and-remainder" fp_nested_chain
+    , MkPair String Bool "bare-tail-is-diagnostic-only" fp_bare_chain
+    , MkPair String Bool "strict-literals-extra-tail-token-keeps-inner-match" (fp_literal_spans
+        "Cons Nat 1 (Cons Nat 2 (Nil Nat) extra)" [MkPair Nat Nat 12 32])
+    , MkPair String Bool "strict-literals-missing-close" (fp_literal_spans "Cons Nat 1 (Nil Nat" [])
+    , MkPair String Bool "strict-literals-wrong-close" (fp_literal_spans "Cons Nat 1 (Nil Nat]" [])
+    , MkPair String Bool "strict-literals-wrong-tail-type" (fp_literal_spans "Cons Nat 1 (Nil Bool)" [])
+    , MkPair String Bool "strict-literals-line-lexer-restarts-inside-raw-string" (fp_literal_facts
+        "r#\"start\r\nCons Nat 1 (Nil Nat)\"#; def hidden := Nil Nat;\r\n-- gap\r\ndef kept := Nil Nat;\r\n"
+        [MkPair Nat Nat 75 86] [2])
     , MkPair String Bool "strict-literals-open-cons" (fp_literal_spans "def a := Cons Nat 1 tail;\n" [])
     , MkPair String Bool "strict-literals-no-match" (fp_literal_spans
         "-- Cons Nat 1 (Nil Nat)\ndef a := Cons Nat 1 tail;\ndef b := NilLike Nat;\n" [])

@@ -1,0 +1,127 @@
+import "semantic_definition.ouro", "semantic_guards.ouro", "semantic_shape.ouro",
+  "../../compiler/module_registry_base.ouro", "../../compiler/source_name_index.ouro";
+
+def cm_clone_boundary (unit : ClippySemanticUnit) (apis : CmApiIndex) (decl : ScDecl) : Bool :=
+    cm_definition_has_policy unit apis decl || cm_boundary unit decl 1 || cm_boundary unit decl 3;
+
+def cm_temporary_composition (source : Maybe ClippySemanticUnit) (apis : CmApiIndex)
+    (decl : ScDecl) (outer inner : ClippyCallFact) (temporary : Bool) : List CmSemanticProof :=
+    let args := cm_call_args outer in
+    let inputs := cm_call_args inner in
+    let role := cm_call_role outer in
+    let node := cm_call_node outer in
+    let branch := cm_call_branch outer in
+    let epoch := cm_call_epoch outer in
+    if temporary && (eq_nat role 21 || eq_nat role 45)
+        && cm_call_pure outer && cm_call_pure inner
+        && eq_nat branch (cm_call_branch inner) && eq_nat epoch (cm_call_epoch inner)
+        && eq_nat (cm_value_kind (cm_arg_at 1 args)) 6
+        && eq_nat (cm_value_id (cm_arg_at 1 args)) (cm_call_node inner) then
+      if eq_nat role 21 then
+        match cm_api_lookup (cm_call_callee outer) apis, cm_api_lookup (cm_call_callee inner) apis with
+        | Just app, Just empty =>
+            if prim_string_eq (cm_contract_key (cm_api_contract app)) "std/prelude.ouro#append"
+                && prim_string_eq (cm_contract_key (cm_api_contract empty)) "std/types.ouro#Nil"
+                && eq_nat (sc_decl_kind (cm_api_decl empty)) 3
+                && eq_nat (length CmValue args) 3 && eq_nat (length CmValue inputs) 1
+                && cm_law_same (cm_arg_at 0 args) (cm_arg_at 0 inputs) then
+              [cm_proof_for CmEmptyAppendProof decl node branch epoch
+                [cm_known_fact CmCalleeResolved True, cm_known_fact CmTypeArgumentsAgree True,
+                 cm_known_fact CmProducerLineage True, cm_known_fact CmProducerUnbound True,
+                 cm_known_fact CmPureExpression True, cm_known_fact CmSameRegion True,
+                 cm_known_fact CmFixedConstructor True]
+                "The left list is a fresh Nil of the same element type. Review using the right list directly."]
+            else []
+        | Nothing, Nothing => []
+        | Just _, Nothing => []
+        | Nothing, Just _ => []
+        end
+      else match source with
+        | Nothing => []
+        | Just unit => let lo := cm_arg_at 0 args in
+            let a := cm_arg_at 0 inputs in
+            let b := cm_arg_at 1 inputs in
+            if cm_direct_binary apis [45] outer && cm_direct_binary apis [44] inner
+                && cm_scalar lo && cm_scalar a && cm_scalar b
+                && notb (cm_law_same lo a || cm_law_same lo b || cm_law_same a b)
+                && cm_standard_target unit apis "clamp_nat" 33 3 then
+              [cm_canonical_proof decl node branch epoch
+                "maxNat lo (minNat hi x) is std/natx.ouro#clamp_nat lo hi x. Preserve the order of the bounds."]
+            else []
+        end
+    else [];
+
+private def cm_local_alias (unit : ClippySemanticUnit) (apis : CmApiIndex) (special : SourceNameIndex)
+    (decl other : ScDecl) (public : Bool) : List CgSProof :=
+    let name := sc_decl_name decl in
+    let target := sc_decl_name other in
+    let owner := cm_entry unit in
+    let visible (id : Nat) : Bool := notb (module_is_private owner id (cm_units unit)) in
+    if eq_nat (sc_decl_kind decl) 0 && eq_nat (sc_decl_kind other) 0
+        && eq_nat (sc_decl_module other) owner && notb (eq_nat name target)
+        && compiler_bool_equal public (visible name) && (notb public || visible target)
+        && cs_plain_signature special target && notb (cm_clone_boundary unit apis other) then
+      let signature := cs_shape_key [sc_decl_type decl] in
+      if notb (nullb Nat signature) && eq_nat_list signature (cs_shape_key [sc_decl_type other]) then
+        let label := cm_name (cm_intern unit) target in
+        let emit (kind : CmProofKind) (facts : List CmEvidence) (message : String) : List CgSProof :=
+          cm_render_proof decl (cm_name (cm_intern unit) name)
+            (cm_proof_for kind decl 0 0 0 (Cons CmEvidence (cm_known_fact CmSameStructure True) facts) message) in
+        if public then emit CmPublicAliasProof
+          [cm_known_fact CmPublicAlias True, cm_known_fact CmCalleeResolved True]
+          (prim_string_concat "This public name exposes the same function as "
+            (prim_string_concat label ". Check compatibility before consolidating names."))
+        else emit CmPrivateDelegateProof
+          [cm_known_fact CmContractAgreement True, cm_known_fact CmPureExpression True,
+           cm_known_fact CmSameDelegate True, cm_known_fact CmPrivateForwarder True]
+          (prim_string_concat "Private definition forwards every parameter unchanged to "
+            (prim_string_concat label ". Review direct calls to it."))
+      else []
+    else [];
+
+def cm_public_alias (unit : ClippySemanticUnit) (apis : CmApiIndex)
+    (special : SourceNameIndex) (decl : ScDecl) : List CgSProof :=
+    match sc_decl_body decl with
+    | Nothing => []
+    | Just body => match expr_as_var body with
+        | Nothing => []
+        | Just target => if ltb_nat 0 (sc_pi_arity (sc_decl_type decl)) && notb (cm_clone_boundary unit apis decl) then
+            match cm_api_lookup_global unit target apis with
+            | Nothing => []
+            | Just api => cm_local_alias unit apis special decl (cm_api_decl api) True
+            end
+          else []
+        end
+    end;
+
+def cm_single_delegate (unit : ClippySemanticUnit) (apis : CmApiIndex)
+    (special : SourceNameIndex) (decl : ScDecl) (terminal : Nat) : List CgSProof :=
+    let name := sc_decl_name decl in
+    match cm_api_lookup name apis with
+    | Nothing => []
+    | Just api => if let CsDelegateOrigin target _ := cs_origin (cm_api_summary api) then
+        match cm_api_lookup target apis with
+        | Nothing => []
+        | Just direct => let other := cm_api_decl direct in
+            if eq_nat (sc_decl_module other) (cm_entry unit) then cm_local_alias unit apis special decl other False
+            else if notb (eq_nat target terminal) && cm_direct_export unit other
+                && notb (cm_clone_boundary unit apis other) then
+              match cm_api_lookup terminal apis with
+              | Nothing => []
+              | Just base => let contract := cm_api_contract base in
+                  if cm_contract_pure contract && prim_string_starts (cm_contract_module contract) "std/"
+                      && cm_direct_export unit (cm_api_decl base) then
+                    cm_render_proof decl (cm_name (cm_intern unit) name)
+                      (cm_proof_for CmForwardingChainProof decl 0 0 0
+                        [cm_known_fact CmSameDelegate True, cm_known_fact CmVisibleImport True,
+                         cm_known_fact CmStandardDefinition True, cm_known_fact CmPureExpression True,
+                         cm_known_fact CmContractAgreement True]
+                        (prim_string_concat "Arguments pass unchanged through "
+                          (prim_string_concat (cm_name (cm_intern unit) target)
+                            (prim_string_concat ". Review direct use of " (cm_contract_key contract)))))
+                  else []
+              end
+            else []
+        end
+      else []
+    end;

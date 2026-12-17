@@ -23,9 +23,13 @@ def cp_flow_ids_reference (kinds : List Nat) (events : List CmEvent) : List Nat 
       else []) events);
 
 def cp_tokens_reference (exact : Bool) (events : List CmEvent) : List Nat :=
-    concat_map CmEvent Nat (fun (event : CmEvent) => if let CmToken alpha spelling := event then
-        [match exact with | True => spelling | False => alpha end]
-      else []) events;
+    concat_map CmEvent Nat (fun (event : CmEvent) => match event with
+      | CmToken alpha spelling => [match exact with | True => spelling | False => alpha end]
+      | CmBodyLiteral value => [value]
+      | CmBodyStart => [cm_body_tag]
+      | CmCallEvent _ | CmBindEvent _ | CmUseEvent _ | CmFlowEvent _ | CmTraversalEvent _
+      | CmRecursionEvent _ | CmWrapperEvent _ | CmFinding _ | CmTemplateBarrier => []
+      end) events;
 
 def cp_clone_call_known_reference (apis : CmApiIndex) (call : ClippyCallFact) : Bool :=
     andb (cm_call_pure call) (match cm_api_lookup(cm_call_callee call, apis) with
@@ -37,7 +41,9 @@ def cp_definition_proofs_reference (unit : ClippySemanticUnit) (item : CmDefinit
     (calls : List ClippyCallFact) : List CgSProof :=
     let owner : String := cm_name(cm_intern unit, sc_decl_name (cm_definition_decl item)) in
     let events : List CmEvent := cm_definition_events item in
-    append CgSProof (cm_findings (cm_definition_decl item) owner events)
+    let findings := concat_map CmEvent CgSProof (fun (event : CmEvent) =>
+        if let CmFinding proof := event then cm_render_proof (cm_definition_decl item) owner proof else []) events in
+    append CgSProof findings
       (append CgSProof (cm_unobserved(cm_definition_decl item, owner, cp_flow_ids_reference [1] events, cp_flow_ids_reference [3,4,6,9] events, Nothing Nat))
         (append CgSProof (cm_unobserved_pure_parse(cm_definition_decl item, owner, cp_flow_ids_reference [10] events, cp_flow_ids_reference [3,4,6,9] events, Nothing Nat))
         (append CgSProof (cm_repeated (cm_definition_decl item) owner CmRepeatedWorkProof
@@ -212,10 +218,10 @@ def cp_reference (unit : ClippySemanticUnit) (apis : CmApiIndex)
 def cp_root_at (source : String) (path : String) : Either QualityInputError CmIndexedRoot :=
     match cm_parse_indexed True source (lexer_intern_from empty_intern) with
     | Left error => Left QualityInputError CmIndexedRoot error
-    | Right parsed => let (CmParsedSourceOf file indexed _ original) := parsed in
+    | Right parsed => let (CmParsedSourceOf file indexed aliases original) := parsed in
       let (MkPair entry keyed) := lexer_intern_string indexed (prim_string_to_char_codes path) in
-      let (MkPair harvest updated) := cm_after_parse_indexed path entry True file keyed in
-      let (MkHarvest intern symbols _ canonical origins) := harvest in
+      let (MkPair harvest updated) := cm_after_parse_indexed path entry True file keyed aliases in
+      let (MkHarvest intern symbols _ canonical origins _) := harvest in
       match sc_index_sorted (quality_sort ScDecl
           (fun (a : ScDecl) (b : ScDecl) =>
             leb_nat(sc_decl_name a, sc_decl_name b)) symbols) with
@@ -310,6 +316,72 @@ def cp_clone_wire_order : Bool :=
     | Left _ => False
     | Right unit => cp_clone_fixture unit tokens
     end;
+
+private def cp_template_order : Bool :=
+    let decl (name : Nat) : ScDecl := ScDeclOf name 1 0 0 (ESort 0) (Nothing Expr) (Nothing Nat) in
+    let delegate (name target : Nat) : CmTemplate := CmTemplateOf (decl name) 0 [target] [] [] target in
+    let delegates := [delegate 9 21, delegate 8 20, delegate 7 20] in
+    let slots (name : Nat) (values : List Nat) : List CmTemplate -> List CmTemplate :=
+      cm_literal_slots (decl name) [0,0] values in
+    let copies := slots 2 [2,3] (slots 1 [2,3] delegates) in
+    let variants := slots 4 [2,9] (slots 3 [7,3] copies) in
+    let single (item : ScDecl) (target : Nat) : List Nat := [sc_decl_name item,target] in
+    let pair (left right : CmTemplate) : List Nat :=
+      let (CmTemplateOf first position _ _ _ _) := left in
+      let (CmTemplateOf second _ _ _ _ _) := right in
+      [position,sc_decl_name first,sc_decl_name second] in
+    eq_nat_list (cm_compare_templates Nat variants single pair) [0,7,8, 9,21, 1,2,3, 2,2,4];
+
+private def cp_binary_api (path name : String) (role : Nat) : CmApi :=
+    let decl := ScDeclOf 2 7 0 0 (ESort 0) (Nothing Expr) (Nothing Nat) in
+    let contract := CmContractOf path name role True 0 False in
+    CmApiOf decl contract 2 0 (cm_seed_summary decl contract);
+
+private def cp_guard_visibility : Bool :=
+    let api := cp_binary_api "std/data.ouro" "minNat" 44 in
+    let apis := CmApiNode api CmApiEmpty CmApiEmpty in
+    let decl := cm_api_decl api in
+    let index := ScNode decl ScEmpty ScEmpty in
+    let intern := MkIntern [MkPair (List Nat) Nat b"minNat" 2] 3 [] 0 in
+    let visible (direct hidden : List Nat) (selected : List Nat) : Bool :=
+      let imports := CmResolvedImportsOf
+        [MkModuleAliasUnit 1 [] [ModuleSelected 7 [MkImportSelector selected selected]]] [] in
+      let scope := cm_indexed_scope (lexer_intern_from intern) 1 index imports direct in
+      let unit := CmUnit intern 1 "" [mk_src_unit 7 [] hidden] [decl] index (cm_import_stubs direct) 2 [] scope in
+      cm_standard_target unit apis "minNat" 44 2 in
+    visible [7] [] b"minNat" && notb (visible [] [] b"minNat")
+      && notb (visible [7] [2] b"minNat") && notb (visible [7] [] b"maxNat");
+
+private def cp_formula_limits : Bool :=
+    let api := cp_binary_api "std/prelude.ouro" "add" 27 in
+    let apis := CmApiNode api CmApiEmpty CmApiEmpty in
+    let decl := ScDeclOf 1 1 0 0 (ESort 0) (Nothing Expr) (Nothing Nat) in
+    let intern := MkIntern [MkPair (List Nat) Nat b"total" 1] 3 [] 0 in
+    let unit := CmUnit intern 1 "" [] [decl] (ScNode decl ScEmpty ScEmpty) [] 1 [] cm_empty_resolved_imports in
+    let x := CmValueOf 1 10 0 False False False in
+    let result (node : Nat) : CmValue := CmValueOf 6 node 0 False False False in
+    let call (node : Nat) (arg : CmValue) : ClippyCallFact := CmCall node 2 0 0 27 True 0 [x,arg] False in
+    let proof (node : Nat) : CgSProof := MkCgSProof "OURO-CLIPPY-PERF-025" "total" node (Nothing (Pair Nat Nat))
+      "This Nat expression was already computed in this region. Review reuse of the earlier value." in
+    let run (calls : List ClippyCallFact) : List CgSProof :=
+      snd SourceNameIndex (List CgSProof) (cm_formulas unit apis decl calls SourceNameIndexEmpty False) in
+    -- One more producer follows the gap. The earlier formula must still fit in 16 slots.
+    let gap (count : Nat) : List CgSProof :=
+      let rest := (fix fill (remaining : Nat) : List ClippyCallFact := match remaining with
+        | Z => [call 30 x, call 31 (result 30)]
+        | S less => Cons ClippyCallFact (call (add 3 less) x) (fill less)
+        end) count in
+      run (append ClippyCallFact [call 1 x, call 2 (result 1)] rest) in
+    -- A two-token leaf grows by three tokens per call. The repeated keys have 62 and 65 tokens.
+    let chain (count : Nat) : List ClippyCallFact :=
+      (fix build (remaining node : Nat) (arg : CmValue) : List ClippyCallFact := match remaining with
+        | Z => [call node arg, call (S node) arg]
+        | S less => Cons ClippyCallFact (call node arg) (build less (S node) (result node))
+        end) count 1 x in
+    cp_proofs_eq (gap 14) [proof 31] && cp_proofs_eq (gap 15) []
+      && cp_proofs_eq (run (chain 19)) [proof 21] && cp_proofs_eq (run (chain 20)) []
+      && cp_proofs_eq (run [call 1 x, call 2 (result 1), CmCall 3 2 1 0 27 True 0 [x,x] False,
+          CmCall 4 2 1 0 27 True 0 [x,result 3] False]) [];
 
 def cp_wrap : Nat -> String -> String :=
   fix go (count : Nat) (value : String) : String :=
@@ -571,8 +643,19 @@ def cp_projection_expected : Bool :=
       , cp_list_eq Nat eq_nat (cm_flow_ids [3, 4, 6, 9] cp_mixed_events) [2, 4, 6, 7]
       ];
 
+private def cp_event_order : Bool :=
+    let bound (id : Nat) := CmBindEvent (CmBinding 1 2 (CmValueOf 6 id 0 False False False)) in
+    let finding (node : Nat) := CmFinding (CmSemanticProofOf CmIgnoredResultProof 1 2 node 4 5
+        (Nothing (Pair Nat Nat)) [] "event order") in
+    let (CmEventFactsOf calls findings ids _ _ _) := cm_event_facts
+      [bound 9, finding 8, CmCallEvent cp_call, bound 2, CmBindEvent (CmBinding 1 2 (cm_unknown 1)),
+       CmCallEvent cp_other_call, finding 8, bound 9, finding 1, CmCallEvent cp_other_call] in
+    cp_list_eq ClippyCallFact cp_call_eq calls [cp_call, cp_other_call, cp_other_call] &&
+      cp_list_eq Nat eq_nat (map CmSemanticProof Nat cm_proof_node findings) [8,8,1] &&
+      cp_list_eq Nat eq_nat ids [2,9,9];
+
 def cp_result_flow_parity (events : List CmEvent) : Bool :=
-    let (CmResultFlowIdsOf checked parsed observed) := cm_result_flow_ids events in
+    let (CmEventFactsOf _ _ _ checked parsed observed) := cm_event_facts events in
     andb (cp_list_eq Nat eq_nat checked (cp_flow_ids_reference [1] events))
       (andb (cp_list_eq Nat eq_nat parsed (cp_flow_ids_reference [10] events))
         (cp_list_eq Nat eq_nat observed (cp_flow_ids_reference [3, 4, 6, 9] events)));
@@ -606,7 +689,9 @@ def cp_known_gate_parity : Bool :=
           match cm_build_definitions unit apis (cm_declarations unit) with
           | Left _ => False
           | Right definitions => andb (eq_nat(length CmDefinition definitions, 3))
-              (all CmDefinition (cp_definition_gate_parity apis) definitions)
+              (all CmDefinition (fun (item : CmDefinition) =>
+                cp_definition_gate_parity apis item && nullb CmClone
+                  (cm_clone_candidate unit apis item (cp_calls_reference (cm_definition_events item)))) definitions)
           end
       end
     end;
@@ -638,10 +723,15 @@ def cp_laws : List (Pair String Bool) :=
     [ MkPair String Bool "token-threshold-equals-full-projection" cp_thresholds
     , MkPair String Bool "two-call-bound-keeps-duplicate-calls" cp_calls_bound
     , MkPair String Bool "empty-event-projection-parity" (cp_projection_parity [])
+    , MkPair String Bool "event-order-and-duplicate-producers-survive-projection" cp_event_order
     , MkPair String Bool "all-event-kinds-projection-parity"
         (andb (cp_projection_parity cp_mixed_events)
           (cp_projection_parity (reverse_lin CmEvent cp_mixed_events)))
-    , MkPair String Bool "projection-preserves-payload-order-and-duplicates" cp_projection_expected
+    , MkPair String Bool "projection-preserves-payload-order-and-duplicates"
+        (let events : List CmEvent := [CmToken 7 11, CmBodyStart, CmToken 104 104, CmBodyLiteral 300, CmTemplateBarrier] in
+          cp_projection_expected && cp_projection_parity events && cm_has_tokens 4 events && notb (cm_has_tokens 5 events)
+            && cp_list_eq Nat eq_nat (cm_tokens False events) [7, 300, 104, 300]
+            && cp_list_eq Nat eq_nat (cm_tokens True events) [11, 300, 104, 300])
     , MkPair String Bool "result-flow-buckets-match-independent-projections"
         (andb (cp_result_flow_parity []) (andb (cp_result_flow_parity cp_mixed_events)
           (cp_result_flow_parity (reverse_lin CmEvent cp_mixed_events))))
@@ -661,6 +751,9 @@ def cp_laws : List (Pair String Bool) :=
         (cp_parity (cp_source 48) 2 False)
     , MkPair String Bool "clone-rank-order-matches-polynomial" cp_clone_ranks
     , MkPair String Bool "clone-wire-order-keeps-collisions-and-declaration-ties" cp_clone_wire_order
+    , MkPair String Bool "template-pairs-keep-delegates-literal-positions-and-ties" cp_template_order
+    , MkPair String Bool "guard-target-requires-selected-public-direct-import" cp_guard_visibility
+    , MkPair String Bool "formula-window-key-size-and-region-boundaries" cp_formula_limits
     , MkPair String Bool "shared-span-map-keeps-semantic-and-structural-proof-positions"
         (cp_span_parity cp_span_source True)
     , MkPair String Bool "shared-span-map-caches-no-range-after-source-rewrite"

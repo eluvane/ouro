@@ -4,7 +4,8 @@ import "semantic_definition.ouro", "semantic_result_laws.ouro", "semantic_result
   "semantic_collections.ouro", "semantic_quality.ouro", "structural_model.ouro", "structural_rules.ouro",
   "../../compiler/semantic_scope.ouro", "../../compiler/source_spans.ouro",
   "../../compiler/source_name_index.ouro", "../../std/collections.ouro", "../../std/listx.ouro",
-  "../../std/natx.ouro";
+  "../../std/natx.ouro", "semantic_templates.ouro", "semantic_shape.ouro",
+  "../../compiler/module_registry_base.ouro", "semantic_formulas.ouro", "semantic_reuse.ouro";
 
 def cm_region_key (call : ClippyCallFact) : String :=
     prim_string_concat (prim_string_of_nat (cm_call_branch call))
@@ -69,13 +70,13 @@ def cm_repeated (decl : ScDecl) (owner : String) (kind : CmProofKind) (evidence 
         end
       end) (cm_sorted_work key selected);
 
-private def cm_shared_prefix_zero_id (intern : InternState) (apis : CmApiIndex) : Maybe Nat :=
-    match cm_registered_name intern "Z" with
+private def cm_shared_prefix_zero_id (unit : ClippySemanticUnit) (apis : CmApiIndex) : Maybe Nat :=
+    match cm_unit_registered_name unit "Z" with
     | Nothing => Nothing Nat
     | Just id => match cm_api_lookup(id, apis) with
       | Nothing => Nothing Nat
       | Just api =>
-          if prim_string_eq(cm_string(intern, sc_decl_module (cm_api_decl api)), "std/types.ouro") then
+          if prim_string_eq(cm_unit_string(unit, sc_decl_module (cm_api_decl api)), "std/types.ouro") then
             Just Nat id
           else Nothing Nat
       end
@@ -385,19 +386,6 @@ def cm_producers_at (id : Nat) : List ClippyCallFact -> List ClippyCallFact :=
       | True => advance rest | False => calls end
     end;
 
--- A bound list may have another consumer. Do not claim that measuring it
--- made its allocation unnecessary. This conservative exclusion consumes
--- existing binder facts, including aliases, and needs no expression walk.
-def cm_bound_producers (events : List CmEvent) : List Nat :=
-    quality_sort Nat leb_nat
-      ((fix go (remaining : List CmEvent) : List Nat := match remaining with
-        | Nil => []
-        | Cons event rest => if let CmBindEvent binding := (event : CmEvent) then
-              let value : CmValue := cm_binding_value binding in
-              if eq_nat(cm_value_kind value, 6) then Cons(Nat, cm_value_id value, go rest) else go rest
-            else go rest
-        end) events);
-
 -- One sorted join serves both the built-in and collection-specific laws.
 -- The optional consumer never receives expressions or an event stream.
 def cm_nested_laws_using (decl : ScDecl) (owner : String) (calls : List ClippyCallFact) (bound : List Nat)
@@ -457,12 +445,13 @@ def cm_nested_laws_with_bindings (decl : ScDecl) (owner : String)
     cm_nested_laws_using decl owner calls bound
       (fun (_ : ClippyCallFact) (_ : ClippyCallFact) (_ : Bool) => []);
 
-def cm_collection_laws_with_bindings (apis : CmApiIndex) (decl : ScDecl)
+def cm_collection_laws_with_bindings (source : Maybe ClippySemanticUnit) (apis : CmApiIndex) (decl : ScDecl)
     (owner : String) (calls : List ClippyCallFact) (bound : List Nat) : List CgSProof :=
     cm_nested_laws_using decl owner calls bound
       (fun (outer : ClippyCallFact) (inner : ClippyCallFact) (temporary : Bool) =>
         concat_map CmSemanticProof CgSProof (cm_render_proof decl owner)
-          (cm_collection_pair apis decl outer inner temporary));
+          (append CmSemanticProof (cm_temporary_composition source apis decl outer inner temporary)
+            (cm_collection_pair apis decl outer inner temporary)));
 
 -- Fact-only consumers can supply a graph with no bindings. Production always
 -- calls the binding-aware entry with facts from the completed definition.
@@ -471,18 +460,18 @@ def cm_nested_laws (decl : ScDecl) (owner : String) (calls : List ClippyCallFact
 
 
 def cm_definition_proofs_using_join (unit : ClippySemanticUnit) (apis : CmApiIndex) (zero : Maybe Nat)
-    (item : CmDefinition) (calls : List ClippyCallFact)
+    (item : CmDefinition) (facts : CmEventFacts)
     (nested : ScDecl -> String -> List ClippyCallFact -> List Nat -> List CgSProof) : List CgSProof :=
     let decl : ScDecl := cm_definition_decl item in
-    let owner : String := cm_name(cm_intern unit, sc_decl_name decl) in
+    let owner : String := cm_unit_name unit (sc_decl_name decl) in
     let events : List CmEvent := cm_definition_events item in
-    let (CmResultFlowIdsOf checked parsed observed) := cm_result_flow_ids events in
+    let (CmEventFactsOf calls findings bound checked parsed observed) := facts in
     let required : List CgSProof := append CgSProof
         (cm_unobserved(decl, owner, checked, observed, Nothing Nat))
         (cm_unobserved_pure_parse(decl, owner, parsed, observed, Nothing Nat)) in
     let paths : List CgSProof := cm_result_path_proofs (cm_render_proof(decl, owner)) decl events calls in
-    append CgSProof (append CgSProof (cm_findings decl owner events)
-        (append CgSProof paths (nested(decl, owner, calls, cm_bound_producers events))))
+    append CgSProof (append CgSProof (cm_render_findings decl owner findings)
+        (append CgSProof paths (nested(decl, owner, calls, bound))))
       (append CgSProof required
         (append CgSProof (cm_repeated decl owner CmRepeatedWorkProof
           "the same registered pure conversion/parse/normalization consumes the same value in one effect-free region"
@@ -494,13 +483,20 @@ def cm_definition_proofs_using_join (unit : ClippySemanticUnit) (apis : CmApiInd
 
 -- Structural streams include signature and body. Only binder declarations
 -- and binder uses differ between exact and alpha streams.
-def cm_tokens (exact : Bool) (events : List CmEvent) : List Nat :=
+private def cm_project_tokens (exact signature_only : Bool) (events : List CmEvent) : List Nat :=
     (fix go (remaining : List CmEvent) : List Nat := match remaining with
       | Nil => []
-      | Cons event rest => if let CmToken alpha spelling := (event : CmEvent) then
-          Cons Nat (match exact with | True => spelling | False => alpha end) (go rest)
-        else go rest
+      | Cons event rest => match event with
+          | CmToken alpha spelling => Cons Nat (if exact then spelling else alpha) (go rest)
+          | CmBodyLiteral value => Cons Nat value (go rest)
+          | CmBodyStart => if signature_only then [] else Cons Nat cm_body_tag (go rest)
+          | CmCallEvent _ | CmBindEvent _ | CmUseEvent _ | CmFlowEvent _ | CmTraversalEvent _
+          | CmRecursionEvent _ | CmWrapperEvent _ | CmFinding _ | CmTemplateBarrier => go rest
+          end
       end) events;
+
+def cm_tokens (exact : Bool) (events : List CmEvent) : List Nat :=
+    cm_project_tokens exact False events;
 
 inductive CmCloneRank : Type :=
   | CmCloneRankOf : Nat -> List Nat -> CmCloneRank;
@@ -559,9 +555,6 @@ def cm_clone_call_known (apis : CmApiIndex) (call : ClippyCallFact) : Bool := ma
       | Just api => orb (eq_nat(sc_decl_kind (cm_api_decl api), 3)) (cs_complete (cm_api_summary api)) end
     end;
 
--- std/listx.all evaluates its recursive Boolean argument eagerly. A failed
--- clone eligibility proof needs neither another API lookup nor the rest of
--- the call list. The definition's complete semantic visit already happened.
 def cm_clone_calls_known (apis : CmApiIndex) : List ClippyCallFact -> Bool :=
   all ClippyCallFact (cm_clone_call_known apis);
 
@@ -577,29 +570,99 @@ def cm_has_tokens (needed : Nat) (events : List CmEvent) : Bool :=
     | Z => True
     | S less => match pending with
       | Nil => False
-      | Cons event rest => if let CmToken _ _ := (event : CmEvent) then go rest less else go rest remaining
+      | Cons event rest => match event with
+          | CmToken _ _ | CmBodyLiteral _ | CmBodyStart => go rest less
+          | CmCallEvent _ | CmBindEvent _ | CmUseEvent _ | CmFlowEvent _ | CmTraversalEvent _
+          | CmRecursionEvent _ | CmWrapperEvent _ | CmFinding _ | CmTemplateBarrier => go rest remaining
+          end
       end
     end) events needed;
 
+private def cm_imported_shapes (unit : ClippySemanticUnit) (apis : CmApiIndex) : SourceNameIndex :=
+    let direct := cm_unit_import_ids unit in
+    let (CmResolvedImportsOf aliases _) := cm_resolved_imports unit in
+    let rules := module_rules_for (cm_entry unit) aliases in
+    foldl CsOriginFact SourceNameIndex (fun (index : SourceNameIndex) (fact : CsOriginFact) =>
+      match fact with
+      | CsOriginOf _ _ _ | CsProtectedDelegate _ _ => index
+      | CsImplementationOf owner name key =>
+          if memNat owner direct && cm_selected_name unit rules owner name then
+            match cm_api_lookup_global unit name apis with
+            | Nothing => index
+            | Just api => let decl := cm_api_decl api in
+                if eq_nat (sc_decl_module decl) owner && eq_nat (sc_decl_name decl) name
+                    && eq_nat (sc_decl_kind decl) 0 && notb (eq_nat owner (cm_entry unit))
+                    && notb (cm_clone_boundary unit apis decl) then source_name_index_insert key name index
+                else index
+            end
+          else index
+      end) SourceNameIndexEmpty (cm_origins unit);
+
+private def cm_copy_proof (unit : ClippySemanticUnit) (apis : CmApiIndex) (decl : ScDecl)
+    (known_calls : Bool) (key : List Nat) (api : CmApi) : List CgSProof :=
+    let name := sc_decl_name (cm_api_decl api) in
+    let provider := sc_decl_module (cm_api_decl api) in
+    let path := cm_unit_string unit provider in
+    let shared (id : Nat) : Bool := match cm_api_lookup id apis with
+      | Nothing => False
+      | Just ref => let symbol := cm_api_decl ref in
+          notb (eq_nat (sc_decl_module symbol) (cm_entry unit))
+            && cm_decl_visible provider symbol (cm_units unit)
+            && cm_decl_visible (cm_entry unit) symbol (cm_units unit)
+      end in
+    let report (kind : CmProofKind) (first second : CmRequirement) : List CgSProof :=
+      cm_render_proof decl (cm_unit_name unit (sc_decl_name decl)) (cm_proof_for kind decl 0 0 0
+        [cm_known_fact CmSameStructure True, cm_known_fact CmVisibleImport True,
+         cm_known_fact first True, cm_known_fact second True]
+        (prim_string_concat "Same signature and implementation as "
+          (prim_string_concat path (prim_string_concat "#" (prim_string_concat (cm_unit_name unit name)
+            ". Review reuse of the imported definition."))))) in
+    if notb (cs_shape_globals shared key) then []
+    else if prim_string_starts path "std/" then
+      if prim_string_eq (cm_contract_module (cm_api_contract api)) path
+          && cm_result_summary_owned api && cs_complete (cm_api_summary api) then
+        report CmStandardCopyProof CmStandardDefinition CmCalleeResolved
+      else []
+    else if known_calls then
+      report CmImportedCopyProof CmContractAgreement CmPureExpression
+    else [];
+
+private def cm_imported_copy (unit : ClippySemanticUnit) (apis : CmApiIndex) (index : SourceNameIndex)
+    (decl : ScDecl) (known_calls : Bool) : List CgSProof :=
+    if let SourceNameIndexEmpty := index then []
+    else if eq_nat (sc_decl_kind decl) 0 then
+      match sc_decl_body decl with
+      | Nothing => []
+      | Just body => let key := cs_shape_key [sc_decl_type decl, body] in
+          if nullb Nat key then []
+          else match maybe_bind Nat CmApi (source_name_index_lookup key index)
+              (fun (name : Nat) => cm_api_lookup name apis) with
+            | Nothing => []
+            | Just api => cm_copy_proof unit apis decl known_calls key api
+            end
+      end
+    else [];
+
+-- A standard copy uses its own contract. Keep the two-call and boundary checks
+-- separate from call purity and the 120-token threshold for local clones.
+private inductive CmCloneCheck : Type :=
+  | CmCloneCheckOf : Bool -> Bool -> List CmClone -> CmCloneCheck;
+
+private def cm_check_clone (unit : ClippySemanticUnit) (apis : CmApiIndex)
+    (item : CmDefinition) (calls : List ClippyCallFact) : CmCloneCheck :=
+    let decl := cm_definition_decl item in
+    let events := cm_definition_events item in
+    let eligible := cm_has_two_calls calls && notb (cm_clone_boundary unit apis decl) in
+    let known := eligible && cm_clone_calls_known apis calls in
+    let candidates := if known && cm_has_tokens 120 events then
+        let alpha := cm_tokens False events in
+        [CmCloneOf (cm_clone_rank alpha) decl alpha (cm_tokens True events)]
+      else [] in
+    CmCloneCheckOf eligible known candidates;
+
 def cm_clone_candidate (unit : ClippySemanticUnit) (apis : CmApiIndex)
     (item : CmDefinition) (calls : List ClippyCallFact) : List CmClone :=
-    match cm_has_two_calls calls with
-    | False => []
-    | True => let decl : ScDecl := cm_definition_decl item in
-      let boundary : Bool := cm_definition_has_policy unit apis decl
-          || cm_boundary unit decl 1 || cm_boundary unit decl 3 in
-      match boundary with
-      | True => []
-      | False => match cm_clone_calls_known apis calls with
-        | False => []
-        | True => match cm_has_tokens(120, cm_definition_events item) with
-          | False => []
-          | True => let alpha : List Nat := cm_tokens(False, cm_definition_events item) in
-              [CmCloneOf (cm_clone_rank alpha) decl alpha (cm_tokens(True, cm_definition_events item))]
-          end
-        end
-      end
-    end;
+    let (CmCloneCheckOf _ _ candidates) := cm_check_clone unit apis item calls in candidates;
 
 -- The rank chooses a bucket; full comparison occurs only in that bucket.
 -- Sorting full streams inside rank collisions keeps equal streams adjacent
@@ -619,49 +682,150 @@ def cm_duplicate_proofs (unit : ClippySemanticUnit) : List CmClone -> List CgSPr
               let proof : CmSemanticProof := cm_proof_for CmDuplicateProof (cm_clone_decl second) 0 0 0
                 [cm_known_fact CmSameStructure True, cm_known_fact CmContractAgreement True]
                 (prim_string_concat kind (prim_string_concat " duplicate of "
-                  (prim_string_concat (cm_name(cm_intern unit, cm_clone_owner first))
+                  (prim_string_concat (cm_unit_name unit (cm_clone_owner first))
                     "; signatures, resolved contracts, constructors, literals and flow agree; review shared implementation while preserving public/boundary APIs; no removal is authorized"))) in
               append CgSProof (cm_render_proof (cm_clone_decl second)
-                (cm_name(cm_intern unit, cm_clone_owner second)) proof) (go rest)
+                (cm_unit_name unit (cm_clone_owner second)) proof) (go rest)
           end
         end
       end
     end;
 
--- Retain emitted proof chunks and eligible clone streams, never every
+-- Reserve 0 and 1 for literal slots and the signature boundary. The original
+-- token stream has no spare numeric IDs. Literal kinds stay in the shape.
+private def cm_literal_template (decl : ScDecl) (events : List CmEvent) (acc : List CmTemplate)
+    : List CmTemplate :=
+    (fix collect (remaining : List CmEvent) (shape values : List Nat) : List CmTemplate :=
+      match remaining with
+      | Nil => cm_literal_slots decl shape (reverse_lin Nat values) acc
+      | Cons event rest => match event with
+          | CmToken alpha _ => collect rest (Cons Nat (add alpha 2) shape) values
+          | CmBodyStart => collect rest (Cons Nat 1 shape) values
+          | CmBodyLiteral value => collect rest (Cons Nat 0 shape) (Cons Nat value values)
+          | CmTemplateBarrier => acc
+          | CmCallEvent _ | CmBindEvent _ | CmUseEvent _ | CmFlowEvent _ | CmTraversalEvent _
+          | CmRecursionEvent _ | CmWrapperEvent _ | CmFinding _ => collect rest shape values
+          end
+      end) events [] [];
+
+private def cm_delegate_target (apis : CmApiIndex) (special : SourceNameIndex) (arity : Nat) : Nat -> Nat -> Maybe Nat :=
+  fix follow (fuel name : Nat) : Maybe Nat := match fuel with
+    | Z => Nothing Nat
+    | S less => match cm_api_lookup name apis with
+        | Nothing => Nothing Nat
+        | Just api => let summary := cm_api_summary api in
+            if cs_plain_signature special name && cm_result_summary_owned api && cs_pure summary && eq_nat (cm_api_arity api) arity
+                && notb (cm_contract_policy (cm_api_contract api)) then
+              if let CsDelegateOrigin target positions := cs_origin summary then
+                if cs_ordered_arguments positions 0 && eq_nat (length Nat positions) arity then
+                  follow less target
+                else Nothing Nat
+              else Just Nat name
+            else Nothing Nat
+        end
+    end;
+
+private def cm_delegate_template (unit : ClippySemanticUnit) (apis : CmApiIndex)
+    (special : SourceNameIndex) (item : CmDefinition) (call : ClippyCallFact) (acc : List CmTemplate) : List CmTemplate :=
+    let decl := cm_definition_decl item in
+    let name := sc_decl_name decl in
+    let arity := length CmValue (cm_call_args call) in
+    if cm_call_pure call && ltb_nat 0 arity && notb (cm_clone_boundary unit apis decl) then
+      match cm_api_lookup name apis with
+      | Nothing => acc
+      | Just api => if let CsDelegateOrigin target _ := cs_origin (cm_api_summary api) then
+          if eq_nat target (cm_call_callee call) && eq_nat (sc_decl_module (cm_api_decl api)) (sc_decl_module decl) then
+            match cm_delegate_target apis special arity cm_analyze_depth name with
+            | Nothing => acc
+            | Just terminal =>
+                let key := Cons Nat terminal (cm_project_tokens False True (cm_definition_events item)) in
+                Cons CmTemplate (CmTemplateOf decl 0 key [] [] terminal) acc
+            end
+          else acc
+        else acc
+      end
+    else acc;
+
+private def cm_template_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex)
+    (special : SourceNameIndex) (templates : List CmTemplate) : List CgSProof :=
+    cm_compare_templates CgSProof templates (cm_single_delegate unit apis special)
+      (fun (left : CmTemplate) (right : CmTemplate) =>
+      let (CmTemplateOf first position _ _ _ x) := left in
+      let (CmTemplateOf second _ _ _ _ _) := right in
+      let prior := cm_unit_name unit (sc_decl_name first) in
+      let report (kind : CmProofKind) (fact : CmRequirement) (message : String) : List CgSProof :=
+        cm_render_proof second (cm_unit_name unit (sc_decl_name second))
+          (cm_proof_for kind second 0 0 0
+            [cm_known_fact CmSameStructure True, cm_known_fact CmContractAgreement True,
+             cm_known_fact CmPureExpression True, cm_known_fact fact True] message) in
+      if eq_nat position 0 then report CmDelegatePairProof CmSameDelegate
+        (prim_string_concat "Same signature and argument forwarding as " (prim_string_concat prior
+          (prim_string_concat " to " (prim_string_concat (cm_unit_name unit x)
+            ". Reuse one entry point where the public API permits."))))
+      else report CmLiteralVariantProof CmSingleLiteralChange
+        (prim_string_concat "Same structure as " (prim_string_concat prior
+          (prim_string_concat " except for body literal #" (prim_string_concat (prim_string_of_nat position)
+            ". Pass that value to one shared implementation.")))));
+
+-- Retain emitted proof chunks, eligible clone streams and comparison keys, never every
 -- definition's event graph. Reverse once to preserve declaration order and
 -- the stable tie order of equal clone keys. No output is emitted until the
 -- entire fold succeeds, so a late failure cannot publish partial findings.
 def cm_fold_root_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex) : List ScDecl -> List (List CgSProof)
     -> List CmClone -> CgSSpanCache -> Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
-  let zero : Maybe Nat := cm_shared_prefix_zero_id (cm_intern unit) apis in
-  fix go (decls : List ScDecl) (chunks : List (List CgSProof)) (clones : List CmClone)
+  let zero : Maybe Nat := cm_shared_prefix_zero_id unit apis in
+  let imported := cm_imported_shapes unit apis in
+  let special := foldl CsOriginFact SourceNameIndex (fun (keys : SourceNameIndex) (fact : CsOriginFact) =>
+    if let CsProtectedDelegate _ name := fact then source_name_index_insert [name] 1 keys else keys)
+    (cs_special_signatures (cm_root_decls unit)) (cm_origins unit) in
+  fun initial =>
+  (fix go (decls : List ScDecl) (templates : List CmTemplate) (formulas : SourceNameIndex)
+      (chunks : List (List CgSProof)) (clones : List CmClone)
       (cache : CgSSpanCache) : Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
     match decls with
     | Nil => Right QualityInputError (Pair (List CgSProof) CgSSpanCache)
         (MkPair (List CgSProof) CgSSpanCache
           (append CgSProof (concat_map (List CgSProof) CgSProof (fun (chunk : List CgSProof) => chunk)
               (reverse_lin(List CgSProof, chunks)))
-            (cm_duplicate_proofs unit (quality_sort CmClone cm_clone_le (reverse_lin CmClone clones)))) cache)
-    | Cons decl rest => match cm_build_definition unit apis decl with
+            (append CgSProof (cm_duplicate_proofs unit (quality_sort CmClone cm_clone_le (reverse_lin CmClone clones)))
+              (cm_template_proofs unit apis special templates))) cache)
+    | Cons decl rest => match cm_build_definition_using_signatures unit apis special decl with
       | Left error => Left QualityInputError (Pair (List CgSProof) CgSSpanCache) error
       | Right selected => match selected with
-        | Nothing => go rest chunks clones cache
-        | Just item => let calls : List ClippyCallFact := cm_calls (cm_definition_events item) in
-            let proofs : List CgSProof := cm_definition_proofs_using_join unit apis zero item calls
-                (cm_collection_laws_with_bindings apis) in
-            let next_clones : List CmClone := foldl CmClone (List CmClone)
-                (fun (acc : List CmClone) (candidate : CmClone) => Cons CmClone candidate acc)
-                clones (cm_clone_candidate unit apis item calls) in
+        | Nothing => go rest templates formulas chunks clones cache
+        | Just item => let facts := cm_event_facts (cm_definition_events item) in
+            let (CmEventFactsOf calls _ _ _ _ _) := facts in
+            let comparable := cs_plain_signature special (sc_decl_name decl) in
+            let (CmCloneCheckOf eligible known candidates) := cm_check_clone unit apis item calls in
+            let reuse := if comparable then match calls with
+              | Nil => cm_public_alias unit apis special decl
+              | Cons _ _ => if eligible then cm_imported_copy unit apis imported decl known else []
+              end else [] in
+            let (MkPair next_formulas arithmetic) :=
+              if cm_has_two_calls calls then cm_formulas unit apis decl calls formulas
+                (comparable && eligible && nullb CmClone candidates && nullb CgSProof reuse)
+              else MkPair SourceNameIndex (List CgSProof) formulas [] in
+            let source := if nullb CgSProof reuse then Just ClippySemanticUnit unit else Nothing ClippySemanticUnit in
+            let proofs := append CgSProof reuse (append CgSProof arithmetic
+                (cm_definition_proofs_using_join unit apis zero item facts (cm_collection_laws_with_bindings source apis))) in
+            let next_clones := append CmClone candidates clones in
+            let next_templates := if notb comparable then templates else match candidates with
+              | Cons _ _ => cm_literal_template decl (cm_definition_events item) templates
+              | Nil => match calls with
+                  | Nil => templates
+                  | Cons call more => match more with
+                      | Nil => cm_delegate_template unit apis special item call templates | Cons _ _ => templates end
+                  end
+              end in
             match proofs with
-            | Nil => go rest chunks next_clones cache
+            | Nil => go rest next_templates next_formulas chunks next_clones cache
             | Cons _ _ => let spans : Maybe CgSSourceSpans := cg_s_root_span_map (cm_source unit) cache in
                 let located : List CgSProof := cg_s_locate spans (cm_definition_spans item) proofs in
-                go rest (Cons (List CgSProof) located chunks) next_clones (CgSSpansReady spans)
+                go rest next_templates next_formulas (Cons (List CgSProof) located chunks) next_clones (CgSSpansReady spans)
             end
         end
       end
-    end;
+    end) initial [] SourceNameIndexEmpty;
 
 -- Static declarations are validated once; source-specific binding stays below.
 def cm_contract_inventory_checked : Either QualityInputError Unit := cm_validate_contracts cm_contracts;

@@ -1,0 +1,82 @@
+import "../../compiler/module_registry.ouro", "../../compiler/semantic_scope.ouro", "../quality/order.ouro";
+
+private def cm_collision_owners (entry : Nat) (members : List ModuleMember)
+    (exports : List (Pair Nat Nat)) : List Nat -> Either ScError (List (Pair Nat Nat)) :=
+  fix go (names : List Nat) : Either ScError (List (Pair Nat Nat)) := match names with
+    | Nil => Right ScError (List (Pair Nat Nat)) []
+    | Cons name rest => match module_scope_decision entry name members exports with
+      | ModuleAbsent | ModuleAmbiguous => Left ScError (List (Pair Nat Nat)) ScIndexAmbiguous
+      | ModuleFound symbol => match find ModuleMember (fun (member : ModuleMember) =>
+          let (MkModuleMember _ short id _) := member in eq_nat short name && eq_nat id symbol) members with
+        | Nothing => Left ScError (List (Pair Nat Nat)) ScIndexAmbiguous
+        | Just member => let (MkModuleMember owner _ _ _) := member in
+            match go rest with
+            | Left error => Left ScError (List (Pair Nat Nat)) error
+            | Right rows => Right ScError (List (Pair Nat Nat))
+                (Cons (Pair Nat Nat) (MkPair Nat Nat name owner) rows)
+            end
+        end
+      end
+    end;
+
+private def cm_visible_symbols (intern : InternState) (entry : Nat) (units : List SrcUnit) (reached : List Nat)
+    (aliases : List ModuleAliasUnit) (sorted : List ScDecl) : Either ScError (List ScDecl) :=
+    let reject := Left ScError (List ScDecl) ScIndexAmbiguous in
+    if notb (module_has_reached_aliases reached aliases) then reject
+    else let seeds := map ScDecl (Pair Nat Nat) (fun (decl : ScDecl) =>
+        MkPair Nat Nat (sc_decl_module decl) (sc_decl_name decl)) sorted in
+      let conflicts := module_conflict_names seeds in
+      match module_legacy_special_collision intern conflicts with
+      | Just _ => reject
+      | Nothing => match module_members intern entry reached conflicts seeds units False with
+        | RErr _ _ => reject
+        | ROk result => let (MkPair members state) := result in
+          match module_export_cache units reached aliases members state with
+          | RErr _ _ => reject
+          | ROk cache => match module_exports_for entry cache with
+            | Nothing => reject
+            | Just exports => match cm_collision_owners entry members exports conflicts with
+              | Left error => Left ScError (List ScDecl) error
+              | Right owners => Right ScError (List ScDecl) (filter ScDecl (fun (decl : ScDecl) =>
+                  match sc_lookup_local (sc_decl_name decl) owners with
+                  | Nothing => True | Just owner => eq_nat owner (sc_decl_module decl) end) sorted)
+              end
+            end
+          end
+        end
+      end;
+
+-- First mentions often occur in declaration order. Merge only at a drop
+-- in name ID. Equal IDs must keep their owner order for collision checks.
+def cm_sorted_declarations (symbols : List ScDecl) : List ScDecl :=
+    let ordered (a b : ScDecl) : Bool := leb_nat (sc_decl_name a) (sc_decl_name b) in
+    match symbols with
+    | Nil => []
+    | Cons first rest =>
+        (fix scan (pending : List ScDecl) (previous : ScDecl) (run : List ScDecl) (size : Nat)
+            (bins : List (Maybe (List ScDecl))) : List ScDecl := match pending with
+          | Nil => quality_sort_finish ScDecl ordered bins run
+          | Cons next tail =>
+              if ordered previous next then scan tail next run (S size) bins
+              else scan tail next pending 1
+                (quality_sort_push ScDecl ordered bins (take ScDecl size run))
+          end) rest first symbols 1 []
+    end;
+
+-- Only collisions need the compiler's export cache. Keep the original intern
+-- identities after choosing the visible owner. The final index must be unique.
+def cm_declaration_index (intern : InternState) (entry : Nat) (units : List SrcUnit) (reached : List Nat)
+    (files : List (Pair (List Nat) ImpReg)) (symbols : List ScDecl) : Either ScError ScIndex :=
+    let sorted := cm_sorted_declarations symbols in
+    match sc_index_sorted sorted with
+    | Right index => Right ScError ScIndex index
+    | Left error => if let ScIndexAmbiguous := (error : ScError) then
+        match module_alias_units intern files with
+        | RErr _ _ => Left ScError ScIndex error
+        | ROk aliases => match cm_visible_symbols intern entry units reached aliases sorted with
+          | Left issue => Left ScError ScIndex issue
+          | Right visible => sc_index_sorted visible
+          end
+        end
+      else Left ScError ScIndex error
+    end;

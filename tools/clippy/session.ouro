@@ -78,11 +78,23 @@ def cg_s_emit_batch (rows : List (Pair String (List CgSProof))) : IO Unit :=
        let! _n := println (prim_string_of_nat (length(Pair(String, List CgSProof), rows)));
        cg_s_emit_ok_frames rows
 
--- Shared analysis action. Its callers provide the appropriate lifetime seam.
-def cg_s_snapshot_raw (request : Pair String String) (state : Pair InternState CmParseCache)
+def cg_s_intern_full (intern : InternState) : Bool :=
+    match intern with | MkIntern _ next_name _ next_string =>
+      cg_session_intern_full(sub next_name 1, next_string) end;
+
+-- A cold root reads each dependency once. After the vocabulary limit no
+-- later root can use new entries. Warm roots must preserve hit and eviction order.
+def cg_s_retain_imports (cache : CmParseCache) : InternState -> Bool :=
+    let (MkCmParseCache rows) := cache in
+    match rows with
+    | Nil => fun (intern : InternState) => notb (cg_s_intern_full intern)
+    | Cons _ _ => fun (_ : InternState) => True
+    end;
+
+def cg_s_snapshot_raw (retain : InternState -> Bool) (request : Pair String String) (state : Pair InternState CmParseCache)
     : IO (Either QualityInputError (Pair (Pair String (List CgSProof)) (Pair InternState CmParseCache))) :=
     let (MkPair root path) := request in let (MkPair intern cache) := state in
-    do let! loaded := cm_load_indexed_root True root path intern cache;
+    do let! loaded := cm_load_indexed_with retain root path intern cache;
        io_pure (Either QualityInputError (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache)))
          (match loaded with
           | Left error => Left QualityInputError
@@ -100,14 +112,14 @@ def cg_s_snapshot_raw (request : Pair String String) (state : Pair InternState C
 
 -- Compatibility callers retain one bounded snapshot; production emits inside
 -- cg_s_emit_request and returns no source/proof data to the epoch.
--- ouro-structural: {"rule":"STRUCT_PASS_THROUGH_WRAPPER","category":"performance-specialization","related":["tools/clippy/session.ouro#cg_s_snapshot_raw"],"reason":"native_tool_build attaches ouro_wrap_quality_io only to this entry; internal epoch calls to the raw worker must remain in their existing arena to avoid recopying the shared intern state."}
 def cg_s_snapshot_request (request : Pair String String) (state : Pair InternState CmParseCache)
     : IO (Either QualityInputError (Pair (Pair String (List CgSProof)) (Pair InternState CmParseCache))) :=
-    cg_s_snapshot_raw request state;
+    cg_s_snapshot_raw (fun (_ : InternState) => True) request state;
 
 def cg_s_emit_request (request : Pair String String) (state : Pair InternState CmParseCache)
     : IO (Either QualityInputError (Pair (Pair InternState CmParseCache) Nat)) :=
-    match! cg_s_snapshot_raw request state with
+    let (MkPair _ cache) := state in
+    match! cg_s_snapshot_raw (cg_s_retain_imports cache) request state with
     | Left error => io_pure (Either(QualityInputError, Pair(Pair InternState CmParseCache, Nat)))
         (Left QualityInputError (Pair(Pair InternState CmParseCache, Nat)) error)
     | Right pair => let (MkPair snapshot next) := pair in
@@ -141,10 +153,6 @@ def cg_s_completed (state : CgSessionState) : Nat :=
 
 def cg_s_passed (state : CgSessionState) : Bool :=
     match state with | MkCgSessionState _ _ _ passed _ => passed end;
-
-def cg_s_intern_full (intern : InternState) : Bool :=
-    match intern with | MkIntern _ next_name _ next_string =>
-      cg_session_intern_full(sub next_name 1, next_string) end;
 
 -- The C tool builder retains its arena-byte hook at this exact two-Unit ABI.
 def cg_s_sample_heap (_request : Unit) (_state : Unit) : IO Nat :=

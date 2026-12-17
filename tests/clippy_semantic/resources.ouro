@@ -104,6 +104,40 @@ def cr_contract_equal (first : CmContract) (second : CmContract) : Bool :=
         (andb (match first_pure with | True => second_pure | False => notb second_pure end)
           (match first_policy with | True => second_policy | False => notb second_policy end)))));
 
+private def cr_scope_lookups (use_index : Bool) : Bool :=
+    let row (text : String) (id : Nat) : Pair (List Nat) Nat :=
+      MkPair (List Nat) Nat (prim_string_to_char_codes text) id in
+    let st := MkIntern
+      [row "plain" 7, row "plain" 13, row "Missing@plain" 7, row "member" 2,
+       row "D@member" 5, row "later" 5, row "D@private" 6, row "private" 3,
+       row "Missing@member" 8, row "R@local" 9, row "R@foreign" 10, row "D@" 11] 14
+      [row "first.ouro" 1, row "second.ouro" 1, row "literal" 7] 8 in
+    let imports := CmResolvedImportsOf
+      [MkModuleAliasUnit 1 [row "D" 4]
+        [ModulePlain 4, ModuleGrant b"R@local" 1 b"plain", ModuleGrant b"R@foreign" 4 b"plain"]]
+      [MkModuleMember 4 2 2 True, MkModuleMember 4 3 3 False] in
+    let decl := cr_local 7 in
+    let index := ScNode decl ScEmpty ScEmpty in
+    let scope := if use_index then cm_indexed_scope (lexer_intern_from st) 1 index imports [4, 4]
+      else CmPlainScope imports in
+    let unit := CmUnit st 1 "" [] [decl] index [DImport 4, DImport 4] 1 [] scope in
+    let resolves (id expected : Nat) : Bool := eq_nat (fromMaybe Nat 0 (cm_global_name unit id)) expected in
+    let absent (id : Nat) : Bool := if let Nothing := cm_global_name unit id then True else False in
+    let contract_ok := match cm_build_apis unit index with
+      | Left _ => False
+      | Right apis => match cm_api_lookup 7 apis with
+          | Nothing => False
+          | Just api => cr_contract_equal (cm_api_contract api) (CmContractOf "first.ouro" "plain" 0 False 0 False)
+          end
+      end in
+    contract_ok && list_eq Nat eq_nat (cm_unit_import_ids unit) [4, 4]
+      && prim_string_eq (cm_unit_name unit 7) "plain" && prim_string_eq (cm_unit_string unit 7) "literal"
+      && eq_nat (fromMaybe Nat 0 (cm_unit_registered_name unit "plain")) 7
+      && prim_string_eq (cm_unit_name unit 99) "" && prim_string_eq (cm_unit_string unit 99) ""
+      && (if let Nothing := cm_global_decl unit 99 then True else False)
+      && resolves 7 7 && resolves 5 2 && resolves 9 7 && resolves 11 11
+      && absent 6 && absent 8 && absent 10;
+
 def cr_check_api_builders (first_owner : Nat) (accepts : Either QualityInputError CmApiIndex -> Bool) : Bool :=
     let name : List Nat := prim_string_to_char_codes "fs_create_dir_exclusive_checked" in
     let intern : InternState := MkIntern [MkPair (List Nat) Nat name 7, MkPair (List Nat) Nat name 8] 9 [] 1 in
@@ -241,6 +275,17 @@ private def cr_same_indexed_name (names : SourceNameIndex) (intern : InternState
       | Nothing => False | Just actual => eq_nat expected actual end
     end;
 
+private def cr_root_marker (qualified plain : ClippySemanticUnit) : Bool :=
+    match cm_unit_registered_name qualified "Numbers@one" with
+    | Nothing => False
+    | Just marker => match cm_global_name qualified marker with
+        | Nothing => False
+        | Just name => prim_string_eq (cm_unit_name qualified name) "one"
+            && prim_string_eq (cm_unit_name plain marker) "Numbers@one"
+            && (if let Nothing := cm_global_name plain marker then True else False)
+        end
+    end;
+
 private def cr_shared_root_indexes : IO Bool :=
     let root : String := "tests/clippy_semantic/alias_scope" in
     match! cm_load_cached root "middle.ouro" empty_intern cm_cache0 with
@@ -253,20 +298,35 @@ private def cr_shared_root_indexes : IO Bool :=
         | Left _ => io_pure Bool False
         | Right prepared => let (CmIndexedRootOf unit indexed next_cache original) := prepared in
           let (LexerInternOf current names values) := indexed in
-          let known : Bool := cr_same_indexed_name names intern "one" && cr_same_indexed_name names current "previous" in
+          let known : Bool := cr_same_indexed_name names intern "one" && cr_same_indexed_name names current "previous"
+            && list_eq Nat eq_nat (cm_unit_import_ids unit) (cm_import_ids (cm_root_decls unit))
+            && prim_string_eq (cm_unit_string unit (cm_entry unit)) "qualified.ouro" in
           let root_id : Bool := match source_name_index_lookup (prim_string_to_char_codes "qualified.ouro") values with
             | Nothing => False | Just id => eq_nat id (cm_entry unit) end in
           match! cm_load_indexed_root True root "numbers.ouro" current next_cache with
           | Left _ => io_pure Bool False
-          | Right numbers => let (CmIndexedRootOf _ _ _ original_numbers) := numbers in
-              io_pure Bool (known && root_id && original_numbers && notb original)
+          | Right numbers => let (CmIndexedRootOf plain _ _ original_numbers) := numbers in
+              io_pure Bool (known && root_id && original_numbers && notb original && cr_root_marker unit plain)
           end
         end
       end
     end;
 
+private def cr_sorted_declarations : Bool :=
+    let symbol (name owner : Nat) : ScDecl :=
+      ScDeclOf name owner 1 0 (ESort 0) (Nothing Expr) (Nothing Nat) in
+    let input := [symbol 4 1, symbol 4 2, symbol 3 3, symbol 5 4, symbol 2 5,
+      symbol 4 6, symbol 3 7, symbol 1 8, symbol 4 9, symbol 5 10] in
+    let sorted := cm_sorted_declarations input in
+    let owners : List Nat := [8,5,3,7,1,2,6,9,4,10] in
+    nullb ScDecl (cm_sorted_declarations []) &&
+      eq_nat_list (map ScDecl Nat sc_decl_name sorted) [1,2,3,3,4,4,4,4,5,5] &&
+      eq_nat_list (map ScDecl Nat sc_decl_module sorted) owners &&
+      eq_nat_list (map ScDecl Nat sc_decl_module (cm_sorted_declarations sorted)) owners;
+
 def cr_laws : List (Pair String Bool) :=
-    [ MkPair String Bool "root-summaries-precede-imported-origins-with-one-shared-budget" cr_import_priority
+    [ MkPair String Bool "sorted-runs-preserve-all-equal-name-owners-in-order" cr_sorted_declarations
+    , MkPair String Bool "root-summaries-precede-imported-origins-with-one-shared-budget" cr_import_priority
     , MkPair String Bool "256-definitions-one-summary-each" (cr_many 256 256)
     , MkPair String Bool "many-definitions-obey-shared-budget" (cr_many 256 32)
     , MkPair String Bool "zero-budget-builds-no-summaries" (cr_many 256 0)
@@ -288,6 +348,8 @@ def cr_laws : List (Pair String Bool) :=
     , MkPair String Bool "wrong-declaration-owner-fails-closed" (cr_binding (cr_binding_unit 2) "parse" False)
     , MkPair String Bool "skipped-process-stub-is-not-stale" cr_process_stub_binding
     , MkPair String Bool "registry-reports-first-loaded-stale-binding" cr_first_binding_error
+    , MkPair String Bool "plain-scope-preserves-first-ids-and-marker-resolution" (cr_scope_lookups False)
+    , MkPair String Bool "indexed-scope-preserves-first-ids-and-marker-resolution" (cr_scope_lookups True)
     , MkPair String Bool "checked-api-bindings-retain-first-spelling-and-contract" cr_checked_api_selection
     , MkPair String Bool "checked-api-build-rejects-stale-first-spelling" cr_checked_api_owner_error
     , MkPair String Bool "intrinsic-precedes-the-named-contract"

@@ -80,18 +80,16 @@ def st_chain_parts (keep_elements : Bool) (bare_tail : Bool) (src : String) (ty 
                             end
                           end
                         end
-                      | True => match st_atom rest3 with
+                      | True => match go fuel2 (tail FxTok rest3) with
                         | Nothing => Nothing StChainParts
-                        | Just tl_at => let (MkPair tl_atom rest4) := tl_at in
-                            match go(fuel2, st_unparen tl_atom) with
-                            | Nothing => Nothing StChainParts
-                            | Just tail => let (MkStChainParts elements _ after) := tail in
-                                match after with | Cons _ _ => Nothing StChainParts | Nil =>
-                                    let items : List (List FxTok) :=
-                                      if keep_elements then Cons (List FxTok) element elements
-                                      else elements in
-                                    Just StChainParts (MkStChainParts items (st_toks_end tl_atom) rest4)
-                                end
+                        | Just parsed => let (MkStChainParts elements _ after) := parsed in
+                            match after with
+                            | Nil => Nothing StChainParts
+                            | Cons close rest4 => if fx_is_word close ")" then
+                                let items : List (List FxTok) :=
+                                  if keep_elements then Cons (List FxTok) element elements else elements in
+                                Just StChainParts (MkStChainParts items (fx_tok_end close) rest4)
+                              else Nothing StChainParts
                             end
                         end
                       end
@@ -169,15 +167,42 @@ def st_empty_at (assignment : FxTok) (tokens : List FxTok) : Maybe Nat :=
       end
     end;
 
-def st_empty_literal_spans_from_tokens (input : List FxTok) (closed_lines : List Nat) : List (Pair Nat Nat) :=
-    (fix go (tokens : List FxTok) (acc : List (Pair Nat Nat)) : List (Pair Nat Nat) := match tokens with
+private inductive StClosedLines : Type :=
+  | StClosedKnown : List Nat -> StClosedLines
+  | StClosedPending : String -> StClosedLines
+  | StClosedRows : Nat -> Bool -> List String -> StClosedLines;
+
+-- Candidates arrive in line order. Each row starts with fresh lexer state,
+-- even inside a multiline literal.
+private def st_closed_at (line : Nat) (state : StClosedLines) : Pair Bool StClosedLines :=
+    let check (first : Nat) (rows : List String) : Pair Bool StClosedLines :=
+      let remaining : List String := drop String (sub line first) rows in
+      let closed : Bool := match remaining with
+        | Nil => False
+        | Cons row _ => notb (nullb (Pair Nat Nat) (st_literal_spans row))
+        end in
+      MkPair Bool StClosedLines closed (StClosedRows line closed remaining) in
+    match state with
+    | StClosedKnown lines => MkPair Bool StClosedLines (mem Nat eq_nat line lines) state
+    | StClosedPending src => check 1 (str_lines src)
+    | StClosedRows first closed rows => if eq_nat line first then MkPair Bool StClosedLines closed state
+        else check first rows
+    end;
+
+private def st_empty_literal_spans (input : List FxTok) (initial : StClosedLines) : List (Pair Nat Nat) :=
+    (fix go (tokens : List FxTok) (state : StClosedLines) (acc : List (Pair Nat Nat))
+        : List (Pair Nat Nat) := match tokens with
       | Nil => reverse_lin(Pair Nat Nat, acc)
       | Cons token rest => match st_empty_at token rest with
-        | Nothing => go rest acc
-        | Just finish => if mem Nat eq_nat (fx_tok_line token) closed_lines then go rest acc
-          else go rest (Cons (Pair Nat Nat) (MkPair Nat Nat (fx_tok_start token) finish) acc)
+        | Nothing => go rest state acc
+        | Just finish => let (MkPair closed next) := st_closed_at (fx_tok_line token) state in
+            go rest next (if closed then acc
+              else Cons (Pair Nat Nat) (MkPair Nat Nat (fx_tok_start token) finish) acc)
         end
-      end) input (Nil (Pair Nat Nat));
+      end) input initial (Nil (Pair Nat Nat));
+
+def st_empty_literal_spans_from_tokens (input : List FxTok) (closed_lines : List Nat) : List (Pair Nat Nat) :=
+    st_empty_literal_spans input (StClosedKnown closed_lines);
 
 def st_literal_merge : List (Pair Nat Nat) -> List (Pair Nat Nat) -> List (Pair Nat Nat) :=
   fix merge (chains : List (Pair Nat Nat)) (empty : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
@@ -192,21 +217,24 @@ def st_literal_merge : List (Pair Nat Nat) -> List (Pair Nat Nat) -> List (Pair 
           end) empty
     end;
 
-def st_closed_literal_facts (src : String) : Pair (List (Pair Nat Nat)) (List Nat) :=
+private def st_scan_closed_literals (report_lines : Bool) (src : String) : Pair (List (Pair Nat Nat)) (List Nat) :=
     match str_contains src "Nil" with
     | False => MkPair (List (Pair Nat Nat)) (List Nat) [] []
     | True => match str_contains src "Cons" with
       | False => MkPair (List (Pair Nat Nat)) (List Nat)
           (st_empty_literal_spans_from_tokens (fx_lex src) []) []
       | True =>
-          -- Line queries start with fresh lexer state, even inside a multiline literal.
-          let closed : List Nat := st_literal_lines(str_lines src, S Z, Nil Nat) in
+          let closed : List Nat := if report_lines then st_literal_lines(str_lines src, S Z, Nil Nat) else [] in
           let tokens : List FxTok := fx_lex src in
-          let spans : List (Pair Nat Nat) := st_literal_merge(st_literal_spans_from_tokens src tokens,
-              st_empty_literal_spans_from_tokens tokens closed) in
-          MkPair (List (Pair Nat Nat)) (List Nat) spans closed
+          let chains : List (Pair Nat Nat) := st_literal_spans_from_tokens src tokens in
+          let empty : List (Pair Nat Nat) := if report_lines then st_empty_literal_spans_from_tokens tokens closed
+            else st_empty_literal_spans tokens (StClosedPending src) in
+          MkPair (List (Pair Nat Nat)) (List Nat) (st_literal_merge chains empty) closed
       end
     end;
 
+def st_closed_literal_facts (src : String) : Pair (List (Pair Nat Nat)) (List Nat) :=
+    st_scan_closed_literals True src;
+
 def st_closed_literal_spans (src : String) : List (Pair Nat Nat) :=
-    fst (List (Pair Nat Nat)) (List Nat) (st_closed_literal_facts src);
+    fst (List (Pair Nat Nat)) (List Nat) (st_scan_closed_literals False src);

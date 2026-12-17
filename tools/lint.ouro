@@ -448,8 +448,8 @@ def lint_cache_contracts : Bool :=
     let src : String := "def n : Nat := Z;" in
     let other : String := "def n : Nat := S Z;" in
     let canonical : String := "/tmp/lint-cache-contract.ouro" in
-    let cached : LintCachedFile := lint_make_cached canonical src [] ["n"] ["Z"] in
-    let cache : LintHarvestCache := lint_cache_put lint_cache0 canonical cached in
+    let facts := MkLintConeFacts [] [] ["n"] ["Z"] in
+    let cache := lint_cache_put lint_cache0 canonical src facts in
     let hit : Bool := match lint_cache_lookup cache canonical src with
       | LintCacheHit row => lint_cache_row_ok row
       | LintCacheMiss | LintCacheStale => False
@@ -466,7 +466,28 @@ def lint_cache_contracts : Bool :=
       | LintCacheMiss => True
       | LintCacheHit _ | LintCacheStale => False
       end in
-    andb (prim_string_eq lint_facts_kind "ouro.quality-facts.v1") (andb(hit, andb(miss, andb stale reset)));
+    let forged := MkLintCachedFile canonical (prim_string_length src) (quality_fingerprint_bytes src)
+        "def m : Nat := Z;" facts in
+    let stale_bytes := match lint_cache_lookup (MkLintHarvestCache 1 (prim_string_length src) [forged]) canonical src with
+      | LintCacheStale => True | LintCacheHit _ | LintCacheMiss => False end in
+    let bad_hash := MkLintCachedFile canonical (prim_string_length src) [0,0,0,0,0,0,0,0] src facts in
+    let stale_hash := match lint_cache_lookup (MkLintHarvestCache 1 (prim_string_length src) [bad_hash]) canonical src with
+      | LintCacheStale => True | LintCacheHit _ | LintCacheMiss => False end in
+    let bounded (count bytes : Nat) : Bool :=
+      let full := MkLintHarvestCache count bytes [] in
+      match lint_cache_lookup (lint_cache_put full canonical src facts) canonical src with
+      | LintCacheMiss => True | LintCacheHit _ | LintCacheStale => False end in
+    let local := nat_index_set LintLocalRow (prim_string_length src)
+      (MkLintLocalRow canonical src (MkLintConeFacts [] [] ["cached"] [])) (NatIndexEmpty LintLocalRow) in
+    let reused (key expected : String) : Bool := match lint_local_facts key "n.ouro" src local with
+      | Left _ => False
+      | Right entry => let (MkPair found _) := entry in let (MkLintConeFacts _ _ names _) := found in
+          mem_str expected names
+      end in
+    all Bool (fun (ok : Bool) => ok)
+      [prim_string_eq lint_facts_kind "ouro.quality-facts.v1", hit, miss, stale, reset, stale_bytes, stale_hash,
+       bounded 0 cg_session_cache_bytes, bounded cg_session_cache_rows 0,
+       reused canonical "cached", reused "/tmp/other.ouro" "n"];
 
 def lint_selective_lines_ok (lines : List String) : Bool :=
     all String (fun (line : String) =>
@@ -519,12 +540,26 @@ def lint_selective_contracts : Bool :=
   end;
 
 def lint_selective_transitive_contracts : Bool :=
-  match lint_select_rules "b.ouro" "import \"a.ouro\" exposing (Visible as Pick);" with
+  let src := "import \"a.ouro\" exposing (Visible as Pick);" in
+  let canonical := "/root/b.ouro" in
+  match lint_local_facts canonical "b.ouro" src (NatIndexEmpty LintLocalRow) with
   | Left _ => False
-  | Right selectors =>
-      let (MkPair names ctors) :=
-        lint_selected_inventory selectors [MkLintNameFact "./a.ouro" ["Visible", "Hidden"] []] in
-      andb(mem_str "Pick" names, andb(notb (mem_str "Hidden" names), nullb String ctors))
+  | Right first => let (MkPair facts cache) := first in
+      let selected (file target : String) (key : String) (found : LintConeFacts) : Bool :=
+        let (MkLintConeFacts _ rules _ _) := found in
+        let (MkPair names ctors) := lint_selected_inventory (lint_resolve_selections file rules)
+          [MkLintNameFact target ["Visible", "Hidden"] []] in
+        andb(mem_str key names, andb(notb (mem_str "Hidden" names), nullb String ctors)) in
+      selected "b.ouro" "./a.ouro" "Pick" facts &&
+      match lint_local_facts canonical "sub/../b.ouro" src cache with
+      | Left _ => False
+      | Right second => let (MkPair same next) := second in
+          selected "sub/../b.ouro" "sub/../a.ouro" "Pick" same &&
+          match lint_local_facts canonical "b.ouro" "import \"a.ouro\" exposing (Visible as Take);" next with
+          | Left _ => False
+          | Right changed => let (MkPair fresh _) := changed in selected "b.ouro" "./a.ouro" "Take" fresh
+          end
+      end
   end;
 
 def lint_parse_ok (args : List String) (profile : String)

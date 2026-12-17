@@ -2,12 +2,12 @@
 -- lexer, parser, canonical import paths and graph resolver own the input ABI.
 -- No failed frontend stage can be replaced by a textual approximation.
 
-import "structural_frontend.ouro", "../../compiler/lexer_intern.ouro", "intern_surface.ouro",
+import "structural_frontend.ouro", "semantic_visibility.ouro", "../../compiler/lexer_intern.ouro", "intern_surface.ouro",
   "session_policy.ouro", "semantic_origins.ouro", "../../compiler/pipeline_abi.ouro",
   "../../compiler/parser_file.ouro", "../../compiler/parser_parse.ouro",
   "../../compiler/semantic_scope.ouro", "../../compiler/import_resolve.ouro",
-  "../../compiler/import_paths.ouro", "../../compiler/module_registry_base.ouro",
-  "../../compiler/source_text.ouro", "../../compiler/canonical_hash.ouro", "../../std/natx.ouro",
+  "../../compiler/import_paths.ouro", "../../compiler/module_registry.ouro", "../../compiler/native/nat_index.ouro",
+  "../../compiler/source_text.ouro", "../quality/fingerprint.ouro", "../../std/natx.ouro",
   "../quality/source.ouro", "../quality/input_error.ouro";
 import "../../compiler/file_check_environment.ouro" as FileIndex;
 
@@ -39,10 +39,15 @@ def cm_import_ids (decls : List Decl) : List Nat :=
 inductive CmResolvedImports : Type :=
   | CmResolvedImportsOf : List ModuleAliasUnit -> List ModuleMember -> CmResolvedImports;
 
-def cm_empty_resolved_imports : CmResolvedImports :=
-    CmResolvedImportsOf (Nil ModuleAliasUnit) (Nil ModuleMember);
+inductive CmUnitScope : Type :=
+  | CmPlainScope : CmResolvedImports -> CmUnitScope
+  | CmIndexedScope : CmResolvedImports -> List Nat -> LexerIntern -> NatIndex (List Nat)
+      -> NatIndex (List Nat) -> NatIndex (Maybe Nat) -> CmUnitScope;
 
-private def cm_qualified_members (entry : Nat) (aliases : List ModuleAliasUnit)
+def cm_empty_resolved_imports : CmUnitScope :=
+    CmPlainScope (CmResolvedImportsOf (Nil ModuleAliasUnit) (Nil ModuleMember));
+
+private def cm_qualified_members (entry : Nat) (aliases : List ModuleAliasUnit) (index : ScIndex)
     (symbols : List ScDecl) (units : List SrcUnit) : List ModuleMember :=
     let targets : List Nat := map (Pair (List Nat) Nat) Nat (fun (binding : Pair (List Nat) Nat) =>
         let (MkPair _ target) := binding in target) (module_aliases_for entry aliases) in
@@ -54,14 +59,19 @@ private def cm_qualified_members (entry : Nat) (aliases : List ModuleAliasUnit)
           | Cons decl rest => let owner : Nat := sc_decl_module decl in
               if memNat owner targets then
                 let name : Nat := sc_decl_name decl in
-                Cons ModuleMember (MkModuleMember owner name name (notb (module_is_private owner name units)))
-                  (collect rest)
+                match sc_lookup_global name index with
+                | Just selected => if eq_nat owner (sc_decl_module selected) then
+                    Cons ModuleMember (MkModuleMember owner name name (notb (module_is_private owner name units)))
+                      (collect rest)
+                  else collect rest
+                | Nothing => collect rest
+                end
               else collect rest
           end) symbols
     end;
 
 inductive ClippySemanticUnit : Type :=
-  | CmUnit : InternState -> Nat -> String -> List SrcUnit -> List ScDecl -> ScIndex -> List Decl -> Nat -> List CsOriginFact -> CmResolvedImports -> ClippySemanticUnit;
+  | CmUnit : InternState -> Nat -> String -> List SrcUnit -> List ScDecl -> ScIndex -> List Decl -> Nat -> List CsOriginFact -> CmUnitScope -> ClippySemanticUnit;
 
 def cm_intern (item : ClippySemanticUnit) : InternState :=
     match item with | CmUnit value _ _ _ _ _ _ _ _ _ => value end;
@@ -87,21 +97,94 @@ def cm_root_decls (item : ClippySemanticUnit) : List Decl :=
 def cm_origins (item : ClippySemanticUnit) : List CsOriginFact :=
     match item with | CmUnit _ _ _ _ _ _ _ _ value _ => value end;
 
-def cm_resolved_imports (item : ClippySemanticUnit) : CmResolvedImports :=
+private def cm_unit_scope (item : ClippySemanticUnit) : CmUnitScope :=
     match item with | CmUnit _ _ _ _ _ _ _ _ _ value => value end;
+
+def cm_resolved_imports (unit : ClippySemanticUnit) : CmResolvedImports :=
+    match cm_unit_scope unit with
+    | CmPlainScope imports => imports
+    | CmIndexedScope imports _ _ _ _ _ => imports
+    end;
+
+def cm_unit_import_ids (unit : ClippySemanticUnit) : List Nat :=
+    match cm_unit_scope unit with
+    | CmPlainScope _ => cm_import_ids (cm_root_decls unit)
+    | CmIndexedScope _ direct _ _ _ _ => direct
+    end;
+
+def cm_unit_lexer (unit : ClippySemanticUnit) : Maybe LexerIntern :=
+    match cm_unit_scope unit with
+    | CmPlainScope _ => Nothing LexerIntern
+    | CmIndexedScope _ _ indexed _ _ _ => Just LexerIntern indexed
+    end;
+
+def cm_unit_name_bytes (unit : ClippySemanticUnit) (id : Nat) : List Nat :=
+    match cm_unit_scope unit with
+    | CmPlainScope _ => lexer_intern_name_bytes (cm_intern unit) id
+    | CmIndexedScope _ _ _ names _ _ => fromMaybe (List Nat) [] (nat_index_lookup (List Nat) names id)
+    end;
+
+def cm_unit_name (unit : ClippySemanticUnit) (id : Nat) : String :=
+    prim_string_of_char_codes (cm_unit_name_bytes unit id);
+
+def cm_unit_string (unit : ClippySemanticUnit) (id : Nat) : String :=
+    match cm_unit_scope unit with
+    | CmPlainScope _ => cm_string (cm_intern unit) id
+    | CmIndexedScope _ _ _ _ strings _ => match nat_index_lookup (List Nat) strings id with
+        | Nothing => "" | Just bytes => prim_string_of_char_codes bytes end
+    end;
 
 -- Qualified references use the compiler's alias, selected-edge and direct
 -- owner decision. An unresolved marker never falls back to a short name.
-def cm_global_name (unit : ClippySemanticUnit) (name : Nat) : Maybe Nat :=
-    let st : InternState := cm_intern unit in
-    let atom : List Nat := lexer_intern_name_bytes st name in
+private def cm_resolve_name (st : InternState) (entry : Nat) (index : ScIndex)
+    (imports : CmResolvedImports) (name : Nat) (atom : List Nat) : Maybe Nat :=
     match module_split_alias_marker atom with
     | Nothing => Just Nat name
-    | Just parts => let (CmResolvedImportsOf aliases members) := cm_resolved_imports unit in
-        match module_qualified_decision aliases st (cm_entry unit) parts members with
-          | ModuleAbsent | ModuleAmbiguous => Nothing Nat
-          | ModuleFound resolved => Just Nat resolved
+    | Just parts => let (CmResolvedImportsOf aliases members) := imports in
+        match module_grant_for atom (module_rules_for entry aliases) with
+        | Just grant => let (MkPair owner spelling) := grant in
+            if eq_nat owner entry then match module_ident_id st spelling with
+              | Nothing => Nothing Nat
+              | Just id => match sc_lookup_global id index with
+                | Nothing => Nothing Nat
+                | Just decl => if eq_nat (sc_decl_module decl) owner then Just Nat id else Nothing Nat
+                end
+              end
+            else Nothing Nat
+        | Nothing => match module_qualified_decision aliases st entry parts members with
+            | ModuleAbsent | ModuleAmbiguous => Nothing Nat
+            | ModuleFound resolved => Just Nat resolved
+            end
         end
+    end;
+
+private def cm_index_pool (rows : List (Pair (List Nat) Nat)) : NatIndex (List Nat) :=
+    foldl (Pair (List Nat) Nat) (NatIndex (List Nat))
+      (fun (index : NatIndex (List Nat)) (row : Pair (List Nat) Nat) =>
+        let (MkPair bytes id) := row in nat_index_insert (List Nat) False id bytes index)
+      (NatIndexEmpty (List Nat)) rows;
+
+def cm_indexed_scope (indexed : LexerIntern) (entry : Nat) (index : ScIndex)
+    (imports : CmResolvedImports) (direct : List Nat) : CmUnitScope :=
+    let st := lexer_intern_state indexed in
+    let (MkIntern identifiers _ texts _) := st in
+    let names := cm_index_pool identifiers in
+    -- A later marker can share an ID with an earlier plain name. Resolve the
+    -- first spelling. Store failed resolutions too, only for this root.
+    let markers := foldl (Pair (List Nat) Nat) (NatIndex (Maybe Nat))
+      (fun (table : NatIndex (Maybe Nat)) (row : Pair (List Nat) Nat) =>
+        let (MkPair _ id) := row in
+        let atom := fromMaybe (List Nat) [] (nat_index_lookup (List Nat) names id) in
+        nat_index_insert (Maybe Nat) False id (cm_resolve_name st entry index imports id atom) table)
+      (NatIndexEmpty (Maybe Nat)) (module_marker_ids st) in
+    CmIndexedScope imports direct indexed names (cm_index_pool texts) markers;
+
+def cm_global_name (unit : ClippySemanticUnit) (name : Nat) : Maybe Nat :=
+    match cm_unit_scope unit with
+    | CmPlainScope imports => cm_resolve_name (cm_intern unit) (cm_entry unit) (cm_index unit)
+        imports name (cm_unit_name_bytes unit name)
+    | CmIndexedScope _ _ _ _ _ markers => match nat_index_lookup (Maybe Nat) markers name with
+        | Nothing => Just Nat name | Just decision => decision end
     end;
 
 -- Executable visibility is relative to its source owner. Typed signatures keep
@@ -196,22 +279,23 @@ def cm_parsed_decls (file : ParsedFile) : List Decl := match file with | MkParse
 def cm_parsed_private (file : ParsedFile) : List Nat := match file with | MkParsedFile _ names => names end;
 
 inductive CmHarvest : Type :=
-  | MkHarvest : InternState -> List ScDecl -> List Nat -> ParsedFile -> List CsOriginFact -> CmHarvest;
+  | MkHarvest : InternState -> List ScDecl -> List Nat -> ParsedFile -> List CsOriginFact -> ImpReg -> CmHarvest;
 
 -- Finish one parsed file. Imports keep signatures and compact origins; the
 -- selected file keeps bodies. This helper is unwrapped. The host arena seam wraps
 -- cm_load_file below so leave() drops imported function graphs.
 def cm_after_parse_indexed (path : String) (module_id : Nat) (keep_bodies : Bool)
-    (file : ParsedFile) (intern : LexerIntern) : Pair CmHarvest LexerIntern :=
+    (file : ParsedFile) (intern : LexerIntern) (aliases : ImpReg) : Pair CmHarvest LexerIntern :=
     let (MkPair canonical updated) := cm_canon_imports path (cm_parsed_decls file) intern in
     let flat : InternState := lexer_intern_state updated in
     let imports : List Nat := cm_import_ids canonical in
     let raw : List ScDecl := sc_declarations module_id canonical in
     let harvest : CmHarvest := if keep_bodies then
-        MkHarvest flat raw imports (MkParsedFile canonical (cm_parsed_private file)) []
+        MkHarvest flat raw imports (MkParsedFile canonical (cm_parsed_private file)) [] aliases
       else MkHarvest flat
           (if cm_keep_result_spine path then cm_import_symbols raw else cm_import_arity raw) imports
-          (MkParsedFile (cm_import_stubs imports) (cm_parsed_private file)) (cs_capture_origins raw) in
+          (MkParsedFile (cm_import_stubs imports) (cm_parsed_private file))
+          (cs_capture_origins (cs_special_signatures canonical) raw) aliases in
     MkPair CmHarvest LexerIntern harvest updated;
 
 -- Dependency identity includes the frontend mode, canonical path, length and
@@ -234,8 +318,7 @@ def cm_cache0 : CmParseCache := MkCmParseCache (Nil CmCachedFile);
 
 def cm_cache_reset (cache : CmParseCache) : CmParseCache := let (MkCmParseCache _) := cache in cm_cache0;
 
-def cm_content_hash (src : String) : List Nat :=
-    canonical_hash_bytes (canonical_hash_codes (prim_string_to_char_codes src));
+def cm_content_hash : String -> List Nat := quality_fingerprint_bytes;
 
 def cm_hash_eq (left : List Nat) (right : List Nat) : Bool := eq_nat_list left right;
 
@@ -244,7 +327,7 @@ def cm_cache_row_ok (row : CmCachedFile) : Bool :=
     andb (ltb_nat(0, prim_string_length canonical)) (eq_nat(length Nat hash, 8));
 
 def cm_cache_identity (canonical : String) : String :=
-    prim_string_concat "ouro.clippy.harvest.v3/compiler-parser/signatures-origins:" canonical;
+    prim_string_concat "ouro.clippy.harvest.v4/compiler-parser/signatures-origins:" canonical;
 
 def cm_cache_get (cache : CmParseCache) (canonical : String) : Maybe CmCachedFile :=
     let identity : String := cm_cache_identity canonical in
@@ -270,9 +353,9 @@ def cm_cache_lookup (cache : CmParseCache) (canonical : String) (src : String) :
 -- cloning it into the cache. The current session's intern table is attached
 -- again on a cache hit.
 def cm_cache_harvest (harvest : CmHarvest) : CmHarvest :=
-    let (MkHarvest _ symbols imports file origins) := harvest in
+    let (MkHarvest _ symbols imports file origins aliases) := harvest in
     MkHarvest empty_intern symbols imports
-      (MkParsedFile (cm_import_stubs imports) (cm_parsed_private file)) origins;
+      (MkParsedFile (cm_import_stubs imports) (cm_parsed_private file)) origins aliases;
 
 def cm_cache_bytes (cache : CmParseCache) : Nat :=
     (fix go (rows : List CmCachedFile) : Nat := match rows with
@@ -313,7 +396,7 @@ def cm_cache_contracts : Bool :=
     let other : String := "def n : Nat := S Z;" in
     let canonical : String := "std/cache_contract.ouro" in
     let harvest : CmHarvest :=
-      MkHarvest(empty_intern, Nil ScDecl, Nil Nat, MkParsedFile (Nil Decl) (Nil Nat), Nil CsOriginFact) in
+      MkHarvest(empty_intern, Nil ScDecl, Nil Nat, MkParsedFile (Nil Decl) (Nil Nat), Nil CsOriginFact, empty_imp_reg) in
     let cache : CmParseCache := cm_cache_put cm_cache0 canonical src harvest in
     let hit : Bool := if let CmCacheHit _ := (cm_cache_lookup cache canonical src : CmCacheLookup) then
         True
@@ -334,23 +417,23 @@ def cm_cache_contracts : Bool :=
 -- Type-alias following on imports stays unknown.
 def cm_load_file (req : Pair String String) (intern : LexerIntern)
     : Either QualityInputError (Pair CmHarvest LexerIntern) :=
-    let (MkPair path source) := req in
-    match cm_parse_indexed False source intern with
+    let (MkPair path _) := req in
+    match cm_parse_file_indexed False req intern with
     | Left error => Left QualityInputError (Pair CmHarvest LexerIntern) error
-    | Right parsed => let (CmParsedSourceOf file lexed _ _) := parsed in
+    | Right parsed => let (CmParsedSourceOf file lexed aliases _) := parsed in
       let (MkPair module_id updated) := lexer_intern_string lexed (prim_string_to_char_codes path) in
       Right QualityInputError (Pair CmHarvest LexerIntern)
-        (cm_after_parse_indexed path module_id False file updated)
+        (cm_after_parse_indexed path module_id False file updated aliases)
     end;
 
 def cm_load_file_cached (req : Pair String String) (intern : LexerIntern)
     (cache : CmParseCache) : Either QualityInputError (Pair CmHarvest (Pair LexerIntern CmParseCache)) :=
     let (MkPair path source) := req in
     if let CmCacheHit harvest := (cm_cache_lookup cache path source : CmCacheLookup) then
-      let (MkHarvest _ symbols imports decls origins) := harvest in
+      let (MkHarvest _ symbols imports decls origins aliases) := harvest in
       Right QualityInputError (Pair CmHarvest (Pair LexerIntern CmParseCache))
         (MkPair CmHarvest (Pair LexerIntern CmParseCache)
-          (MkHarvest (lexer_intern_state intern) symbols imports decls origins)
+          (MkHarvest (lexer_intern_state intern) symbols imports decls origins aliases)
           (MkPair LexerIntern CmParseCache intern cache))
     else match cm_load_file req intern with
       | Left error => Left QualityInputError (Pair CmHarvest (Pair LexerIntern CmParseCache)) error
@@ -398,6 +481,7 @@ def cm_keep_import_paths : List String :=
     , "compiler/ast.ouro"
     , "compiler/parser_file.ouro"
     , "compiler/parser_parse.ouro"
+    , "runtime/platform/windows_file_bounded.ouro"
     ];
 
 def cm_keep_import_path (path : String) : Bool := cm_path_in path cm_keep_import_paths;
@@ -431,8 +515,6 @@ def cm_skip_analyze_family (path : String) : Bool := cm_path_in path cm_skip_ana
 def cm_skip_impl_paths : List String :=
     [ "tools/analyze/model.ouro"
        , "std/json.ouro"
-       , "std/jsonx.ouro"
-       , "std/format.ouro"
        , "tools/native_build_output.ouro"
        , "tools/repo_gate/workflow_checks.ouro"
        , "tools/repo_gate/policy.ouro"
@@ -458,10 +540,7 @@ def cm_skip_impl_paths : List String :=
 def cm_skip_impl_path (path : String) : Bool := cm_path_in path cm_skip_impl_paths;
 
 def cm_skip_exact_paths : List String :=
-    [ "std/process.ouro"
-    , "std/collections.ouro"
-    , "std/pathx.ouro"
-    ];
+    [ "std/process.ouro" ];
 
 def cm_skip_import_path (path : String) : Bool :=
     if cm_keep_import_path path then False
@@ -477,7 +556,12 @@ def cm_skip_import_for (entry : String) (path : String) : Bool :=
     else cm_skip_import_path path;
 
 def cm_import_bound_contracts : Bool :=
-    andb (cm_skip_import_path "runtime/platform/windows_fs.ouro")
+    notb (cm_skip_import_path "std/collections.ouro")
+      && notb (cm_skip_import_path "std/pathx.ouro")
+      && notb (cm_skip_import_path "std/format.ouro")
+      && notb (cm_skip_import_path "std/jsonx.ouro")
+      && notb (cm_skip_import_path "runtime/platform/windows_file_bounded.ouro")
+      && andb (cm_skip_import_path "runtime/platform/windows_fs.ouro")
       (andb (notb (cm_skip_import_path "compiler/lower_nat.ouro"))
         (andb (notb (cm_skip_import_path "compiler/transitive_types.ouro"))
           (andb (notb (cm_skip_import_path "compiler/lexer.ouro"))
@@ -499,11 +583,12 @@ private def cm_mark_loaded_file (id : Nat) (files : CmLoadedFiles) : CmLoadedFil
 -- only for the selected file, to give the reporting process that SAME snapshot.
 private def cm_load_pending_indexed (Output : Type)
   (finish : ClippySemanticUnit -> LexerIntern -> CmParseCache -> Bool -> Output) (root : String) (entry : Nat)
-  (canonical_entry : Maybe String) (retain_imports : Bool) (initial_fuel : Nat) : Nat -> List Nat -> CmLoadedFiles
+  (canonical_entry : Maybe String) (retain_imports : InternState -> Bool) (initial_fuel : Nat) : Nat -> List Nat -> CmLoadedFiles
   -> LexerIntern -> List SrcUnit -> List ScDecl -> String -> List Decl -> CmParseCache
   -> List Nat -> List CsOriginFact -> ImpReg -> IO (Either QualityInputError Output) :=
   let entry_path (intern : InternState) : String := canonical_entry ?? cm_string intern entry in
-  (fix go (fuel : Nat) (original : Bool) (file_budget : Nat) (pending : List Nat) (loaded : CmLoadedFiles)
+  (fix go (fuel : Nat) (scopes : List (Pair (List Nat) ImpReg)) (original : Bool)
+      (file_budget : Nat) (pending : List Nat) (loaded : CmLoadedFiles)
       (indexed : LexerIntern) (units : List SrcUnit) (symbols : List ScDecl)
       (source : String) (root_decls : List Decl) (cache : CmParseCache) (keep : List Nat)
       (origins : List CsOriginFact) (root_aliases : ImpReg) : IO (Either QualityInputError Output) :=
@@ -516,21 +601,23 @@ private def cm_load_pending_indexed (Output : Type)
              (QualityInvalidInput (prim_string_concat "compiler import graph failed: "
                (prim_string_concat (prim_string_of_nat code)
                  (prim_string_concat(" at ", cm_string intern detail)))))
-         | ROk _ => match sc_index_sorted (quality_sort ScDecl
-             (fun (a : ScDecl) (b : ScDecl) => leb_nat(sc_decl_name a, sc_decl_name b)) symbols) with
+         | ROk reached => let path := prim_string_to_char_codes (entry_path intern) in
+           let owner := MkPair (List Nat) ImpReg path root_aliases in
+           match cm_declaration_index intern entry units reached
+               (Cons (Pair (List Nat) ImpReg) owner scopes) symbols with
            | Left error => Left QualityInputError Output (QualityInvalidInput (sc_error_message error))
-            | Right index => let path : List Nat := prim_string_to_char_codes (entry_path intern) in
-                let files : List (Pair (List Nat) ImpReg) := [MkPair (List Nat) ImpReg path root_aliases] in
-                match module_alias_units intern files with
+            | Right index => match module_alias_units intern [owner] with
                 | RErr code detail => Left QualityInputError Output
                     (QualityInvalidInput (prim_string_concat "compiler import aliases failed: "
                       (prim_string_concat (prim_string_of_nat code)
                         (prim_string_concat(" at ", prim_string_of_nat detail)))))
                 | ROk aliases =>
-                    let members : List ModuleMember := cm_qualified_members entry aliases symbols units in
+                    let members : List ModuleMember := cm_qualified_members entry aliases index symbols units in
+                    let direct := if let Just _ := canonical_entry then keep else cm_import_ids root_decls in
+                    let scope := cm_indexed_scope indexed entry index (CmResolvedImportsOf aliases members) direct in
                     Right QualityInputError Output
                       (finish (CmUnit intern entry source units symbols index root_decls
-                        file_count origins (CmResolvedImportsOf aliases members)) indexed cache original)
+                        file_count origins scope) indexed cache original)
                 end
            end
          end)
@@ -538,7 +625,7 @@ private def cm_load_pending_indexed (Output : Type)
       | Z => io_pure (Either QualityInputError Output)
           (Left QualityInputError Output (QualityInvalidInput "semantic source queue traversal exhausted"))
       | S remaining => match FileIndex.entry_index_lookup id file_index with
-        | Just _ => go remaining original file_budget rest loaded indexed units symbols
+        | Just _ => go remaining scopes original file_budget rest loaded indexed units symbols
             source root_decls cache keep origins root_aliases
         | Nothing => match file_budget with
           | Z => io_pure (Either QualityInputError Output)
@@ -546,21 +633,21 @@ private def cm_load_pending_indexed (Output : Type)
           | S files_remaining => let path : String := cm_string intern id in
               if andb (notb (eq_nat id entry))
                   (andb (cm_skip_import_for (entry_path intern) path) (notb (elem Nat eq_nat id keep))) then
-                go remaining original file_budget rest (cm_mark_loaded_file id loaded) indexed
+                go remaining scopes original file_budget rest (cm_mark_loaded_file id loaded) indexed
                   (Cons SrcUnit (mk_src_unit id (Nil Decl) (Nil Nat)) units)
                   symbols source root_decls cache keep origins root_aliases
               else match! quality_read_file (quality_child root path) with
                 | Left error => io_pure (Either QualityInputError Output)
                     (Left QualityInputError Output error)
                 | Right text => if eq_nat id entry then
-                      match cm_parse_indexed True text indexed with
+                      match cm_parse_file_indexed True (MkPair String String path text) indexed with
                       | Left error => io_pure (Either QualityInputError Output)
                           (Left QualityInputError Output (QualityInvalidInput (prim_string_concat path
                               (prim_string_concat(": ", quality_input_message error)))))
                       | Right parsed => let (CmParsedSourceOf decls lexed aliases unchanged) := parsed in
-                        let (MkPair harvest updated) := cm_after_parse_indexed path id True decls lexed in
-                        let (MkHarvest _ file_symbols imports file _) := harvest in
-                        go remaining unchanged files_remaining (append Nat imports rest) (cm_mark_loaded_file id loaded)
+                        let (MkPair harvest updated) := cm_after_parse_indexed path id True decls lexed aliases in
+                        let (MkHarvest _ file_symbols imports file _ _) := harvest in
+                        go remaining scopes unchanged files_remaining (append Nat imports rest) (cm_mark_loaded_file id loaded)
                           updated (Cons SrcUnit (mk_src_unit id (cm_import_stubs imports) (cm_parsed_private file)) units)
                           (append ScDecl file_symbols symbols)
                           text (cm_parsed_decls file) cache imports origins aliases
@@ -569,7 +656,7 @@ private def cm_load_pending_indexed (Output : Type)
                       let request : Pair String String := MkPair String String path text in
                       let imported : Either QualityInputError
                           (Pair CmHarvest (Pair LexerIntern CmParseCache)) :=
-                        if retain_imports then cm_load_file_cached request indexed cache
+                        if retain_imports intern then cm_load_file_cached request indexed cache
                         else mapRight QualityInputError (Pair CmHarvest LexerIntern)
                           (Pair CmHarvest (Pair LexerIntern CmParseCache))
                           (fun (item : Pair CmHarvest LexerIntern) =>
@@ -583,8 +670,11 @@ private def cm_load_pending_indexed (Output : Type)
                               (prim_string_concat(": ", quality_input_message error)))))
                       | Right loaded_file => let (MkPair harvested next) := loaded_file in
                         let (MkPair updated next_cache) := next in
-                        let (MkHarvest _ file_symbols imports file captured) := harvested in
-                        go remaining original files_remaining (append Nat imports rest) (cm_mark_loaded_file id loaded)
+                        let (MkHarvest _ file_symbols imports file captured bindings) := harvested in
+                        let scope := MkPair (List Nat) ImpReg (prim_string_to_char_codes path) bindings in
+                        let scoped := if module_has_aliases [scope] then
+                          Cons (Pair (List Nat) ImpReg) scope scopes else scopes in
+                        go remaining scoped original files_remaining (append Nat imports rest) (cm_mark_loaded_file id loaded)
                           updated (Cons SrcUnit (mk_src_unit id (cm_import_stubs imports) (cm_parsed_private file)) units)
                           (append ScDecl file_symbols symbols) source root_decls next_cache keep
                           (append CsOriginFact captured origins) root_aliases
@@ -593,7 +683,7 @@ private def cm_load_pending_indexed (Output : Type)
           end
         end
       end
-    end) initial_fuel False;
+    end) initial_fuel [] False;
 
 private def cm_root_with_state (unit : ClippySemanticUnit) (indexed : LexerIntern) (cache : CmParseCache)
     (_ : Bool) : Pair ClippySemanticUnit (Pair InternState CmParseCache) :=
@@ -607,11 +697,11 @@ def cm_load_pending (root : String) (entry : Nat) (fuel : Nat) (file_budget : Na
     let files : CmLoadedFiles := foldl Nat CmLoadedFiles
       (fun (state : CmLoadedFiles) (id : Nat) => cm_mark_loaded_file id state) cm_no_loaded_files loaded in
     cm_load_pending_indexed (Pair ClippySemanticUnit (Pair InternState CmParseCache))
-      cm_root_with_state root entry (Nothing String) True fuel file_budget pending files;
+      cm_root_with_state root entry (Nothing String) (fun (_ : InternState) => True) fuel file_budget pending files;
 
 private def cm_load_root (Output : Type)
     (finish : ClippySemanticUnit -> LexerIntern -> CmParseCache -> Bool -> Output)
-    (retain_imports : Bool) (root : String) (relative : String)
+    (retain_imports : InternState -> Bool) (root : String) (relative : String)
     (intern : InternState) (cache : CmParseCache) : IO (Either QualityInputError Output) :=
     -- Keep derived indexes in this root's arena, outside the retained session state.
     let canonical : List Nat := load_canon_path (Nil Nat) (prim_string_to_char_codes relative) in
@@ -624,17 +714,21 @@ private def cm_load_root (Output : Type)
 def cm_load_cached (root : String) (relative : String) (intern : InternState) (cache : CmParseCache)
     : IO (Either QualityInputError (Pair ClippySemanticUnit (Pair InternState CmParseCache))) :=
     cm_load_root (Pair ClippySemanticUnit (Pair InternState CmParseCache))
-      cm_root_with_state True root relative intern cache;
+      cm_root_with_state (fun (_ : InternState) => True) root relative intern cache;
 
 def cm_load (root : String) (relative : String) : IO (Either QualityInputError ClippySemanticUnit) :=
     -- A root reads each canonical dependency at most once. The cache serves later roots.
     cm_load_root ClippySemanticUnit
       (fun (unit : ClippySemanticUnit) (_indexed : LexerIntern) (_cache : CmParseCache) (_ : Bool) => unit)
-      False root relative empty_intern cm_cache0;
+      (fun (_ : InternState) => False) root relative empty_intern cm_cache0;
 
 inductive CmIndexedRoot : Type :=
   | CmIndexedRootOf : ClippySemanticUnit -> LexerIntern -> CmParseCache -> Bool -> CmIndexedRoot;
 
-def cm_load_indexed_root (retain_imports : Bool) (root : String) (relative : String)
-    (intern : InternState) (cache : CmParseCache) : IO (Either QualityInputError CmIndexedRoot) :=
-    cm_load_root CmIndexedRoot CmIndexedRootOf retain_imports root relative intern cache;
+def cm_load_indexed_with : (InternState -> Bool) -> String -> String -> InternState -> CmParseCache ->
+    IO (Either QualityInputError CmIndexedRoot) :=
+    cm_load_root CmIndexedRoot CmIndexedRootOf;
+
+def cm_load_indexed_root (retain_imports : Bool) : String -> String -> InternState -> CmParseCache ->
+    IO (Either QualityInputError CmIndexedRoot) :=
+    cm_load_indexed_with (fun (_ : InternState) => retain_imports);

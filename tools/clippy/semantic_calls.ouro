@@ -315,6 +315,36 @@ def cm_boundary_call (unit : ClippySemanticUnit) (ctx : CmContext)
       else state
     else state;
 
+def cm_list_map_key : String := "std/prelude.ouro#map";
+
+private def cm_list_map_identity (apis : CmApiIndex) (contract : CmContract) (args : List CmValue) : Bool :=
+    if eq_nat (cm_contract_role contract) 20 && prim_string_eq (cm_contract_key contract) cm_list_map_key then
+      let callback := cm_arg_at 2 args in
+      notb (cm_value_io callback) && (eq_nat (cm_value_kind callback) 18 || cm_result_identity_callback apis callback)
+    else False;
+
+private def cm_list_map_law (ctx : CmContext) (call : ClippyCallFact) (state : CmState) : CmState :=
+    let args := cm_call_args call in
+    cm_finding (cm_proof_for CmListMapIdentityProof (cm_owner ctx) (cm_call_node call)
+      (cm_call_branch call) (cm_call_epoch call)
+      [cm_known_fact CmCalleeResolved True, cm_known_fact CmExactArity (eq_nat (length CmValue args) 4),
+       cm_known_fact CmKnownArguments (all CmValue (fun (value : CmValue) =>
+         andb (cm_value_known value) (notb (cm_value_io value))) args),
+       cm_known_fact CmTypeArgumentsAgree (cm_law_same (cm_arg_at 0 args) (cm_arg_at 1 args)),
+       cm_known_fact CmIdentityCallback True, cm_known_fact CmPureExpression (cm_call_pure call),
+       cm_known_fact CmContractAgreement True]
+      "map applies a pure identity to every element of the same type. Use the input list and preserve argument evaluation.") state;
+
+private def cm_observe_escapes (api : CmApi) (call : ClippyCallFact)
+    (alias_slot : Maybe Nat) (state : CmState) : CmState :=
+    (fix go (values : List CmValue) (position : Nat) (next : CmState) : CmState := match values with
+      | Nil => next
+      | Cons value rest => go rest (add position 1)
+          (match andb (cs_argument_escapes(cm_api_summary api, position))
+              (match alias_slot with | Nothing => True | Just slot => notb (eq_nat slot position) end) with
+           | True => cm_observe 4 (cm_call_node call) value next | False => next end)
+      end) (cm_call_args call) 0 state;
+
 def cm_apply_call (unit : ClippySemanticUnit) (apis : CmApiIndex)
     (ctx : CmContext) (node : Nat) (callee : CmValue) (args : List CmValue)
     (state : CmState) : Either QualityInputError (Pair CmValue CmState) :=
@@ -340,7 +370,8 @@ def cm_apply_call (unit : ClippySemanticUnit) (apis : CmApiIndex)
             let direct_role : Nat := cm_contract_role contract in
             let role : Nat := match eq_nat direct_role 0 with
               | True => cs_work_role (cm_api_summary api) | False => direct_role end in
-            let pure : Bool := cm_call_purity apis api args in
+            let identity_map : Bool := eq_nat argc 4 && cm_list_map_identity apis contract args in
+            let pure : Bool := identity_map || cm_call_purity apis api args in
             -- Argument observations add events within the current epoch.
             let call : ClippyCallFact := CmCall node (sc_decl_name (cm_api_decl api))
               (cm_branch ctx) (cm_epoch state) role pure ((cs_cost (cm_api_summary api) ??
@@ -352,14 +383,7 @@ def cm_apply_call (unit : ClippySemanticUnit) (apis : CmApiIndex)
               | Just _ => match eq_nat role (cm_result_role api) with
                 | True => Just(Nat, cm_result_subject_slot role) | False => Nothing Nat end
               end in
-            let observed : CmState := (fix go (values : List CmValue) (position : Nat)
-                (next : CmState) : CmState := match values with
-              | Nil => next
-              | Cons value rest => go rest (add position 1)
-                  (match andb (cs_argument_escapes(cm_api_summary api, position))
-                      (match alias_slot with | Nothing => True | Just slot => notb (eq_nat slot position) end) with
-                   | True => observe next value | False => next end)
-              end) args 0 state in
+            let observed : CmState := cm_observe_escapes api call alias_slot state in
             let value : CmValue := match identity with
               | Just row => match row with | MkPair alias _ => alias end
               | Nothing => cm_call_result node api args end in
@@ -372,7 +396,8 @@ def cm_apply_call (unit : ClippySemanticUnit) (apis : CmApiIndex)
             let updated : CmState := match identity with
               | Just row => match row with | MkPair _ proof => cm_finding proof registered_findings end
               | Nothing => registered_findings end in
-            let executed : CmState := cm_execute node value (cm_event (CmCallEvent call) updated) in
+            let checked : CmState := if identity_map then cm_list_map_law ctx call updated else updated in
+            let executed : CmState := cm_execute node value (cm_event (CmCallEvent call) checked) in
             let flowed : CmState := match cm_pure_parse value with
               | True => cm_observe 10 node value executed | False => executed end in
             let rendered : CmState := if andb (elem Nat eq_nat role [5,6])

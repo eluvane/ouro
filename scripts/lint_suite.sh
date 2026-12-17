@@ -351,6 +351,30 @@ for mode in single-file batch-files; do
 	test "$(tr -d '\r' <"$out/lex-$mode.out")" = "$lex_diagnostic_path: lex-malformed"
 done
 
+mkdir -p "$boundary/sub"
+printf '%s\n' 'inductive Flag : Type := | On : Flag;' >"$boundary/shared.ouro"
+printf '%s\n' 'import "shared.ouro" exposing (On as Enabled);' 'def a : Flag := Enabled;' >"$boundary/first.ouro"
+printf '%s\n' 'import "sub/../shared.ouro" exposing (On as Active);' 'def b : Flag := Active;' \
+	'def c : Flag := unknown_after_error;' >"$boundary/last.ouro"
+set -- "$boundary/first.ouro" "$boundary/bad.ouro" "$boundary/last.ouro"
+: >"$out/single-series.out"
+: >"$out/single-series.err"
+for file in "$@"; do
+	st=0
+	"$BIN" --single-file "$file" >>"$out/single-series.out" 2>>"$out/single-series.err" || st=$?
+	case "$file" in
+	*/first.ouro) test "$st" -eq 0 ;;
+	*) test "$st" -eq 1 ;;
+	esac
+done
+st=0
+"$BIN" --batch-files "$@" >"$out/batch-series.out" 2>"$out/batch-series.err" || st=$?
+test "$st" -eq 1
+grep -F 'missing.ouro' "$out/batch-series.err" >/dev/null
+grep -F 'last.ouro:3:' "$out/batch-series.out" >/dev/null
+cmp "$out/single-series.out" "$out/batch-series.out"
+cmp "$out/single-series.err" "$out/batch-series.err"
+
 # Directory inventory, child argv and diagnostic locations must all retain
 # UTF-8; renaming the same source cannot erase an unbound-name finding.
 unicode_dir="$boundary/каталог с пробелами"
@@ -371,7 +395,7 @@ fi
 "$semantic_perf" >"$out/semantic-performance.out" 2>"$out/semantic-performance.err"
 cat "$out/semantic-performance.out"
 test ! -s "$out/semantic-performance.err"
-test "$(grep -c '^PASS ' "$out/semantic-performance.out")" -eq 20
+test "$(grep -c '^PASS ' "$out/semantic-performance.out")" -eq 24
 if grep -q '^FAIL ' "$out/semantic-performance.out"; then
 	exit 1
 fi
@@ -389,7 +413,7 @@ fi
 session_lifetime=$(mktemp -d "$out/session-lifetime.XXXXXX")
 "$semantic_session" "$session_lifetime" >"$out/session-laws.out" 2>"$out/session-laws.err"
 test ! -s "$out/session-laws.err"
-test "$(grep -c '^PASS ' "$out/session-laws.out")" -eq 26
+test "$(grep -c '^PASS ' "$out/session-laws.out")" -eq 28
 if grep -q '^FAIL ' "$out/session-laws.out"; then
 	exit 1
 fi

@@ -107,6 +107,7 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("lexer_intern_from", "lexer_intern_from", ("compiler/lexer_intern.ouro",)),
     ("lexer_intern_state", "lexer_intern_state", ("compiler/lexer_intern.ouro",)),
     ("lint_cone_facts", "lint_cone_facts", ("tools/lint_worker.ouro",)),
+    ("lint_path_cached", "lint_path_cached", ("tools/lint_worker.ouro",)),
     ("lint_select_rules", "lint_select_rules", ("tools/lint_worker.ouro",)),
     ("live_runtime_calls", "live_runtime_calls", ("tests/native_live_runtime.ouro",)),
     ("live_runtime_pap_plateau", "live_runtime_pap_plateau", ("tests/native_live_runtime.ouro",)),

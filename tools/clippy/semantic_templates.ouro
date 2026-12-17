@@ -1,0 +1,59 @@
+import "../../compiler/semantic_scope.ouro", "../../compiler/source_name_index.ouro", "../quality/order.ouro";
+
+-- Position zero compares delegates by target and signature. A positive
+-- position omits one literal from the key and keeps its value for the tie break.
+inductive CmTemplate : Type :=
+  | CmTemplateOf : ScDecl -> Nat -> List Nat -> List Nat -> List Nat -> Nat -> CmTemplate;
+
+-- Slots share the shape, reversed prefixes and suffixes. Copying a complete
+-- stream for each literal would require quadratic space.
+def cm_literal_slots (decl : ScDecl) (shape : List Nat) (values : List Nat)
+    (acc : List CmTemplate) : List CmTemplate :=
+    (fix slots (remaining prefix : List Nat) (position : Nat) (out : List CmTemplate) : List CmTemplate :=
+      match remaining with
+      | Nil => out
+      | Cons value rest => slots rest (Cons Nat value prefix) (S position)
+          (Cons CmTemplate (CmTemplateOf decl position shape prefix rest value) out)
+      end) values [] 1 acc;
+
+private def cm_template_compare (left right : CmTemplate) : Ordering :=
+    let (CmTemplateOf _ i a before_a after_a _) := left in
+    let (CmTemplateOf _ j b before_b after_b _) := right in
+    match compareNat i j with
+    | LT => LT | GT => GT
+    | EQ => match source_name_compare before_a before_b with
+        | LT => LT | GT => GT
+        | EQ => match source_name_compare after_a after_b with
+            | LT => LT | GT => GT | EQ => source_name_compare a b end
+        end
+    end;
+
+private def cm_template_le (left right : CmTemplate) : Bool :=
+    match cm_template_compare left right with
+    | LT => True | GT => False
+    | EQ => let (CmTemplateOf _ _ _ _ _ x) := left in
+        let (CmTemplateOf _ _ _ _ _ y) := right in leb_nat x y
+    end;
+
+private def cm_template_match (left right : CmTemplate) : Bool :=
+    let (CmTemplateOf _ position _ _ _ x) := left in
+    let (CmTemplateOf _ _ _ _ _ y) := right in
+    if eq_nat position 0 || notb (eq_nat x y) then
+      match cm_template_compare left right with | LT | GT => False | EQ => True end
+    else False;
+
+-- Report a single delegate only if neither neighbor matches it.
+def cm_compare_templates (A : Type) (templates : List CmTemplate)
+    (single : ScDecl -> Nat -> List A) (pair : CmTemplate -> CmTemplate -> List A) : List A :=
+    (fix pairs (remaining : List CmTemplate) (paired : Bool) : List A := match remaining with
+      | Nil => []
+      | Cons first rest =>
+          let alone (_ : Unit) : List A :=
+            let (CmTemplateOf decl position _ _ _ terminal) := first in
+            if notb paired && eq_nat position 0 then single decl terminal else [] in
+          match rest with
+          | Nil => alone MkUnit
+          | Cons second _ => if cm_template_match first second then append A (pair first second) (pairs rest True)
+            else append A (alone MkUnit) (pairs rest False)
+          end
+      end) (quality_sort CmTemplate cm_template_le (reverse_lin CmTemplate templates)) False;
