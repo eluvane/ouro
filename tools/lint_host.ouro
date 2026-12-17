@@ -1,7 +1,9 @@
 -- Host for lint.ouro: lex/parse/spans/filter. Keep this cone off std/char
 -- and tools/analyze so lexer.ch_* and parser RSS stay out of ouro-analyze.
 
-import "../std/string_prims.ouro", "../std/listx.ouro", "../compiler/lint.ouro", "../compiler/lexer.ouro",
+import "../std/string_prims.ouro", "../std/listx.ouro", "../std/collections.ouro", "../std/natx.ouro",
+  "../compiler/lint.ouro", "../compiler/lexer.ouro", "../compiler/lexer_intern.ouro",
+  "../compiler/source_name_index.ouro", "quality/order.ouro",
   "../compiler/parser.ouro", "../compiler/semantic_scope.ouro", "../compiler/preprocess_import.ouro",
   "../compiler/preprocess_record.ouro", "lint_names.ouro", "quality/diagnostic.ouro", "quality/input_error.ouro";
 
@@ -326,16 +328,16 @@ def show_warn (path : String) (src : String) (st : InternState) (w : Warning) : 
 
 def lint_one (scope : Scope) (ctx : List Nat) (e : Expr) : List Warning := lintCtx (adapt e) scope ctx False;
 
--- Interned ids of the constructor names harvested from the import cone.
--- A name the file never mentions has no id and cannot matter.
-def imported_ctor_ids (st : InternState) (ctor_names : List String) : List Nat :=
-    concat_map (Pair(List Nat, Nat)) Nat (fun (p : Pair (List Nat) Nat) => let (MkPair cs id) := p in
-        if mem_str(nstr cs, ctor_names) then lint_nat1 id else Nil Nat) (unit_intern_ids st);
+-- A fresh lexer prepends each new ID once. Keep that order even when
+-- several imports supply the same constructor.
+def imported_ctor_ids (identifiers : SourceNameIndex) (ctor_names : List String) : List Nat :=
+    let ids : List Nat := filter_map String Nat
+      (fun (name : String) => source_name_index_lookup (ncodes name) identifiers) ctor_names in
+    dedup_adjacent Nat eq_nat (quality_sort Nat geb_nat ids);
 
-def file_scope (st : InternState) (ds : List Decl) (ctor_names : List String) : Scope :=
+private def file_scope (ds : List Decl) (imported : List Nat) : Scope :=
     let sigs : List Sig := collect_sigs ds in
-    MkScope sigs
-      (append(Nat, collectCtorIds sigs, imported_ctor_ids st ctor_names)) (notb (file_has_import ds));
+    MkScope sigs (append Nat (collectCtorIds sigs) imported) (notb (file_has_import ds));
 
 def keep_type_warn (st : InternState) (w : Warning) : Bool := match w with
     | WHole _ => True
@@ -467,16 +469,18 @@ private def lint_filter_warnings (keep : Warning -> Bool) (warnings : List Warni
 def lint_lines (path : String) (src : String) (known : List String)
     (ctor_names : List String) (codes : List Nat) : List String :=
     let fuel : Nat := lint_fuel (prim_string_length src) in
-    match lex_all_import fuel codes with
-    | LexMalformed _ => str1 (prim_string_concat path ": lex-malformed")
-    | LexExhausted _ => str1 (prim_string_concat path ": lex-exhausted")
-    | LexOk toks st => match parse_file parse fuel toks Z with
+    match lex_go_carried_with next_import_token_indexed fuel codes
+      (lexer_intern_from empty_intern) (Nil Token) with
+    | IndexedLexMalformed _ => str1 (prim_string_concat path ": lex-malformed")
+    | IndexedLexExhausted _ => str1 (prim_string_concat path ": lex-exhausted")
+    | IndexedLexOk toks indexed => match parse_file parse fuel toks Z with
         | PErr _ => str1 (prim_string_concat path ": parse-fail")
-        | POk ds _ _ =>
+        | POk ds _ _ => let (LexerInternOf st identifiers _) := indexed in
+            let scope : Scope := file_scope ds (imported_ctor_ids identifiers ctor_names) in
             let (MkLintLocalSymbols local_names rec_fields local_ctors) := harvest_local_symbols src in
             let imported : List String := append String known (append String ctor_names local_ctors) in
             map Warning String (show_warn path src st)
               (lint_filter_warnings (keep_warn st rec_fields imported local_names)
-                (lint_decls(st, file_scope st ds ctor_names, Nil Nat, ds)))
+                (lint_decls st scope (Nil Nat) ds))
         end
     end;

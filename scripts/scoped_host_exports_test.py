@@ -1120,8 +1120,9 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 209)
-        self.assertEqual(len(set(aliases)), 209)
+        self.assertEqual(len(aliases), 210)
+        self.assertEqual(len(set(aliases)), 210)
+        self.assertIn(("lint_path_cached", "ouro_wrap_quality_io", ("tools/lint_worker.ouro",)), native.HOST_HOOKS)
         self.assertTrue({"check_prefix_declaration", "check_prefix_module_with", "lower_recheck_prefix_with",
                          "checked_program_eval_is_nat"} <= set(aliases))
         for name, wrapper in (("managed_rechecked_types", "ouro_wrap_settled3"),

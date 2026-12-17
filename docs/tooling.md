@@ -1062,6 +1062,12 @@ in bounded sessions. Directory discovery has no file-size cutoff, and a
 failed child process or memory exhaustion fails the command.
 [Shed session lifetime](clippy_grade_firewall.md#session-lifetime-boundary)
 
+Within one language check, different import spellings can reuse a file's
+scanned imports and public names. The worker reads each new path and verifies
+the canonical path and exact source bytes before reuse. It resolves relative
+imports and selectors from the original spelling, so aliases stay local to
+each import. A failed read or malformed import still fails the check.
+
 An explicit `--family` selection in the hosted launcher prepares only the
 workers that the selected families need. Semantic lint also prepares its
 structural worker. Runs with all families and prepared CI runs use the complete

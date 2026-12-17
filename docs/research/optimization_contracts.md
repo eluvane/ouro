@@ -343,19 +343,38 @@ sh scripts/build_tool.sh tools/lint.ouro _build/opt-validation/after-bin/ouro-li
 python3 scripts/bench_suite.py --quality-manifest quality/linter_bench.json --corpus "$CORPUS" \
   --bin-dir _build/opt-validation/after-bin --pair-with "$BASE_BIN" --pair-seed 0 \
   --label HEAD --out _build/opt-validation/lint-paired --repeats 7 \
-  --case language-small --case semantic-small
+  --case lint-small --case lint-shared-imports
 ```
 
+Both cases run all three families under `--deny --profile project`.
+`lint-small` checks `std/args.ouro`. `lint-shared-imports` adds
+`std/config.ouro` and `std/table.ouro` in the same invocation. All three
+sources import `std/map.ouro`. To isolate one family on the same inputs,
+replace `lint-` in both names with `language-`, `style-` or `semantic-`.
+
 The seed controls which variant runs first in each pair. The runner checks
-exit status, stdout and stderr bytes and verifies the input and binary
-directories again after sampling. In `report.json`, each entry in
+exit status, stdout and stderr bytes for every process, including warm-up.
+It verifies both binary directories and the corpus again after sampling.
+In `report.json`, each entry in
 `wall_time_ratios` is the baseline time divided by the paired candidate
 time. A ratio above one favors the candidate.
 `median_wall_time_ratio` summarizes the paired ratios after warm-up.
 
-Agreement between tools still requires an independent correctness check.
-This command measures hosted lint. Assess generated Windows code with matched target workloads,
-allocation measurements and image sizes.
+Wall time includes the bounded launcher. Compare the median and maximum
+per-run memory peaks after warm-up. Windows records Job commit in
+`peak_commit_mib` and `max_peak_commit_mib`. POSIX records the largest
+descendant RSS high-water mark in `peak_rss_mib` and `max_peak_rss_mib`.
+Unavailable metrics and unobserved counters are `null`.
+
+A passing comparison can still show a slowdown or a memory increase.
+The source arguments identify the requested files. Matching clean output
+cannot establish how many files were parsed or which rules ran. Check the
+[lint fixtures](../ci.md#local-profiles) separately.
+
+When using `--before`, both reports must use the same complete manifest,
+even if only a subset of cases runs. These cases measure hosted lint.
+Assess generated Windows code with matched target workloads, allocation
+measurements and image sizes.
 
 ## Checked language experiments
 

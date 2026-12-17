@@ -1,4 +1,5 @@
-import "semantic_walk.ouro", "../../compiler/semantic_scope.ouro";
+import "semantic_walk.ouro", "semantic_origins.ouro", "../../compiler/semantic_scope.ouro",
+    "../../compiler/source_name_index.ouro";
 
 inductive CmDefinition : Type :=
   | CmDefinitionOf : ScDecl -> List CmEvent -> List (Pair Nat (Pair Nat Nat)) -> CmDefinition;
@@ -19,26 +20,26 @@ def cm_definition_has_policy (unit : ClippySemanticUnit) (apis : CmApiIndex) (de
     | Nothing => cm_contract_policy (cm_contract_for unit decl)
     end;
 
-private def cm_inferred_signature (unit : ClippySemanticUnit) (decl : ScDecl) : Bool :=
+private def cm_inferred_signature (special : SourceNameIndex) (decl : ScDecl) : Bool :=
     if let EHole marker := (sc_decl_type decl : Expr) then match marker with
       | Just _ => False
-      | Nothing => any Decl (fun (item : Decl) =>
-          if let DDef name _ _ _ metadata := item then
-            eq_nat name (sc_decl_name decl) && static_def_infers_type metadata
-          else False) (cm_root_decls unit)
+      | Nothing => match source_name_index_lookup [sc_decl_name decl] special with
+          | Just kind => eq_nat kind cs_inferred_static
+          | Nothing => False
+          end
       end
     else False;
 
 -- A definition's events are owned by its consumer, not by a module-wide
 -- list. Keep the same visits, fuel, error context and observation boundary.
-def cm_build_definition (unit : ClippySemanticUnit) (apis : CmApiIndex)
+def cm_build_definition_using_signatures (unit : ClippySemanticUnit) (apis : CmApiIndex) (special : SourceNameIndex)
     (decl : ScDecl) : Either QualityInputError (Maybe CmDefinition) :=
     if eq_nat(sc_decl_module decl, cm_entry unit) then
       match sc_decl_body decl with
       | Nothing => Right(QualityInputError, Maybe CmDefinition, Nothing CmDefinition)
       | Just body => let ctx : CmContext := CmContextOf decl [] 0 False (Nothing Nat)
             (cm_definition_has_policy unit apis decl) False 0 in
-          match (if cm_inferred_signature unit decl then cm_return (cm_unknown 0) cm_state0
+          match (if cm_inferred_signature special decl then cm_return (cm_unknown 0) cm_state0
                  else cm_visit unit apis cm_visit_fuel ctx True False (sc_decl_type decl) cm_state0) with
           | Left error => Left QualityInputError (Maybe CmDefinition)
               (QualityInvalidInput (prim_string_concat (cm_name (cm_intern unit)
@@ -58,13 +59,18 @@ def cm_build_definition (unit : ClippySemanticUnit) (apis : CmApiIndex)
       end
     else Right(QualityInputError, Maybe CmDefinition, Nothing CmDefinition);
 
+def cm_build_definition (unit : ClippySemanticUnit) (apis : CmApiIndex)
+    : ScDecl -> Either QualityInputError (Maybe CmDefinition) :=
+    cm_build_definition_using_signatures unit apis (cs_special_signatures (cm_root_decls unit));
+
 -- Collection API retained for consumers that explicitly need all definitions.
 -- The production proof path below consumes one definition at a time instead.
 def cm_build_definitions (unit : ClippySemanticUnit) (apis : CmApiIndex)
     : List ScDecl -> Either QualityInputError (List CmDefinition) :=
+  let build := cm_build_definition unit apis in
   fix go (decls : List ScDecl) : Either QualityInputError (List CmDefinition) := match decls with
     | Nil => Right QualityInputError (List CmDefinition) []
-    | Cons decl rest => match cm_build_definition unit apis decl with
+    | Cons decl rest => match build decl with
       | Left error => Left QualityInputError (List CmDefinition) error
       | Right selected => match selected with
         | Nothing => go rest
@@ -75,15 +81,6 @@ def cm_build_definitions (unit : ClippySemanticUnit) (apis : CmApiIndex)
         end
       end
     end;
-
--- Build only output cells. concat_map of singletons also allocates the
--- singleton and then copies it in append for every selected event.
-def cm_calls (events : List CmEvent) : List ClippyCallFact :=
-    (fix go (remaining : List CmEvent) : List ClippyCallFact := match remaining with
-      | Nil => []
-      | Cons event rest =>
-          if let CmCallEvent call := (event : CmEvent) then Cons ClippyCallFact call (go rest) else go rest
-      end) events;
 
 -- Flow producers and observations are joined by the value lineage, not by
 -- binder use counts. Mere aliasing is not observation. Any explicit observation
@@ -98,30 +95,48 @@ def cm_flow_ids (kinds : List Nat) (events : List CmEvent) : List Nat :=
             else go rest
         end) events);
 
-inductive CmResultFlowIds : Type :=
-  | CmResultFlowIdsOf : List Nat -> List Nat -> List Nat -> CmResultFlowIds;
+inductive CmEventFacts : Type :=
+  | CmEventFactsOf : List ClippyCallFact -> List CmSemanticProof -> List Nat ->
+      List Nat -> List Nat -> List Nat -> CmEventFacts;
 
 private def CmFlowRuns : Type := List (Maybe (List Nat));
 
-def cm_result_flow_ids (events : List CmEvent) : CmResultFlowIds :=
+-- Calls and findings keep source order. The joins require sorted IDs,
+-- including duplicates. A bound result may have consumers through aliases.
+def cm_event_facts (events : List CmEvent) : CmEventFacts :=
     let observed_kinds : List Nat := [3, 4, 6, 9] in
     let empty : CmFlowRuns := Nil (Maybe (List Nat)) in
-    (fix collect (remaining : List CmEvent) (checked : CmFlowRuns) (parsed : CmFlowRuns)
-        (observed : CmFlowRuns) : CmResultFlowIds :=
-        match remaining with
-        | Nil => CmResultFlowIdsOf (quality_sort_finish Nat leb_nat checked [])
-            (quality_sort_finish Nat leb_nat parsed []) (quality_sort_finish Nat leb_nat observed [])
-        | Cons event rest => if let CmFlowEvent flow := (event : CmEvent) then
-              let (CmFlow _ kind id) := flow in
-              if eq_nat kind 1 then
-                collect rest (quality_sort_push Nat leb_nat checked [id]) parsed observed
-              else if eq_nat kind 10 then
-                collect rest checked (quality_sort_push Nat leb_nat parsed [id]) observed
+    let push := quality_sort_push Nat leb_nat in
+    let finish (runs : CmFlowRuns) := quality_sort_finish Nat leb_nat runs [] in
+    (fix collect (remaining : List CmEvent) (calls : List ClippyCallFact) (findings : List CmSemanticProof)
+        (bound checked parsed observed : CmFlowRuns) : CmEventFacts := match remaining with
+      | Nil => CmEventFactsOf (reverse_lin ClippyCallFact calls) (reverse_lin CmSemanticProof findings)
+          (finish bound) (finish checked) (finish parsed) (finish observed)
+      | Cons event rest => match event with
+          | CmCallEvent call =>
+              collect rest (Cons ClippyCallFact call calls) findings bound checked parsed observed
+          | CmFinding proof =>
+              collect rest calls (Cons CmSemanticProof proof findings) bound checked parsed observed
+          | CmBindEvent binding => let value := cm_binding_value binding in
+              let next := if eq_nat (cm_value_kind value) 6 then push bound [cm_value_id value] else bound in
+              collect rest calls findings next checked parsed observed
+          | CmFlowEvent flow => let (CmFlow _ kind id) := flow in
+              if eq_nat kind 1 then collect rest calls findings bound (push checked [id]) parsed observed
+              else if eq_nat kind 10 then collect rest calls findings bound checked (push parsed [id]) observed
               else if elem Nat eq_nat kind observed_kinds then
-                collect rest checked parsed (quality_sort_push Nat leb_nat observed [id])
-              else collect rest checked parsed observed
-            else collect rest checked parsed observed
-        end) events empty empty empty;
+                collect rest calls findings bound checked parsed (push observed [id])
+              else collect rest calls findings bound checked parsed observed
+          | CmToken _ _ | CmUseEvent _ | CmTraversalEvent _ | CmRecursionEvent _ | CmWrapperEvent _
+          | CmBodyLiteral _ | CmBodyStart | CmTemplateBarrier =>
+              collect rest calls findings bound checked parsed observed
+          end
+      end) events [] [] empty empty empty empty;
+
+def cm_calls (events : List CmEvent) : List ClippyCallFact :=
+    let (CmEventFactsOf calls _ _ _ _ _) := cm_event_facts events in calls;
+
+def cm_bound_producers (events : List CmEvent) : List Nat :=
+    let (CmEventFactsOf _ _ bound _ _ _) := cm_event_facts events in bound;
 
 -- Two structurally decreasing cursors retain a linear join without an
 -- unchecked general-recursive merge or a quadratic per-result search.
@@ -165,6 +180,9 @@ def cm_unobserved_pure_parse (decl : ScDecl) (owner : String)
        cm_known_fact CmNoObservation True]
       "registered pure parser result has no observation through any alias; match, return or explicitly handle parse failure";
 
+def cm_render_findings (decl : ScDecl) (owner : String) : List CmSemanticProof -> List CgSProof :=
+    concat_map CmSemanticProof CgSProof (cm_render_proof decl owner);
+
 def cm_findings (decl : ScDecl) (owner : String) (events : List CmEvent) : List CgSProof :=
-    concat_map CmEvent CgSProof (fun (event : CmEvent) =>
-      if let CmFinding proof := (event : CmEvent) then cm_render_proof decl owner proof else []) events;
+    let (CmEventFactsOf _ findings _ _ _ _) := cm_event_facts events in
+    cm_render_findings decl owner findings;

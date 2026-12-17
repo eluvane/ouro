@@ -111,6 +111,7 @@ HOST_HOOKS = (
     # rewrite unless this entry returns only the selected names.
     ("lint_cone_facts", "ouro_wrap_quality_pure", ("tools/lint_worker.ouro",)),
     ("lint_select_rules", "ouro_wrap_quality_pure", ("tools/lint_worker.ouro",)),
+    ("lint_path_cached", "ouro_wrap_quality_io", ("tools/lint_worker.ouro",)),
     ("cm_parse", "ouro_wrap_quality_pure", ("tools/clippy/structural_frontend.ouro",)),
     ("cm_contract_for", "ouro_wrap_quality_pure", ("tools/clippy/semantic_registry.ouro",)),
     ("cm_validate_contract_bindings", "ouro_wrap_quality_pure", ("tools/clippy/semantic_registry.ouro",)),

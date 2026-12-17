@@ -99,6 +99,12 @@ def cs_mode_law : Bool :=
         (cm_content_hash "x") "x" cs_empty_harvest] in
     if let CmCacheMiss := (cm_cache_lookup cache "dep.ouro" "x" : CmCacheLookup) then True else False;
 
+def cs_recycle_cache_law : Bool :=
+    let cold := cg_s_retain_imports cm_cache0 in
+    let warm := cg_s_retain_imports (cm_cache_put cm_cache0 "dep.ouro" "x" cs_empty_harvest) in
+    let full := MkIntern [] 513 [] 512 in
+    cold (MkIntern [] 512 [] 512) && notb (cold full) && warm full;
+
 def cs_signature_law : Bool :=
     match cm_load_file_flat(MkPair String String "dep.ouro" "def before : Nat := 0;", empty_intern) with
     | Left _ => False
@@ -168,6 +174,7 @@ def cs_more_laws : List (Pair String Bool) :=
         (MkIntern [] 1 [] cg_session_intern_limit))
     , MkPair String Bool "combined-vocabulary-boundary"
         (andb(notb (cg_session_intern_full 512 511), cg_session_intern_full 512 512))
+    , MkPair String Bool "cold-root-stops-filling-at-recycle-boundary" cs_recycle_cache_law
     ];
 
 def cs_all_laws : List (Pair String Bool) :=
@@ -240,10 +247,26 @@ def cs_epoch_lifetime_test (root : String) : IO Bool :=
                   end
                 end)))))
 
+private def cs_cold_session (root : String) : IO Bool :=
+    let intern := MkIntern [] 512 [] 512 in
+    do let! epoch := cg_s_epoch_request (MkPair String (List (Pair Nat String)) root
+         (cg_s_number_requests ["a.ouro", "b.ouro"] 0)) (MkCgSessionState intern cm_cache0 0 True False);
+       let (MkCgSessionState next cache count passed _) := epoch in
+       let! snapshot := cg_s_snapshot_request (MkPair String String root "a.ouro")
+         (MkPair InternState CmParseCache intern cm_cache0);
+       io_pure Bool (passed && eq_nat count 1 && cg_s_intern_full next && eq_nat (cs_cache_count cache) 0 &&
+         match snapshot with
+         | Left _ => False
+         | Right result => let (MkPair _ state) := result in let (MkPair _ saved) := state in
+             eq_nat (cs_cache_count saved) 1
+         end)
+
 def cs_run_laws (root : String) : IO Unit :=
     do let! lifetime := cs_epoch_lifetime_test root;
+       let! cold := cs_cold_session root;
        let laws : List (Pair String Bool) := append (Pair String Bool) cs_all_laws
-         [MkPair String Bool "cache-survives-epochs-edits-and-error-root" lifetime] in
+         [MkPair String Bool "cache-survives-epochs-edits-and-error-root" lifetime,
+          MkPair String Bool "cold-epoch-recycles-without-saving-unused-imports" cold] in
        do let! _p := io_foreach (Pair String Bool) (fun (law : Pair String Bool) =>
             let (MkPair name passed) := law in
             println (prim_string_concat

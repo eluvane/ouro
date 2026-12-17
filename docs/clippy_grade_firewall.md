@@ -107,6 +107,8 @@ body tokens. The cache omits parsed parameter domains, function bodies and
 completed contracts. A structural key grants no effect or result contract.
 Each root resolves origins against its current import graph and recomputes
 summaries and proofs within the inference limits.
+The worker builds reverse indexes for names and strings once per root.
+It keeps successful and failed alias resolutions local to that root.
 
 [The registry](../tools/clippy/semantic_registry.ouro) binds contracts by
 canonical module and declaration identity from
@@ -496,6 +498,11 @@ boundaries, the worker also checks for 128 completed roots, 8 MiB of cached
 source, a root of at least 256 KiB or a 256 MiB heap watermark. The supervisor
 can send the remaining requests to a fresh worker. These thresholds limit
 reuse and do not exclude large sources.
+
+When a root starts with an empty import cache and reaches the intern limit,
+the worker stops saving new imports for later roots. It still processes the
+entire import graph and finishes the current root before recycling. A root
+that starts with cached imports keeps the usual validation and eviction order.
 
 The native managed worker samples `ouro.managed.allocated_requested_bytes`, a
 readonly `Runtime (Maybe Nat)` action. `Just bytes` is the current native

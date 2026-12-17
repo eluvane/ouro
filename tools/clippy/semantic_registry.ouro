@@ -236,11 +236,11 @@ private def cm_intrinsic_providers : List String :=
     ["std/runtime.ouro", "std/string_prims.ouro", "runtime/native_types.ouro"];
 
 def cm_contract_for (unit : ClippySemanticUnit) (decl : ScDecl) : CmContract :=
-    let module_path : String := cm_string(cm_intern unit, sc_decl_module decl) in
-    let name : String := cm_name(cm_intern unit, sc_decl_name decl) in
+    let module_path : String := cm_unit_string unit (sc_decl_module decl) in
+    let name : String := cm_unit_name unit (sc_decl_name decl) in
     let intrinsic_key : String := match sc_decl_intrinsic decl with
       | Nothing => ""
-      | Just id => cm_string(cm_intern unit, id) end in
+      | Just id => cm_unit_string unit id end in
     (fix go (rows : List CmContract) : CmContract := match rows with
       | Nil => CmContractOf module_path name 0 False 0 False
       | Cons row rest => let same : Bool := if eq_nat(prim_string_length (cm_contract_module row), 0) then
@@ -265,27 +265,37 @@ def cm_registered_name (intern : InternState) (text : String) : Maybe Nat :=
 private def cm_id_for_text (index : SourceNameIndex) (text : String) : Maybe Nat :=
     source_name_index_lookup (prim_string_to_char_codes text) index;
 
+def cm_unit_registered_name (unit : ClippySemanticUnit) (text : String) : Maybe Nat :=
+    match cm_unit_lexer unit with
+    | Nothing => cm_registered_name (cm_intern unit) text
+    | Just indexed => let (LexerInternOf _ names _) := indexed in cm_id_for_text names text
+    end;
+
 -- The import policy can leave an empty stub. Only loaded units bind API rows.
 private def cm_loaded_contract_paths (unit : ClippySemanticUnit) : SourceNameIndex :=
-    let intern : InternState := cm_intern unit in
-    let entry_path : String := cm_string intern (cm_entry unit) in
+    let entry_path : String := cm_unit_string unit (cm_entry unit) in
     foldl SrcUnit SourceNameIndex (fun (index : SourceNameIndex) (source_unit : SrcUnit) =>
       let (MkSrcUnit id _) := source_unit in
-      let path : String := cm_string intern id in
+      let path : String := cm_unit_string unit id in
       let loaded : Bool := match src_unit_decls source_unit with
         | Nil => notb (cm_skip_import_for entry_path path) | Cons _ _ => True end in
       if loaded then source_name_index_insert (prim_string_to_char_codes path) id index else index)
       SourceNameIndexEmpty (cm_units unit);
 
 private def cm_contract_names (unit : ClippySemanticUnit) : SourceNameIndex :=
-    let (MkIntern identifiers _ _ _) := cm_intern unit in source_name_index_from identifiers;
+    match cm_unit_lexer unit with
+    | Nothing => let (MkIntern identifiers _ _ _) := cm_intern unit in source_name_index_from identifiers
+    | Just indexed => let (LexerInternOf _ names _) := indexed in names
+    end;
 
 private def cm_contract_strings (unit : ClippySemanticUnit) : SourceNameIndex :=
-    let (MkIntern _ _ strings _) := cm_intern unit in source_name_index_from strings;
+    match cm_unit_lexer unit with
+    | Nothing => let (MkIntern _ _ strings _) := cm_intern unit in source_name_index_from strings
+    | Just indexed => let (LexerInternOf _ _ strings) := indexed in strings
+    end;
 
 private def cm_validate_contract_bindings_with_names (unit : ClippySemanticUnit)
     (names : SourceNameIndex) (rows : List CmContract) : Either QualityInputError Unit :=
-    let intern : InternState := cm_intern unit in
     let loaded_paths : SourceNameIndex := cm_loaded_contract_paths unit in
     (fix go (remaining : List CmContract) : Either QualityInputError Unit := match remaining with
       | Nil => Right QualityInputError Unit MkUnit
@@ -297,7 +307,7 @@ private def cm_validate_contract_bindings_with_names (unit : ClippySemanticUnit)
               | Nothing => False
               | Just name => match sc_lookup_global(name, cm_index unit) with
                 | Nothing => False
-                | Just decl => prim_string_eq(owner, cm_string(intern, sc_decl_module decl)) end
+                | Just decl => prim_string_eq(owner, cm_unit_string unit (sc_decl_module decl)) end
               end in
             if valid then go rest
             else
@@ -381,7 +391,7 @@ def cm_boundaries : List ClippyBoundaryFact :=
     ];
 
 def cm_boundary (unit : ClippySemanticUnit) (owner : ScDecl) (role : Nat) : Bool :=
-    let module_path : String := cm_string(cm_intern unit, sc_decl_module owner) in
+    let module_path : String := cm_unit_string unit (sc_decl_module owner) in
     any ClippyBoundaryFact (fun (item : ClippyBoundaryFact) => let (CmBoundary path kind) := item in
       andb (prim_string_eq path module_path) (orb (eq_nat kind 3)
           (orb (andb(eq_nat kind 1, elem Nat eq_nat role [1,2,7,8]))
@@ -415,7 +425,7 @@ private def cm_type_class_with_roles (unit : ClippySemanticUnit) (role_for : ScD
       | EVar name => if elem Nat eq_nat name locals then Right QualityInputError Nat 0
         else match cm_global_decl unit name with
           | Nothing => Left QualityInputError Nat (QualityInvalidInput (prim_string_concat "unresolved result type: "
-              (cm_name(cm_intern unit, name))))
+              (cm_unit_name unit name)))
           | Just decl => cm_classify_type_decl remaining decl (role_for decl)
               (fun (body : Expr) => go remaining locals body)
           end
@@ -424,7 +434,7 @@ private def cm_type_class_with_roles (unit : ClippySemanticUnit) (role_for : ScD
           if elem Nat eq_nat name locals then Right QualityInputError Nat 0
           else match cm_global_decl unit name with
             | Nothing => Left QualityInputError Nat (QualityInvalidInput (prim_string_concat "unresolved applied result type: "
-                (cm_name(cm_intern unit, name))))
+                (cm_unit_name unit name)))
             | Just decl => let role : Nat := role_for decl in
                 if eq_nat role 14 then
                   match arguments with
@@ -532,7 +542,6 @@ def cm_seed_origin (fact : CsOriginFact) : CmApiIndex -> CmApiIndex :=
 -- selected file. Keep Either and IO reachable for registered checked operations.
 private def cm_build_api_tree_with_indexes (unit : ClippySemanticUnit) (names : SourceNameIndex)
     (values : SourceNameIndex) : ScIndex -> Either QualityInputError CmApiIndex :=
-  let intern : InternState := cm_intern unit in
   let contracts : CmNumericContracts := cm_bind_numeric_contracts names values in
   let role_for (decl : ScDecl) : Nat := match cm_numeric_contract contracts decl with
     | Nothing => 0 | Just selected => cm_contract_role selected end in
@@ -545,8 +554,8 @@ private def cm_build_api_tree_with_indexes (unit : ClippySemanticUnit) (names : 
         let left_apis : CmApiIndex := (go left)?;
         let right_apis : CmApiIndex := (go right)?;
         let contract : CmContract := cm_numeric_contract contracts decl ??
-          CmContractOf (cm_string(intern, sc_decl_module decl))
-            (cm_name(intern, sc_decl_name decl)) 0 False 0 False;
+          CmContractOf (cm_unit_string unit (sc_decl_module decl))
+            (cm_unit_name unit (sc_decl_name decl)) 0 False 0 False;
         CmApiNode (CmApiOf decl contract (sc_pi_arity (sc_decl_type decl)) result
             (cm_seed_summary decl contract)) left_apis right_apis
       end

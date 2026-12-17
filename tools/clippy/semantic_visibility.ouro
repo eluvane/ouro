@@ -46,12 +46,28 @@ private def cm_visible_symbols (intern : InternState) (entry : Nat) (units : Lis
         end
       end;
 
+-- First mentions often occur in declaration order. Merge only at a drop
+-- in name ID. Equal IDs must keep their owner order for collision checks.
+def cm_sorted_declarations (symbols : List ScDecl) : List ScDecl :=
+    let ordered (a b : ScDecl) : Bool := leb_nat (sc_decl_name a) (sc_decl_name b) in
+    match symbols with
+    | Nil => []
+    | Cons first rest =>
+        (fix scan (pending : List ScDecl) (previous : ScDecl) (run : List ScDecl) (size : Nat)
+            (bins : List (Maybe (List ScDecl))) : List ScDecl := match pending with
+          | Nil => quality_sort_finish ScDecl ordered bins run
+          | Cons next tail =>
+              if ordered previous next then scan tail next run (S size) bins
+              else scan tail next pending 1
+                (quality_sort_push ScDecl ordered bins (take ScDecl size run))
+          end) rest first symbols 1 []
+    end;
+
 -- Only collisions need the compiler's export cache. Keep the original intern
 -- identities after choosing the visible owner. The final index must be unique.
 def cm_declaration_index (intern : InternState) (entry : Nat) (units : List SrcUnit) (reached : List Nat)
     (files : List (Pair (List Nat) ImpReg)) (symbols : List ScDecl) : Either ScError ScIndex :=
-    let sorted := quality_sort ScDecl
-      (fun (a : ScDecl) (b : ScDecl) => leb_nat(sc_decl_name a, sc_decl_name b)) symbols in
+    let sorted := cm_sorted_declarations symbols in
     match sc_index_sorted sorted with
     | Right index => Right ScError ScIndex index
     | Left error => if let ScIndexAmbiguous := (error : ScError) then
