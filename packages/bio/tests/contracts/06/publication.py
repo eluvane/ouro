@@ -172,7 +172,7 @@ def main():
     parser.add_argument("--pasilla", type=Path, help="already published pasilla directory")
     parser.add_argument("--expected-id", help="trusted manifest ID for --pasilla")
     parser.add_argument("--timeout", type=int, default=3600, help="seconds per process, capped at 180 for small cases")
-    parser.add_argument("--memory-mib", type=int, default=512)
+    parser.add_argument("--memory-mib", type=int, default=1024, help="memory limit per reader or writer process")
     args = parser.parse_args()
     if args.timeout <= 0 or args.memory_mib <= 0:
         parser.error("--timeout and --memory-mib must be positive")
