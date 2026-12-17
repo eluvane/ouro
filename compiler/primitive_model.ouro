@@ -47,7 +47,7 @@
 -- Nat=Z,S; Bool=True,False; Unit=unit; List=Nil,Cons; Maybe=Nothing,Just;
 -- Pair has one constructor. No source name grants one of these roles.
 
-import "core.ouro";
+import "core.ouro", "../std/natx.ouro";
 
 inductive PrimitiveWord : Type :=
   | PrimitiveWordU8 : PrimitiveWord | PrimitiveWordU32 : PrimitiveWord
@@ -155,7 +155,8 @@ inductive PrimitiveExecution : Type :=
   | PrimitiveTypeOnly : PrimitiveExecution | PrimitivePureValue : PrimitiveExecution
   | PrimitiveRuntimeAction : PrimitiveExecution;
 
-inductive PrimitiveTarget : Type := | PrimitiveWindowsX64 : PrimitiveTarget;
+inductive PrimitiveTarget : Type :=
+  | PrimitiveWindowsX64 : PrimitiveTarget | PrimitiveWindowsKernelX64 : PrimitiveTarget;
 inductive PrimitiveAbi : Type :=
   | PrimitiveWin64 : PrimitiveAbi
   | PrimitiveWin64Binary64 : PrimitiveAbi;
@@ -163,14 +164,59 @@ inductive PrimitiveAbi : Type :=
 def primitive_abi_code (abi : PrimitiveAbi) : Nat :=
     match abi with | PrimitiveWin64 => 0 | PrimitiveWin64Binary64 => 1 end;
 
+def primitive_target_code (target : PrimitiveTarget) : Nat :=
+    match target with | PrimitiveWindowsX64 => 0 | PrimitiveWindowsKernelX64 => 1 end;
+
 def primitive_target_key (target : PrimitiveTarget) : List Nat :=
-    match target with | PrimitiveWindowsX64 => b"windows-x86_64" end;
+    match target with | PrimitiveWindowsX64 => b"windows-x86_64"
+    | PrimitiveWindowsKernelX64 => b"windows-kernel-x86_64" end;
 
 def primitive_abi_key (abi : PrimitiveAbi) : List Nat :=
     match abi with
     | PrimitiveWin64 => b"win64"
     | PrimitiveWin64Binary64 => b"win64-binary64"
     end;
+
+inductive KernelMemoryOp : Type :=
+  | KernelFetchAdd : PrimitiveWord -> KernelMemoryOp
+  | KernelCompareExchange : PrimitiveWord -> KernelMemoryOp
+  | KernelVolatileRead : PrimitiveWord -> KernelMemoryOp
+  | KernelVolatileWrite : PrimitiveWord -> KernelMemoryOp
+  | KernelMmioRead : PrimitiveWord -> KernelMemoryOp
+  | KernelMmioWrite : PrimitiveWord -> KernelMemoryOp
+  | KernelMemoryBarrier : KernelMemoryOp;
+
+def kernel_memory_library : List Nat := b"ouro.memory";
+
+private def kernel_memory_symbols : List (Pair (List Nat) KernelMemoryOp) :=
+    let row := MkPair (List Nat) KernelMemoryOp in
+    [row b"MemoryBarrier" KernelMemoryBarrier,
+     row b"AtomicFetchAdd32" (KernelFetchAdd PrimitiveWordU32),
+     row b"AtomicFetchAdd64" (KernelFetchAdd PrimitiveWordU64),
+     row b"AtomicCompareExchange32" (KernelCompareExchange PrimitiveWordU32),
+     row b"AtomicCompareExchange64" (KernelCompareExchange PrimitiveWordU64),
+     row b"VolatileRead8" (KernelVolatileRead PrimitiveWordU8),
+     row b"VolatileRead16" (KernelVolatileRead PrimitiveWordU16),
+     row b"VolatileRead32" (KernelVolatileRead PrimitiveWordU32),
+     row b"VolatileRead64" (KernelVolatileRead PrimitiveWordU64),
+     row b"VolatileWrite8" (KernelVolatileWrite PrimitiveWordU8),
+     row b"VolatileWrite16" (KernelVolatileWrite PrimitiveWordU16),
+     row b"VolatileWrite32" (KernelVolatileWrite PrimitiveWordU32),
+     row b"VolatileWrite64" (KernelVolatileWrite PrimitiveWordU64),
+     row b"MmioRead8" (KernelMmioRead PrimitiveWordU8),
+     row b"MmioRead16" (KernelMmioRead PrimitiveWordU16),
+     row b"MmioRead32" (KernelMmioRead PrimitiveWordU32),
+     row b"MmioRead64" (KernelMmioRead PrimitiveWordU64),
+     row b"MmioWrite8" (KernelMmioWrite PrimitiveWordU8),
+     row b"MmioWrite16" (KernelMmioWrite PrimitiveWordU16),
+     row b"MmioWrite32" (KernelMmioWrite PrimitiveWordU32),
+     row b"MmioWrite64" (KernelMmioWrite PrimitiveWordU64)];
+
+def kernel_memory_operation (symbol : List Nat) : Maybe KernelMemoryOp :=
+    (fix find (rows : List (Pair (List Nat) KernelMemoryOp)) : Maybe KernelMemoryOp :=
+      match rows with | Nil => Nothing KernelMemoryOp
+      | Cons row rest => match row with | MkPair name operation =>
+          if eq_nat_list name symbol then Just KernelMemoryOp operation else find rest end end) kernel_memory_symbols;
 
 -- Pointer pointees and function signatures remain in metadata after ABI
 -- classification. Aggregates, managed values and dependent parameters are

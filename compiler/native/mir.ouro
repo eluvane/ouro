@@ -175,15 +175,27 @@ def mir_check_function (program : MirProgram) (flow : Nat) (function : MirFuncti
     mir_check_function_with (fun (work : Unit -> Either MirError Unit) => work MkUnit)
       mir_check_declared_flow program flow function;
 
-def mir_check_entry (program : MirProgram) : Either MirError Unit :=
+private inductive MirEntryAbi : Type :=
+  | MirProcessEntry : MirEntryAbi | MirKernelEntry : MirEntryAbi;
+
+private def mir_check_entry_for (abi : MirEntryAbi) (program : MirProgram) : Either MirError Unit :=
     match program with | MirProgramDef functions _ _ entry => match mir_find_function entry functions with
       | Nothing => Left MirError Unit (MirInvalidEntry entry)
-      | Just function => match function with | MirFunctionDef _ _ args _ _ _ _ =>
-        mir_require(nullb MirLocal args, MirInvalidEntry entry) end end end;
+      | Just function => match function with | MirFunctionDef _ _ args _ result _ _ =>
+        let valid : Bool := match abi with
+          | MirProcessEntry => nullb MirLocal args
+          | MirKernelEntry => andb (eq_nat (length MirLocal args) 2)
+              (andb (all MirLocal (fun (arg : MirLocal) => mir_type_equal (mir_local_type arg) MirRawPtr) args)
+                (match result with | Just ty => mir_type_equal ty MirI32 | Nothing => False end)) end in
+        mir_require valid (MirInvalidEntry entry) end end end;
+
+def mir_check_entry (program : MirProgram) : Either MirError Unit :=
+    mir_check_entry_for MirProcessEntry program;
 
 -- A host may reclaim one function check's temporaries through this pure
 -- callback. Bounds, global checks and function traversal remain here.
-def mir_check_program_with (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
+private def mir_check_program_for (abi : MirEntryAbi)
+    (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
     (limits : MirLimits) (program : MirProgram) : Either MirError Unit :=
     match mir_check_bounds limits program with | Left err => Left MirError Unit err | Right _ =>
       match program with | MirProgramDef functions objects libraries _ => match limits with | MirLimitsWith _ _ flow =>
@@ -191,30 +203,49 @@ def mir_check_program_with (check_function : MirProgram -> Nat -> MirFunction ->
         match mir_checks ([mir_unique(fun (id : Nat) => MirDuplicateSymbol id, global_ids),
           mir_each(Nat, fun (id : Nat) => mir_require(ltb_nat id pe_max_rva, MirResourceExhausted), global_ids),
           mir_each MirData mir_check_data objects, mir_check_libraries libraries,
-          mir_check_entry program, mir_each MirFunction (check_function program flow) functions]
+          mir_check_entry_for abi program, mir_each MirFunction (check_function program flow) functions]
           : List (Either MirError Unit)) with
         | Left err => Left MirError Unit err
         | Right _ => Right MirError Unit MkUnit end end end end;
 
+def mir_check_program_with (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
+    (limits : MirLimits) (program : MirProgram) : Either MirError Unit :=
+    mir_check_program_for MirProcessEntry check_function limits program;
+
 def mir_check_program (limits : MirLimits) (program : MirProgram) : Either MirError Unit :=
     mir_check_program_with mir_check_function limits program;
 
-def mir_validate_with (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
+private def mir_validate_for (abi : MirEntryAbi)
+    (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
     (limits : MirLimits) (program : MirProgram) : Either MirError MirCheckedProgram :=
-    match mir_check_program_with check_function limits program with | Left err => Left MirError MirCheckedProgram err | Right _ =>
+    match mir_check_program_for abi check_function limits program with | Left err => Left MirError MirCheckedProgram err | Right _ =>
       match limits with | MirLimitsWith _ _ flow => match mir_gc_infer flow program with
         | Left err => Left MirError MirCheckedProgram err
         | Right bodies => match mir_gc_check program bodies with
           | Left err => Left MirError MirCheckedProgram err
           | Right _ => Right MirError MirCheckedProgram (MirChecked program) end end end end;
 
+def mir_validate_with (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
+    (limits : MirLimits) (program : MirProgram) : Either MirError MirCheckedProgram :=
+    mir_validate_for MirProcessEntry check_function limits program;
+
 def mir_validate (limits : MirLimits) (program : MirProgram) : Either MirError MirCheckedProgram :=
     mir_validate_with mir_check_function limits program;
 
-def mir_annotate_calls (limits : MirLimits) (program : MirProgram) : Either MirError MirProgram :=
-    match mir_check_program limits program with | Left err => Left MirError MirProgram err | Right _ =>
+def mir_kernel_validate (limits : MirLimits) (program : MirProgram) : Either MirError MirCheckedProgram :=
+    mir_validate_for MirKernelEntry mir_check_function limits program;
+
+private def mir_annotate_calls_for (abi : MirEntryAbi) (limits : MirLimits) (program : MirProgram)
+    : Either MirError MirProgram :=
+    match mir_check_program_for abi mir_check_function limits program with | Left err => Left MirError MirProgram err | Right _ =>
       match limits with | MirLimitsWith _ _ flow => match mir_gc_infer flow program with
         | Left err => Left MirError MirProgram err
         | Right bodies => let annotated : MirProgram := mir_gc_annotate program bodies in
           match mir_gc_check annotated bodies with | Left err => Left MirError MirProgram err
           | Right _ => Right MirError MirProgram annotated end end end end;
+
+def mir_annotate_calls (limits : MirLimits) (program : MirProgram) : Either MirError MirProgram :=
+    mir_annotate_calls_for MirProcessEntry limits program;
+
+def mir_kernel_annotate_calls (limits : MirLimits) (program : MirProgram) : Either MirError MirProgram :=
+    mir_annotate_calls_for MirKernelEntry limits program;

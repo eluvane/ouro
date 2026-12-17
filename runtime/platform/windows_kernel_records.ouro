@@ -1,0 +1,35 @@
+import "windows_kernel_memory.ouro";
+
+private intrinsic kernel_load_link : RawPtr (RawPtr U8) -> Runtime (RawPtr U8) := "ouro.raw.load" (RawPtr U8);
+private intrinsic kernel_load_buffer : RawPtr (RawPtr U16) -> Runtime (RawPtr U16) := "ouro.raw.load" (RawPtr U16);
+
+private def kernel_length_at (base : RawPtr U8) (offset : USize) : Runtime U16 :=
+    runtime_bind (RawPtr U8) U16 (raw_add U8 base offset) (fun (address : RawPtr U8) =>
+      runtime_bind (RawPtr U16) U16 (raw_cast U8 U16 address) (fun (cell : RawPtr U16) => raw_load_u16 cell));
+
+def kernel_unicode_length (base : RawPtr U8) : Runtime U16 :=
+    kernel_length_at base (usize_literal 0);
+
+def kernel_unicode_maximum_length (base : RawPtr U8) : Runtime U16 :=
+    kernel_length_at base (usize_literal 2);
+
+def kernel_unicode_buffer (base : RawPtr U8) : Runtime (RawPtr U16) :=
+    runtime_bind (RawPtr U8) (RawPtr U16) (raw_add U8 base (usize_literal 8)) (fun (field : RawPtr U8) =>
+      runtime_bind (RawPtr (RawPtr U16)) (RawPtr U16) (raw_cast U8 (RawPtr U16) field) (fun (slot : RawPtr (RawPtr U16)) =>
+        kernel_load_buffer slot));
+
+def kernel_list_flink (entry : RawPtr U8) : Runtime (RawPtr U8) :=
+    runtime_bind (RawPtr (RawPtr U8)) (RawPtr U8) (raw_cast U8 (RawPtr U8) entry) (fun (slot : RawPtr (RawPtr U8)) =>
+      kernel_load_link slot);
+
+def kernel_list_blink (entry : RawPtr U8) : Runtime (RawPtr U8) :=
+    runtime_bind (RawPtr U8) (RawPtr U8) (raw_add U8 entry (usize_literal 8))
+      (fun (slot : RawPtr U8) => kernel_list_flink slot);
+
+-- Read only the four initialized bytes when Status is the active union member.
+def kernel_io_status (base : RawPtr U8) : Runtime I32 :=
+    runtime_bind U32 I32 (raw_load_word_at base (usize_literal 0)) (fun (word : U32) =>
+      runtime_pure I32 (u32_to_i32 word));
+
+def kernel_io_information (base : RawPtr U8) : Runtime USize :=
+    raw_load_size_at base (usize_literal 8);

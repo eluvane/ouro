@@ -66,8 +66,9 @@ allocation and checks moves, lexical loans, initialization, and structured
 cleanup before execution. [RFC 0005](0005-performance-execution-contracts.md)
 extends this model with structured affine buffer programs, [explicit proof
 parameters](../syntax.md#checked-execution-erasure), and closed Win64
-workers. General resource values, layouts, and shared memory still need
-design decisions. The [native toolchain contract](../design.md#native-toolchain-contract)
+workers. The experimental [raw Windows x64 kernel operations](../design.md#windows-x64-kernel-memory)
+have a separate, target-specific contract. General resource values, layouts,
+and shared memory still need design decisions. The [native toolchain contract](../design.md#native-toolchain-contract)
 and [stage-loop requirements](../build.md#generated-artifacts-and-stage-loop)
 apply throughout.
 

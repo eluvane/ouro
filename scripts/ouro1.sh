@@ -36,7 +36,7 @@ usage() {
 		"  ouro1 test [PATH...]" \
 		"  ouro1 doc [--check] [--out DIR] FILE..." \
 		"  ouro1 lsp   (language server on stdio)" \
-		"  ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]" \
+		"  ouro1 build FILE.ouro [--backend native] [--target x86_64-windows|x86_64-windows-kernel] [--out FILE] [--noalloc NAME] [--tailrec NAME]" \
 		"  ouro1 build FILE.ouro --target wasm32 (--export NAME | --abi FILE) --out DIR [browser toolchain options]" \
 		"  ouro1 build [--profile dev|release]" "  ouro1 run FILE.ouro" \
 		"  ouro1 build|check|run --program NAME ..." \
@@ -624,7 +624,7 @@ EOF
 		target="x86_64-windows"
 		noalloc=""
 		tailrec=""
-		build_usage="usage: ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE] [--noalloc NAME] [--tailrec NAME]"
+		build_usage="usage: ouro1 build FILE.ouro [--backend native] [--target x86_64-windows|x86_64-windows-kernel] [--out FILE] [--noalloc NAME] [--tailrec NAME]"
 		seen_build_options=""
 		while [ "$#" -gt 0 ]; do
 			case "$1" in
@@ -675,23 +675,25 @@ EOF
 			echo "native-build: unsupported backend: $backend" >&2
 			exit 1
 		fi
-		if [ "$target" != x86_64-windows ]; then
-			echo "native-build: unsupported target: $target" >&2
-			exit 1
-		fi
+		case "$target" in
+			x86_64-windows) extension=exe ;;
+			x86_64-windows-kernel) extension=sys ;;
+			*) echo "native-build: unsupported target: $target" >&2; exit 1 ;;
+		esac
 		if [ -n "$program" ]; then
-			out=$(make_abs "${out:-_build/native/${program}.exe}" "$OLDPWD_OURO")
+			out=$(make_abs "${out:-_build/native/${program}.$extension}" "$OLDPWD_OURO")
 		elif [ -z "$out" ]; then
 			stem=$(basename "$file")
 			case "$stem" in
 			*.ouro) stem=${stem%.ouro} ;;
 			esac
-			out="$ROOT/_build/native/${stem}.exe"
+			out="$ROOT/_build/native/${stem}.$extension"
 		fi
 		ensure_native_build || exit 1
-		if [ -n "$noalloc$tailrec" ]; then
+		if [ "$target" = x86_64-windows-kernel ] || [ -n "$noalloc$tailrec" ]; then
 			file=$(normalize_ouro_source "$file") || exit 1
 			set -- --coil-dispatch build "$file" --out "$out"
+			if [ "$target" = x86_64-windows-kernel ]; then set -- "$@" --target "$target"; fi
 			if [ -n "$noalloc" ]; then set -- "$@" --noalloc "$noalloc"; fi
 			if [ -n "$tailrec" ]; then set -- "$@" --tailrec "$tailrec"; fi
 			exec "$NATIVE_BUILD" "$@"
@@ -707,6 +709,9 @@ EOF
 		fi
 		file=$1
 		shift
+		case "$file" in
+			*.[sS][yY][sS]) echo "ouro1: run requires an Ouro source file" >&2; exit 2 ;;
+		esac
 		ensure_native_build || exit 1
 		stem=$(basename "$file")
 		case "$stem" in

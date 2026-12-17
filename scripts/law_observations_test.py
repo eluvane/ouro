@@ -225,6 +225,18 @@ class ObservationTests(unittest.TestCase):
                     3, *emitted("pred", worker), *emitted("text", literal), *emitted("row", body)])
         self.assertEqual(read_rows(self.path, ["row"], 1), [((1,),)])
 
+    def test_extern_target_tags(self):
+        body = table([[2]])
+        for target in (0, 1, 2):
+            with self.subTest(target=target):
+                external = [2, *name("host"), 1, 0, 1, target, 0, *name("provider"), *name("symbol"), 0, 0, 0]
+                self.write([2, *entry("row", body), *external, 1, *emitted("row", body)])
+                if target == 2:
+                    with self.assertRaisesRegex(ValueError, "extern target"):
+                        read_rows(self.path, ["row"], 1)
+                else:
+                    self.assertEqual(read_rows(self.path, ["row"], 1), [((2,),)])
+
     def test_imported_emissions_must_match_their_definitions(self):
         body = table([[1]])
         entries = [3, *entry("row", body), *entry("first", ZERO, NAT), *entry("second", ZERO, NAT)]

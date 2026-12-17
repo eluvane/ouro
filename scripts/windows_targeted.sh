@@ -21,6 +21,8 @@ producer=$work/ouro-native-build.exe
 "$PYTHON" scripts/windows_targeted_producer.py "$producer" --compiler "$compiler"
 export OURO_SCHEDULER_JOBS=1 OURO_JOBS=1 OURO_FRONTEND_JOBS=1 RAYON_NUM_THREADS=1
 
+"$PYTHON" scripts/windows_kernel_artifact.py --producer "$producer"
+
 check_binary64() {
     name=$1
     shift

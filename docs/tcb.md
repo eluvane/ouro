@@ -611,6 +611,31 @@ termination and provider-internal copies require separate evidence.
 
 ### Native lowering and PE validation
 
+The experimental [Windows kernel target](tooling.md#windows-x64-kernel-image)
+retains source checking, declaration replay and execution erasure. Replay
+compares the extern target. Lowering checks every extern before pruning and
+requires `DriverEntry : RawPtr U8 -> RawPtr U8 -> Runtime I32` before pointer
+types lose their pointees. The user target rejects kernel externs. The kernel
+target accepts only the checked `ouro.memory` catalog, including for unused
+declarations. The emitter validates the erased signatures again.
+
+The [kernel profile](../compiler/native/kernel_profile.ouro) checks all MIR
+functions after typed validation. It permits integers, raw pointers and
+direct noncollecting calls. It rejects data objects, managed operations,
+indirect calls, symbol addresses, division, remainder, explicit traps and
+recursion. The longest call path may consume at most 1024 bytes including
+frame allocations and return addresses. Inline memory operations add no
+callee frame. This budget excludes the caller's existing stack use.
+
+The [kernel emitter](../compiler/native/codegen_kernel.ouro) skips managed
+startup and general optimization. It uses the Win64 argument registers,
+expands the memory operations in place and writes a
+[PE32+ image](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
+Correctness depends on instruction selection, frame and unwind encoding,
+entry selection, relocation and checksum generation. Static inspection
+cannot establish Windows loader acceptance, pointer validity or device
+behavior. See the [caller obligations](design.md#windows-x64-kernel-memory).
+
 The temporary N1 host also checkpoints the managed preparation result and
 lowers raw contracts through the existing Ouro step with per-contract storage.
 It preserves contract order, typed failures, and all scalar fallback inputs;

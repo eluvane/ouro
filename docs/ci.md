@@ -737,6 +737,9 @@ run without a complete allocation uses one C worker.
 The suite checks native binary64 and its DLL ABI, U64 boundaries shared with
 the browser fixture, and partial application in the U64 C runtime. The process
 tests cover parallel execution and U32 success, launch failure and join failure.
+The [kernel artifact test](../scripts/windows_kernel_artifact.py) uses the
+same producer to check [kernel images](tooling.md#windows-x64-kernel-image)
+as data. It requires no WDK or driver installation.
 Each run writes its reports under `_build/ci/windows-targeted/run.*`.
 
 macOS keeps the inherited Python stack when the host CPython build rejects

@@ -1,0 +1,49 @@
+import "codegen.ouro", "codegen_kernel_memory.ouro", "kernel_profile.ouro",
+  "codegen_ops.ouro", "codegen_model.ouro", "mir_model.ouro", "mir.ouro",
+  "errors_model.ouro", "image_types.ouro", "pe.ouro", "pe_model.ouro";
+
+-- Select every instruction in order. Even unused device reads have effects.
+private def kernel_block (program : MirProgram) (slots : List CodegenSlot) (allocation : Nat)
+    (block : MirBlock) : Either NativeCodegenError (List CodegenAtom) :=
+    let (MirBlockDef id instructions term) := block in
+    let body := (fix emit (remaining : List MirInstruction) (site : Nat)
+        : Either NativeCodegenError (List CodegenAtom) := match remaining with
+      | Nil => codegen_terminator program slots allocation id site term
+      | Cons instruction rest => codegen_parts
+          [codegen_instruction program slots id site instruction, emit rest (S site)]
+      end) instructions 0 in
+    mapRight NativeCodegenError (List CodegenAtom) (List CodegenAtom)
+      (Cons CodegenAtom (CodegenMark (CodegenBlockLabel id))) body;
+
+private def kernel_body (program : MirProgram) (table : KernelMemoryTable)
+    (function : MirFunction) (frame : CodegenFrame) : Either NativeCodegenError (List CodegenAtom) :=
+    let (MirFunctionDef _ _ args _ _ entry blocks) := function in
+    let (CodegenFrameOf allocation slots) := frame in
+    let body := codegen_parts
+      [ codegen_spill_args_with (codegen_index_slots slots) allocation args 0
+      , codegen_ready [CodegenJump (CodegenBlockLabel entry)]
+      , codegen_parts (map MirBlock (Either NativeCodegenError (List CodegenAtom))
+          (kernel_block program slots allocation) blocks) ] in
+    match body with
+    | Left error => Left NativeCodegenError (List CodegenAtom) error
+    | Right atoms => kernel_expand_memory table atoms
+    end;
+
+private def kernel_image (entry : Nat) (encoded : CodegenFunctions) : Either NativeCodegenError NativeImage :=
+    let (CodegenFunctionsOf text symbols fixups functions frames) := encoded in
+    let pe := PeProgramParts text [] [] symbols [] fixups functions entry in
+    match pe_write_kernel_image pe with
+    | Left err => Left NativeCodegenError NativeImage (NativePeError err)
+    | Right image => Right NativeCodegenError NativeImage (NativeImageOf image frames)
+    end;
+
+def codegen_kernel_program (limits : MirLimits) (program : MirProgram) : Either NativeCodegenError NativeImage :=
+    let (MirProgramDef functions _ libraries entry) := program in
+    let? (Left, Right) : Either NativeCodegenError NativeImage do
+      let _checked : MirCheckedProgram := (mapLeft MirError MirCheckedProgram NativeCodegenError NativeMirError
+        (mir_kernel_validate limits program))?;
+      let table : KernelMemoryTable := (kernel_memory_table libraries)?;
+      let _profile : Unit := (kernel_check_program program)?;
+      let encoded : CodegenFunctions := (codegen_functions_with (kernel_body program table) functions 0)?;
+      (kernel_image entry encoded)?
+    end;

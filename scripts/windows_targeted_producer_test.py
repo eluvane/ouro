@@ -125,6 +125,13 @@ class ProducerRoutingTests(unittest.TestCase):
         self.assertLess(build, serial)
         self.assertLess(serial, runtime)
 
+    def test_kernel_images_are_inspected_with_the_windows_producer(self):
+        shell = (producer.ROOT / "scripts/windows_targeted.sh").read_text(encoding="utf-8")
+        self.assertIn('"$PYTHON" scripts/windows_kernel_artifact.py --producer "$producer"', shell)
+        for path in ("scripts/windows_kernel_artifact.py", "tests/native_kernel/entry.ouro"):
+            with self.subTest(path=path):
+                self.assertTrue(ci_gate.hosted_pr_selection([path]).windows)
+
     def test_producer_sources_select_windows_without_expanding_other_paths(self):
         for path in ("scripts/windows_targeted_producer.py", "scripts/windows_targeted_producer_test.py"):
             with self.subTest(path=path):

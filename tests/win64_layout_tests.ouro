@@ -1,5 +1,5 @@
 -- @entry main
-import "../runtime/platform/windows_file_layout.ouro", "../std/test.ouro";
+import "../runtime/platform/windows_file_layout.ouro", "../runtime/platform/windows_kernel_layout.ouro", "../std/test.ouro";
 
 private def layout_test_schema : Either Win64LayoutError Win64Layout :=
     let word := win64_scalar_layout Win64U32 in
@@ -37,6 +37,41 @@ private def layout_test_metadata_operands : Bool :=
           usize_equal (win64_offset attributes) (usize_literal win64_file_metadata_attributes_offset) &&
           win64_layout_is_scalar Win64U32 (win64_member_layout attributes)
       end end;
+
+private def layout_test_kernel_record (schema : Either Win64LayoutError Win64Layout)
+    (fields : Win64Location -> Bool) : Bool :=
+    match schema with
+    | Left _ => False
+    | Right layout => usize_equal (win64_layout_size layout) (usize_literal 16) &&
+        usize_equal (win64_layout_alignment layout) (usize_literal 8) && fields (win64_root layout) end;
+
+private def layout_test_kernel_scalar (root : Win64Location) (index : Nat) (offset : USize) (kind : Win64Scalar) : Bool :=
+    match win64_field root index with
+    | Left _ => False
+    | Right field => usize_equal (win64_offset field) offset &&
+        win64_layout_is_scalar kind (win64_member_layout field) end;
+
+private def layout_test_unicode_string : Bool :=
+    layout_test_kernel_record windows_kernel_unicode_string_layout (fun (root : Win64Location) =>
+      layout_test_kernel_scalar root 0 (usize_literal 0) Win64U16 &&
+      layout_test_kernel_scalar root 1 (usize_literal 2) Win64U16 &&
+      layout_test_kernel_scalar root 2 (usize_literal 8) Win64Pointer);
+
+private def layout_test_list_entry : Bool :=
+    layout_test_kernel_record windows_kernel_list_entry_layout (fun (root : Win64Location) =>
+      layout_test_kernel_scalar root 0 (usize_literal 0) Win64Pointer &&
+      layout_test_kernel_scalar root 1 (usize_literal 8) Win64Pointer);
+
+private def layout_test_io_status_block : Bool :=
+    layout_test_kernel_record windows_kernel_io_status_block_layout (fun (root : Win64Location) =>
+      match win64_field root 0 with
+      | Left _ => False
+      | Right storage => let slot := win64_member_layout storage in
+          usize_equal (win64_offset storage) (usize_literal 0) &&
+          usize_equal (win64_layout_size slot) (usize_literal 8) &&
+          usize_equal (win64_layout_alignment slot) (usize_literal 8) &&
+          layout_test_offset (win64_element storage (usize_literal 0)) (usize_literal 0) &&
+          layout_test_kernel_scalar root 1 (usize_literal 8) Win64USize end);
 
 private def layout_test_padding (schema : Win64Layout) : Bool :=
     let root := win64_root schema in
@@ -165,6 +200,9 @@ def main : IO Unit := match layout_test_schema with
                          test_run (append Test [
                            assert_true "scalar sizes and natural alignments" layout_test_scalars,
                            assert_true "Win32 metadata buffer size and attribute load agree with MIR" layout_test_metadata_operands,
+                           assert_true "UNICODE_STRING size, alignment and fields" layout_test_unicode_string,
+                           assert_true "LIST_ENTRY size, alignment and fields" layout_test_list_entry,
+                           assert_true "IO_STATUS_BLOCK union storage and Information" layout_test_io_status_block,
                            assert_true "C field offsets, size, alignment and tail padding" (layout_test_padding schema),
                            assert_true "nested record offsets and array strides" (layout_test_nested schema),
                            assert_true "overflow in field placement, stride and final padding" layout_test_overflow,

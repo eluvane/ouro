@@ -163,7 +163,12 @@ inductive X64Instruction : Type :=
   | X64I32ToFloat : X64Width -> X64XmmRegister -> X64Register -> X64Instruction
   | X64Pand : X64XmmRegister -> X64XmmRegister -> X64Instruction
   | X64Por : X64XmmRegister -> X64XmmRegister -> X64Instruction
-  | X64Pcmpeqd : X64XmmRegister -> X64XmmRegister -> X64Instruction;
+  | X64Pcmpeqd : X64XmmRegister -> X64XmmRegister -> X64Instruction
+  -- XADD returns the old memory value in the source register.
+  | X64LockXadd : X64Width -> X64Address -> X64Register -> X64Instruction
+  -- CMPXCHG compares EAX/RAX with memory. On mismatch it loads the old value into EAX/RAX.
+  | X64LockCmpxchg : X64Width -> X64Address -> X64Register -> X64Instruction
+  | X64Mfence : X64Instruction;
 
 inductive X64EncodeError : Type :=
   | X64ByteOutOfRange : Nat -> X64EncodeError
@@ -447,6 +452,11 @@ def x64_encode (instruction : X64Instruction) : Either X64EncodeError (List Nat)
       | X64Bits32 => Right X64EncodeError (List Nat) (x64_sse_register_bytes 46 left right)
       | X64Bits64 => x64_sse_registers 102 46 left right end
     | X64I32ToFloat width dest source => x64_sse_modrm X64Bits32 (x64_float_prefix width) 42 dest (X64RegisterOperand source)
+    | X64LockXadd width address source => mapRight X64EncodeError (List Nat) (List Nat) (Cons Nat 240)
+        (x64_register_instruction width [15, 193] source (X64MemoryOperand address))
+    | X64LockCmpxchg width address source => mapRight X64EncodeError (List Nat) (List Nat) (Cons Nat 240)
+        (x64_register_instruction width [15, 177] source (X64MemoryOperand address))
+    | X64Mfence => Right X64EncodeError (List Nat) ([15, 174, 240] : List Nat)
     end;
 
 -- Encoding a block fails as a whole; callers never receive a successful prefix
