@@ -196,7 +196,10 @@ class HostedResultTests(unittest.TestCase):
         root = self.directory / "parity"
         scripts = root / "scripts"
         scripts.mkdir(parents=True)
-        shutil.copyfile(ci_gate.ROOT / "scripts/parity_suite.sh", scripts / "parity_suite.sh")
+        source = ci_gate.ROOT / "scripts"
+        shutil.copytree(source / "ourosmith", scripts / "ourosmith", ignore=shutil.ignore_patterns("__pycache__"))
+        for name in ("parity_suite.sh", "local_scheduler.py", "memory_watch.py", "repo_support.py"):
+            shutil.copyfile(source / name, scripts / name)
         (scripts / "python.sh").write_bytes(b': "${PYTHON:?}"\n')
         (scripts / "anvil.py").write_text("", encoding="utf-8")
         (scripts / "ouro1.sh").write_bytes(wrapper)
@@ -244,6 +247,8 @@ class HostedResultTests(unittest.TestCase):
     def test_full_parity_preserves_unit_arguments_and_rejects_bad_collections(self):
         root = self.parity_checkout(
             b'case "$1" in check) echo CHECK_OK;; collect) cat "$2.units" || exit 1; '
+            b'if [ "$2" = samples/examples/nat.ouro ] && [ -f "$2.args" ]; then '
+            b'cp _build/stage_loop/ouro1_stage2 _build/stage_loop/ouro1_stage3 || exit 1; fi; '
             b'if [ -f "$2.fail" ]; then exit 7; fi;; *) exit 2;; esac\n',
             b'source=$2; shift 3; for arg do printf "%s\\n" "$arg"; done >>"$source.args"\necho CHECK_OK\n',
         )
@@ -264,8 +269,15 @@ class HostedResultTests(unittest.TestCase):
         (root / (failed + ".fail")).touch()
         stage = root / "_build/stage_loop"
         stage.mkdir()
-        (stage / "result.json").write_bytes(b'{"pass":true,"frontend_eq":true,"backend_eq":true}')
-        shutil.copy(root / "_build/c/ouro1", stage / "ouro1_stage2")
+        selected = stage / "ouro1_stage3"
+        shutil.copy(root / "_build/c/ouro1", selected)
+        (stage / "result.json").write_text(json.dumps({
+            "gate": "stage_loop", "pass": True, "fixpoint": True, "frontend_eq": True, "backend_eq": True,
+            "stages": 3, "artifacts": {"binary_sha256": sha256_bytes(selected.read_bytes())},
+        }), encoding="utf-8")
+        other = stage / "ouro1_stage2"
+        other.write_bytes(b'#!/bin/sh\ntouch wrong-stage-ran\nexit 9\n')
+        other.chmod(0o755)
         result = self.run_parity(root)
         self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
         self.assertEqual(json.loads((root / "_build/parity/result.json").read_bytes()),
@@ -277,6 +289,16 @@ class HostedResultTests(unittest.TestCase):
         expected = [arg for path in [*deps, nat] for arg in ("--unit", path)]
         for path, args in [(nat, expected * 3), (plain, []), (effect, ["--unit", effect])]:
             self.assertEqual((root / (path + ".args")).read_text(encoding="utf-8").splitlines(), args)
+        self.assertEqual(selected.read_bytes(), other.read_bytes())
+        self.assertFalse((root / "wrong-stage-ran").exists())
+
+        result = self.run_parity(root)
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        self.assertIn(b"stage-fixpoint-proof", result.stderr)
+        self.assertEqual(json.loads((root / "_build/parity/result.json").read_bytes()),
+                         {"pass": False, "rows": 7, "fail": 4})
+        self.assertFalse((root / "wrong-stage-ran").exists())
+        self.assertFalse(list((root / "_build/parity").glob("stage.*")))
 
     def test_quality_commands_match_all_planned_sources_and_families(self):
         cases = {

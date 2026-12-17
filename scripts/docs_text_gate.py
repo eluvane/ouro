@@ -250,9 +250,9 @@ def _link_issues(root: Path, source: str, lines: list[str]) -> Iterable[str]:
 
 
 def _markdown_paths(root: Path) -> Iterable[str]:
-    paths = _git(root, "ls-files", "-z", "--", "*.md").decode("utf-8").split("\x00")
+    paths = _git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.md")
     return (
-        path for path in dict.fromkeys(paths)
+        path for path in sorted(set(paths.decode("utf-8").split("\x00")))
         if path and not path.startswith(("docs/api/", "_build/", "_cache/", "_opam/", "_tools/"))
         and "/node_modules/" not in path
     )

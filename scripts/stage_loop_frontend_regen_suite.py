@@ -719,8 +719,10 @@ def test_stage_loop_seed_staging(tmp: Path) -> None:
             dest.unlink()
 
         builder.reset_mock()
+        stage_loop.write_json_atomic(cfg.result, {**first, "promoted": True})
         assert stage_loop.run_loop(cfg) == 0
         assert stage_loop.load_json(cfg.result)["fast_path"] is True
+        assert "promoted" not in stage_loop.load_json(cfg.result)
         builder.assert_not_called()
         assert all(not dest.exists() and not dest.is_symlink() for dest in staged), staged
 

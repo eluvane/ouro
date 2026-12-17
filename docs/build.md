@@ -872,16 +872,17 @@ Run `build` first to verify or refresh the seed after changing inputs.
 By default the loop generates up to three stages and stops at the first
 fixpoint.
 
-The loop writes `stage_loop/result.json` under the configured build directory.
-If the checkout has a sibling `public/` directory, the loop also writes
-`../public/bootstrap-status.json` **outside the checkout**. Otherwise it writes
-`stage_loop/bootstrap-status.json` in the build directory.
+The loop writes `stage_loop/result.json` and `stage_loop/bootstrap-status.json`
+under the configured build directory. A sibling `public/` directory no longer
+triggers publication. If you publish the status, copy it separately after
+verifying the run. Use separate build directories for concurrent runs.
 
 ```sh
 sh scripts/stage_loop.sh
 ```
 
-Check the exit status first. On success, `result.json` records `pass`,
+Check the exit status first. Before preparing the seed, the loop marks the
+current run as pending with `pass: false`. On success, `result.json` records `pass`,
 `fixpoint`, `frontend_eq` and `backend_eq` as `true`. A true `fast_path` means
 the loop reused an earlier fixpoint. Otherwise, check each entry's `reused`
 field in `stage_reports`. Before reporting a cache hit, the loop checks

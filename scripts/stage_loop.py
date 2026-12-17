@@ -111,9 +111,6 @@ def build_config(args: argparse.Namespace) -> StageConfig:
     env = OB.configured_env(ob_cfg)
     build_dir = ob_cfg.path("build_dir")
     work = build_dir / "stage_loop"
-    status_pub = ROOT.parent / "public/bootstrap-status.json"
-    if not (ROOT.parent / "public").is_dir():
-        status_pub = work / "bootstrap-status.json"
     return StageConfig(
         promote=bool(args.promote),
         max_stages=int(os.environ.get("OURO_STAGE_MAX", "3")),
@@ -126,7 +123,7 @@ def build_config(args: argparse.Namespace) -> StageConfig:
         cache_enabled=ob_cfg.get_bool("cache_enabled"),
         work=work,
         result=work / "result.json",
-        status_pub=status_pub,
+        status_pub=work / "bootstrap-status.json",
         env=env,
         build_cfg=ob_cfg,
     )
@@ -190,7 +187,11 @@ def load_json(path: Path) -> Optional[object]:
 
 
 def write_status(cfg: StageConfig, data: dict) -> None:
-    write_json_atomic(cfg.result, data, cfg.status_pub)
+    # Invalidate the authoritative result first and publish success last.
+    if data["pass"]:
+        write_json_atomic(cfg.status_pub, data, cfg.result)
+    else:
+        write_json_atomic(cfg.result, data, cfg.status_pub)
     print(f"STAGE_LOOP: wrote {cfg.result}")
 
 
@@ -268,10 +269,9 @@ def write_stage_stamp(stamp: Path, *, signature: str, stage: int, prev_sha: str,
     write_json_atomic(stamp, data)
 
 
-def maybe_fast_path(cfg: StageConfig, signature: str, seed_sha: str, started: float) -> bool:
+def maybe_fast_path(cfg: StageConfig, signature: str, seed_sha: str, started: float, data: object) -> bool:
     if not cfg.cache_enabled or cfg.promote or os.environ.get("OURO_STAGE_FAST_PATH", "1") in {"0", "false", "no", "disabled"}:
         return False
-    data = load_json(cfg.result)
     if (not isinstance(data, dict) or data.get("gate") != "stage_loop" or data.get("input_signature") != signature
             or any(data.get(key) is not True for key in ("pass", "fixpoint", "backend_eq", "frontend_eq"))):
         return False
@@ -296,6 +296,7 @@ def maybe_fast_path(cfg: StageConfig, signature: str, seed_sha: str, started: fl
                 for key in ("backend", "frontend"))):
         return False
     out = dict(data)
+    out.pop("promoted", None)
     out["fast_path"] = True
     out["elapsed_s"] = round(now() - started, 6)
     out["cache"] = "stage-loop-input-hit"
@@ -771,11 +772,17 @@ def run_loop(cfg: StageConfig) -> int:
 def _run_loop(cfg: StageConfig, *, reuse_static: bool) -> int:
     started = now()
     cfg.work.mkdir(parents=True, exist_ok=True)
-    seed = ensure_seed(cfg)
-    signature, sig_meta = stage_signature(cfg, seed)
+    previous_result = load_json(cfg.result) if cfg.cache_enabled and not cfg.promote else None
+    write_status(cfg, {"gate": "stage_loop", "pass": False, "pending": "preparation"})
+    try:
+        seed = ensure_seed(cfg)
+        signature, sig_meta = stage_signature(cfg, seed)
+    except (*STAGE_OP_ERRORS, SystemExit) as exc:
+        return fail_stage(cfg, started=started, signature="", stage=0, failed_at="preparation",
+                          message=f"STAGE_LOOP: FAIL preparation: {exc}")
     print(f"=== stage_loop max={cfg.max_stages} fuel={cfg.fuel} signature={signature[:16]} ===")
     seed_sha = sig_meta["digests"]["seed_binary"]["sha256"]
-    if maybe_fast_path(cfg, signature, seed_sha, started):
+    if maybe_fast_path(cfg, signature, seed_sha, started, previous_result):
         return 0
 
     stage0 = cfg.work / "ouro1_stage0"
@@ -939,11 +946,11 @@ def _run_loop(cfg: StageConfig, *, reuse_static: bool) -> int:
             return 1
         data["promoted"] = True
         data["elapsed_s"] = round(now() - started, 6)
+    write_status(cfg, data)
     if pass_gate:
         print(f"STAGE_LOOP: PASS fixpoint at stage{last} (frontend and backend match the preceding stage)")
     else:
         print(f"STAGE_LOOP: FAIL no fixpoint after {last} stages backend_eq={int(be_eq)} frontend_eq={int(fe_eq)}")
-    write_status(cfg, data)
     return 0 if pass_gate else 1
 
 

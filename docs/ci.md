@@ -2115,12 +2115,12 @@ they are very conservative.
 
 ## Documentation and repository checks
 
-`docs-text` reads maintained Markdown paths from the Git index and checks
-their working-tree contents. A tracked file missing from disk stops the
-check. Compare `git status --short` with the intended file set before
-diagnosing a missing page.
+`docs-text` checks the working-tree contents of tracked and non-ignored
+untracked Markdown files. New pages need no staging. A tracked file missing
+from disk stops the check. Generated API pages have a
+[separate check](build.md#regenerate-the-api-reference).
 
-The check covers local link paths, referenced repository paths, required
+The check covers inline links, link reference definitions, repository paths, required
 pages and index links, public wording, active syntax and the synchronized
 README example. Check heading fragments separately. See
 [affected PR checks](#affected-pr-checks) for path selection.
@@ -2134,8 +2134,15 @@ defines the evidence each wrapper requires.
 The Ouro-native repository `docs` profile checks canonical docs, the docs
 index, relative link paths, documented repository paths, README example drift,
 active syntax docs, manifest prefixes, sample companion pairs, and generated
-API presence. The gate reports Markdown inventory counts. When it can count
-the files at the base ref, it fails if the current count exceeds that baseline.
+API presence. Both checks resolve local link reference definitions relative
+to the page that defines them.
+
+The native gate fails if the Markdown file count grows relative to the base.
+Set `OURO_REPO_GATE_BASE_REF` to select a local Git revision. An unreadable
+explicit base fails the check. Otherwise the gate tries `origin/<branch>`
+and `<branch>` for `GITHUB_BASE_REF`, or `HEAD` when no branch is supplied.
+Without an available automatic base, including in a source export, the report
+records `base_markdown` as `null` and the count comparison remains unverified.
 `scripts/docs_examples_gate.py` preserves the legacy report kind and path while
 delegating to this profile.
 

@@ -124,6 +124,27 @@ private def repo_markdown_snapshot_issues : IO Test :=
              (str_unlines (map GateIssue String issue_line expected)))
        end;
 
+private def repo_markdown_reference_links : IO Test :=
+    do let! issues := markdown_lines_link_issues "." "docs/ci.md"
+         [ "[root]: ../README.md"
+         , "   [guide]:\t<tooling.md#usage> \"command reference\""
+         , "[external]: https://example.invalid/path 'website'"
+         , "[section]: #local (Current page)"
+         , "paragraph [example]: missing-prose.md"
+         , "    [sample]: missing-code.md"
+         , "[unused]: missing-reference.md"
+         , "[boundary]: <../../outside> (outside the checkout)"
+         , "[^note]: see [missing](missing-inline.md)"
+         , "[incomplete]: <tooling.md"
+         , "[title]: tooling.md unquoted title"
+         ] [gate_issue "existing issue" "docs/ci.md"];
+       io_pure Test (assert_eq "Markdown reference definitions check targets relative to the document"
+         (repo_recursion_reasons issues)
+         (str_join "\n" ["existing issue", "broken Markdown link: missing-reference.md",
+           "relative Markdown link escapes repository: ../../outside", "broken Markdown link: missing-inline.md",
+           "unrecognized Markdown link destination: <tooling.md",
+           "unrecognized Markdown link destination: tooling.md unquoted title"]));
+
 def repo_recursion_pure_tests : List Test :=
     let parsed : WorkflowDoc := workflow_parse "sample.yml"
       "name: first\njobs:\n  build:\n    name: second\n" in
@@ -136,7 +157,19 @@ def repo_recursion_pure_tests : List Test :=
     let action_yml : String := str_concat action "/action.yml" in
     let references : List (Pair String String) := [MkPair String String "ouro-pr.yml" action] in
     let absent : String := "local action must resolve to one checked manifest: .github/actions/prepare-tools" in
+    let inventory := fun (base : String) (count : Maybe Nat) =>
+      parity_markdown_inventory_result ["README.md"] (MkPair String (Maybe Nat) base count) in
     [ repo_release_step_policy, repo_attestation_step_policy, repo_async_step_policy
+    , assert_true "Markdown inventory accepts an export without a base"
+        (check_pass (inventory "" (Nothing Nat)))
+    , assert_eq "an unreadable explicit Markdown base identifies the failed revision"
+        (str_unlines (map GateIssue String issue_line (check_issues (inventory "missing-rev" (Nothing Nat)))))
+        (str_unlines ["REPO_GATE_ISSUE cannot read requested Markdown inventory base missing-rev"])
+    , assert_true "base and current Markdown counts exclude the same generated and vendor paths"
+        (eq_nat (parity_count_markdown_lines ["README.md", "docs/api/ref.md", "_build/report.md",
+          "site/node_modules/lib/README.md", "other.txt"]) 2)
+    , assert_true "unchanged Markdown inventory passes" (check_pass (inventory "HEAD" (Just Nat 1)))
+    , assert_true "Markdown inventory growth fails" (notb (check_pass (inventory "HEAD" (Just Nat 0))))
     , assert_eq "workflow inventory includes every YAML name in the workflow directory"
         (str_join "," (filter String workflow_path_keep
           [".github/workflows/quality-bootstrap.yml", ".github/workflows/check.yaml",
@@ -204,9 +237,11 @@ def main : IO Unit :=
        let! escape := markdown_line_link_issues "." "docs/ci.md" "[escape](../../outside)" [];
        let! unreadable := repo_workflow_read_error;
        let! snapshot := repo_markdown_snapshot_issues;
+       let! references := repo_markdown_reference_links;
        test_run (append Test repo_recursion_pure_tests
          [ unreadable
          , snapshot
+         , references
          , assert_true("empty Markdown line remains clean", nullb GateIssue empty)
          , assert_true("external and anchor links remain clean", nullb GateIssue external)
          , assert_true("multiple existing local links remain clean", nullb GateIssue local)

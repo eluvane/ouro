@@ -220,27 +220,28 @@ done
 "$PYTHON" scripts/anvil.py replay --layer surface --seed 1 \
 	--case surface-1-compiler_parity --out "$OUT/smith"
 
-STAGE_BIN=""
-# Only compare a stage binary that is a recorded FE+BE fixpoint.
-# A linked stage1 whose regenerated FE does not parse is not parity evidence.
 if [ -f "$ROOT/_build/stage_loop/result.json" ]; then
-	if "$PYTHON" - <<'PY'
-import json, sys
-p = json.load(open("_build/stage_loop/result.json"))
-sys.exit(0 if p.get("pass") and p.get("frontend_eq") and p.get("backend_eq") else 1)
-PY
-	then
-		if [ -x "$ROOT/_build/stage_loop/ouro1_stage2" ]; then
-			STAGE_BIN="$ROOT/_build/stage_loop/ouro1_stage2"
-		elif [ -x "$ROOT/_build/stage_loop/ouro1_stage1" ]; then
-			STAGE_BIN="$ROOT/_build/stage_loop/ouro1_stage1"
-		fi
-	fi
-fi
-if [ -n "$STAGE_BIN" ]; then
+	stage_dir=$(mktemp -d "$OUT/stage.XXXXXX")
+	STAGE_BIN="$stage_dir/ouro1"
+	trap 'rm -f "$STAGE_BIN"; rmdir "$stage_dir"' EXIT
 	f=samples/examples/nat.ouro
 	id=stage_vs_seed_nat
-	if run_direct "$f" "$OUT/seed_$id.txt" "$OUT/stage_$id.txt"; then
+	if ! stage_error=$("$PYTHON" - "$STAGE_BIN" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "scripts")
+from ourosmith.surface.parity import verified_stage
+
+try:
+    verified_stage(snapshot=Path(sys.argv[1]))
+except (OSError, ValueError) as error:
+    print(error)
+    sys.exit(1)
+PY
+	); then
+		direct_error="stage fixpoint: $stage_error"
+		direct_failure "stage-vs-seed:$f"
+	elif run_direct "$f" "$OUT/seed_$id.txt" "$OUT/stage_$id.txt"; then
 		cmp_pair "stage-vs-seed:$f" "$OUT/seed_$id.txt" "$OUT/stage_$id.txt"
 	else
 		direct_failure "stage-vs-seed:$f"

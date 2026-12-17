@@ -286,7 +286,7 @@ class PreparedToolTests(unittest.TestCase):
         rebuild = self.enterContext(patch.object(anvil, "prepare_tools", side_effect=AssertionError("unexpected rebuild")))
         stage = self.root / "_build/stage_loop"
         stage.mkdir()
-        record = {"stages": 2, "pass": True, "frontend_eq": True, "backend_eq": True,
+        record = {"stages": 2, "gate": "stage_loop", "pass": True, "fixpoint": True, "frontend_eq": True, "backend_eq": True,
                   "artifacts": {"binary_sha256": self.identity["binary_sha256"]}}
         (stage / "ouro1_stage2").write_bytes(self.compiler.read_bytes())
         proof = stage / "result.json"

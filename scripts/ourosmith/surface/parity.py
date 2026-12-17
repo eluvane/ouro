@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import shutil
+import tempfile
 
 from local_scheduler import Task, run_tasks
 from ourosmith import ROOT
@@ -60,34 +63,55 @@ def inputs(seed):
         yield case
 
 
-def _require_stage(condition, prop, expected, actual):
-    if not condition:
-        raise ValueError(f"{prop}: expected {expected}, got {actual}")
+class StageBinaryMismatch(ValueError):
+    """The recorded stage binary is missing or differs from its proof."""
 
 
-def verified_stage(require=_require_stage):
-    directory = ROOT / "_build/stage_loop"
+def stage_proof_exists(root):
+    try:
+        (root / "_build/stage_loop/result.json").lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def verified_stage(require=None, *, root=None, snapshot=None):
+    """Return the source path and digest for reports. Execute the snapshot when supplied."""
+    def check(condition, expected, actual, error=ValueError):
+        if require is not None:
+            require(condition, "stage-fixpoint-proof", expected, actual)
+        if not condition:
+            raise error(f"stage-fixpoint-proof: expected {expected}, got {actual}")
+
+    directory = (ROOT if root is None else root) / "_build/stage_loop"
     proof = directory / "result.json"
     record = json.loads(proof.read_text(encoding="utf-8"))
     number = record.get("stages") if isinstance(record, dict) else None
-    require(type(number) is int and 1 <= number <= 32, "stage-fixpoint-proof", "valid recorded stage number", number)
+    check(type(number) is int and 2 <= number <= 32 and record.get("gate") == "stage_loop"
+          and all(record.get(key) is True for key in ("pass", "fixpoint", "frontend_eq", "backend_eq"))
+          and isinstance(record.get("artifacts"), dict), "valid recorded FE+BE fixpoint", str(proof))
     path = directory / f"ouro1_stage{number}"
-    artifacts = record.get("artifacts")
-    valid = (all(record.get(key) is True for key in ("pass", "frontend_eq", "backend_eq"))
-             and isinstance(artifacts, dict) and path.is_file() and sha256_file(path) == artifacts.get("binary_sha256"))
-    require(valid, "stage-fixpoint-proof", "binary matches recorded FE+BE fixpoint", str(path))
-    return path, artifacts["binary_sha256"]
+    digest = record["artifacts"].get("binary_sha256")
+    valid = path.is_file() and path.resolve().is_relative_to(directory)
+    if valid:
+        image = shutil.copy(path, snapshot) if snapshot is not None else path
+        valid = sha256_file(image) == digest
+    check(valid, "binary matches recorded FE+BE fixpoint", str(path), StageBinaryMismatch)
+    return path, digest
 
 
-def stage(run):
-    if not (ROOT / "_build/stage_loop/result.json").is_file():
-        run.report.sections["stage_parity"] = {"status": "unavailable", "reason": "no recorded stage fixpoint"}
-        run.require(run.report.profile != "nightly", "stage-fixpoint-required", "recorded nightly fixpoint", "unavailable")
-        return None
-    path, digest = verified_stage(run.require)
+def stage(run, snapshot=None):
+    try:
+        if not stage_proof_exists(ROOT):
+            run.report.sections["stage_parity"] = {"status": "unavailable", "reason": "no recorded stage fixpoint"}
+            run.require(run.report.profile != "nightly", "stage-fixpoint-required", "recorded nightly fixpoint", "unavailable")
+            return None
+        path, digest = verified_stage(run.require, snapshot=snapshot)
+    except (ValueError, OSError) as exc:
+        raise StepFailure("stage-fixpoint-proof", "readable stage result and binary", str(exc)) from exc
     run.report.sections["stage_parity"] = {"status": "exercised", "binary": path.relative_to(ROOT).as_posix(),
                                           "sha256": digest}
-    return path
+    return path if snapshot is None else snapshot
 
 
 def _eval_environment(run, shell_path, *, jobs=None):
@@ -125,9 +149,14 @@ def eval_pair(run, directory, wrapper, path, first):
 def run_checks(run, directory, saved=None):
     cases = saved["cases"] if saved is not None else list(inputs(run.seed))
     run.input = {"recipe": "compiler_parity", "cases": cases}
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        _check_cases(run, directory, cases, stage(run, Path(work) / "ouro1"))
+
+
+def _check_cases(run, directory, cases, staged):
     sh = shell()
     wrapper = [sh, run.overrides.get("ouro-wrapper", ROOT / "scripts/ouro1.sh")]
-    staged = stage(run)
     for case in cases:
         work = directory / case["name"]
         work.mkdir(parents=True, exist_ok=True)

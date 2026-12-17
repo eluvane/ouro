@@ -62,6 +62,35 @@ def provenance_problems(provenance, current, *, surface, native_drivers=None, su
     return problems
 
 
+def stage_parity_problem(stage, profile, root):
+    from ourosmith.surface.parity import StageBinaryMismatch, stage_proof_exists, verified_stage
+
+    missing = "stage parity or fixpoint proof is missing"
+    status = stage.get("status")
+    name = stage.get("binary")
+    reported_digest = stage.get("sha256")
+    try:
+        if status == "unavailable" and profile == "pr" and not stage_proof_exists(root):
+            return None
+        if status != "exercised":
+            return missing
+        path, digest = verified_stage(root=root)
+        if (name, reported_digest) == (path.relative_to(root).as_posix(), digest):
+            return None
+    except StageBinaryMismatch:
+        pass
+    except (OSError, ValueError):
+        return missing
+    if isinstance(name, str) and reported_digest:
+        try:
+            path = root / name
+            if path.resolve().is_relative_to(root / "_build/stage_loop") and path.is_file():
+                return "stage parity binary differs from the recorded fixpoint"
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return "stage parity binary is invalid"
+
+
 def profile_problems(report, profile, current, *, root=None):
     from ourosmith.core.run import CONTROLS, FORMS, NEGATIVES, OPERATIONS, RELATIONS, definition_count
     from ourosmith.corpus import CORPUS_DIR, RETAINED_LAWS, RETAINED_REJECTIONS, check_case, load_cases
@@ -104,19 +133,9 @@ def profile_problems(report, profile, current, *, root=None):
 
         surface_cases = layers.get("surface", {}).get("coverage", {}).get("seed_cases")
         problems.extend(seed_case_problems(profile, seeds, surface_cases))
-        stage = sections.get("stage_parity", {})
-        proof = read(root / "_build/stage_loop/result.json")
-        if stage.get("status") == "unavailable" and profile == "pr" and not proof:
-            pass
-        elif stage.get("status") != "exercised" or not all(proof.get(key) is True for key in ("pass", "frontend_eq", "backend_eq")):
-            problems.append("stage parity or fixpoint proof is missing")
-        else:
-            path = root / stage.get("binary", "")
-            digest = stage.get("sha256")
-            if not path.resolve().is_relative_to(root / "_build/stage_loop") or not path.is_file() or not digest:
-                problems.append("stage parity binary is invalid")
-            elif binary_state([path], root=root) != {stage["binary"]: digest} or digest != proof.get("artifacts", {}).get("binary_sha256"):
-                problems.append("stage parity binary differs from the recorded fixpoint")
+        problem = stage_parity_problem(sections.get("stage_parity", {}), profile, root)
+        if problem:
+            problems.append(problem)
     required = {"kernel"} if profile == "kernel" else {"kernel", "surface"}
     if set(layers) != required | {"kernel-corpus"}:
         problems.append("required layers or persistent kernel corpus are missing")

@@ -38,8 +38,9 @@ python3 scripts/anvil.py --profile pr --out _build/smith/pr
 
 For `nightly`, first complete the
 [stage loop](build.md#generated-artifacts-and-stage-loop). The parity
-recipe looks for `_build/stage_loop/result.json` and verifies the recorded
-stage binary in that directory. A missing fixpoint fails `nightly`.
+recipe and the full parity suite read `_build/stage_loop/result.json`.
+Each copies the recorded final stage, verifies the copy's SHA-256 against
+the fixpoint report and runs that copy. A missing fixpoint fails `nightly`.
 The PR profile records an absent fixpoint as unavailable. Both profiles
 reject an invalid recorded fixpoint.
 
