@@ -87,6 +87,11 @@ The package and its tests use checkout-relative imports.
    `ouro.bio.counts.v1`, `role` set to `counts`, `samples` or `aliases`,
    `bytes` in decimal and `sha256` in lowercase hex. Reject duplicate fields.
    The parser consumes the same bytes that the digest covers.
+   The [block compressor](../../packages/bio/sci/digest.ouro) uses U32
+   operations and the SHA-256 constants and length encoding from
+   [std/crypto](../../std/crypto.ouro). The snapshot tests compare it
+   with the standard stream on a split binary input and check digests
+   on both sides of the padding and block boundaries.
 4. **CON-BIO-04** defines the [table syntax](../../packages/bio/sci/table.ouro)
    and [schemas](../../packages/bio/bio/parse.ouro). Use UTF-8 and consistent
    LF or CRLF. The final newline is optional. Reject a BOM, NUL, bare CR,
@@ -124,22 +129,33 @@ require a prepared compiler and collector. Each positive client must pass
 and its negative partner must fail in the expected phase.
 
 ```sh
-sh scripts/ouro1.sh test packages/bio/tests/contracts_test.ouro
+sh scripts/ouro1.sh build packages/bio/tests/contracts_test.ouro --backend native --out _build/bio/contracts.exe
+_build/bio/contracts.exe
 python -B packages/bio/tests/contracts/02/visibility.py
-python -B packages/bio/tests/contracts/01/examples.py --suite-log _build/samples.log
+python -B packages/bio/tests/contracts/01/examples.py --run-local
 ```
 
-Supply the complete stdout of the [sample suite](#run-the-suite) as
-`_build/samples.log`. Without it the baseline checks the registry, golden
-digests and three shell fixture modes, reports the 18 cases as unrun and
-exits with status 2. The fixture accepts missing paths in validation mode.
+The local baseline checks six modules, ten type errors and two programs.
+It builds the programs with one worker, runs them in a temporary directory
+and compares stdout with the tracked golden files. Set `--compiler` and
+`--collector` to select prepared tools. The default limits of 2,048 MiB
+and 300 seconds apply to each tool invocation, including the combined
+build of both programs. Override them with `--memory-mib` and `--timeout`.
+
+To check an existing [sample suite](#run-the-suite) run, replace
+`--run-local` with `--suite-log PATH` and supply the complete stdout log.
+With neither option the script checks only the registry, golden digests
+and three shell fixture modes. It reports the 18 cases as unrun and exits
+with status 2. The fixture accepts missing paths in validation mode.
 
 For the full reference, place `pasilla_gene_counts.tsv` and
 `pasilla_sample_annotation.csv` from the revision linked in the manifest
 in `_build/bio/pasilla/`. The [Python reference](../../packages/bio/tests/contracts/01/reference.py)
 checks the input pins, a same-size mutation, all 5,040 permutations of a
 control row, seven totals and three output digests. Pass `--compare DIR`
-to check an existing set of tables byte for byte. Run the independent
+to check an existing set of tables byte for byte. With pandas installed,
+add `--pandas` to compare a second parser, the order checks, per-sample
+summaries and the bytes of all three tables. Run the independent
 [Ouro verifier](../../packages/bio/tests/contracts/05/pasilla.ouro) on
 native Windows x86-64 with the bounded file reader.
 
@@ -151,5 +167,63 @@ _build/bio/pasilla.exe
 
 The pinned matrix has 14,599 rows and seven samples. It requires the map
 and permission to reorder by `[4, 5, 6, 0, 1, 2, 3]`. The verifier checks
-both rejection paths and all three output pins. A successful reference
-calculation alone does not establish that the Ouro verifier passed.
+both rejection paths, all 5,040 control-row orders and all three output
+pins. A successful reference calculation alone does not establish that
+the Ouro verifier passed.
+
+### Publish and read a local bundle
+
+**CON-BIO-06** uses the [native CLI](../../packages/bio/main.ouro) on
+Windows x86-64. The parent directory must exist. Use a trusted local
+directory with one writer. Give each attempt a fresh run ID in the key
+alphabet and a new destination. Pass `strict` or `reorder` as the policy.
+Pass `-` in place of the alias path for identical keys.
+
+```sh
+sh scripts/ouro1.sh build packages/bio/main.ouro --backend native --out _build/bio/ouro-bio.exe
+id=$(_build/bio/ouro-bio.exe check-pair reorder pasilla-01 \
+  _build/bio/pasilla/pasilla_gene_counts.tsv \
+  _build/bio/pasilla/pasilla_sample_annotation.csv \
+  packages/bio/tests/contracts/01/aliases.tsv _build/bio/reference-01) || exit 1
+_build/bio/ouro-bio.exe --verify _build/bio/reference-01 "$id"
+python -B packages/bio/tests/contracts/01/reference.py _build/bio/pasilla --compare _build/bio/reference-01 --pandas
+Rscript --vanilla packages/bio/tests/contracts/06/read.R _build/bio/reference-01 "$id" --pasilla
+```
+
+The [writer](../../packages/bio/sci/publish.ouro) validates before it
+creates the destination. It stores the input bytes under `sources/<sha256>`,
+then writes `counts.tsv`, `samples.csv` and `summary.tsv`. It reads each
+file back and compares every byte. It writes and checks `manifest.json`
+last. The command prints only the manifest ID on success. Invalid arguments
+and data exit with 2. File errors, including an existing destination, exit
+with 3. A failed write may leave an incomplete directory. Never reuse
+it. After an interrupted run, accept a bundle only after verification.
+There is no guarantee of durability across power loss.
+
+Keep the expected ID separately. The [manifest](../../packages/bio/sci/bundle.ouro)
+uses a fixed JSON encoding. The recipe identifies the ordered input pins,
+policy, profile and validator version. The manifest adds the run ID,
+axes, zero-based permutation and output pins. Both IDs use domain-separated
+SHA-256. The validator version does not identify a binary build. This
+profile provides no signature, general JCS support or recipe cache.
+
+The example above includes the optional pandas check.
+The [R reader](../../packages/bio/tests/contracts/06/read.R) needs
+`digest`, `jsonlite`, `S4Vectors` and `SummarizedExperiment`. Source it
+and call `read_bundle(directory, expected_id)` to get an object with the
+`counts` assay and matching `colData`. The command-line flag `--pasilla`
+also checks the reference pins and values. With all parents available,
+both readers check the alignment again and report `RelationRechecked`.
+With a missing parent, they verify the outputs and available sources and
+report only `BytesMatched`. A corrupt source is an error.
+
+Run the [interoperability tests](../../packages/bio/tests/contracts/06/publication.py)
+with an absolute path to Rscript. They use small temporary tables. Add
+`--pasilla _build/bio/reference-01 --expected-id "$id"` to recheck the full
+bundle. The [B7 pilot](../../packages/bio/tests/contracts/06/transitions.py)
+records collection and checking separately. One repeat checks coverage.
+
+```sh
+python -B packages/bio/tests/contracts/06/publication.py --exe _build/bio/ouro-bio.exe --rscript "$RSCRIPT" --memory-mib 1800
+python -B packages/bio/tests/contracts/06/transitions.py --compiler _build/c/ouro1 --collector _build/c/ouro-collect.exe --report _build/bio/B7.json
+```

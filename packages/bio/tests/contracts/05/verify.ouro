@@ -42,6 +42,35 @@ private def verify_policy (matrix : ParsedCounts) (annotation : ParsedSamples) (
     if missing && strict then Right BioFault Unit MkUnit
     else Left BioFault Unit (BioProblem "E_POLICY" "samples" 0 0);
 
+private def marker_orders (target : List String) (values : List String) : Nat :=
+    let restored (keys row : List String) : Nat :=
+      if let Right assignment := matchAxes keys target (Nothing (List (Pair String String))) then
+        let indices := assignmentIndices assignment in
+        let gather (items : List String) := map Nat String (fun (i : Nat) => nth String "" i items) indices in
+        if list_eq String str_eq (gather keys) target && list_eq String str_eq (gather row) values then 1 else 0
+      else 0 in
+    (fix visit (depth : Nat) (pool : List (Pair String String)) (keys row : List String) : Nat :=
+      match depth with
+      | Z => restored keys row
+      | S rest =>
+          let branch (count : Nat) (cell : Pair String String) : Nat :=
+            let (MkPair key value) := cell in
+            let different (other : Pair String String) := notb (str_eq key (fst String String other)) in
+            let remaining := filter (Pair String String) different pool in
+            count + visit rest remaining (Cons String key keys) (Cons String value row) in
+          foldl (Pair String String) Nat branch 0 pool
+      end) 7 (zip String String target values) [] [];
+
+private def verify_marker (bundle : AlignedBundle) : Either BioFault Unit :=
+    let keys := assignmentKeys (aligned_assignment bundle) in
+    let reject := Left BioFault Unit (BioProblem "E_PERMUTATION" "FBgn0000008" 0 0) in
+    if notb (eq_nat (length String keys) 7) then reject
+    else if let Just cells := lookup String (List U64) str_eq "FBgn0000008" (aligned_rows bundle) then
+      if eq_nat (marker_orders keys (map U64 String count_decimal cells)) 5040 then
+        Right BioFault Unit MkUnit
+      else reject
+    else reject;
+
 private def verify_outputs (doc : Json) (tables : BioTables) : Either BioFault Unit :=
     let (BioTablesOf data metadata summary) := tables in
     let? (Left, Right) : Either BioFault Unit do
@@ -63,6 +92,7 @@ def verify_pasilla (manifest counts samples aliases : String) : Either BioFault 
         let plan : MatchingPlan := (planCounts matrix annotation (Just Snapshot a))?;
         let _policy : Unit := (verify_policy matrix annotation plan)?;
         let aligned : AlignedBundle := (alignCounts AllowReorder plan)?;
+        let _orders : Unit := (verify_marker aligned)?;
         let tables : BioTables := (renderCounts aligned)?;
         (verify_outputs doc tables)?
       end

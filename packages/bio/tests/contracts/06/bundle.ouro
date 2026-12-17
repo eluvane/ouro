@@ -1,0 +1,71 @@
+import "../../../sci/bundle.ouro";
+
+private def bundle_problem (result : Either BioFault BundleReceipt) (code name : String) : Bool :=
+    if let Left issue := result then
+      if let BioProblem actual owner _ _ := issue then str_eq actual code && str_eq owner name
+      else False
+    else False;
+
+private def bundle_damage (text : String) (tables : BioTables) : Bool :=
+    let (BioTablesOf counts samples summary) := tables in
+    let rejects (name a b c : String) :=
+      bundle_problem (check_receipt text (BioTablesOf a b c)) "E_DIGEST" name in
+    rejects "counts.tsv" (str_replace counts "\t7\t" "\t9\t") samples summary &&
+    rejects "samples.csv" counts (str_replace samples "afb" "cfb") summary &&
+    rejects "summary.tsv" counts samples (str_replace summary "\t7\t" "\t8\t");
+
+private def bundle_invalid (id text : String) : Bool :=
+    let change := str_replace text in
+    -- This ID matches the modified body. The duplicate index must still fail.
+    let invalid_order := str_replace (change "[1,0]" "[0,0]") id
+      "d135efe54542bdf1f7a578803a0725f5b3f8cba2d118d85319f630cc3139dc15" in
+    let rejects (bad : String) := bundle_problem (read_receipt bad) "E_MANIFEST" "manifest.json" in
+    all String rejects
+      [ invalid_order, str_concat text "\n", str_slice text 0 (pred (str_len text))
+      , change "counts.tsv" "../counts.tsv", change "samples.csv" "counts.tsv"
+      , change "reorder" "unknown", change "run-1" "run-2", change "success" "failed"
+      , change "ouro.bio.bundle.v1" "ouro.bio.bundle.v2"
+      , change r#""features":"1""# r#""features":"01""#
+      , change r#""status":"success""# r#""status":"success","status":"success""#
+      , change r#""recipe_id":""# r#""recipe_id":"0"#
+      , change id "051b6470a97a4b17a6bf1663aa0e32d16cc44fa88d675e3774903bf52a260ce0" ];
+
+private def bundle_example (policy : OrderPolicy) : Either BioFault Bool :=
+    let strict := if let StrictOrder := policy then True else False in
+    let matrix := if strict then "gene_id\tx\ng\t0\n" else "gene_id\tb\ta\ng\t2\t7\n" in
+    let rows := if strict then "\nx,t,s,,,\n" else "\nafb,t,s,,,\nbfb,u,p,,,\n" in
+    let annotation := str_concat (str_join "," samples_header) rows in
+    let? (Left, Right) : Either BioFault Bool do
+      let counts : Snapshot := (snapshot_make "counts" matrix)?;
+      let samples : Snapshot := (snapshot_make "samples" annotation)?;
+      let aliases : Maybe Snapshot :=
+        (if strict then Right BioFault (Maybe Snapshot) (Nothing Snapshot)
+         else mapRight BioFault Snapshot (Maybe Snapshot) (Just Snapshot)
+           (snapshot_make "aliases" "file\tsample_id\nafb\ta\nbfb\tb\n"))?;
+      let inputs : List Snapshot := if let Just a := aliases then [counts, samples, a] else [counts, samples];
+      let aligned : AlignedBundle := (checkPair policy counts samples aliases)?;
+      let tables : BioTables := (renderCounts aligned)?;
+      let encoded : Pair String String := (make_receipt_with_id policy "run-1" inputs aligned tables)?;
+      let id : String := fst String String encoded;
+      let text : String := snd String String encoded;
+      let declared : BundleReceipt := (read_receipt text)?;
+      let checked : BundleReceipt := (check_receipt text tables)?;
+      let pin_matches (pin : BundlePin) (input : Snapshot) :=
+        let (PinOf role size hash) := pin in
+        str_eq role (snapshot_role input) && size == snapshot_length input && str_eq hash (snapshot_sha256 input);
+      let matches : BundleReceipt -> Bool := fun (receipt : BundleReceipt) =>
+        let (ReceiptOf actual run_id mode pins) := receipt in
+        str_eq actual id && str_eq run_id "run-1" &&
+        (if let StrictOrder := mode then strict else notb strict) &&
+        length BundlePin pins == length Snapshot inputs &&
+        all Bool (fun (b : Bool) => b) (zip_with BundlePin Snapshot Bool pin_matches pins inputs);
+      matches declared && matches checked &&
+      (if strict then str_eq id "3ea9debb9f39bce430938c9c5d0f0a0a3ef1d5a53e3edc752c488f93b7c62206"
+       else str_eq id "051b6470a97a4b17a6bf1663aa0e32d16cc44fa88d675e3774903bf52a260ce1" &&
+         str_contains text "4898024d446e1a7e3fbcad0b9364b9ce7d16ad69d0c0b853c3b788af35f7901a" &&
+         bundle_damage text tables && bundle_invalid id text)
+    end;
+
+def bio_bundle_tests : Bool :=
+    all OrderPolicy (fun (policy : OrderPolicy) =>
+      if let Right ok := bundle_example policy then ok else False) [StrictOrder, AllowReorder];

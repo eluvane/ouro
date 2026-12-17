@@ -1,0 +1,195 @@
+import "../bio/qc.ouro", "../../../std/json_types.ouro";
+import "../../../std/json.ouro" exposing
+  (JsonCodecLimits, MkJsonCodecLimits, parse_json_checked, json_print_checked, json_number_to_nat, json_lookup);
+import "../../../std/jsonx.ouro" exposing (jsonx_get_array, jsonx_get_string, jsonx_as_string, jsonx_num_nat);
+
+inductive BundlePin : Type :=
+  | PinOf : String -> Nat -> String -> BundlePin;
+
+inductive BundleReceipt : Type :=
+  | ReceiptOf : String -> String -> OrderPolicy -> List BundlePin -> BundleReceipt;
+
+private inductive BundleDetails : Type :=
+  | DetailsOf : OrderPolicy -> String -> List BundlePin -> List BundlePin -> Nat ->
+      List String -> List Nat -> BundleDetails;
+
+private def bundle_error : BioFault := BioProblem "E_MANIFEST" "manifest.json" 0 0;
+-- The largest axis has 128 keys of 128 bytes each. The deepest fields are in recipe.inputs.
+private def bundle_limits : JsonCodecLimits := MkJsonCodecLimits 32768 5 384 128 3 12 65536;
+private def bundle_outputs : List String := ["counts", "samples", "summary"];
+
+private def bundle_name (role : String) : String :=
+    str_concat role (if str_eq role "samples" then ".csv" else ".tsv");
+
+private def bundle_digest (name source : String) : Either BioFault String :=
+    match snapshot_digest source with
+    | Left _ => Left BioFault String (BioProblem "E_DIGEST" name 0 0)
+    | Right value => Right BioFault String value
+    end;
+
+private def table_pins (tables : BioTables) : Either BioFault (List BundlePin) :=
+    let (BioTablesOf counts samples summary) := tables in
+    let pin (item : Pair String String) : Either BioFault BundlePin :=
+      let (MkPair role source) := item in
+      let name := bundle_name role in
+      let size := str_len source in
+      if size > bio_byte_limit then Left BioFault BundlePin (BioProblem "E_BYTE_LIMIT" name 0 0)
+      else mapRight BioFault String BundlePin (PinOf role size) (bundle_digest name source) in
+    list_traverse_result BioFault (Pair String String) BundlePin pin
+      (zip String String bundle_outputs [counts, samples, summary]);
+
+private def pin_role (pin : BundlePin) : String := let (PinOf role _ _) := pin in role;
+
+private def pin_valid (pin : BundlePin) : Bool :=
+    let (PinOf _ size digest) := pin in
+    0 < size && size <= bio_byte_limit && str_len digest == 64 &&
+    all Nat (fun (c : Nat) => is_hex c && notb (is_upper c)) (str_codes digest);
+
+private def bundle_valid (details : BundleDetails) : Bool :=
+    let (DetailsOf policy run_id inputs outputs features keys indices) := details in
+    let roles := map BundlePin String pin_role inputs in
+    let parents := list_eq String str_eq roles in
+    if let Right _ := checkAxis (length Nat indices) keys then
+      let ordered := if let StrictOrder := policy then indices else sort_insert Nat leb_nat indices in
+      let positions := map_indexed String Nat (fun (i : Nat) (_ : String) => i) keys in
+      bio_key_valid run_id && 0 < features && features <= bio_feature_limit &&
+      (parents ["counts", "samples"] || parents ["counts", "samples", "aliases"]) &&
+      list_eq String str_eq (map BundlePin String pin_role outputs) bundle_outputs &&
+      all BundlePin pin_valid inputs && all BundlePin pin_valid outputs && eq_nat_list ordered positions
+    else False;
+
+private def bundle_field : String -> Json -> Pair String Json := MkPair String Json;
+
+private def pin_json (output : Bool) (pin : BundlePin) : Json :=
+    let (PinOf role size digest) := pin in
+    let bytes := bundle_field "bytes" (JStr (str_of_nat size)) in
+    let label := bundle_field "role" (JStr role) in
+    let sha := bundle_field "sha256" (JStr digest) in
+    if output then JObj [bytes, bundle_field "name" (JStr (bundle_name role)), label, sha]
+    else JObj [bytes, label, sha];
+
+private def bundle_json (value : Json) : Either BioFault String :=
+    match json_print_checked bundle_limits value with
+    | Left _ => Left BioFault String bundle_error
+    | Right bytes => Right BioFault String (str_of_codes bytes)
+    end;
+
+private def bundle_id (tag : String) (value : Json) : Either BioFault String :=
+    let? (Left, Right) : Either BioFault String do
+      let body : String := (bundle_json value)?;
+      (bundle_digest "manifest.json" (str_cat3 tag "\u{0}" body))?
+    end;
+
+private def encode_bundle (details : BundleDetails) : Either BioFault (Pair String String) :=
+    let (DetailsOf policy run_id inputs outputs features keys indices) := details in
+    if notb (bundle_valid details) then Left BioFault (Pair String String) bundle_error
+    else
+      let axes := JObj [bundle_field "features" (JStr (str_of_nat features)),
+        bundle_field "orientation" (JStr "genes-by-samples"),
+        bundle_field "sample_ids" (JArr (map String Json JStr keys))] in
+      let parents := bundle_field "inputs" (JArr (map BundlePin Json (pin_json False) inputs)) in
+      let mode := if let StrictOrder := policy then "strict" else "reorder" in
+      let profile := bundle_field "profile" (JStr bio_profile) in
+      let validator := bundle_field "validator" (JStr "ouro.bio.check-pair.v1") in
+      let recipe := JObj [parents, bundle_field "policy" (JStr mode), profile, validator] in
+      let prefix : List (Pair String Json) := [bundle_field "axes" axes, parents] in
+      let? (Left, Right) : Either BioFault (Pair String String) do
+        let recipe_id : String := (bundle_id "ouro.recipe.v1" recipe)?;
+        let suffix : List (Pair String Json) :=
+          [ bundle_field "outputs" (JArr (map BundlePin Json (pin_json True) outputs))
+          , bundle_field "permutation0" (JArr (map Nat Json jsonx_num_nat indices))
+          , profile, bundle_field "recipe" recipe, bundle_field "recipe_id" (JStr recipe_id)
+          , bundle_field "run_id" (JStr run_id), bundle_field "schema" (JStr "ouro.bio.bundle.v1")
+          , bundle_field "status" (JStr "success"), validator ];
+        let body : Json := JObj (append (Pair String Json) prefix suffix);
+        let id : String := (bundle_id "ouro.manifest.v1" body)?;
+        let identified : List (Pair String Json) :=
+          Cons (Pair String Json) (bundle_field "manifest_id" (JStr id)) suffix;
+        let text : String := (bundle_json (JObj (append (Pair String Json) prefix identified)))?;
+        MkPair String String id text
+      end;
+
+def make_receipt_with_id (policy : OrderPolicy) (run_id : String) (inputs : List Snapshot)
+    (aligned : AlignedBundle) (tables : BioTables) : Either BioFault (Pair String String) :=
+    let pin (input : Snapshot) := PinOf (snapshot_role input) (snapshot_length input) (snapshot_sha256 input) in
+    let assignment := aligned_assignment aligned in
+    let features := foldl (Pair String (List U64)) Nat
+      (fun (n : Nat) (_ : Pair String (List U64)) => S n) 0 (aligned_rows aligned) in
+    let? (Left, Right) : Either BioFault (Pair String String) do
+      let outputs : List BundlePin := (table_pins tables)?;
+      let details : BundleDetails := DetailsOf policy run_id (map Snapshot BundlePin pin inputs)
+        outputs features (assignmentKeys assignment) (assignmentIndices assignment);
+      (encode_bundle details)?
+    end;
+
+private def read_pin (value : Json) : Maybe BundlePin :=
+    let? (Nothing, Just) : Maybe BundlePin do
+      let role : String := (jsonx_get_string value "role")?;
+      let bytes : String := (jsonx_get_string value "bytes")?;
+      let size : Nat := (json_number_to_nat bio_byte_limit bytes)?;
+      let digest : String := (jsonx_get_string value "sha256")?;
+      PinOf role size digest
+    end;
+
+private def read_bundle (value : Json) : Maybe BundleDetails :=
+    let index (node : Json) : Maybe Nat :=
+      if let JNum n := node then json_number_to_nat bio_sample_limit n else Nothing Nat in
+    let decode_policy (mode : String) : Maybe OrderPolicy :=
+      if str_eq mode "strict" then Just OrderPolicy StrictOrder
+      else if str_eq mode "reorder" then Just OrderPolicy AllowReorder
+      else Nothing OrderPolicy in
+    let? (Nothing, Just) : Maybe BundleDetails do
+      let recipe : Json := (json_lookup value "recipe")?;
+      let mode : String := (jsonx_get_string recipe "policy")?;
+      let policy : OrderPolicy := (decode_policy mode)?;
+      let run_id : String := (jsonx_get_string value "run_id")?;
+      let parents : List Json := (jsonx_get_array value "inputs")?;
+      let inputs : List BundlePin := (list_traverse_maybe Json BundlePin read_pin parents)?;
+      let files : List Json := (jsonx_get_array value "outputs")?;
+      let outputs : List BundlePin := (list_traverse_maybe Json BundlePin read_pin files)?;
+      let axes : Json := (json_lookup value "axes")?;
+      let count : String := (jsonx_get_string axes "features")?;
+      let features : Nat := (json_number_to_nat bio_feature_limit count)?;
+      let ids : List Json := (jsonx_get_array axes "sample_ids")?;
+      let keys : List String := (list_traverse_maybe Json String jsonx_as_string ids)?;
+      let order : List Json := (jsonx_get_array value "permutation0")?;
+      let indices : List Nat := (list_traverse_maybe Json Nat index order)?;
+      DetailsOf policy run_id inputs outputs features keys indices
+    end;
+
+private def pin_mismatch (pair : Pair BundlePin BundlePin) : Maybe BioFault :=
+    let (MkPair expected actual) := pair in
+    let (PinOf role bytes digest) := expected in
+    let (PinOf _ size hash) := actual in
+    if bytes == size && str_eq digest hash then Nothing BioFault
+    else Just BioFault (BioProblem "E_DIGEST" (bundle_name role) 0 0);
+
+private def decode_receipt (receipt : String) : Either BioFault (Pair BundleReceipt (List BundlePin)) :=
+    let malformed := Left BioFault (Pair BundleReceipt (List BundlePin)) bundle_error in
+    if let Right doc := parse_json_checked bundle_limits receipt then
+      if let Just details := read_bundle doc then
+        let (DetailsOf policy run_id inputs outputs _ _ _) := details in
+        let? (Left, Right) : Either BioFault (Pair BundleReceipt (List BundlePin)) do
+          let encoded : Pair String String := (encode_bundle details)?;
+          -- Byte equality checks the fixed fields, both IDs, and both copies of the input list.
+          (result_require BioFault bundle_error (str_eq receipt (snd String String encoded)))?;
+          let metadata : BundleReceipt := ReceiptOf (fst String String encoded) run_id policy inputs;
+          MkPair BundleReceipt (List BundlePin) metadata outputs
+        end
+      else malformed
+    else malformed;
+
+def read_receipt (receipt : String) : Either BioFault BundleReceipt :=
+    mapRight BioFault (Pair BundleReceipt (List BundlePin)) BundleReceipt
+      (fst BundleReceipt (List BundlePin)) (decode_receipt receipt);
+
+def check_receipt (receipt : String) (tables : BioTables) : Either BioFault BundleReceipt :=
+    let? (Left, Right) : Either BioFault BundleReceipt do
+      let decoded : Pair BundleReceipt (List BundlePin) := (decode_receipt receipt)?;
+      let actual : List BundlePin := (table_pins tables)?;
+      let outputs : List BundlePin := snd BundleReceipt (List BundlePin) decoded;
+      let issue : Maybe BioFault := find_map (Pair BundlePin BundlePin) BioFault pin_mismatch
+        (zip BundlePin BundlePin outputs actual);
+      (if let Just problem := issue then Left BioFault BundleReceipt problem
+       else Right BioFault BundleReceipt (fst BundleReceipt (List BundlePin) decoded))?
+    end;

@@ -1,32 +1,18 @@
-import "counts.ouro";
+import "counts.ouro", "../../../tools/quality/string_chunks.ouro";
 
 inductive BioTables : Type :=
   | BioTablesOf : String -> String -> String -> BioTables;
-
--- Slot k holds an earlier block of 2^k lines. Merge equal blocks to avoid copying the full prefix per row.
-private def push_line : List (Maybe String) -> String -> List (Maybe String) :=
-    fix carry (slots : List (Maybe String)) (line : String) : List (Maybe String) :=
-      match slots with
-      | Nil => [Just String line]
-      | Cons slot rest => match slot with
-          | Nothing => Cons (Maybe String) (Just String line) rest
-          | Just previous => Cons (Maybe String) (Nothing String) (carry rest (str_concat previous line))
-          end
-      end;
 
 private def render_table (A : Type) (path header : String) (encode : A -> String) (rows : List A)
     : Either BioFault String :=
     let first := str_concat header "\n" in
     (fix emit (pending : List A) (size : Nat) (slots : List (Maybe String)) : Either BioFault String :=
       match pending with
-      | Nil =>
-          let join (slot : Maybe String) (tail : String) :=
-            if let Just chunk := slot then str_concat tail chunk else tail in
-          Right BioFault String (foldr (Maybe String) String join "" slots)
+      | Nil => Right BioFault String (string_chunks_join slots "")
       | Cons row rest =>
           let line := str_concat (encode row) "\n" in
           let next := size + str_len line in
-          if next <= bio_byte_limit then emit rest next (push_line slots line)
+          if next <= bio_byte_limit then emit rest next (string_chunks_push slots line)
           else Left BioFault String (BioProblem "E_BYTE_LIMIT" path 0 0)
       end) rows (str_len first) [Just String first];
 

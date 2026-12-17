@@ -1,0 +1,149 @@
+import "bundle.ouro", "../../../std/fs_bounded.ouro", "../../../std/fs_create.ouro", "../../../std/fs.ouro";
+
+private def fail_io (code path message : String) : IO Unit :=
+    do eprintln (str_join " " [code, path, message]); exit 3
+
+private def fail_bio (issue : BioFault) : IO Unit :=
+    let fields := match issue with
+      | BioProblem code role row field => [code, role, str_of_nat row, str_of_nat field]
+      | BioOrder index expected actual order =>
+          ["E_ORDER", str_of_nat index, expected, actual, str_join "," (map Nat String str_of_nat order)]
+      end in
+    do eprintln (str_join " " fields); exit 2
+
+private def read_file (path : String) (next : String -> IO Unit) : IO Unit :=
+    match! fs_read_bounded_checked bio_byte_limit path with
+    | Left issue =>
+        if let FsBoundedReadTooLarge _ _ := issue then fail_bio (BioProblem "E_BYTE_LIMIT" path 0 0)
+        else fail_io "E_READ" path (fs_bounded_read_error_message issue)
+    | Right bytes => next bytes
+    end;
+
+private def with_snapshot (role path : String) (next : Snapshot -> IO Unit) : IO Unit :=
+    read_file path (fun (bytes : String) =>
+      match snapshot_make role bytes with
+      | Left issue => fail_bio issue
+      | Right input => next input
+      end);
+
+private def prepare_bundle (policy : OrderPolicy) (run_id : String) (inputs : List Snapshot)
+    (next : String -> String -> BioTables -> IO Unit) : IO Unit :=
+    let invalid (_ : Unit) := fail_bio (BioProblem "E_MANIFEST" "inputs" 0 0) in
+    if let Cons counts rest := inputs then
+      if let Cons samples mapping := rest then
+        let aliases := if let Cons item _ := mapping then Just Snapshot item else Nothing Snapshot in
+        match checkPair policy counts samples aliases with
+        | Left issue => fail_bio issue
+        | Right aligned =>
+            match renderCounts aligned with
+            | Left issue => fail_bio issue
+            | Right tables =>
+                match make_receipt_with_id policy run_id inputs aligned tables with
+                | Left issue => fail_bio issue
+                | Right encoded =>
+                    let (MkPair id receipt) := encoded in next id receipt tables
+                end
+            end
+        end
+      else invalid MkUnit
+    else invalid MkUnit;
+
+private def write_file (path bytes : String) (next : Unit -> IO Unit) : IO Unit :=
+    match! fs_write_checked path bytes with
+    | Left issue => fail_io "E_WRITE" path (fs_error_message issue)
+    | Right done => read_file path (fun (actual : String) =>
+        if str_eq actual bytes then next done else fail_io "E_WRITE" path "readback mismatch")
+    end;
+
+private def save_files (dir : String) (inputs : List Snapshot) (id receipt : String) (tables : BioTables)
+    : IO Unit :=
+    let sources := fs_child dir "sources" in
+    let (BioTablesOf counts samples summary) := tables in
+    let item := MkPair String String in
+    let files := [item (fs_child dir "counts.tsv") counts, item (fs_child dir "samples.csv") samples,
+      item (fs_child dir "summary.tsv") summary, item (fs_child dir "manifest.json") receipt] in
+    let source (input : Snapshot) := item (fs_child sources (snapshot_sha256 input)) (snapshot_bytes input) in
+    let contents := append (Pair String String) (map Snapshot (Pair String String) source inputs) files in
+    match! fs_create_dir_exclusive_checked dir with
+    | Left issue => fail_io "E_CREATE" dir (fs_create_dir_error_code issue)
+    | Right _ =>
+        match! fs_create_dir_exclusive_checked sources with
+        | Left issue => fail_io "E_CREATE" sources (fs_create_dir_error_code issue)
+        | Right _ =>
+            (fix save (pending : List (Pair String String)) : IO Unit := match pending with
+              | Nil => println id
+              | Cons entry rest =>
+                  let (MkPair path bytes) := entry in
+                  write_file path bytes (fun (_ : Unit) => save rest)
+              end) contents
+        end
+    end;
+
+def publish_pair (policy : OrderPolicy) (run_id counts samples aliases dir : String) : IO Unit :=
+    if notb (bio_key_valid run_id) then fail_bio (BioProblem "E_KEY" "run_id" 0 0)
+    else with_snapshot "counts" counts (fun (matrix : Snapshot) =>
+      with_snapshot "samples" samples (fun (metadata : Snapshot) =>
+        let publish (inputs : List Snapshot) := prepare_bundle policy run_id inputs (save_files dir inputs) in
+        if str_eq aliases "-" then publish [matrix, metadata]
+        else with_snapshot "aliases" aliases (fun (mapping : Snapshot) => publish [matrix, metadata, mapping])));
+
+private def with_entries (dir : String) (allowed : List String) (next : List String -> IO Unit) : IO Unit :=
+    match! fs_list_checked dir with
+    | Left _ => fail_bio (BioProblem "E_MANIFEST" dir 0 0)
+    | Right names =>
+        if all String (fun (name : String) => elem String str_eq name allowed) names then next names
+        else fail_bio (BioProblem "E_MANIFEST" dir 0 0)
+    end;
+
+private def verify_sources (dir receipt : String) (metadata : BundleReceipt) (tables : BioTables) : IO Unit :=
+    let (ReceiptOf _ run_id policy pins) := metadata in
+    let sources := fs_child dir "sources" in
+    let detached (_ : Unit) := match check_receipt receipt tables with
+      | Left issue => fail_bio issue
+      | Right _ => println "BytesMatched"
+      end in
+    let compare (_id text : String) (replayed : BioTables) :=
+      let (BioTablesOf a b c) := replayed in
+      let (BioTablesOf x y z) := tables in
+      if notb (str_eq text receipt) then fail_bio (BioProblem "E_MANIFEST" "manifest.json" 0 0)
+      else if notb (str_eq a x) then fail_bio (BioProblem "E_DIGEST" "counts.tsv" 0 0)
+      else if notb (str_eq b y) then fail_bio (BioProblem "E_DIGEST" "samples.csv" 0 0)
+      else if notb (str_eq c z) then fail_bio (BioProblem "E_DIGEST" "summary.tsv" 0 0)
+      else println "RelationRechecked" in
+    let hashes := map BundlePin String (fun (pin : BundlePin) => let (PinOf _ _ hash) := pin in hash) pins in
+    let replay (names : List String) :=
+      (fix collect (pending : List BundlePin) (acc : List Snapshot) : IO Unit :=
+      match pending with
+      | Nil =>
+          if length Snapshot acc == length String hashes then
+            prepare_bundle policy run_id (reverse_lin Snapshot acc) compare
+          else detached MkUnit
+      | Cons pin rest =>
+          let (PinOf role size hash) := pin in
+          if elem String str_eq hash names then with_snapshot role (fs_child sources hash) (fun (input : Snapshot) =>
+            if snapshot_length input == size && str_eq (snapshot_sha256 input) hash then
+              collect rest (Cons Snapshot input acc)
+            else fail_bio (BioProblem "E_DIGEST" role 0 0))
+          else collect rest acc
+      end) pins [] in
+    do let! present := fs_exists sources;
+       if present then with_entries sources hashes replay else detached MkUnit
+
+private def read_tables (dir expected : String) : IO Unit :=
+    read_file (fs_child dir "manifest.json") (fun (receipt : String) =>
+      match read_receipt receipt with
+      | Left issue => fail_bio issue
+      | Right metadata =>
+          let (ReceiptOf id _ _ _) := metadata in
+          if notb (str_eq id expected) then fail_bio (BioProblem "E_MANIFEST_ID" "manifest.json" 0 0)
+          else read_file (fs_child dir "counts.tsv") (fun (counts : String) =>
+            read_file (fs_child dir "samples.csv") (fun (samples : String) =>
+              read_file (fs_child dir "summary.tsv") (fun (summary : String) =>
+                verify_sources dir receipt metadata (BioTablesOf counts samples summary))))
+      end);
+
+def verify_bundle (dir expected : String) : IO Unit :=
+    let required : List String := ["counts.tsv", "samples.csv", "summary.tsv", "manifest.json"] in
+    with_entries dir (Cons String "sources" required) (fun (names : List String) =>
+      if all String (fun (name : String) => elem String str_eq name names) required then read_tables dir expected
+      else fail_bio (BioProblem "E_MANIFEST" dir 0 0));

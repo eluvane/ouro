@@ -15,20 +15,25 @@ private def append_count_digit (value : U32) (code : Nat) : Maybe U32 :=
 def parse_count (row field : Nat) (text : String) : Either BioFault U64 :=
     let reject (code : String) : Either BioFault U64 :=
       Left BioFault U64 (BioProblem code "counts" row field) in
-    let bytes : List Nat := str_codes text in
-    match bytes with
-    | Nil => reject "E_SCHEMA"
-    | Cons first rest =>
-        let negative : Bool := eq_nat first ch_minus in
-        let digits : List Nat := if negative then rest else bytes in
-        if let Nil := digits then reject "E_SCHEMA"
-        else if notb (all Nat is_digit digits) then reject "E_SCHEMA"
-        else if negative then reject "E_RANGE"
-        else match list_try_fold_maybe Nat U32 append_count_digit (u32_literal 0) digits with
-          | Nothing => reject "E_RANGE"
-          | Just value => Right BioFault U64 (u32_to_u64 value)
-          end
-    end;
+    let size := str_len text in
+    let negative : Bool := if eq_nat size 0 then False else eq_nat (prim_string_byte_at text 0) ch_minus in
+    let start : Nat := if negative then 1 else 0 in
+    if size <= start then reject "E_SCHEMA"
+    else
+      -- Keep checking syntax after overflow. A non-digit always makes this a schema error.
+      (fix scan (remaining index : Nat) (acc : Maybe U32) : Either BioFault U64 :=
+        match remaining with
+        | Z => match acc with
+            | Nothing => reject "E_RANGE"
+            | Just value => Right BioFault U64 (u32_to_u64 value)
+            end
+        | S rest =>
+            let code := prim_string_byte_at text index in
+            if notb (is_digit code) then reject "E_SCHEMA"
+            else
+              let next : Maybe U32 := if let Just value := acc then append_count_digit value code else Nothing U32 in
+              scan rest (S index) next
+        end) (size - start) start (if negative then Nothing U32 else Just U32 (u32_literal 0));
 
 private def reduce_count_row (row : Nat)
     : List U64 -> List (Pair U64 Nat) -> Nat -> Either BioFault (List (Pair U64 Nat)) :=

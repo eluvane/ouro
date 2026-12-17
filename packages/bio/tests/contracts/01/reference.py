@@ -135,7 +135,57 @@ def transform(inputs, expected_marker):
     return stats, outputs
 
 
-def verify(data_dir: Path, compare: Path | None = None) -> dict:
+def check_pandas(inputs, stats, outputs):
+    import pandas as pd
+
+    def read(name):
+        return pd.read_csv(io.BytesIO(inputs[name]), sep="," if name == SAMPLES else "\t",
+                           dtype=str, na_filter=False, keep_default_na=False, encoding="ascii")
+
+    counts = read(COUNTS)
+    raw = counts.set_index(counts.columns[0]).rename_axis("gene_id")
+    samples = read(SAMPLES)
+    files = pd.Index(samples["file"])
+    aliases = read(ALIASES).set_index("file")["sample_id"]
+    require("pandas unique genes", raw.index.is_unique, True)
+    require("pandas alias keys", aliases.index.is_unique and aliases.index.equals(files), True)
+    target = pd.Index(aliases.loc[files], name="sample_id")
+
+    def order(keys, *, reorder=False):
+        source = raw.columns
+        if (not source.is_unique or not keys.is_unique or len(source) != len(keys)
+                or not source.difference(keys).empty):
+            return "E_KEY_SET"
+        if not reorder and not source.equals(keys):
+            return "E_ORDER"
+        return source.get_indexer(keys).tolist()
+
+    require("pandas no map", order(files), "E_KEY_SET")
+    require("pandas strict", order(target), "E_ORDER")
+    require("pandas reorder", order(target, reorder=True), stats["permutation0"])
+    raw = raw.astype("int64")
+    aligned = raw.loc[:, target]
+    totals = aligned.sum()
+    nonzero = aligned.ne(0).sum()
+    treated = samples["condition"].eq("treated").to_numpy()
+    require("pandas totals", totals.tolist(), stats["totals"])
+    require("pandas nonzero", nonzero.tolist(), stats["nonzero"])
+    require("pandas total", int(totals.sum()), stats["total"])
+    require("pandas treated", int(totals[treated].sum()), stats["treated"])
+    require("pandas positional treated", int(raw.sum()[treated].sum()), stats["positional_treated"])
+    samples.insert(0, "sample_id", target)
+    summary = pd.DataFrame({"total": totals, "nonzero": nonzero}).rename_axis("sample_id")
+    tables = {"counts.tsv": aligned.reset_index(), "samples.csv": samples, "summary.tsv": summary.reset_index()}
+    for name, frame in tables.items():
+        comma = name == "samples.csv"
+        data = frame.to_csv(index=False, sep="," if comma else "\t", lineterminator="\n",
+                            quoting=csv.QUOTE_ALL if comma else csv.QUOTE_NONE).encode("ascii")
+        if data != outputs[name]:
+            raise ValueError(f"pandas {name} differs from reference, got {fingerprint(data)}")
+    return {"version": pd.__version__, "compared": True}
+
+
+def verify(data_dir: Path, compare: Path | None = None, *, pandas=False) -> dict:
     manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"),
                           object_pairs_hook=unique)
     pins = manifest["inputs"]
@@ -166,17 +216,21 @@ def verify(data_dir: Path, compare: Path | None = None) -> dict:
             candidate = read_bounded(compare / name, len(data))
             if candidate != data:
                 raise ValueError(f"{name} differs from reference, got {fingerprint(candidate)}")
-    return {"inputs": pins, "outputs": output_pins, "compared": compare is not None, **stats}
+    result = {"inputs": pins, "outputs": output_pins, "compared": compare is not None, **stats}
+    if pandas:
+        result["pandas"] = check_pandas(inputs, stats, outputs)
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data_dir", type=Path, help="directory with the two upstream pasilla files")
     parser.add_argument("--compare", type=Path, help="directory with the three candidate tables")
+    parser.add_argument("--pandas", action="store_true", help="cross-check axes, sums and output bytes with pandas")
     args = parser.parse_args()
     try:
-        result = verify(args.data_dir, args.compare)
-    except (OSError, ValueError, KeyError, csv.Error) as exc:
+        result = verify(args.data_dir, args.compare, pandas=args.pandas)
+    except (OSError, ValueError, KeyError, csv.Error, ImportError) as exc:
         print(f"pasilla reference failed: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
