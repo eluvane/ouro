@@ -225,6 +225,7 @@ def snapshot(args, cfg, *, parse_bytes: ImportBytesParser | None = None) -> dict
     source_options = {"parse_bytes": parse_bytes, "read_source": lambda path: read_source_bytes(os.fspath(path))}
     entry, host_mains = host_build_scope(args.process_api_only)
     units, inputs = native.tool_inputs(entry, args.compiler, args.fuel, cfg, **source_options)
+    inputs["runtime_cflags"] = args.runtime_cflags
     for name in SUPERVISOR_INPUTS:
         inputs["sources"][name] = sha256_file(ROOT / name)
     config = (args.config or ROOT / "Ouro.seal").resolve()
@@ -362,8 +363,9 @@ def build_worker(args, cfg) -> None:
         sources = [source for source in common if source[0] != "runtime/frontend_link.c"
                    or name not in ("frontend-codegen-meta-selftest", "frontend-codegen-selftest")]
         extra_cflags = ["-Werror=implicit-function-declaration", "-DOURO_FE_FLAT_EXPORTS"]
-        source_cflags = ({main: ("-DOURO_MODULE_PURE_SCOPES=1",)}
-                         if name == "module-pure-scope-selftest" else {})
+        source_cflags = args.runtime_cflags.copy()
+        if name == "module-pure-scope-selftest":
+            source_cflags[main] = ("-DOURO_MODULE_PURE_SCOPES=1",)
         result = build.build_c_executable(cfg, name="frontend-host", sources=[*sources, (main, ROOT / main)],
             output=executable(work, name), object_dir=work / "objects", include_dirs=[ROOT / "runtime"],
             extra_cflags=extra_cflags, source_cflags=source_cflags, jobs=c_workers,
@@ -1187,7 +1189,7 @@ def run_suite(args, cfg, argv: list[str]) -> int:
                 worker_args.append(argument)
         command = [sys.executable, "-B", "-u", str(Path(__file__).resolve()), *worker_args,
                    "--worker", "--compiler", str(args.compiler), "--out", str(work),
-                   "--jobs", str(c_workers), "--no-cache", "--ccache", "disabled", "--opt-level", str(cfg.values["opt_level"])]
+                   "--jobs", str(c_workers), "--no-cache", "--ccache", "disabled"]
         if build_cpu_masks:
             command.extend(["--host-c-cpu-mask", str(sum(build_cpu_masks))])
         if args.config is not None:
@@ -1334,6 +1336,7 @@ def main(argv: list[str] | None = None) -> int:
     args.requested_jobs = args.jobs
     args.jobs = (args.jobs or "1") if args.worker else "1"
     args.cache_enabled, args.ccache = False, "disabled"
+    args.runtime_cflags = {} if args.opt_level or args.process_api_only else {"runtime/ouro_rt.c": ["-O2"]}
     args.opt_level = args.opt_level or "O0"
     try:
         configure_native_stack()

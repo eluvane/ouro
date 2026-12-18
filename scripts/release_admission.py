@@ -44,6 +44,32 @@ def full_evidence(source_sha: str, result: str, tested_sha: str, manifest_sha256
     return {"profile": "full", "tested_sha": tested_sha, "manifest_sha256": manifest_sha256}
 
 
+def candidate_evidence(source_sha: str, result: str, tested_sha: str, manifest_sha256: str, complete: str) -> dict:
+    if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
+        return full_evidence(source_sha, result, tested_sha, manifest_sha256, complete)
+
+    from ci_full_health import api, latest_run, run_jobs
+    from ci_timing_report import CI_WORKFLOW
+
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    require(repository == "eluvane/ouro" and os.environ.get("GITHUB_REF") == "refs/heads/main"
+            and re.fullmatch(r"[a-f0-9]{40}", source_sha) and os.environ.get("GITHUB_SHA") == source_sha,
+            "scheduled snapshot requires the triggering main commit in eluvane/ouro")
+    require(result == "skipped" and not any((tested_sha, manifest_sha256, complete)),
+            "unexpected Full result for scheduled snapshot")
+    run = latest_run(api, repository, "main", CI_WORKFLOW, "push", sha=source_sha)
+    require(run is not None and run.get("status") == "completed" and run.get("conclusion") == "success",
+            f"missing successful main push CI for {source_sha}")
+    kernels = [job for job in run_jobs(api, repository, run) if job["name"] == "Kernel"]
+    require(len(kernels) == 1 and kernels[0]["status"] == "completed" and kernels[0]["conclusion"] == "success",
+            "missing successful Kernel job for snapshot CI")
+    proof = [step for step in kernels[0]["steps"] or [] if step["name"] == "Require every selected validation job"]
+    require(len(proof) == 1 and proof[0]["status"] == "completed" and proof[0]["conclusion"] == "success",
+            "Kernel did not verify every selected CI job")
+    return {"profile": "ci", "tested_sha": source_sha, "workflow": CI_WORKFLOW, "run_id": run["id"],
+            "run_attempt": run["run_attempt"], "kernel_job_id": kernels[0]["id"]}
+
+
 def package_manifest(directory: Path, source_sha: str) -> tuple[str, dict]:
     version = package.manifest_version_in(directory)
     name = f"ouro-{version}-release-manifest.json"
@@ -284,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.verify_platform:
             verify_platform(args.out, args.verify_platform, args.compiler, args.source_sha)
         else:
-            validation = full_evidence(args.source_sha, args.full_result, args.tested_sha, args.manifest_sha256, args.complete)
+            validation = candidate_evidence(args.source_sha, args.full_result, args.tested_sha, args.manifest_sha256, args.complete)
             assemble(args.packages, args.metadata, args.out, validation)
     except (OSError, ValueError, RuntimeError, ImportError, tarfile.TarError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
         print(f"RELEASE_ADMISSION: FAIL {exc}", file=sys.stderr)

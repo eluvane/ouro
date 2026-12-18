@@ -2047,7 +2047,8 @@ def test_frontend_host_snapshot_reuses_imports(tmp: Path) -> None:
 
     compiler = tmp / "snapshot-producer.exe"
     compiler.write_bytes(b"snapshot protocol producer")
-    args = argparse.Namespace(compiler=compiler, config=None, fuel=200000, process_api_only=False)
+    args = argparse.Namespace(compiler=compiler, config=None, fuel=200000, process_api_only=False,
+                              runtime_cflags={"runtime/ouro_rt.c": ["-O2"]})
     cfg = host.build.load_config(argparse.Namespace(cc=sys.executable))
     shared = "std/types.ouro"
     source = host.ROOT / shared
@@ -2089,6 +2090,7 @@ def test_frontend_host_snapshot_reuses_imports(tmp: Path) -> None:
             assert read_source(path) == case_contents[os.fspath(path)]
         assert case_reads == list(case_contents)
     assert shared in before["inputs"]["sources"] and shared in before["native_process"]["sources"]
+    assert before["inputs"]["runtime_cflags"] == {"runtime/ouro_rt.c": ["-O2"]}
     focused = host.snapshot(argparse.Namespace(**{**vars(args), "process_api_only": True}), cfg)
     full_prefix_end = before["units"].index("tools/native_build_core.ouro") + 1
     assert focused["units"] == [*before["units"][:full_prefix_end], host.PROCESS_API_ENTRY]
@@ -2266,6 +2268,8 @@ def test_frontend_host_worker_jobs(tmp: Path) -> None:
     configurations = {}
     for label, worker, words, expected_jobs, expected_opt in (
             ("default-worker", True, [], 1, "O0"),
+            ("explicit-unoptimized", True, ["--opt-level", "O0"], 1, "O0"),
+            ("default-suite", False, [], 1, "O0"),
             ("six-worker", True, ["--jobs", "6", "--opt-level", "O1"], 6, "O1"),
             ("public-suite", False, ["--jobs", "6", "--opt-level", "O1"], 1, "O1")):
         output = root / label
@@ -2282,6 +2286,7 @@ def test_frontend_host_worker_jobs(tmp: Path) -> None:
             assert cfg.values["opt_level"] == expected_opt and cfg.values["profile"] == "dev"
             assert not cfg.get_bool("cache_enabled") and cfg.values["ccache"] == "disabled"
             assert cfg.get_bool("reproducible") and host.build.profile_cflags(cfg)[0] == "-" + expected_opt
+            assert args.runtime_cflags == ({"runtime/ouro_rt.c": ["-O2"]} if label.startswith("default-") else {})
             assert (args.fuel, args.memory_mib, args.build_timeout, args.probe_timeout) == (200000, 3072, 900, 30)
             configurations[label] = args, cfg
 
@@ -2365,6 +2370,19 @@ def test_frontend_host_worker_jobs(tmp: Path) -> None:
                 raise AssertionError("worker accepted a snapshot for a different configuration or mode")
         compiled.assert_not_called()
         emitted.assert_not_called()
+
+        default, default_cfg = configurations["default-worker"]
+        default.out.mkdir()
+        host.write_json_atomic(default.out / "inputs-before.json", configuration_snapshot(default, default_cfg))
+        host.build_worker(default, default_cfg)
+        assert compiled.call_count == len(host.HOST_MAINS)
+        for call, name in zip(compiled.call_args_list, host.HOST_MAINS, strict=True):
+            expected = {"runtime/ouro_rt.c": ["-O2"]}
+            if name == "module-pure-scope-selftest":
+                expected[host.HOST_MAINS[name]] = ("-DOURO_MODULE_PURE_SCOPES=1",)
+            assert call.kwargs["source_cflags"] == expected
+        compiled.reset_mock()
+        emitted.reset_mock()
 
         focused.out = root / "focused-worker"
         focused.out.mkdir()

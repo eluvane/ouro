@@ -2953,14 +2953,15 @@ def release_workflow_contract_failures(content: str) -> list[str]:
         failures.append("Release must resolve and check the triggering commit before building a candidate")
     full = workflow_job(content, "full")
     due = "${{ needs.candidate.outputs.due == 'true' }}"
-    if (workflow_needs(full) != {"candidate"} or workflow_field(full, "if", 4) != due
+    if (workflow_needs(full) != {"candidate"}
+            or workflow_field(full, "if", 4) != "${{ github.event_name != 'schedule' && needs.candidate.outputs.due == 'true' }}"
             or workflow_field(full, "uses", 4) != "./.github/workflows/ouro-nightly-full.yml"
             or workflow_field(full, "with", 4) != "source_sha: " + source
             or workflow_field(full, "secrets", 4) or "run_profile:" in content):
-        failures.append("Release must call the repository's complete Full workflow with only the immutable candidate SHA")
+        failures.append("Tag and manual releases must call Full with only the immutable candidate SHA")
     tools = workflow_job(content, "toolchain")
     pairs = re.findall(r"^          - os: ([^\n]+)\n            platform: ([^\n]+)$", tools, re.MULTILINE)
-    platforms = {("macos-15-intel", "darwin"), ("macos-latest", "darwin_aarch64"), ("ubuntu-latest", "linux"),
+    platforms = {("macos-26-intel", "darwin"), ("macos-latest", "darwin_aarch64"), ("ubuntu-latest", "linux"),
                  ("ubuntu-24.04-arm", "linux_aarch64"), ("windows-latest", "windows")}
     build = workflow_step(tools, "Build and verify compact toolchain archives")
     build_command = " ".join(workflow_field(build, "run", 8).replace("\\\n", " ").split())
@@ -2973,7 +2974,7 @@ def release_workflow_contract_failures(content: str) -> list[str]:
                                           ' --source-sha "$SOURCE_SHA" --compiler "$compiler" --out _build/release')):
         failures.append("Release must build compact archives and verify the actual packages on all five target hosts")
     assemble = workflow_job(content, "assemble-release-files")
-    verify = workflow_step(assemble, "Verify Full and platform admissions")
+    verify = workflow_step(assemble, "Verify candidate and platform admissions")
     command = " ".join(workflow_field(verify, "run", 8).replace("\\\n", " ").split())
     for key, expression in (
         ("SOURCE_SHA", "needs.candidate.outputs.sha"), ("FULL_RESULT", "needs.full.result"),
@@ -2982,13 +2983,23 @@ def release_workflow_contract_failures(content: str) -> list[str]:
     ):
         if workflow_field(assemble, key, 6) != "${{ " + expression + " }}":
             failures.append("release assembly lost the trusted source for " + key)
-    result_check = workflow_step(assemble, "Require Full and platform jobs")
+    result_check = workflow_step(assemble, "Require validation and platform jobs")
     checksums = workflow_step(assemble, "Verify archives and checksums")
     if (workflow_needs(assemble) != {"candidate", "full", "toolchain"}
+            or workflow_field(assemble, "if", 4) != "${{ always() && needs.candidate.outputs.due == 'true' }}"
+            or workflow_field(assemble, "permissions", 4).splitlines() != ["actions: read", "contents: read"]
             or workflow_field(workflow_step(assemble, "Checkout"), "ref", 10) != source
             or workflow_field(result_check, "if", 8)
-            or workflow_field(result_check, "run", 8) != 'test "$FULL_RESULT" = success && test "$TOOLCHAIN_RESULT" = success'
+            or workflow_field(result_check, "run", 8).splitlines() != [
+                'test "$TOOLCHAIN_RESULT" = success',
+                'if [ "$GITHUB_EVENT_NAME" = schedule ]; then',
+                '  test "$FULL_RESULT" = skipped',
+                'else',
+                '  test "$FULL_RESULT" = success',
+                'fi',
+            ]
             or workflow_field(verify, "if", 8)
+            or workflow_field(verify, "GH_TOKEN", 10) != "${{ github.event_name == 'schedule' && github.token || '' }}"
             or command != 'python3 scripts/release_admission.py --assemble --source-sha "$SOURCE_SHA"'
             ' --full-result "$FULL_RESULT" --tested-sha "$TESTED_SHA" --manifest-sha256 "$MANIFEST_SHA256"'
             ' --complete "$FULL_COMPLETE" --metadata _build/release_metadata --packages _build/release_inputs --out _build/gh_release'
@@ -3001,7 +3012,7 @@ def release_workflow_contract_failures(content: str) -> list[str]:
                 r'''printf 'checksums_base64=%s\n' "$encoded" >> "$GITHUB_OUTPUT"''',
             ] or any(workflow_field(assemble, key, 6) != "${{ steps.seal.outputs." + key + " }}"
                      for key in ("artifact", "checksums_sha256", "checksums_base64"))):
-        failures.append("Release must require successful Full and platform jobs and seal the admitted package set")
+        failures.append("Release must verify candidate and platform results and seal the admitted package set")
     attest = workflow_job(content, "attest")
     subjects = workflow_step(attest, "Verify attestation subjects")
     signer = workflow_step(attest, "Attest release archives")
@@ -3244,16 +3255,21 @@ def hosted_workflow_selftest_failures() -> list[str]:
     )))
     failures.extend(workflow_regression_failures(release_workflow_contract_failures, release, (
         ("candidate", "$GITHUB_SHA^{commit}", "$GITHUB_REF^{commit}"),
+        ("full", "github.event_name != 'schedule'", "github.event_name == 'push'"),
         ("full", "      source_sha: ", "      profile: kernel\n      source_sha: "),
         ("full", "needs.candidate.outputs.sha }}", "github.ref }}"),
         ("toolchain", "            platform: linux_aarch64", "            platform: linux"),
+        ("toolchain", "macos-26-intel", "macos-15-intel"),
         ("toolchain", "build --compact-sources --verbosity quiet", "build --verbosity quiet"),
         ("toolchain", "--verify-platform", "--self-test"),
         ("assemble-release-files", "needs: [candidate, full, toolchain]", "needs: [candidate, toolchain]"),
         ("assemble-release-files", "needs.full.outputs.tested_sha", "github.sha"),
         ("assemble-release-files", "--complete \"$FULL_COMPLETE\"", '--complete "true"'),
-        ("assemble-release-files", "      - name: Verify Full and platform admissions\n",
-         "      - name: Verify Full and platform admissions\n        if: false\n"),
+        ("assemble-release-files", 'test "$FULL_RESULT" = success', 'test "$FULL_RESULT" = skipped'),
+        ("assemble-release-files", 'test "$TOOLCHAIN_RESULT" = success', 'true'),
+        ("assemble-release-files", "github.event_name == 'schedule' && github.token", "github.token"),
+        ("assemble-release-files", "      - name: Verify candidate and platform admissions\n",
+         "      - name: Verify candidate and platform admissions\n        if: false\n"),
         ("assemble-release-files", "--verify-dir --checksums-only", "--check"),
         ("toolchain", "      contents: read", "      contents: write"),
         ("assemble-release-files", "base64 --wrap=0 _build/gh_release/SHA256SUMS", "base64 --wrap=0 unchecked"),
