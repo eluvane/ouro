@@ -1215,8 +1215,10 @@ the host probes below. The local PR profile includes this gate in `tests`.
 
 The frontend-security host suite builds the fresh generated backend in shards
 grouped by 256 generated getter clusters. It checks the original generated C,
-shard manifest and shard contents for all six host images. The build uses `O0`
-and has one 1800-second deadline and a 3 GiB memory limit.
+shard manifest and shard contents for all six host images. The default build
+uses `O2` for `runtime/ouro_rt.c` to speed up declaration replay and `O0` for
+the other sources. An explicit `--opt-level` applies to all sources.
+The build has one 1800-second deadline and a 3 GiB memory limit.
 
 On hosted Windows, `--jobs auto` can use up to three allocated CPUs to compile independent C
 objects. Each C worker requires 1 GiB of the build budget. The build and all
@@ -1645,8 +1647,9 @@ Host-script retirement follows the evidence rules in
 | Workflow | Role |
 | --- | --- |
 | [CI](../.github/workflows/ouro-pr.yml) | Plans and verifies Fast and targeted jobs for PRs, pushes and merge groups. Manual CI requests broad validation. |
-| [Full](../.github/workflows/ouro-nightly-full.yml) | Scheduled and on-demand validation. Release calls Full with its candidate SHA. |
-| [Release](../.github/workflows/ouro-release.yml) | Admits five host toolchains for tag drafts and snapshots. See [Releasing](releasing.md#github-release). |
+| [Full](../.github/workflows/ouro-nightly-full.yml) | Scheduled and on-demand validation. Tag and manual releases call Full with their candidate SHA. |
+| [CI health](../.github/workflows/ouro-health.yml) | Reports scheduled Full health and CI timing trends daily. |
+| [Release](../.github/workflows/ouro-release.yml) | Admits five host toolchains. Scheduled snapshots require successful push CI on the same `main` commit. See [Releasing](releasing.md#github-release). |
 | [Pages](../.github/workflows/ouro-pages.yml) | Builds selected site changes and deploys a successful build from `main`. |
 
 ### Full and release admission
@@ -1662,14 +1665,13 @@ reusable run returns `tested_sha`, `manifest_sha256` and `complete=true`.
 Release also requires verified packages from all five hosts. See
 [release admission](releasing.md#github-release).
 
-At 08:17 UTC, the scheduled Release workflow independently checks Full on the
+At 08:17 UTC, the CI health workflow independently checks Full on the
 default branch. `Scheduled Full health` reports the last completed run and
 any newer queued or running attempt. It fails if the last completed run failed
 or was cancelled, if proof for its exact SHA and attempt is missing, or if the
 verified event was scheduled over 48 hours ago. The summary links the run and
 its jobs. It also reports recent CI times on the default branch and compares
-completed push attempts when their job sets and definitions match. Each release
-candidate requires its own Full result.
+completed push attempts when their job sets and definitions match.
 
 ### Full diagnostics
 

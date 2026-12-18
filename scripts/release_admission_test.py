@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import release_admission as admission
 import release_package as package
@@ -18,6 +19,64 @@ from repo_support import read_json_object, sha256_bytes, write_json_atomic
 SHA = "a" * 40
 DIGEST = "b" * 64
 VERSION = "0.1.0"
+
+
+class SnapshotEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        repository = "eluvane/ouro"
+        self.enterContext(patch.dict(os.environ, GITHUB_EVENT_NAME="schedule", GITHUB_SHA=SHA,
+                                     GITHUB_REF="refs/heads/main", GITHUB_REPOSITORY=repository))
+        self.run_row = {"id": 9, "run_attempt": 2, "head_sha": SHA, "event": "push", "head_branch": "main",
+                        "path": ".github/workflows/ouro-pr.yml", "repository": {"full_name": repository},
+                        "head_repository": {"full_name": repository}, "status": "completed", "conclusion": "success"}
+        self.step = {"name": "Require every selected validation job", "status": "completed", "conclusion": "success"}
+        self.kernel = {"name": "Kernel", "id": 12, "run_id": 9, "run_attempt": 2, "head_sha": SHA,
+                       "status": "completed", "conclusion": "success", "steps": [self.step]}
+        self.api = self.enterContext(patch("ci_full_health.api"))
+
+    def evidence(self, *, run=None, job=None, total=1):
+        self.api.side_effect = [{"total_count": 1, "workflow_runs": [self.run_row | (run or {})]},
+                                [{"total_count": total, "jobs": [self.kernel | (job or {})]}]]
+        return admission.candidate_evidence(SHA, "skipped", "", "", "")
+
+    def test_requires_the_latest_push_and_its_verified_kernel(self):
+        self.assertEqual(self.evidence(), {"profile": "ci", "tested_sha": SHA, "workflow": self.run_row["path"],
+                                          "run_id": 9, "run_attempt": 2, "kernel_job_id": 12})
+        listing, jobs = self.api.call_args_list
+        self.assertEqual(listing.args, ("repos/eluvane/ouro/actions/workflows/ouro-pr.yml/runs", "event=push",
+                                        "branch=main", "per_page=1", "head_sha=" + SHA))
+        self.assertEqual(jobs.args[0], "repos/eluvane/ouro/actions/runs/9/attempts/2/jobs")
+        self.assertTrue(jobs.kwargs["pages"])
+
+    def test_refuses_unrelated_or_incomplete_ci(self):
+        for change in ({"head_sha": "c" * 40}, {"head_branch": "topic"}, {"event": "pull_request"},
+                       {"path": "other.yml"}, {"head_repository": {"full_name": "fork/ouro"}},
+                       {"status": "queued"}, {"conclusion": "failure"}, {"run_attempt": 0}):
+            with self.subTest(run=change), self.assertRaises(ValueError):
+                self.evidence(run=change)
+        for change in ({"run_attempt": 1}, {"run_id": 8}, {"head_sha": "c" * 40}, {"name": "Other"},
+                       {"conclusion": "skipped"}, {"steps": []}, {"steps": [self.step, self.step]},
+                       {"steps": [self.step | {"conclusion": "failure"}]}):
+            with self.subTest(job=change), self.assertRaises(ValueError):
+                self.evidence(job=change)
+        with self.assertRaises(ValueError):
+            self.evidence(total=2)
+        self.api.side_effect = [{"total_count": 0, "workflow_runs": []}]
+        with self.assertRaises(ValueError):
+            admission.candidate_evidence(SHA, "skipped", "", "", "")
+
+    def test_ci_cannot_replace_full_for_tags_or_manual_runs(self):
+        for event in ("workflow_dispatch", "push"):
+            with patch.dict(os.environ, GITHUB_EVENT_NAME=event):
+                with self.assertRaises(ValueError):
+                    self.evidence()
+                self.assertEqual(admission.candidate_evidence(SHA, "success", SHA, DIGEST, "true")["profile"], "full")
+        for change in ({"GITHUB_SHA": "c" * 40}, {"GITHUB_REF": "refs/tags/v1.0.0"}, {"GITHUB_REPOSITORY": "fork/ouro"}):
+            with patch.dict(os.environ, change), self.assertRaises(ValueError):
+                self.evidence()
+        with self.assertRaises(ValueError):
+            admission.candidate_evidence(SHA, "failure", "", "", "")
+        self.api.assert_not_called()
 
 
 class FullEvidenceTests(unittest.TestCase):

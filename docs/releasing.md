@@ -14,7 +14,7 @@ these platform names and runners.
 
 | Platform | Host | Workflow runner |
 | --- | --- | --- |
-| `darwin` | macOS x86-64 | `macos-15-intel` |
+| `darwin` | macOS x86-64 | `macos-26-intel` |
 | `darwin_aarch64` | macOS ARM64 | `macos-latest` |
 | `linux` | Linux x86-64 | `ubuntu-latest` |
 | `linux_aarch64` | Linux ARM64 | `ubuntu-24.04-arm` |
@@ -149,10 +149,17 @@ compression implementations.
 
 ### Candidate validation
 
-Release resolves the tag or event ref to one commit. It passes that SHA to
-[Full](../.github/workflows/ouro-nightly-full.yml) and to all five toolchain
-jobs. Assembly requires Full to succeed with `complete=true`, the same
-`tested_sha` and a SHA-256 digest of its coverage manifest.
+Release resolves the tag or event ref to one commit for all five toolchain
+jobs. For tag pushes and manual runs, it calls
+[Full](../.github/workflows/ouro-nightly-full.yml) with that SHA. Assembly
+requires Full to succeed with `complete=true`, the same `tested_sha` and a
+SHA-256 digest of its coverage manifest.
+
+For a scheduled snapshot, assembly checks the latest
+[CI](../.github/workflows/ouro-pr.yml) push run on `main` for that exact SHA.
+The run, its `Kernel` job and the step that verifies all selected jobs must
+have succeeded on the same attempt. Missing or incomplete evidence blocks
+publication. The release manifest records the workflow, run, attempt and job.
 
 Each toolchain job [verifies](../scripts/release_admission.py) its
 compact-source bootstrap receipt and the
@@ -172,7 +179,7 @@ and manifest digests with the release evidence. If the original bridge2 input
 kit is unavailable, record its missing input digest and the incomplete result.
 
 Assembly checks all five platform reports and rehashes the ten archives.
-It writes `ouro-<version>-release-manifest.json` with the Full result in
+It writes `ouro-<version>-release-manifest.json` with the CI or Full result in
 `validation` and platform results in `toolchains`. The packer's
 `--verify-dir --checksums-only` step checks the archive inventory and writes
 a **new** `SHA256SUMS`. Never use it to verify a downloaded checksum file.
@@ -204,8 +211,8 @@ security status, and generated-artifact hashes before publication.
 
 ### Snapshots and manual runs
 
-The daily schedule at 08:17 UTC checks [scheduled Full health](ci.md#hosted-workflows).
-It also builds a snapshot every third UTC day counted from 1970-01-01.
+The daily schedule at 08:17 UTC builds a snapshot every third UTC day
+counted from 1970-01-01. [CI health](ci.md#hosted-workflows) monitors Full independently.
 Manual dispatch ignores this cadence. The default `package_only=true` prevents
 publication. To publish a snapshot manually, select `main`, set
 `snapshot=true` and clear `package_only`. Use Full for diagnostic profiles.

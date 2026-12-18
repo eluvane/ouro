@@ -127,13 +127,18 @@ class ScheduledFullHealthTests(unittest.TestCase):
 
         from ci_gate import workflow_field, workflow_job, workflow_needs
 
-        text = (health.ROOT / ".github/workflows/ouro-release.yml").read_text(encoding="utf-8")
+        workflows = health.ROOT / ".github/workflows"
+        text = (workflows / "ouro-health.yml").read_text(encoding="utf-8")
+        self.assertIn("cron: '17 8 * * *'", text)
         observer = "scheduled-full-health"
         section = workflow_job(text, observer)
         self.assertEqual(workflow_field(section, "if", 4), "${{ github.event_name == 'schedule' }}")
         self.assertEqual(workflow_field(section, "permissions", 4).splitlines(), ["actions: read", "contents: read"])
         self.assertFalse(workflow_needs(section))
         self.assertIn("run: python3 scripts/ci_full_health.py observe", section)
+        self.assertIn("run: python3 scripts/ci_timing_report.py --observe-ci", section)
+        text = (workflows / "ouro-release.yml").read_text(encoding="utf-8")
+        self.assertNotIn(observer, text)
         for name in re.findall(r"^  ([a-z0-9-]+):$", text.partition("\njobs:\n")[2], re.MULTILINE):
             self.assertNotIn(observer, workflow_needs(workflow_job(text, name)))
 

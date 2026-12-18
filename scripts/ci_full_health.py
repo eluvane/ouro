@@ -11,7 +11,7 @@ import subprocess
 
 from ci_plan import checked_commit, json_object, positive_id
 from ci_results import REPORT_KIND, read_result
-from ci_timing_report import identity, job_inventory, records, timestamp
+from ci_timing_report import document, identity, job_inventory, records, timestamp
 from repo_support import hash_json
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,34 +35,49 @@ def api(path: str, *fields: str, pages: bool = False, timeout: int = 45):
     return json.loads(result.stdout)
 
 
-def scheduled_run(query, repository: str, branch: str, status: str = "") -> dict | None:
-    endpoint = f"repos/{repository}/actions/workflows/{WORKFLOW.rsplit('/', 1)[1]}/runs"
-    fields = ["event=schedule", f"branch={branch}", "per_page=1"]
+def latest_run(query, repository: str, branch: str, workflow: str, event: str,
+               *, status: str = "", sha: str = "") -> dict | None:
+    endpoint = f"repos/{repository}/actions/workflows/{workflow.rsplit('/', 1)[1]}/runs"
+    fields = [f"event={event}", f"branch={branch}", "per_page=1"]
+    if sha:
+        fields.append(f"head_sha={sha}")
     if status:
         fields.append(f"status={status}")
-    result = query(endpoint, *fields)
-    rows = records(result["workflow_runs"], "scheduled workflow runs")
-    total = result["total_count"]
+    result = document(query(endpoint, *fields), "workflow listing")
+    rows = records(result.get("workflow_runs"), "workflow runs")
+    total = result.get("total_count")
     if type(total) is not int or total < 0 or len(rows) != min(1, total):
-        raise ValueError("the scheduled workflow listing is incomplete")
+        raise ValueError("the workflow listing is incomplete")
     if not rows:
         return None
     run = rows[0]
     identity(run, "id")
-    if (run.get("event") != "schedule" or run.get("head_branch") != branch
-            or run.get("path") not in {WORKFLOW, f"{WORKFLOW}@{branch}", f"{WORKFLOW}@refs/heads/{branch}"}
+    if (run.get("event") != event or run.get("head_branch") != branch or (sha and run["head_sha"] != sha)
+            or run.get("path") not in {workflow, f"{workflow}@{branch}", f"{workflow}@refs/heads/{branch}"}
             or any(not isinstance(run.get(key), dict) or run[key].get("full_name") != repository
                    for key in ("repository", "head_repository"))
             or (status == "completed" and run.get("status") != status)
             or (status == "success" and (run.get("status") != "completed" or run.get("conclusion") != "success"))):
-        raise ValueError("GitHub returned a different workflow, repository, branch, event or status")
+        raise ValueError("GitHub returned a different workflow, repository, branch, event, commit or status")
     return run
 
 
+def run_jobs(query, repository: str, run: dict):
+    run_id, attempt, sha = identity(run, "id")
+    endpoint = f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs"
+    jobs, total = job_inventory(query(endpoint, "per_page=100", pages=True), (run_id, attempt, sha))
+    if len(jobs) != total:
+        raise ValueError(f"the job inventory is incomplete for {sha}, run {run_id}, attempt {attempt}")
+    return jobs.values()
+
+
 def observe(query, repository: str, branch: str, server: str, now: datetime) -> tuple[bool, list[str]]:
+    def scheduled_run(status=""):
+        return latest_run(query, repository, branch, WORKFLOW, "schedule", status=status)
+
     workflow_url = f"{server}/{repository}/actions/workflows/{WORKFLOW.rsplit('/', 1)[1]}"
     lines = [f"[Scheduled Full]({workflow_url}) on `{branch}`. Maximum age is 48 hours."]
-    newest = scheduled_run(query, repository, branch)
+    newest = scheduled_run()
     if newest is None:
         return False, [*lines, "**No scheduled Full run exists.**"]
 
@@ -72,7 +87,7 @@ def observe(query, repository: str, branch: str, server: str, now: datetime) -> 
     if newest.get("status") == "completed":
         complete = newest
     elif newest.get("status") in OPEN_STATES and newest.get("conclusion") is None:
-        complete = scheduled_run(query, repository, branch, "completed")
+        complete = scheduled_run("completed")
         if not complete or identity(complete, "id") != identity(newest, "id"):
             lines.append(f"The latest {run_link(newest)} for `{newest['head_sha']}` is **{newest['status']}**.")
         if complete is None:
@@ -80,19 +95,11 @@ def observe(query, repository: str, branch: str, server: str, now: datetime) -> 
     else:
         raise ValueError("the newest scheduled run has an unknown state")
 
-    def run_jobs(run):
-        run_id, attempt, sha = identity(run, "id")
-        endpoint = f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs"
-        jobs, total = job_inventory(query(endpoint, "per_page=100", pages=True), (run_id, attempt, sha))
-        if len(jobs) != total:
-            raise ValueError(f"the scheduled Full job inventory is incomplete for {sha}, run {run_id}, attempt {attempt}")
-        return jobs.values()
-
     healthy = complete.get("conclusion") == "success"
     if not healthy:
         lines.append(f"**The latest completed {run_link(complete)} ended with `{complete.get('conclusion')}`** "
                      f"for `{complete['head_sha']}`.")
-        terminal_jobs = run_jobs(complete)
+        terminal_jobs = run_jobs(query, repository, complete)
         finished = max((job["completed_at"] for job in terminal_jobs if job["completed_at"]), default=None)
         if finished:
             lines.append(f"Its last job completed at {finished.isoformat()} ({(now - finished).total_seconds() / 3600:.1f} hours ago).")
@@ -100,11 +107,11 @@ def observe(query, repository: str, branch: str, server: str, now: datetime) -> 
             if job["conclusion"] not in {"success", "skipped", None}:
                 url = f"{server}/{repository}/actions/runs/{complete['id']}/job/{job['id']}"
                 lines.append(f"- [{job['name']}]({url}) ended with `{job['conclusion']}`.")
-        complete = scheduled_run(query, repository, branch, "success")
+        complete = scheduled_run("success")
         if complete is None:
             return False, [*lines, "**No successful scheduled Full is available.**"]
 
-    matches = [job for job in run_jobs(complete) if job["name"] == "Full"]
+    matches = [job for job in run_jobs(query, repository, complete) if job["name"] == "Full"]
     if len(matches) != 1 or matches[0]["status"] != "completed" or matches[0]["conclusion"] != "success":
         return False, [*lines, f"**Required Full aggregate is missing or unsuccessful** in {run_link(complete)}."]
     job = matches[0]
