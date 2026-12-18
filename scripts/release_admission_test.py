@@ -65,9 +65,19 @@ class SnapshotEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             admission.candidate_evidence(SHA, "skipped", "", "", "")
 
-    def test_ci_cannot_replace_full_for_tags_or_manual_runs(self):
+    def test_published_manual_snapshot_requires_the_same_push_as_the_schedule(self):
+        scheduled = self.evidence()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", RELEASE_SNAPSHOT="true"):
+            self.assertEqual(self.evidence(), scheduled)
+            for change in ({"head_sha": "c" * 40}, {"conclusion": "failure"}, {"status": "in_progress"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    self.evidence(run=change)
+            with patch.dict(os.environ, GITHUB_REF="refs/heads/topic"), self.assertRaises(ValueError):
+                self.evidence()
+
+    def test_ci_cannot_replace_full_for_tags_or_package_builds(self):
         for event in ("workflow_dispatch", "push"):
-            with patch.dict(os.environ, GITHUB_EVENT_NAME=event):
+            with patch.dict(os.environ, GITHUB_EVENT_NAME=event, RELEASE_SNAPSHOT="true" if event == "push" else "false"):
                 with self.assertRaises(ValueError):
                     self.evidence()
                 self.assertEqual(admission.candidate_evidence(SHA, "success", SHA, DIGEST, "true")["profile"], "full")

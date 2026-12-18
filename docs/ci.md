@@ -1647,9 +1647,9 @@ Host-script retirement follows the evidence rules in
 | Workflow | Role |
 | --- | --- |
 | [CI](../.github/workflows/ouro-pr.yml) | Plans and verifies Fast and targeted jobs for PRs, pushes and merge groups. Manual CI requests broad validation. |
-| [Full](../.github/workflows/ouro-nightly-full.yml) | Scheduled and on-demand validation. Tag and manual releases call Full with their candidate SHA. |
+| [Full](../.github/workflows/ouro-nightly-full.yml) | Scheduled and on-demand validation. Tag and package-only builds call Full with their candidate SHA. |
 | [CI health](../.github/workflows/ouro-health.yml) | Reports scheduled Full health and CI timing trends daily. |
-| [Release](../.github/workflows/ouro-release.yml) | Admits five host toolchains. Scheduled snapshots require successful push CI on the same `main` commit. See [Releasing](releasing.md#github-release). |
+| [Release](../.github/workflows/ouro-release.yml) | Admits five host toolchains. Scheduled and manual snapshots require successful push CI on the same `main` commit. See [Releasing](releasing.md#github-release). |
 | [Pages](../.github/workflows/ouro-pages.yml) | Builds selected site changes and deploys a successful build from `main`. |
 
 ### Full and release admission

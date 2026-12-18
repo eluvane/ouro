@@ -150,12 +150,12 @@ compression implementations.
 ### Candidate validation
 
 Release resolves the tag or event ref to one commit for all five toolchain
-jobs. For tag pushes and manual runs, it calls
+jobs. For tag pushes and manual runs without snapshot publication, it calls
 [Full](../.github/workflows/ouro-nightly-full.yml) with that SHA. Assembly
 requires Full to succeed with `complete=true`, the same `tested_sha` and a
 SHA-256 digest of its coverage manifest.
 
-For a scheduled snapshot, assembly checks the latest
+For both scheduled and manually published snapshots, assembly checks the latest
 [CI](../.github/workflows/ouro-pr.yml) push run on `main` for that exact SHA.
 The run, its `Kernel` job and the step that verifies all selected jobs must
 have succeeded on the same attempt. Missing or incomplete evidence blocks
@@ -215,7 +215,8 @@ The daily schedule at 08:17 UTC builds a snapshot every third UTC day
 counted from 1970-01-01. [CI health](ci.md#hosted-workflows) monitors Full independently.
 Manual dispatch ignores this cadence. The default `package_only=true` prevents
 publication. To publish a snapshot manually, select `main`, set
-`snapshot=true` and clear `package_only`. Use Full for diagnostic profiles.
+`snapshot=true` and clear `package_only`. Wait for push CI on that commit
+to pass before dispatching. Use Full for diagnostic profiles.
 
 On `main`, publication compares the candidate with the most recently created
 `snapshot-*` or `weekly-*` release among the 200 releases requested by the

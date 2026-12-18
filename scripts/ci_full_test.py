@@ -23,6 +23,19 @@ from repo_support import hash_json, sha256_file, write_json_atomic
 
 
 class FullAdmissionTests(unittest.TestCase):
+    def test_release_dispatch_options_do_not_change_full_coverage(self):
+        sha = "a" * 40
+        release = {"source_sha": sha, "package_only": True, "snapshot": False}
+        for snapshot in (True, False):
+            inputs = event_inputs(json.dumps(release | {"snapshot": snapshot}), "workflow_dispatch")
+            self.assertEqual(selection(inputs, sha), selection({"source_sha": sha}, sha))
+        for change in ({"source_sha": "b" * 40}, {"snapshot": "true"}, {"package_only": 0},
+                       {"profile": "kernel"}, {"family": "trust"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                selection(event_inputs(json.dumps(release | change), "workflow_dispatch"), sha)
+        with self.assertRaises(ValueError):
+            selection(event_inputs(json.dumps(release), "push"), sha)
+
     @classmethod
     def setUpClass(cls) -> None:
         directory = tempfile.TemporaryDirectory()
