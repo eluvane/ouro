@@ -2944,8 +2944,11 @@ def release_workflow_contract_failures(content: str) -> list[str]:
     candidate = workflow_job(content, "candidate")
     resolve = workflow_step(candidate, "Resolve source and snapshot cadence")
     source = "${{ needs.candidate.outputs.sha }}"
+    snapshot = ("github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || "
+                "(github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))")
     if (workflow_field(workflow_step(candidate, "Checkout"), "ref", 10) != "${{ github.sha }}"
             or workflow_field(candidate, "sha", 6) != "${{ steps.candidate.outputs.sha }}"
+            or workflow_field(candidate, "snapshot", 6) != "${{ " + snapshot + " }}"
             or workflow_field(resolve, "if", 8)
             or workflow_field(resolve, "run", 8).splitlines()[:2] != [
                 'sha=$(git rev-parse --verify "$GITHUB_SHA^{commit}")', 'test "$(git rev-parse HEAD)" = "$sha"',
@@ -2954,11 +2957,11 @@ def release_workflow_contract_failures(content: str) -> list[str]:
     full = workflow_job(content, "full")
     due = "${{ needs.candidate.outputs.due == 'true' }}"
     if (workflow_needs(full) != {"candidate"}
-            or workflow_field(full, "if", 4) != "${{ github.event_name != 'schedule' && needs.candidate.outputs.due == 'true' }}"
+            or workflow_field(full, "if", 4) != "${{ needs.candidate.outputs.snapshot == 'false' && needs.candidate.outputs.due == 'true' }}"
             or workflow_field(full, "uses", 4) != "./.github/workflows/ouro-nightly-full.yml"
             or workflow_field(full, "with", 4) != "source_sha: " + source
             or workflow_field(full, "secrets", 4) or "run_profile:" in content):
-        failures.append("Tag and manual releases must call Full with only the immutable candidate SHA")
+        failures.append("Tag and package builds must call Full with only the immutable candidate SHA")
     tools = workflow_job(content, "toolchain")
     pairs = re.findall(r"^          - os: ([^\n]+)\n            platform: ([^\n]+)$", tools, re.MULTILINE)
     platforms = {("macos-26-intel", "darwin"), ("macos-latest", "darwin_aarch64"), ("ubuntu-latest", "linux"),
@@ -2978,6 +2981,7 @@ def release_workflow_contract_failures(content: str) -> list[str]:
     command = " ".join(workflow_field(verify, "run", 8).replace("\\\n", " ").split())
     for key, expression in (
         ("SOURCE_SHA", "needs.candidate.outputs.sha"), ("FULL_RESULT", "needs.full.result"),
+        ("RELEASE_SNAPSHOT", "needs.candidate.outputs.snapshot"),
         ("TESTED_SHA", "needs.full.outputs.tested_sha"), ("MANIFEST_SHA256", "needs.full.outputs.manifest_sha256"),
         ("FULL_COMPLETE", "needs.full.outputs.complete"), ("TOOLCHAIN_RESULT", "needs.toolchain.result"),
     ):
@@ -2992,14 +2996,14 @@ def release_workflow_contract_failures(content: str) -> list[str]:
             or workflow_field(result_check, "if", 8)
             or workflow_field(result_check, "run", 8).splitlines() != [
                 'test "$TOOLCHAIN_RESULT" = success',
-                'if [ "$GITHUB_EVENT_NAME" = schedule ]; then',
+                'if [ "$RELEASE_SNAPSHOT" = true ]; then',
                 '  test "$FULL_RESULT" = skipped',
                 'else',
                 '  test "$FULL_RESULT" = success',
                 'fi',
             ]
             or workflow_field(verify, "if", 8)
-            or workflow_field(verify, "GH_TOKEN", 10) != "${{ github.event_name == 'schedule' && github.token || '' }}"
+            or workflow_field(verify, "GH_TOKEN", 10) != "${{ needs.candidate.outputs.snapshot == 'true' && github.token || '' }}"
             or command != 'python3 scripts/release_admission.py --assemble --source-sha "$SOURCE_SHA"'
             ' --full-result "$FULL_RESULT" --tested-sha "$TESTED_SHA" --manifest-sha256 "$MANIFEST_SHA256"'
             ' --complete "$FULL_COMPLETE" --metadata _build/release_metadata --packages _build/release_inputs --out _build/gh_release'
@@ -3018,9 +3022,7 @@ def release_workflow_contract_failures(content: str) -> list[str]:
     signer = workflow_step(attest, "Attest release archives")
     receipt = workflow_step(attest, "Require uploaded attestation")
     publish = workflow_job(content, "publish")
-    publish_if = ("${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || "
-                  "(github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || "
-                  "(github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))) }}")
+    publish_if = "${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (" + snapshot + ") }}"
     if (workflow_needs(attest) != {"assemble-release-files"} or workflow_field(attest, "if", 4) != publish_if
             or workflow_field(attest, "runs-on", 4) != "ubuntu-latest"
             or re.findall(r"^      - (.*)$", attest, re.MULTILINE) != [
@@ -3255,7 +3257,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
     )))
     failures.extend(workflow_regression_failures(release_workflow_contract_failures, release, (
         ("candidate", "$GITHUB_SHA^{commit}", "$GITHUB_REF^{commit}"),
-        ("full", "github.event_name != 'schedule'", "github.event_name == 'push'"),
+        ("candidate", "inputs.snapshot && !inputs.package_only", "inputs.snapshot"),
+        ("full", "outputs.snapshot == 'false'", "outputs.snapshot == 'true'"),
         ("full", "      source_sha: ", "      profile: kernel\n      source_sha: "),
         ("full", "needs.candidate.outputs.sha }}", "github.ref }}"),
         ("toolchain", "            platform: linux_aarch64", "            platform: linux"),
@@ -3267,7 +3270,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("assemble-release-files", "--complete \"$FULL_COMPLETE\"", '--complete "true"'),
         ("assemble-release-files", 'test "$FULL_RESULT" = success', 'test "$FULL_RESULT" = skipped'),
         ("assemble-release-files", 'test "$TOOLCHAIN_RESULT" = success', 'true'),
-        ("assemble-release-files", "github.event_name == 'schedule' && github.token", "github.token"),
+        ("assemble-release-files", "needs.candidate.outputs.snapshot == 'true' && github.token", "github.token"),
+        ("assemble-release-files", "RELEASE_SNAPSHOT: ${{ needs.candidate.outputs.snapshot }}", "RELEASE_SNAPSHOT: true"),
         ("assemble-release-files", "      - name: Verify candidate and platform admissions\n",
          "      - name: Verify candidate and platform admissions\n        if: false\n"),
         ("assemble-release-files", "--verify-dir --checksums-only", "--check"),

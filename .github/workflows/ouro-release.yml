@@ -40,6 +40,7 @@ jobs:
     outputs:
       sha: ${{ steps.candidate.outputs.sha }}
       due: ${{ steps.candidate.outputs.due }}
+      snapshot: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only)) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +68,7 @@ jobs:
   full:
     name: Full release validation
     needs: candidate
-    if: ${{ github.event_name != 'schedule' && needs.candidate.outputs.due == 'true' }}
+    if: ${{ needs.candidate.outputs.snapshot == 'false' && needs.candidate.outputs.due == 'true' }}
     cache-mode: read
     uses: ./.github/workflows/ouro-nightly-full.yml
     with:
@@ -198,6 +199,7 @@ jobs:
       checksums_sha256: ${{ steps.seal.outputs.checksums_sha256 }}
     env:
       SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
+      RELEASE_SNAPSHOT: ${{ needs.candidate.outputs.snapshot }}
       FULL_RESULT: ${{ needs.full.result }}
       TESTED_SHA: ${{ needs.full.outputs.tested_sha }}
       MANIFEST_SHA256: ${{ needs.full.outputs.manifest_sha256 }}
@@ -207,7 +209,7 @@ jobs:
       - name: Require validation and platform jobs
         run: |
           test "$TOOLCHAIN_RESULT" = success
-          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+          if [ "$RELEASE_SNAPSHOT" = true ]; then
             test "$FULL_RESULT" = skipped
           else
             test "$FULL_RESULT" = success
@@ -235,7 +237,7 @@ jobs:
 
       - name: Verify candidate and platform admissions
         env:
-          GH_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}
+          GH_TOKEN: ${{ needs.candidate.outputs.snapshot == 'true' && github.token || '' }}
         run: |
           python3 scripts/release_admission.py --assemble --source-sha "$SOURCE_SHA" \
             --full-result "$FULL_RESULT" --tested-sha "$TESTED_SHA" \

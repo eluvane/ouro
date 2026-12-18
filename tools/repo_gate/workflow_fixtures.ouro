@@ -132,9 +132,11 @@ def workflow_selftest_release : String :=
     str_concat (str_replace workflow_selftest_good "  push:" events)
       (str_unlines
         [ "  candidate:", "    runs-on: ubuntu-latest", "    outputs:"
-        , "      sha: ${{ github.sha }}", "      due: 'true'", "    steps:", "      - run: echo candidate"
+        , "      sha: ${{ github.sha }}", "      due: 'true'"
+        , "      snapshot: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only)) }}"
+        , "    steps:", "      - run: echo candidate"
         , "  full:", "    needs: candidate"
-        , "    if: ${{ github.event_name != 'schedule' && needs.candidate.outputs.due == 'true' }}"
+        , "    if: ${{ needs.candidate.outputs.snapshot == 'false' && needs.candidate.outputs.due == 'true' }}"
         , "    uses: ./.github/workflows/ouro-nightly-full.yml", "    with:", "      source_sha: ${{ needs.candidate.outputs.sha }}"
         , "  toolchain:", "    needs: candidate", "    if: ${{ needs.candidate.outputs.due == 'true' }}"
         , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo toolchain"
@@ -196,7 +198,8 @@ def workflow_selftest_edits (path : String) (source : String) (edits : List Work
 def workflow_selftest_release_edits : List WorkflowFixtureEdit :=
     let write : String := "write permission is allowed only" in
     [ MkWorkflowFixtureEdit "./.github/workflows/ouro-nightly-full.yml" "./.github/workflows/ouro-pr.yml" "unsupported reusable workflow call"
-    , MkWorkflowFixtureEdit "github.event_name != 'schedule'" "github.event_name == 'push'" "required workflow field jobs/full/if"
+    , MkWorkflowFixtureEdit "      snapshot: ${{ github.ref" "      snapshot: ${{ github.sha" "required workflow field jobs/candidate/outputs/snapshot"
+    , MkWorkflowFixtureEdit "outputs.snapshot == 'false'" "outputs.snapshot == 'true'" "required workflow field jobs/full/if"
     , MkWorkflowFixtureEdit "source_sha: ${{ needs.candidate.outputs.sha }}" "source_sha: ${{ github.ref }}" "required workflow field jobs/full/with/source_sha"
     , MkWorkflowFixtureEdit "      - full\n" "      - toolchain\n" "jobs/assemble-release-files/needs must require"
     , MkWorkflowFixtureEdit "  candidate:\n" "  extra:\n    permissions:\n      contents: write\n  candidate:\n" write

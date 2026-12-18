@@ -45,7 +45,8 @@ def full_evidence(source_sha: str, result: str, tested_sha: str, manifest_sha256
 
 
 def candidate_evidence(source_sha: str, result: str, tested_sha: str, manifest_sha256: str, complete: str) -> dict:
-    if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    if event != "schedule" and not (event == "workflow_dispatch" and os.environ.get("RELEASE_SNAPSHOT") == "true"):
         return full_evidence(source_sha, result, tested_sha, manifest_sha256, complete)
 
     from ci_full_health import api, latest_run, run_jobs
@@ -54,9 +55,9 @@ def candidate_evidence(source_sha: str, result: str, tested_sha: str, manifest_s
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     require(repository == "eluvane/ouro" and os.environ.get("GITHUB_REF") == "refs/heads/main"
             and re.fullmatch(r"[a-f0-9]{40}", source_sha) and os.environ.get("GITHUB_SHA") == source_sha,
-            "scheduled snapshot requires the triggering main commit in eluvane/ouro")
+            "snapshot requires the triggering main commit in eluvane/ouro")
     require(result == "skipped" and not any((tested_sha, manifest_sha256, complete)),
-            "unexpected Full result for scheduled snapshot")
+            "unexpected Full result for snapshot")
     run = latest_run(api, repository, "main", CI_WORKFLOW, "push", sha=source_sha)
     require(run is not None and run.get("status") == "completed" and run.get("conclusion") == "success",
             f"missing successful main push CI for {source_sha}")

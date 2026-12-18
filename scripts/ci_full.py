@@ -29,6 +29,10 @@ def event_inputs(raw: str, event: str) -> dict:
     if event == "schedule" and raw.strip() in {"", "null"}:
         return {}
     inputs = json_object(raw)
+    # GitHub includes the caller's release options in the reusable workflow's inputs.
+    if (event == "workflow_dispatch" and inputs.keys() == {"source_sha", "snapshot", "package_only"}
+            and type(inputs["snapshot"]) is bool and type(inputs["package_only"]) is bool):
+        return {"source_sha": inputs["source_sha"]}
     task = inputs.get("task")
     if task in ("bootstrap-workers", "portable-intel", "process-api") and event != "workflow_dispatch":
         raise ValueError(f"{task} requires a manual dispatch")
