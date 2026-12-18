@@ -1,6 +1,7 @@
 import "native_mir_fixtures.ouro",
   "../std/test.ouro",
-  "native_mir_test_diagnostics.ouro";
+  "native_mir_test_diagnostics.ouro", "../compiler/native/kernel_profile.ouro";
+import "../std/num.ouro" exposing (nat_range_count);
 
 def mir_test_reject (name : String) (expected : MirError) (limits : MirLimits) (program : MirProgram) : Test :=
     match mir_validate limits program with
@@ -11,6 +12,22 @@ def mir_test_bad (name : String) (expected : MirError) (program : MirProgram) : 
 def mir_test_accept (name : String) (program : MirProgram) : Test :=
     match mir_validate mir_default_limits program with
     | Right _ => assert_true name True | Left err => test_fail(name, mir_test_error_text err) end;
+
+private def mir_test_entry_program (arguments : List MirLocal) (result : MirType) (body : MirTerminator) : MirProgram :=
+    let entry : MirFunction := MirFunctionDef 1 b"DriverEntry" arguments [] (Just MirType result) 0 [MirBlockDef 0 [] body] in
+    MirProgramDef [entry] [] [] 1;
+
+private def mir_test_entry_result (A : Type) (result : Either MirError A) : String :=
+    match result with | Right _ => "accepted" | Left error => mir_test_error_text error end;
+
+private def mir_test_entry_checks (name expected : String) (validated : Either MirError MirCheckedProgram)
+    (annotated : Either MirError MirProgram) : Test :=
+    let actual : List String := [mir_test_entry_result MirCheckedProgram validated, mir_test_entry_result MirProgram annotated] in
+    assert_eq name (str_join "/" actual) (str_join "/" [expected, expected]);
+
+private def mir_test_kernel_checks (name expected : String) (program : MirProgram) : Test :=
+    mir_test_entry_checks name expected (mir_kernel_validate mir_default_limits program)
+      (mir_kernel_annotate_calls mir_default_limits program);
 
 def mir_test_locals : List MirLocal := [MirLocalDef 10 MirU32, MirLocalDef 11 MirU32, MirLocalDef 12 MirU8,
     MirLocalDef 13 MirRawPtr, MirLocalDef 14 MirManagedPtr, MirLocalDef 15 MirU64, MirLocalDef 16 MirUSize];
@@ -192,8 +209,87 @@ private def mir_test_new_scalar_types : List Test :=
      assert_true "reserved or unknown descriptor kinds cannot describe a boxed scalar"
        (all Nat (fun (kind : Nat) => nullb Nat (mir_managed_descriptor_bytes kind)) [0, 16, 17, 24])];
 
+private def mir_test_entry_abis : List Test :=
+    let pointer_args : List MirLocal := [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirRawPtr] in
+    let status : MirTerminator := MirReturn (Just MirValue (mir_fixture_nat MirI32 0)) in
+    let driver : MirProgram := mir_test_entry_program pointer_args MirI32 status in
+    let wrong_entry : String := mir_test_error_text (MirInvalidEntry 1) in
+    [mir_test_kernel_checks "kernel MIR accepts the DriverEntry ABI" "accepted" driver,
+     mir_test_entry_checks "process MIR rejects the DriverEntry ABI" wrong_entry
+       (mir_validate mir_default_limits driver) (mir_annotate_calls mir_default_limits driver),
+     mir_test_kernel_checks "kernel MIR rejects a process entry" wrong_entry
+       (mir_test_entry_program [] MirI32 status),
+     mir_test_kernel_checks "kernel MIR requires two raw pointer parameters" wrong_entry
+       (mir_test_entry_program [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirUSize] MirI32 status),
+     mir_test_kernel_checks "kernel MIR requires a signed 32-bit status" wrong_entry
+       (mir_test_entry_program pointer_args MirU32 (MirReturn (Just MirValue (mir_fixture_nat MirU32 0)))),
+     mir_test_kernel_checks "kernel MIR validates the entry body" (mir_test_error_text (MirInvalidReturn 1))
+       (mir_test_entry_program pointer_args MirI32 (MirReturn mir_fixture_no_value))];
+
+private def mir_test_kernel_profile (name expected : String) (program : MirProgram) : Test :=
+    match mir_kernel_annotate_calls mir_default_limits program with
+    | Left error => test_fail name (str_concat "annotation: " (mir_test_error_text error))
+    | Right annotated => match mir_kernel_validate mir_default_limits annotated with
+      | Left error => test_fail name (str_concat "validation: " (mir_test_error_text error))
+      | Right checked => let (MirChecked verified) := checked in match kernel_check_program verified with
+        | Right _ => assert_eq name "accepted" expected
+        | Left error => match error with
+          | NativeMirError cause => assert_eq name (mir_test_error_text cause) expected
+          | NativePeError cause => if let PeUnsupportedFrame id := cause then
+              assert_eq name (str_concat "frame:" (str_of_nat id)) expected
+            else test_fail name "unexpected PE error"
+          | NativeMissingSlot _ | NativeMissingLabel _ | NativeEncodingError _ | NativeCodeTooLarge =>
+              test_fail name "unexpected code generation error" end end end end;
+
+private def mir_test_kernel_function (id : Nat) (extra_slots : Nat) (instructions : List MirInstruction)
+    (finish : MirTerminator) : MirFunction :=
+    let padding : List MirLocal := map Nat MirLocal (fun (slot : Nat) => MirLocalDef slot MirU64)
+      (nat_range_count 3 extra_slots) in
+    MirFunctionDef id (if eq_nat id 1 then b"DriverEntry" else b"helper") [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirRawPtr]
+      (Cons MirLocal (MirLocalDef 2 MirI32) padding) (Just MirType MirI32) 0 [MirBlockDef 0 instructions finish];
+
+private def mir_test_kernel_profile_cases : List Test :=
+    let zero : MirValue := mir_fixture_nat MirI32 0 in
+    let finish : MirTerminator := MirReturn (Just MirValue zero) in
+    let call (id : Nat) : MirInstruction := MirCall MirMayGc (Just Nat 2) (MirDirect id) [MirUse 0, MirUse 1] in
+    let caller : MirFunction := mir_test_kernel_function 1 56 [call 2] (MirReturn (Just MirValue (MirUse 2))) in
+    let pair (slots : Nat) : MirProgram := MirProgramDef [mir_test_kernel_function 2 slots [] finish, caller] [] [] 1 in
+    let single (ops : List MirInstruction) (term : MirTerminator) : MirProgram :=
+      MirProgramDef [mir_test_kernel_function 1 0 ops term] [] [] 1 in
+    let unload (id : Nat) (ty : MirType) : MirFunction :=
+      MirFunctionDef id b"DriverUnload" [MirLocalDef 0 ty] [] (Nothing MirType) 0
+        [MirBlockDef 0 [] (MirReturn mir_fixture_no_value)] in
+    let driver : MirFunction := mir_test_kernel_function 1 0 [] finish in
+    let callbacks (extra : List MirFunction) : MirProgram :=
+      MirProgramDef (Cons MirFunction driver extra) [] [] 1 in
+    [mir_test_kernel_profile "kernel accepts a local unload callback" "accepted"
+       (callbacks [unload 2 MirRawPtr]),
+     mir_test_kernel_profile "kernel rejects a non-pointer unload argument" (mir_test_error_text (MirInvalidEntry 2))
+       (callbacks [unload 2 MirUSize]),
+     mir_test_kernel_profile "kernel rejects ambiguous unload callbacks" (mir_test_error_text (MirInvalidEntry 3))
+       (callbacks [unload 2 MirRawPtr, unload 3 MirRawPtr]),
+     mir_test_kernel_profile "kernel rejects an internal call to a registering entry" (mir_test_error_text (MirInvalidCall 1))
+       (callbacks [unload 2 MirRawPtr, mir_test_kernel_function 3 0 [call 1] finish]),
+     mir_test_kernel_profile "kernel accepts a direct call using exactly 1024 bytes of stack" "accepted" (pair 56),
+     mir_test_kernel_profile "kernel rejects a longer path to a previously checked callee" "frame:2" (pair 57),
+     mir_test_kernel_profile "kernel rejects mutual recursion" (mir_test_error_text (MirInvalidCall 1))
+       (MirProgramDef [caller, mir_test_kernel_function 2 0 [call 1] finish] [] [] 1),
+     mir_test_kernel_profile "kernel rejects indirect calls" (mir_test_error_text (MirInvalidCall 1))
+       (single [MirCall MirMayGc (Just Nat 2) (MirIndirect (MirSignatureOf [] (Just MirType MirI32)) (MirUse 0)) []] finish),
+     mir_test_kernel_profile "kernel rejects a managed context" (mir_test_error_text (MirGcUnsafeRuntime 1))
+       (single [MirManagedContext 0] finish),
+     mir_test_kernel_profile "kernel rejects function addresses" (mir_test_error_text (MirInvalidAddress 1))
+       (single [MirAddress 0 1] finish),
+     mir_test_kernel_profile "kernel rejects division" (mir_test_error_text (MirTypeMismatch 2))
+       (single [MirBinaryOp 2 MirDiv zero (mir_fixture_nat MirI32 1)] finish),
+     mir_test_kernel_profile "kernel rejects remainder" (mir_test_error_text (MirTypeMismatch 2))
+       (single [MirBinaryOp 2 MirRem zero (mir_fixture_nat MirI32 1)] finish),
+     mir_test_kernel_profile "kernel rejects a trap in an uncalled function" (mir_test_error_text (MirInvalidReturn 2))
+       (MirProgramDef [mir_test_kernel_function 1 0 [] finish, mir_test_kernel_function 2 0 [] MirTrap] [] [] 1)];
+
 def mir_validation_tests : List Test :=
-    append Test mir_test_new_scalar_types [assert_true "MIR descriptors keep the order of their last allocations across functions and blocks"
+    append Test (append Test mir_test_new_scalar_types (append Test mir_test_entry_abis mir_test_kernel_profile_cases))
+      [assert_true "MIR descriptors keep the order of their last allocations across functions and blocks"
         (pe_bytes_equal (mir_managed_descriptors mir_test_allocation_order) [100, 102, 101]),
       assert_true "MIR collectors keep the order of their last allocations across functions and blocks"
         (pe_bytes_equal (mir_managed_collectors mir_test_allocation_order) [21, 20, 22]),

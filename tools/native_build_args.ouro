@@ -10,7 +10,10 @@ def native_build_compiled_version : String := "0.1.0";
 def native_build_backend_native : String := "native";
 def native_build_backend_legacy_c : String := "legacy-c";
 def native_build_default_target : String := "x86_64-windows";
+def native_build_windows_kernel : String := "x86_64-windows-kernel";
+def native_build_kernel_target (target : String) : Bool := str_eq target native_build_windows_kernel;
 def native_build_default_entry : String := "main";
+def native_build_kernel_entry : String := "DriverEntry";
 -- Match the existing positional producer's build budget; check is separate.
 def native_build_fuel_scale : Nat := 1000;
 def native_build_default_fuel : Nat := 200 * native_build_fuel_scale;
@@ -71,18 +74,30 @@ def native_build_err_backend (backend : String) : NativeBuildError :=
 def native_build_err_target (target : String) : NativeBuildError :=
     str_concat "native-build: unsupported target: " target;
 
-def native_build_default_out (source : String) : String :=
+private def native_build_output_path (source extension : String) : String :=
     path_join
       ([ "_build"
        , "native"
-       , str_concat(path_stem source, ".exe")
+       , str_concat(path_stem source, extension)
        ] : List String);
+
+def native_build_default_out (source : String) : String := native_build_output_path source ".exe";
 
 def native_build_resolve_out (source : String) (output : String) : String :=
     if str_null output then native_build_default_out source else output;
 
 def native_build_resolve_entry (entry : String) : String :=
     if str_null entry then native_build_default_entry else entry;
+
+def native_build_err_kernel_entry (entry : String) : NativeBuildError :=
+    str_concat "native-build: x86_64-windows-kernel requires DriverEntry, got: " entry;
+
+def native_build_parse_entry (target entry : String) : Either NativeBuildError String :=
+    if native_build_kernel_target target then
+      if orb(str_null entry, str_eq entry native_build_kernel_entry) then
+        Right NativeBuildError String native_build_kernel_entry
+      else Left NativeBuildError String (native_build_err_kernel_entry entry)
+    else Right NativeBuildError String (native_build_resolve_entry entry);
 
 -- Only the native backend is accepted.
 def native_build_parse_backend (backend : String) : Either NativeBuildError String :=
@@ -93,6 +108,7 @@ def native_build_parse_backend (backend : String) : Either NativeBuildError Stri
 def native_build_parse_target (target : String) : Either NativeBuildError String :=
     if orb(str_null target, str_eq target native_build_default_target) then
       Right NativeBuildError String native_build_default_target
+    else if native_build_kernel_target target then Right NativeBuildError String target
     else Left NativeBuildError String (native_build_err_target target);
 
 def native_build_parse (backend : String) (target : String) (source : String)
@@ -100,6 +116,9 @@ def native_build_parse (backend : String) (target : String) (source : String)
     let? (Left, Right) : Either NativeBuildError NativeBuildRequest do
       let accepted_backend : String := (native_build_parse_backend backend)?;
       let accepted_target : String := (native_build_parse_target target)?;
-      MkNativeBuildRequest accepted_backend accepted_target source (native_build_resolve_out source output)
-        (native_build_resolve_entry entry) native_build_default_fuel native_build_default_contracts
+      let accepted_entry : String := (native_build_parse_entry accepted_target entry)?;
+      let accepted_output : String := if native_build_kernel_target accepted_target && str_null output then
+        native_build_output_path source ".sys" else native_build_resolve_out source output;
+      MkNativeBuildRequest accepted_backend accepted_target source accepted_output
+        accepted_entry native_build_default_fuel native_build_default_contracts
     end;

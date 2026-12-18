@@ -111,7 +111,8 @@ class _Reader:
             if self.number(1):
                 self.terms()
         else:
-            self.expect("0 ", "extern target")
+            if not self.take("0 "):
+                self.expect("1 ", "extern target")
             self.number(1)
             self.number_list()
             self.number_list()

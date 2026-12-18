@@ -1,4 +1,5 @@
-import "../compiler/native/execution_contracts.ouro", "../compiler/native/managed_stdio_compile.ouro",
+import "../compiler/native/codegen_kernel.ouro", "../compiler/native/lower.ouro",
+  "../compiler/native/execution_contracts.ouro", "../compiler/native/managed_stdio_compile.ouro",
   "../compiler/native/codegen.ouro", "../compiler/native/mir.ouro", "native_build_core.ouro",
   "../compiler/native/lower_model.ouro", "../compiler/native/errors_model.ouro", "../compiler/checked_program.ouro",
   "../compiler/source_text.ouro", "../compiler/pipeline_abi.ouro", "../std/listx.ouro";
@@ -69,6 +70,21 @@ private def execution_compile (limits : MirLimits) (program : MirProgram) (targe
         | Right _ => mapLeft NativeCodegenError NativeImage NativeBuildFailure backend_error (codegen_checked verified)
         end end end;
 
+private def execution_kernel (fuel : Nat) (contracts : NativeBuildContracts) (checked : CheckedProgram)
+    : Either NativeBuildFailure NativeImage :=
+    match native_kernel_lower_checked fuel native_build_limits checked with
+    | Left error => Left NativeBuildFailure NativeImage (NativeBuildSource (NativeSourceLowerError error))
+    | Right lowered =>
+        let (NativeLoweredOf _ _ program) := lowered in
+        let? (Left, Right) : Either NativeBuildFailure NativeImage do
+          let targets : List ExecutionTarget := (execution_targets lowered contracts)?;
+          let _requirements : Unit := (execution_check_targets native_build_limits program targets)?;
+          (mapLeft NativeCodegenError NativeImage NativeBuildFailure
+            (fun (error : NativeCodegenError) => NativeBuildSource (NativeSourceLowerError (LowerBackendFailure error)))
+            (codegen_kernel_program native_build_limits program))?
+        end
+    end;
+
 def native_build_checked_image (request : NativeBuildRequest) (checked : CheckedProgram)
     : Either NativeBuildFailure NativeImage :=
     let fuel : Nat := native_build_request_fuel request in
@@ -76,7 +92,8 @@ def native_build_checked_image (request : NativeBuildRequest) (checked : Checked
     let contracts : NativeBuildContracts := native_build_request_contracts request in
     let (NativeBuildContractsOf noalloc tailrec) := contracts in
     let specified (name : Maybe String) : Bool := match name with | Nothing => False | Just _ => True end in
-    match orb (specified noalloc) (specified tailrec) with | False =>
+    if native_build_kernel_target (native_build_request_target request) then execution_kernel fuel contracts checked
+    else match orb (specified noalloc) (specified tailrec) with | False =>
       mapLeft NativeSourceError NativeImage NativeBuildFailure NativeBuildSource
         (native_compile_checked_auto fuel native_build_limits entry checked)
     | True => match native_lower_checked_by_name fuel native_build_limits entry checked with

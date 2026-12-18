@@ -3,7 +3,7 @@
 import "lower_terms.ouro", "../file_elab_lookup.ouro", "../pipeline_abi.ouro",
   "lower_model.ouro", "mir_model.ouro", "x64.ouro", "pe_model.ouro", "codegen_model.ouro",
   "../primitive_model.ouro", "../file_check_model.ouro", "../file_check_environment.ouro",
-  "../execution_erasure.ouro", "lower_types.ouro", "lower_boundary.ouro", "mir.ouro";
+  "../execution_erasure.ouro", "lower_types.ouro", "lower_boundary.ouro", "lower_ops.ouro", "lower_raw.ouro", "mir.ouro";
 
 def lower_function_indexed (fuel : Nat) (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
     (contract : LowerContract) (body : CoreTerm) : Either NativeLowerError MirFunction :=
@@ -61,21 +61,26 @@ def lower_add_import (dll : List Nat) (external : MirExtern) : List MirLibrary -
       | True => Cons MirLibrary (MirLibraryDef(name, append MirExtern externs ([external] : List MirExtern))) rest
       | False => Cons MirLibrary library (add_import rest) end end end;
 
-def lower_libraries : List LowerContract -> Either NativeLowerError (List MirLibrary) :=
+private def lower_libraries_for (target : PrimitiveTarget) : List LowerContract -> Either NativeLowerError (List MirLibrary) :=
   fix libraries (contracts : List LowerContract) : Either NativeLowerError (List MirLibrary) :=
     match contracts with | Nil => Right(NativeLowerError, List MirLibrary, [] : List MirLibrary)
     | Cons contract rest => match contract with | LowerContractOf id _ _ _ binding => match binding with
       | Nothing => libraries rest
       | Just primitive => match primitive with
         | PrimitiveIntrinsicBinding native _ _ _ => Left(NativeLowerError, List MirLibrary, LowerUnsupportedPrimitive native)
-        | PrimitiveExternBinding external => match external with | CheckedExternOf _ abi dll symbol _ gc =>
-          lower_bind MirSignature (List MirLibrary) (lower_mir_signature contract) (fun (signature : MirSignature) =>
+        | PrimitiveExternBinding external => match external with | CheckedExternOf actual abi dll symbol _ gc =>
+          if notb (eqNat (primitive_target_code target) (primitive_target_code actual)) then
+            Left NativeLowerError (List MirLibrary) (LowerInvalidCall id)
+          else lower_bind MirSignature (List MirLibrary) (lower_mir_signature contract) (fun (signature : MirSignature) =>
             let policy : MirGc := match gc with | PrimitiveNoGc => MirNoGc | PrimitiveMayGc => MirMayGc end in
             let imported : MirExtern := match abi with
               | PrimitiveWin64 => MirExternDef policy id symbol signature
               | PrimitiveWin64Binary64 => MirExternBinary64Def policy id symbol signature end in
             lower_map (List MirLibrary) (List MirLibrary)
               (lower_add_import dll imported) (libraries rest)) end end end end end;
+
+def lower_libraries : List LowerContract -> Either NativeLowerError (List MirLibrary) :=
+    lower_libraries_for PrimitiveWindowsX64;
 
 def lower_entry_max (entry : Entry) : Nat :=
     match entry with | MkEntry id _ _ => id | MkBoundEntry id _ _ => id
@@ -166,27 +171,81 @@ def native_rechecked_program (rechecked : NativeRecheckedProgram) : CheckedProgr
 def native_rechecked_fuel (rechecked : NativeRecheckedProgram) : Nat :=
     match rechecked with | MkNativeRecheckedProgram fuel _ => fuel end;
 
-private def lower_scalar_parts_rechecked (entry : Nat) (rechecked : NativeRecheckedProgram)
+-- MIR erases pointer element types. Check opaque byte pointers before emission.
+private def lower_kernel_callback (fuel : Nat) (pointer : LowerType) (id : Nat) (unload : Bool)
+    (contracts : List LowerContract) : Either NativeLowerError Unit :=
+    -- An interned name can be a local binder with no function contract.
+    match lower_find_contract id contracts with
+    | Nothing => if unload then Right NativeLowerError Unit MkUnit
+        else Left NativeLowerError Unit (LowerInvalidEntry id)
+    | Just contract =>
+        let (LowerContractOf _ _ args result binding) := contract in
+        let valid : LowerType -> Bool := fun (arg : LowerType) =>
+          if let Right _ := lower_type_same fuel arg pointer then True else False in
+        let output : Bool := match lower_type_mir result with
+          | Nothing => unload
+          | Just ty => notb unload && mir_type_equal ty MirI32 end in
+        let count : Nat := if unload then 1 else 2 in
+        if let Just _ := binding then Left NativeLowerError Unit (LowerInvalidEntry id)
+        else lower_require (lower_type_action result && output && eq_nat (length LowerType args) count &&
+          all LowerType valid args) (LowerInvalidEntry id)
+    end;
+
+private def lower_kernel_entry (fuel : Nat) (sig : CheckEnvironment) (program : CheckedProgram)
+    (entry : Nat) (contracts : List LowerContract) : Either NativeLowerError Unit :=
+    let (MkIntern names _ _ _) := checked_program_intern program in
+    let? (Left, Right) : Either NativeLowerError Unit do
+      let byte : LowerType := (lower_word_type fuel sig PrimitiveWordU8)?;
+      let pointer : LowerType := (lower_pointer_type fuel sig (lower_type_core byte))?;
+      let _entry : Unit := (lower_kernel_callback fuel pointer entry False contracts)?;
+      match source_lookup_id names b"DriverUnload" with
+      | Nothing => Right NativeLowerError Unit MkUnit
+      | Just id => lower_kernel_callback fuel pointer id True contracts end?
+    end;
+
+private def lower_scalar_parts_for (target : PrimitiveTarget) (entry : Nat) (rechecked : NativeRecheckedProgram)
     : Either NativeLowerError LowerScalarParts :=
     let program : CheckedProgram := native_rechecked_program rechecked in
     let fuel : Nat := native_rechecked_fuel rechecked in
     let entries : List Entry := checked_program_entries program in
     let sig : CheckEnvironment := check_environment_from_entries entries in
+    let check_entry := match target with
+      | PrimitiveWindowsX64 => lower_check_entry entry
+      | PrimitiveWindowsKernelX64 => lower_kernel_entry fuel sig program entry end in
     lower_bind (List LowerContract) LowerScalarParts (lower_collect_contracts_indexed sig fuel (reverse Entry entries))
-      (fun (contracts : List LowerContract) => lower_bind Unit LowerScalarParts (lower_check_entry entry contracts)
+      (fun (contracts : List LowerContract) => lower_bind Unit LowerScalarParts (check_entry contracts)
         (fun (_ : Unit) => lower_bind (List MirFunction) LowerScalarParts (lower_functions_from_environment fuel program sig contracts contracts)
           (fun (functions : List MirFunction) => lower_map (List MirLibrary) LowerScalarParts
             (fun (libraries : List MirLibrary) => LowerScalarPartsOf program contracts functions libraries)
-            (lower_libraries contracts))));
+            (lower_libraries_for target contracts))));
 
 def lower_scalar_parts_checked (fuel entry : Nat) (input : CheckedProgram)
     : Either NativeLowerError LowerScalarParts :=
     lower_bind NativeRecheckedProgram LowerScalarParts (native_prepare_rechecked_program fuel input)
-      (lower_scalar_parts_rechecked entry);
+      (lower_scalar_parts_for PrimitiveWindowsX64 entry);
+
+def native_kernel_lower_checked (fuel : Nat) (limits : MirLimits) (input : CheckedProgram)
+    : Either NativeLowerError NativeLoweredProgram :=
+    let (MkIntern names _ _ _) := checked_program_intern input in
+    match source_lookup_id names b"DriverEntry" with
+    | Nothing => Left NativeLowerError NativeLoweredProgram (LowerInvalidEntry 0)
+    | Just entry =>
+        lower_bind NativeRecheckedProgram NativeLoweredProgram (native_prepare_rechecked_program fuel input)
+          (fun (rechecked : NativeRecheckedProgram) =>
+            lower_bind LowerScalarParts NativeLoweredProgram (lower_scalar_parts_for PrimitiveWindowsKernelX64 entry rechecked)
+              (fun (parts : LowerScalarParts) =>
+                let (LowerScalarPartsOf program contracts functions libraries) := parts in
+                let mir : MirProgram := MirProgramDef functions [] libraries entry in
+                match mir_kernel_annotate_calls limits mir with
+                | Left error => Left NativeLowerError NativeLoweredProgram (LowerMirFailure error)
+                | Right annotated => Right NativeLowerError NativeLoweredProgram
+                    (NativeLoweredOf program contracts annotated)
+                end))
+    end;
 
 def native_lower_rechecked (limits : MirLimits) (entry : Nat) (rechecked : NativeRecheckedProgram)
     : Either NativeLowerError NativeLoweredProgram :=
-    lower_bind LowerScalarParts NativeLoweredProgram (lower_scalar_parts_rechecked entry rechecked)
+    lower_bind LowerScalarParts NativeLoweredProgram (lower_scalar_parts_for PrimitiveWindowsX64 entry rechecked)
       (fun (parts : LowerScalarParts) => match parts with
         | LowerScalarPartsOf program contracts functions libraries =>
             lower_finish limits program contracts functions libraries entry end);

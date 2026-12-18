@@ -1,0 +1,124 @@
+import "codegen_model.ouro", "errors_model.ouro", "mir_model.ouro", "nat_index.ouro", "pe_model.ouro", "x64.ouro";
+
+private def kernel_scalar (ty : MirType) : Bool :=
+    orb (mir_integer ty) (mir_type_equal ty MirRawPtr);
+
+private def kernel_operand (function : Nat) (value : MirValue) : Either MirError Unit :=
+    match value with | MirUse _ => Right MirError Unit MkUnit
+    | MirBits ty _ => mir_require (kernel_scalar ty) (MirTypeMismatch function) end;
+
+private def kernel_check_instruction (function : Nat) (instruction : MirInstruction) : Either MirError Unit :=
+    let? (Left, Right) : Either MirError Unit do
+      let _values : Unit := mir_each MirValue (kernel_operand function) (mir_reads instruction)?;
+      match instruction with
+      | MirAddress _ symbol => Left MirError Unit (MirInvalidAddress symbol)
+      | MirManagedAlloc _ _ _ _ _ | MirManagedContext _ => Left MirError Unit (MirGcUnsafeRuntime function)
+      | MirCall gc _ target _ => match target with
+        | MirIndirect _ _ => Left MirError Unit (MirInvalidCall function)
+        | MirDirect id => match gc with | MirNoGc => Right MirError Unit MkUnit
+          | MirMayGc => Left MirError Unit (MirGcCallMismatch function id) end end
+      | MirBinaryOp dest operation _ _ => match operation with
+        | MirDiv | MirRem => Left MirError Unit (MirTypeMismatch dest)
+        | MirAdd | MirSub | MirMul | MirAnd | MirOr | MirXor | MirShl | MirShr => Right MirError Unit MkUnit end
+      | MirMove _ _ | MirCompare _ _ _ _ | MirConvert _ _ _ | MirPointerAdd _ _ _
+      | MirLoad _ _ _ | MirStore _ _ _ | MirLoadAt _ _ _ | MirStoreAt _ _ _ => Right MirError Unit MkUnit end? end;
+
+private def kernel_check_block (function : Nat) (block : MirBlock) : Either MirError Unit :=
+    let (MirBlockDef _ instructions term) := block in
+    let? (Left, Right) : Either MirError Unit do
+      let _instructions : Unit := mir_each MirInstruction (kernel_check_instruction function) instructions?;
+      match term with | MirTrap => Left MirError Unit (MirInvalidReturn function)
+      | MirJump _ | MirBranch _ _ _ | MirReturn _ => mir_each MirValue (kernel_operand function) (mir_terminator_reads term)
+      end? end;
+
+private def kernel_check_function (function : MirFunction) : Either MirError Unit :=
+    let (MirFunctionDef id _ args locals result _ blocks) := function in
+    let? (Left, Right) : Either MirError Unit do
+      let _locals : Unit := mir_each MirLocal (fun (local : MirLocal) =>
+        mir_require (kernel_scalar (mir_local_type local)) (MirTypeMismatch (mir_local_id local)))
+        (append MirLocal args locals)?;
+      let _result : Unit := match result with | Nothing => Right MirError Unit MkUnit
+        | Just ty => mir_require (kernel_scalar ty) (MirInvalidReturn id) end?;
+      mir_each MirBlock (kernel_check_block id) blocks? end;
+
+private inductive KernelCallFrame : Type :=
+  | KernelCallFrameOf : Nat -> List Nat -> KernelCallFrame;
+
+-- A direct call uses the callee's allocation and an eight-byte return address.
+private def kernel_index_frame (index : NatIndex KernelCallFrame) (function : MirFunction) : NatIndex KernelCallFrame :=
+    let (MirFunctionDef id _ _ _ _ _ blocks) := function in
+    let (CodegenFrameOf allocation _) := codegen_frame function in
+    let reversed : List Nat := foldl MirBlock (List Nat)
+      (fun (earlier : List Nat) (block : MirBlock) => let (MirBlockDef _ instructions _) := block in
+        foldl MirInstruction (List Nat) (fun (calls : List Nat) (instruction : MirInstruction) =>
+          if let MirCall _ _ target _ := instruction then
+            match target with | MirDirect callee => Cons Nat callee calls | MirIndirect _ _ => calls end
+          else calls) earlier instructions) ([] : List Nat) blocks in
+    nat_index_set KernelCallFrame id (KernelCallFrameOf (8 + allocation) (reverse Nat reversed)) index;
+
+private inductive KernelCallPath : Type :=
+  | KernelCallPathOf : Nat -> List Nat -> List Nat -> KernelCallPath;
+
+private def kernel_stack_budget : Nat := 1024;
+private def kernel_stack_work_limit : Nat := native_byte_base * native_byte_base;
+
+-- Visit callees before siblings. A completed visit with less available stack
+-- covers the current path. A visit still in progress is a recursive call.
+private def kernel_check_stack (functions : List MirFunction) (libraries : List MirLibrary)
+    (entry : Nat) (unload : Maybe Nat) : Either NativeCodegenError Unit :=
+    let frames : NatIndex KernelCallFrame := foldl MirFunction (NatIndex KernelCallFrame)
+      kernel_index_frame (NatIndexEmpty KernelCallFrame) functions in
+    let external : Nat -> Maybe MirExtern := nat_index_lookup_from MirExtern mir_extern_id
+      (concat_map MirLibrary MirExtern (fun (library : MirLibrary) =>
+        let (MirLibraryDef _ declarations) := library in declarations) libraries) in
+    let roots : KernelCallPath := KernelCallPathOf kernel_stack_budget [] (map MirFunction Nat mir_function_id functions) in
+    (fix visit (fuel : Nat) (checked : NatIndex Nat) (paths : List KernelCallPath) : Either NativeCodegenError Unit :=
+      match paths with | Nil => Right NativeCodegenError Unit MkUnit
+      | Cons path rest => match fuel with | Z => Left NativeCodegenError Unit (NativeMirError MirResourceExhausted)
+        | S next => let (KernelCallPathOf available ancestors targets) := path in
+          match targets with | Nil => visit next checked rest
+          | Cons id more =>
+            let pending : List KernelCallPath := Cons KernelCallPath (KernelCallPathOf available ancestors more) rest in
+            -- Only Windows may supply the object for implicit callback registration.
+            let nested_entry : Bool := match unload with | Nothing => False
+              | Just _ => eq_nat id entry && notb (nullb Nat ancestors) end in
+            if nested_entry || mir_has id ancestors then Left NativeCodegenError Unit (NativeMirError (MirInvalidCall id))
+            else match nat_index_lookup KernelCallFrame frames id with
+            | Nothing => match external id with
+              | Nothing => Left NativeCodegenError Unit (NativeMirError (MirUnknownSymbol id))
+              | Just _ => visit next checked pending end
+            | Just frame => let (KernelCallFrameOf size callees) := frame in
+              if available < size then Left NativeCodegenError Unit (NativePeError (PeUnsupportedFrame id))
+              else if (match nat_index_lookup Nat checked id with | Nothing => False | Just prior => prior <= available end)
+                then visit next checked pending
+              else visit next (nat_index_set Nat id available checked)
+                (Cons KernelCallPath (KernelCallPathOf (available - size) (Cons Nat id ancestors) callees) pending)
+            end end end end) kernel_stack_work_limit (NatIndexEmpty Nat) [roots];
+
+private def kernel_unload_target (functions : List MirFunction) : Either MirError (Maybe Nat) :=
+    (fix scan (remaining : List MirFunction) (found : Maybe Nat) : Either MirError (Maybe Nat) :=
+      match remaining with | Nil => Right MirError (Maybe Nat) found
+      | Cons function rest => let (MirFunctionDef id name args _ result _ _) := function in
+        if pe_bytes_equal name b"DriverUnload" then
+          let absent (value : Maybe Nat) : Bool := match value with | Nothing => True | Just _ => False end in
+          let unit_result : Bool := match result with | Nothing => True | Just _ => False end in
+          if absent found && unit_result && eq_nat (length MirLocal args) 1 &&
+              all MirLocal (fun (arg : MirLocal) => mir_type_equal (mir_local_type arg) MirRawPtr) args
+          then scan rest (Just Nat id)
+          else Left MirError (Maybe Nat) (MirInvalidEntry id)
+        else scan rest found end) functions (Nothing Nat);
+
+-- The caller validates typed kernel MIR and the memory intrinsic catalog first.
+-- Each accepted external operation emits inline and consumes no call frame.
+def kernel_check_program (program : MirProgram) : Either NativeCodegenError (Maybe Nat) :=
+    let (MirProgramDef functions objects libraries entry) := program in
+    match objects with
+    | Cons object _ => Left NativeCodegenError (Maybe Nat) (NativeMirError (MirInvalidData (mir_data_id object)))
+    | Nil => let? (Left, Right) : Either NativeCodegenError (Maybe Nat) do
+        let _valid : Unit := (mapLeft MirError Unit NativeCodegenError NativeMirError
+          (mir_each MirFunction kernel_check_function functions))?;
+        let unload : Maybe Nat := (mapLeft MirError (Maybe Nat) NativeCodegenError NativeMirError
+          (kernel_unload_target functions))?;
+        let _stack : Unit := (kernel_check_stack functions libraries entry unload)?;
+        unload
+      end end;

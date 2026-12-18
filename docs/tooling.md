@@ -261,7 +261,7 @@ To turn a candidate identity into a checked replacement, see the
 ## Native program compile
 
 `build FILE.ouro` checks the entry file and its imports and emits a Windows
-PE executable. The default program backend is `native` and the only native
+PE image. The default program backend is `native` and the default
 target is `x86_64-windows`. Use `doctor` to inspect the target, backend and
 fuel settings. The native builder rejects `legacy-c`.
 
@@ -323,6 +323,69 @@ child owns stdout without a preceding build-path line. Build or process setup/wa
 produce a `coil:` diagnostic and exit 1. Completed child exit codes, including
 259, are preserved. Process cancellation uses the inherited-process runtime's
 owned-job cleanup contract.
+
+### Windows x64 kernel image
+
+Select the experimental `x86_64-windows-kernel` target explicitly. With no
+`--out`, the builder writes `_build/native/<stem>.sys`. Declare the PE entry point in the root module as
+[`DriverEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nc-wdm-driver_initialize).
+Ouro represents the driver object and registry path as opaque pointers.
+The result holds the 32-bit NTSTATUS bits.
+
+```ouro
+def DriverEntry (_driver : RawPtr U8) (_registry_path : RawPtr U8) : Runtime I32 :=
+    runtime_pure I32 (i32_sub (i32_literal 0) (i32_literal 1073741823));
+```
+
+Build [this fixture](../tests/native_kernel/entry.ouro) for offline inspection.
+It ignores both arguments and returns `STATUS_UNSUCCESSFUL` (0xc0000001).
+
+```sh
+sh scripts/ouro1.sh build tests/native_kernel/entry.ouro --target x86_64-windows-kernel
+```
+
+The [lifecycle fixture](../tests/native_kernel/lifecycle.ouro) returns
+`STATUS_SUCCESS` and defines a local
+[`DriverUnload`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nc-wdm-driver_unload)
+callback. It owns no devices or resources. To build it, run
+
+```sh
+sh scripts/ouro1.sh build tests/native_kernel/lifecycle.ouro --target x86_64-windows-kernel
+```
+
+A function named exactly `DriverUnload` must have type
+`RawPtr U8 -> Runtime Unit`. Declare it in the root module. Its presence
+instructs the builder to register it in the driver object before the
+`DriverEntry` body runs. With this callback, only the OS may call
+`DriverEntry`. Without it the builder leaves the unload slot untouched.
+The driver must release any resources it owns on failed initialization
+and on unload.
+
+To test a freshly built native producer, pass its path to
+`python -B scripts/windows_kernel_artifact.py --producer PATH`. The test reads
+three images as data. It checks PE headers, checksums, unwind records,
+entry points, relocations, callback registration, instruction sequences
+and rejected builds. It never loads an image into Windows.
+
+With NASM and QEMU installed, use the optional CPU test. Pass paths to
+`nasm` and `qemu-system-x86_64` after `--emulate`.
+
+```sh
+python -B scripts/windows_kernel_artifact.py --producer PATH --emulate NASM QEMU
+```
+
+The [test ROM](../tests/native_kernel/lifecycle.asm) runs the lifecycle
+fixture's text section in a single emulated CPU without disks or networking.
+It calls the entry with a synthetic driver object, verifies the returned
+status and pointer, then calls the registered callback. It checks the stack
+and surrounding memory. This test does not exercise the Windows loader,
+signing policy or I/O manager.
+
+The builder emits an unsigned PE32+ image with subsystem `NATIVE` and no
+imports. It provides no driver package, signature, device setup or loader.
+Use the [kernel memory declarations](../runtime/platform/windows_kernel_memory.ouro)
+for the supported operations. Read the [memory contract](design.md#windows-x64-kernel-memory)
+and [compiler restrictions](tcb.md#native-lowering-and-pe-validation) before use.
 
 ### Named programs
 

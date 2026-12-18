@@ -586,6 +586,19 @@ The foreign declaration checker validates the calling convention, argument
 types and return type. [Layout module](../runtime/win64_layout.ouro) ·
 [Foreign declaration checker](../compiler/primitive_registry.ouro)
 
+The [kernel layout module](../runtime/platform/windows_kernel_layout.ouro)
+describes three 16-byte Win64 records with 8-byte alignment. `UNICODE_STRING`
+has lengths at offsets 0 and 2 and a buffer pointer at 8. `LIST_ENTRY` has
+links at 0 and 8. `IO_STATUS_BLOCK` has an opaque union at 0 and `Information`
+at 8. Writing the four-byte `Status` leaves the other four union bytes
+unspecified. These are host-side layout descriptions for pointer-based ABI
+checks. The [kernel readers](../runtime/platform/windows_kernel_records.ouro)
+accept a live, aligned pointer to a full record. Lengths count bytes.
+Read `Status` only when that union member is active. The caller must ensure
+that each field is initialized and stable throughout the read.
+With x64 WDK headers, compile the [C11 assertions](../tests/windows_kernel_layout.c)
+against `ntddk.h` to compare them with the platform declarations.
+
 `win64_scalar_layout` supports signed and unsigned 8-, 16-, 32- and 64-bit
 integers, `F32`, `F64`, `USize` and `Win64Pointer`. A pointer field stores a
 `RawPtr U8`. Scalar size and alignment are 1, 2, 4 or 8 bytes.
@@ -962,6 +975,7 @@ provide no typed address-failure result.
 | `ouro.raw.load`, `ouro.raw.store` with specialization `T` | `RawPtr T -> Runtime T` and `RawPtr T -> T -> Runtime Unit`. `T` resolves to a word, raw pointer, or concrete `RawFn`. | `lower_raw_load`, `lower_raw_store`, and `managed_raw_storage` emit `MirLoad` or `MirStore` at displacement zero. Operand types select 1, 2, 4, or 8 bytes for ordinary x64 loads and stores. [Scalar raw lowering](../compiler/native/lower_raw.ouro) · [Managed raw lowering](../compiler/native/managed_raw.ouro) · [x64 emission](../compiler/native/codegen_ops.ouro) |
 | `ouro.fn.call` with specialization `S` | `RawFn S -> S` for a concrete nondependent telescope `S` of scalar arguments ending in `Runtime R`. `R` is a scalar or the registered `Unit`. The address must designate a live callable with the selected ABI and signature. Calls are `PrimitiveMayGc`. | `lower_fn_call` and `managed_fn_call` derive a concrete `MirSignature` and a `MirCall` with `MirIndirect`. The ABI backends select the argument and result locations. The managed path defers invocation in an action. [Scalar raw lowering](../compiler/native/lower_raw.ouro) · [Managed raw lowering](../compiler/native/managed_raw.ouro) · [Win64 calls](../compiler/native/codegen_ops.ouro) · [System V calls](../compiler/native/sysv_call.ouro) |
 | `ouro.runtime.pure`, `ouro.runtime.bind`, `ouro.runtime.loop` | `(A : Type) -> A -> Runtime A`, `(A : Type) -> (B : Type) -> Runtime A -> (A -> Runtime B) -> Runtime B`, and `(A : Type) -> A -> (A -> Runtime U8) -> (A -> Runtime A) -> Runtime A`. All have `PrimitiveMayGc` metadata. | Scalar `pure` keeps the returned value, `bind` sequences a saturated action with a lambda, and `loop` initializes state and emits a `MirBranch` before each step. A zero condition returns the current state. Managed actions capture values and invoke the action bodies when run. The loop carries no termination or single-use guarantee. [Scalar sequencing](../compiler/native/lower_ops.ouro) · [Scalar loops](../compiler/native/lower_loop.ouro) · [Managed actions](../compiler/native/managed_actions.ouro) · [IO surface](effects_design.md#runtime-surface) |
+| `extern` with `windows-kernel-x86_64`, `win64` | Only `ouro.memory`, exact symbol, width, pointer and result types, and `nogc`. | [Kernel memory emission](../compiler/native/codegen_kernel_memory.ouro) replaces each call inline under the [x64 memory contract](design.md#windows-x64-kernel-memory). |
 | `extern` with `windows-x86_64`, `win64` | Concrete nondependent scalar arguments and a scalar or registered `Unit` inside `Runtime`. The registry requires bounded nonempty ASCII library and symbol fields and a nonvariadic signature. `nogc` is a foreign contract and `maygc` permits collection. | `lower_libraries` retains `MirExtern` signatures and mappings. Raw calls are direct. Managed `managed_external` defers the call until invocation and adapts boxed arguments and results. x64 emits Win64 argument placement and a PE import call. A correct foreign implementation and its declared policy are caller obligations. [Extern registry](../compiler/primitive_registry.ouro) · [Import lowering](../compiler/native/lower.ouro) · [Managed extern lowering](../compiler/native/managed_extern.ouro) · [PE imports](../compiler/native/pe_imports.ouro) |
 
 Raw add, cast, bit conversion, load, and store have metadata

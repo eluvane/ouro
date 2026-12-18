@@ -562,9 +562,10 @@ def hosted_portable_input(path: str) -> bool:
 def hosted_windows_input(path: str) -> bool:
     if path.startswith("runtime/"):
         return hosted_portable_input(path)
-    return path.startswith(("compiler/native/", "tests/native_managed/", "tests/native_process/",
+    return path.startswith(("compiler/native/", "tests/native_managed/", "tests/native_process/", "tests/native_kernel/",
                             "scripts/frontend_native_parallel", "tools/native_build")) or path in {
-        "scripts/windows_targeted.sh", "scripts/frontend_native_process.py", "scripts/native_binary64_suite.py",
+        "scripts/windows_targeted.sh", "scripts/windows_kernel_artifact.py",
+        "scripts/frontend_native_process.py", "scripts/native_binary64_suite.py",
         "scripts/windows_targeted_producer.py", "scripts/windows_targeted_producer_test.py",
         "compiler/pipeline_abi.ouro", "tests/native_binary64_abi_mir_tests.ouro", "tests/compiler_abi_tests.ouro",
         *HOSTED_SYSTEM_STDLIB,

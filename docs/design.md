@@ -308,12 +308,36 @@ explicit target and representation class.
 
 The E1 models are single-threaded. The Win64 reduction uses closed workers
 with private heaps. General transfer and sharing across threads require
-separate permissions. Volatile access denotes an observable
-memory event at a defined width. Device memory also needs an approved mapping
-and device contract. Atomics require a memory-order model, alignment and
-lifetime rules. Each of these remains a later stage. Freestanding support will
-require a check of transitive runtime and platform needs, including allocation,
-startup, stack and trap behavior.
+separate permissions.
+
+### Windows x64 kernel memory
+
+The experimental [kernel target](tooling.md#windows-x64-kernel-image) exposes
+21 raw operations through `Runtime`. Sequence them with `runtime_bind`.
+The caller must keep each pointer live, accessible at the current IRQL,
+naturally aligned and valid for the entire access. The compiler checks the
+declared width and preserves the order and multiplicity of these operations.
+
+| Operation | Width in bits | Contract on x64 |
+| --- | --- | --- |
+| Atomic fetch-add | 32, 64 | Locked XADD returns the previous word. Addition wraps. |
+| Atomic compare-exchange | 32, 64 | Locked CMPXCHG takes expected then desired. It returns the previous word on both paths. |
+| Memory barrier | — | MFENCE orders prior loads and stores before subsequent loads and stores. |
+| Volatile read or write | 8, 16, 32, 64 | One MOV at the selected width. It supplies no thread synchronization. |
+| MMIO read or write | 8, 16, 32, 64 | One MOV between two MFENCE instructions. |
+
+Use the locked operations only on coherent, cacheable RAM. For sequentially
+consistent read-modify-write access to a shared word, all participants must
+use matching, same-width locked operations throughout its shared lifetime.
+Exclude overlapping ordinary and volatile accesses. These rules apply only
+to the raw x64 operations. General shared mutation remains outside the model.
+
+For MMIO the caller supplies an authorized mapping and checks the device's
+width, cache policy and register semantics. A CPU fence alone cannot guarantee
+completion of posted device writes. The compiler cannot check device state,
+lifetime or interrupt level. See the Windows contracts for
+[interlocked access](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-interlockedcompareexchange)
+and [mapped registers](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-read_register_ulong).
 
 ### Systems diagnostics
 

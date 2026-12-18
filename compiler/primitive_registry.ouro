@@ -141,14 +141,62 @@ private def primitive_validate_extern_abi (abi : PrimitiveAbi) (signature : Prim
           | Nil, Just _ => False | Nil, Nothing => False | Cons _ _, Nothing => False end in
         primitive_require supported PrimitiveUnsupportedAbiType end end;
 
+private def primitive_resolve_extern_target (key : List Nat) : Either PrimitiveError PrimitiveTarget :=
+    if primitive_bytes_equal key (primitive_target_key PrimitiveWindowsX64) then
+      Right PrimitiveError PrimitiveTarget PrimitiveWindowsX64
+    else if primitive_bytes_equal key (primitive_target_key PrimitiveWindowsKernelX64) then
+      Right PrimitiveError PrimitiveTarget PrimitiveWindowsKernelX64
+    else Left PrimitiveError PrimitiveTarget PrimitiveUnsupportedTarget;
+
+private def primitive_kernel_word_args (word : PrimitiveWord) : Nat -> List PrimitiveAbiValue -> Bool :=
+    fix check (count : Nat) (args : List PrimitiveAbiValue) : Bool :=
+      match count, args with | Z, Nil => True | Z, Cons _ _ => False | S _, Nil => False
+      | S next, Cons arg rest => if let PrimitiveAbiWord actual := arg then
+          andb (primitive_word_equal word actual) (check next rest) else False end;
+
+private def primitive_kernel_signature (bindings : List PrimitiveResolved) (operation : KernelMemoryOp)
+    (signature : PrimitiveAbiSignature) : Bool :=
+    match signature with | PrimitiveAbiSignatureOf args result =>
+      let access (word : PrimitiveWord) (values : Nat) (returns_word : Bool) : Bool :=
+        match args with | Nil => False | Cons address rest =>
+          if let PrimitiveAbiPointer pointee := (address : PrimitiveAbiValue) then
+            andb (primitive_head_is bindings pointee (primitive_word_type word))
+              (andb (primitive_kernel_word_args word values rest)
+                (match result with | Nothing => notb returns_word
+                 | Just value => if let PrimitiveAbiWord actual := (value : PrimitiveAbiValue) then
+                     andb returns_word (primitive_word_equal word actual) else False end))
+          else False end in
+      match operation with
+      | KernelFetchAdd word => access word 1 True
+      | KernelCompareExchange word => access word 2 True
+      | KernelVolatileRead word => access word 0 True
+      | KernelMmioRead word => access word 0 True
+      | KernelVolatileWrite word => access word 1 False
+      | KernelMmioWrite word => access word 1 False
+      | KernelMemoryBarrier => match args, result with | Nil, Nothing => True
+        | Cons _ _, Nothing => False | Nil, Just _ => False | Cons _ _, Just _ => False end end end;
+
+private def primitive_validate_target_extern (target : PrimitiveTarget) (abi : PrimitiveAbi)
+    (dll symbol : List Nat) (gc : PrimitiveGc) (bindings : List PrimitiveResolved)
+    (signature : PrimitiveAbiSignature) : Either PrimitiveError Unit :=
+    match target with | PrimitiveWindowsX64 => primitive_validate_extern_abi abi signature
+    | PrimitiveWindowsKernelX64 => match abi, gc with
+      | PrimitiveWin64, PrimitiveNoGc =>
+          if primitive_bytes_equal dll kernel_memory_library then
+            match kernel_memory_operation symbol with | Nothing => Left PrimitiveError Unit PrimitiveInvalidExternName
+            | Just operation => primitive_require (primitive_kernel_signature bindings operation signature) PrimitiveUnsupportedAbiType end
+          else Left PrimitiveError Unit PrimitiveInvalidExternName
+      | PrimitiveWin64, PrimitiveMayGc => Left PrimitiveError Unit PrimitiveUnsupportedAbi
+      | PrimitiveWin64Binary64, PrimitiveNoGc => Left PrimitiveError Unit PrimitiveUnsupportedAbi
+      | PrimitiveWin64Binary64, PrimitiveMayGc => Left PrimitiveError Unit PrimitiveUnsupportedAbi end end;
+
 def primitive_check_extern (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (request : ExternRequest) (signature : CoreTerm) : Either PrimitiveError CheckedExtern :=
     match request with | ExternRequestOf target abi dll symbol variadic gc =>
       primitive_bind Unit CheckedExtern (primitive_fuel fuel) (fun (_ : Unit) =>
-        primitive_bind Unit CheckedExtern (primitive_require
-          (primitive_bytes_equal target (primitive_target_key PrimitiveWindowsX64)) PrimitiveUnsupportedTarget)
-          (fun (_ : Unit) => primitive_bind PrimitiveAbi CheckedExtern (primitive_resolve_extern_abi abi)
+        primitive_bind PrimitiveTarget CheckedExtern (primitive_resolve_extern_target target)
+          (fun (platform : PrimitiveTarget) => primitive_bind PrimitiveAbi CheckedExtern (primitive_resolve_extern_abi abi)
             (fun (checked_abi : PrimitiveAbi) => primitive_bind Unit CheckedExtern (primitive_require(notb variadic, PrimitiveVariadicExtern))
               (fun (_ : Unit) => primitive_bind Unit CheckedExtern (primitive_require
                 (andb (andb(primitive_ascii(add primitive_byte_base 4, dll), notb (primitive_bytes_equal(dll, Nil Nat))))
@@ -156,8 +204,8 @@ def primitive_check_extern (fuel : Nat) (normalize : Nat -> CoreTerm -> Either P
                 (fun (_ : Unit) => primitive_bind PrimitiveAbiSignature CheckedExtern
                   (primitive_resolve_signature fuel normalize bindings roles signature)
                   (fun (checked : PrimitiveAbiSignature) => primitive_map Unit CheckedExtern
-                    (fun (_ : Unit) => CheckedExternOf PrimitiveWindowsX64 checked_abi dll symbol checked gc)
-                    (primitive_validate_extern_abi checked_abi checked))))))) end;
+                    (fun (_ : Unit) => CheckedExternOf platform checked_abi dll symbol checked gc)
+                    (primitive_validate_target_extern platform checked_abi dll symbol gc bindings checked))))))) end;
 
 def primitive_call_expected (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding) (signature : CoreTerm)

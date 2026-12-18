@@ -6286,7 +6286,10 @@ def test_hosted_build_target_selection(tmp: Path) -> None:
     compiler.write_bytes(b"#!/bin/sh\nexit 99\n")
     compiler.chmod(0o755)
     producer = repo / "out/ouro-native-build"
-    producer.write_bytes(b'#!/bin/sh\nprintf "%s %s\\n" "$1" "${2##*/}"\n#' + b"x" * 4100 + b"\n")
+    producer.write_bytes(
+        b'#!/bin/sh\nif [ "$1" = --coil-dispatch ]; then printf "%s\\n" "$@"; '
+        b'else printf "%s %s\\n" "$1" "${2##*/}"; fi\n#' + b"x" * 4100 + b"\n"
+    )
     producer.chmod(0o755)
     env = isolated_env()
     env.update(PYTHON=Path(sys.executable).as_posix(), OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
@@ -6294,8 +6297,8 @@ def test_hosted_build_target_selection(tmp: Path) -> None:
     shell = shutil.which("sh")
     assert shell, "hosted build target tests require a POSIX shell"
 
-    def invoke(*options: str) -> subprocess.CompletedProcess:
-        return subprocess.run([shell, "scripts/ouro1.sh", "build", "input.ouro", *options],
+    def invoke(*options: str, selector: tuple[str, ...] = ("input.ouro",)) -> subprocess.CompletedProcess:
+        return subprocess.run([shell, "scripts/ouro1.sh", "build", *selector, *options],
                               cwd=repo, env=env, text=True, capture_output=True, timeout=30, check=False)
 
     for options, status, diagnostic in (
@@ -6313,6 +6316,33 @@ def test_hosted_build_target_selection(tmp: Path) -> None:
     assert (default.returncode, default.stdout, default.stderr) == (0, "input.ouro input.exe\n", ""), default
     explicit = invoke("--backend", "native", "--target", "x86_64-windows", "--out", "selected.exe")
     assert (explicit.returncode, explicit.stdout, explicit.stderr) == (0, "input.ouro selected.exe\n", ""), explicit
+
+    kernel_target = ("--target", "x86_64-windows-kernel")
+    kernel = invoke(*kernel_target)
+    assert (kernel.returncode, kernel.stderr) == (0, ""), kernel
+    words = kernel.stdout.splitlines()
+    assert words[:4] == ["--coil-dispatch", "build", "input.ouro", "--out"], words
+    assert len(words) == 7 and words[4].endswith("/_build/native/input.sys") and words[5:] == list(kernel_target), words
+    selected = invoke(*kernel_target, "--out", "selected image.sys", "--noalloc", "DriverEntry")
+    assert (selected.returncode, selected.stderr) == (0, ""), selected
+    assert selected.stdout.splitlines() == [
+        "--coil-dispatch", "build", "input.ouro", "--out", "selected image.sys",
+        *kernel_target, "--noalloc", "DriverEntry",
+    ], selected
+    run_image = subprocess.run([shell, "scripts/ouro1.sh", "run", "selected image.sys"], cwd=repo,
+                               env=env, text=True, capture_output=True, timeout=30, check=False)
+    assert (run_image.returncode, run_image.stdout, run_image.stderr) == (
+        2, "", "ouro1: run requires an Ouro source file\n",
+    ), run_image
+    shutil.copyfile(ROOT / "scripts/ouro_seal.py", repo / "scripts/ouro_seal.py")
+    shutil.copyfile(ROOT / "tests/pkg_config.seal", repo / "Ouro.seal")
+    (repo / "sample.ouro").touch()
+    named = invoke(*kernel_target, selector=("--program", "main"))
+    assert (named.returncode, named.stderr) == (0, ""), named
+    named_words = named.stdout.splitlines()
+    assert named_words[:4] == ["--coil-dispatch", "build", "sample.ouro", "--out"], named_words
+    assert len(named_words) == 7 and named_words[4].endswith("/_build/native/main.sys"), named_words
+    assert named_words[5:] == list(kernel_target), named_words
 
     (repo / "scripts/browser_wasm_build.py").write_text(
         "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8",

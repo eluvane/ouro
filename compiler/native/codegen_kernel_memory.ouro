@@ -1,0 +1,93 @@
+import "codegen_model.ouro", "errors_model.ouro", "mir_model.ouro", "mir_gc.ouro", "mir.ouro",
+  "pe_model.ouro", "x64.ouro", "nat_index.ouro", "../primitive_model.ouro", "../../std/listx.ouro";
+import "lower_model.ouro" exposing (lower_word);
+import "../../std/collections.ouro" exposing (list_eq);
+
+private def kernel_memory_checked_atoms (id : Nat) (signature : MirSignature)
+    (parameters : List MirType) (result : Maybe MirType) (instructions : List X64Instruction)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    let (MirSignatureOf actual returned) := signature in
+    let same_result : Bool := match returned, result with
+      | Nothing, Nothing => True | Just a, Just b => mir_type_equal a b
+      | Nothing, Just _ => False | Just _, Nothing => False end in
+    if same_result && list_eq MirType mir_type_equal actual parameters
+    then Right NativeCodegenError (List CodegenAtom) (codegen_raw instructions)
+    else Left NativeCodegenError (List CodegenAtom) (NativeMirError (MirInvalidCall id));
+
+private def kernel_memory_atoms (id : Nat) (signature : MirSignature) (operation : KernelMemoryOp)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    let address : X64Address := X64Base X64Rcx (codegen_disp 0) in
+    let emit : List MirType -> Maybe MirType -> List X64Instruction -> Either NativeCodegenError (List CodegenAtom) :=
+      kernel_memory_checked_atoms id signature in
+    let invalid : Either NativeCodegenError (List CodegenAtom) :=
+      Left NativeCodegenError (List CodegenAtom) (NativeMirError (MirInvalidCall id)) in
+    let transfer (word : PrimitiveWord) (read fenced : Bool) : Either NativeCodegenError (List CodegenAtom) :=
+      let ty : MirType := lower_word word in
+      let access : X64Instruction := if read then codegen_memory_load_to ty X64Rax address
+        else codegen_memory_store_from ty address X64Rdx in
+      let instructions : List X64Instruction := if fenced then [X64Mfence, access, X64Mfence] else [access] in
+      match ty with
+      | MirU8 | MirU16 | MirU32 | MirU64 =>
+        if read then emit [MirRawPtr] (Just MirType ty) instructions
+        else emit [MirRawPtr, ty] (Nothing MirType) instructions
+      | MirUSize | MirI8 | MirI16 | MirI32 | MirI64 | MirRawPtr | MirManagedPtr | MirF32 | MirF64 => invalid end in
+    let atomic (word : PrimitiveWord) (compare : Bool) : Either NativeCodegenError (List CodegenAtom) :=
+      let ty : MirType := lower_word word in
+      let width : X64Width := codegen_width ty in
+      if mir_type_equal ty MirU32 || mir_type_equal ty MirU64 then
+        if compare then emit [MirRawPtr, ty, ty] (Just MirType ty)
+          [X64Mov width X64Rax X64Rdx, X64LockCmpxchg width address X64R8]
+        else emit [MirRawPtr, ty] (Just MirType ty)
+          [X64Mov width X64Rax X64Rdx, X64LockXadd width address X64Rax]
+      else invalid in
+    match operation with
+    | KernelFetchAdd word => atomic word False
+    | KernelCompareExchange word => atomic word True
+    | KernelVolatileRead word => transfer word True False
+    | KernelVolatileWrite word => transfer word False False
+    | KernelMmioRead word => transfer word True True
+    | KernelMmioWrite word => transfer word False True
+    | KernelMemoryBarrier => emit [] (Nothing MirType) [X64Mfence] end;
+
+def KernelMemoryTable : Type := NatIndex (List CodegenAtom);
+
+private def kernel_memory_collect : List MirExtern -> KernelMemoryTable -> Either NativeCodegenError KernelMemoryTable :=
+  fix collect (externs : List MirExtern) (table : KernelMemoryTable) : Either NativeCodegenError KernelMemoryTable :=
+    match externs with | Nil => Right NativeCodegenError KernelMemoryTable table
+    | Cons external rest =>
+      let id : Nat := mir_extern_id external in
+      if mir_extern_binary64 external || notb (mir_gc_is_no_gc (mir_extern_gc external)) then
+        Left NativeCodegenError KernelMemoryTable (NativeMirError (MirInvalidCall id))
+      else match nat_index_lookup (List CodegenAtom) table id with
+        | Just _ => Left NativeCodegenError KernelMemoryTable (NativeMirError (MirDuplicateSymbol id))
+        | Nothing => match kernel_memory_operation (mir_extern_name external) with
+          | Nothing => Left NativeCodegenError KernelMemoryTable (NativeMirError (MirInvalidName id))
+          | Just operation => match kernel_memory_atoms id (mir_extern_signature external) operation with
+            | Left err => Left NativeCodegenError KernelMemoryTable err
+            | Right atoms => collect rest (nat_index_set (List CodegenAtom) id atoms table) end end end end;
+
+def kernel_memory_table (libraries : List MirLibrary) : Either NativeCodegenError KernelMemoryTable :=
+    let empty : KernelMemoryTable := NatIndexEmpty (List CodegenAtom) in
+    match libraries with | Nil => Right NativeCodegenError KernelMemoryTable empty
+    | Cons library rest =>
+      let (MirLibraryDef name externs) := library in
+      if nullb MirLibrary rest && pe_bytes_equal name kernel_memory_library then
+        match mir_check_libraries libraries with | Left err => Left NativeCodegenError KernelMemoryTable (NativeMirError err)
+        | Right _ => kernel_memory_collect externs empty end
+      else Left NativeCodegenError KernelMemoryTable (NativePeError PeKernelImportsUnsupported) end;
+
+-- Calls remain observable through MIR selection. Expand only after Win64 argument placement.
+def kernel_expand_memory (table : KernelMemoryTable) (atoms : List CodegenAtom)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    (fix expand (remaining : List CodegenAtom) (reversed : List CodegenAtom) : Either NativeCodegenError (List CodegenAtom) :=
+        match remaining with | Nil => Right NativeCodegenError (List CodegenAtom) (reverse_lin CodegenAtom reversed)
+        | Cons atom rest => match atom with
+          | CodegenImportCall id => match nat_index_lookup (List CodegenAtom) table id with
+            | Nothing => Left NativeCodegenError (List CodegenAtom) (NativeMirError (MirUnknownSymbol id))
+            | Just sequence => expand rest (rev_append CodegenAtom sequence reversed) end
+          | CodegenSymbolAddress id imported =>
+            if imported then Left NativeCodegenError (List CodegenAtom) (NativeMirError (MirInvalidAddress id))
+            else expand rest (Cons CodegenAtom atom reversed)
+          | CodegenInstruction _ | CodegenMark _ | CodegenJump _ | CodegenJumpIf _ _
+          | CodegenDirectCall _ | CodegenBoundary _ _ => expand rest (Cons CodegenAtom atom reversed)
+          end end) atoms [];

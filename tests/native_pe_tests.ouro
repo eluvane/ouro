@@ -13,7 +13,7 @@ def pe_test_error_code (err : PeError) : Nat :=
     | PeUnorderedFixup _ => 13 | PeNonzeroFixup _ => 14 | PeRelativeOverflow _ => 15
     | PeMissingEntry _ => 16 | PeInvalidFunction _ => 17 | PeUnorderedFunction _ => 18
     | PeUnsupportedFrame _ => 19 | PeStackProbeRequired _ => 20 | PePrologMismatch _ => 21
-    | PeInstructionError _ => 22
+    | PeInstructionError _ => 22 | PeKernelImportsUnsupported => 23
     end;
 
 def pe_test_error_detail (err : PeError) : Nat :=
@@ -27,7 +27,7 @@ def pe_test_error_detail (err : PeError) : Nat :=
     | PeUnorderedFunction detail => detail | PeUnsupportedFrame detail => detail
     | PeStackProbeRequired detail => detail | PePrologMismatch detail => detail
     | PeImageTooLarge | PeEmptyText | PeInvalidName => 0
-    | PeDuplicateLibrary | PeEmptyLibrary | PeInstructionError _ => 0
+    | PeDuplicateLibrary | PeEmptyLibrary | PeInstructionError _ | PeKernelImportsUnsupported => 0
     end;
 
 def pe_test_error_text (err : PeError) : String :=
@@ -46,6 +46,55 @@ def pe_test_bytes (name : String) (got : List Nat) (expected : List Nat) : Test 
 
 def pe_test_slice (name : String) (bytes : List Nat) (offset : Nat) (expected : List Nat) : Test :=
     pe_test_bytes name (take(Nat, length Nat expected, drop Nat offset bytes)) expected;
+
+private def pe_test_kernel_checksum (bytes : List Nat) : Nat :=
+    let words : List Nat := append Nat (take Nat 216 bytes) (drop Nat 220 bytes) in
+    let total : Nat := (fix scan (rest : List Nat) (low high : Nat) : Nat :=
+      match rest with | Nil => add low (mul 256 high)
+      | Cons first more => match more with
+        | Nil => add (add low first) (mul 256 high)
+        | Cons second tail => scan tail (add low first) (add high second) end end) words 0 0 in
+    let limit : Nat := sub (mul 256 256) 1 in
+    let residue : Nat := mod_nat total limit in
+    add (length Nat bytes) (if eq_nat residue 0 && ltb_nat 0 total then limit else residue);
+
+private def pe_test_kernel_checks (imported : PeProgram) : List Test :=
+    let image (fixups : List PeFixup) (entry : Nat) (frame : PeFrame) : Either PeError PeImage :=
+      pe_write_kernel_image (PeProgramParts [49,192,195] [] (pe_zeros 8)
+        [PeNamedSymbol 1 PeText 0] [] fixups [PeCodeFunction 1 3 b"DriverEntry" frame] entry) in
+    let dir64 : List PeFixup := [PeVa64 PeWritable 0 (PeSymbolTarget 1)] in
+    let headers : List Test := match image dir64 1 PeLeaf with
+      | Left error => [test_fail "kernel PE with absolute pointer" (pe_test_error_text error)]
+      | Right result => let (PeImageFile bytes _) := result in
+        [ pe_test_slice "kernel PE is AMD64 with eight sections" bytes 128 [80,69,0,0,100,134,8,0]
+        , pe_test_slice "kernel PE32+ system image" bytes 148 [240,0,34,16,11,2]
+        , pe_test_slice "DriverEntry RVA" bytes 168 [0,16,0,0]
+        , pe_test_slice "kernel PE checksum" bytes 216 (pe_le32 (pe_test_kernel_checksum bytes))
+        , pe_test_slice "native subsystem with ASLR and NX" bytes 220 [1,0,96,1]
+        , pe_test_slice "kernel has no process stack or heap settings" bytes 224 (pe_zeros 32)
+        , pe_test_slice "kernel import directory is empty" bytes 272 (pe_zeros 8)
+        , pe_test_slice "kernel IAT directory is empty" bytes 360 (pe_zeros 8)
+        , pe_test_slice "kernel exception directory" bytes 288 [0,80,0,0,12,0,0,0]
+        , pe_test_slice "kernel relocation directory" bytes 304 [0,128,0,0,12,0,0,0]
+        , pe_test_bytes "kernel RX, R and RW section permissions"
+            (map Nat Nat (fun (offset : Nat) => nth Nat 0 offset bytes) [431,471,511,551,591,631,671,711])
+            [96,64,192,192,64,64,64,66]
+        , pe_test_slice "kernel absolute pointer uses preferred base plus entry RVA" bytes (mul 8 256) [0,16,0,64,1,0,0,0]
+        , pe_test_slice "kernel unwind entry covers DriverEntry" bytes (mul 12 256) [0,16,0,0,3,16,0,0,0,96,0,0]
+        , pe_test_slice "kernel leaf unwind info" bytes (mul 14 256) [1,0,0,0]
+        , pe_test_slice "kernel DIR64 base relocation" bytes (mul 18 256) [0,48,0,0,12,0,0,0,0,160,0,0]
+        ] end in
+    let relative : Test := match image [] 1 PeLeaf with
+      | Left error => test_fail "kernel position-independent image" (pe_test_error_text error)
+      | Right result => let (PeImageFile bytes _) := result in
+        pe_test_slice "kernel position-independent image has only ABSOLUTE padding"
+          bytes (mul 18 256) [0,16,0,0,12,0,0,0,0,0,0,0] end in
+    append Test headers [relative,
+      pe_test_error PeImage "kernel rejects process imports" PeKernelImportsUnsupported (pe_write_kernel_image imported),
+      pe_test_error PeImage "kernel rejects an import fixup with no library" (PeMissingImport 7)
+        (image [PeVa64 PeWritable 0 (PeImportTarget 7)] 1 PeLeaf),
+      pe_test_error PeImage "kernel checks the selected entry" (PeMissingEntry 9) (image [] 9 PeLeaf),
+      pe_test_error PeImage "kernel checks the recorded prolog" (PePrologMismatch 1) (image [] 1 (PeCallFrame [] 40))];
 
 def pe_test_header_checks (bytes : List Nat) : List Test :=
     [ assert_true("PE file size includes all section padding", eq_nat(length Nat bytes, mul 20 256))
@@ -951,7 +1000,7 @@ def pe_test_run : IO Unit :=
       | Left err => test_run ([test_fail("reference image creation", pe_test_error_text err)] : List Test)
       | Right image =>
         let (PeImageFile bytes addresses) := image in
-        test_run (append Test (append(Test, append(Test, append Test (append Test pe_test_recovery_checks (append Test pe_test_byte_step_checks pe_test_fixup_step_checks)) pe_test_symbol_index_checks, append Test pe_test_size_cache_checks (append Test pe_test_input_phase_checks pe_test_serialization_checks)), pe_test_header_checks bytes))
+        test_run (append Test (append(Test, append(Test, append Test (append Test pe_test_recovery_checks (append Test pe_test_byte_step_checks pe_test_fixup_step_checks)) pe_test_symbol_index_checks, append Test pe_test_size_cache_checks (append Test pe_test_input_phase_checks pe_test_serialization_checks)), append Test (pe_test_kernel_checks program) (pe_test_header_checks bytes)))
           (append Test (append Test pe_test_prefix_checks pe_test_cursor_checks)
             (append Test (append Test pe_test_function_cursor_checks pe_test_long_function_cursor_checks)
               (Cons Test pe_test_function_cursor_scale (append Test pe_test_shared_unwind (append Test pe_test_table_checks (append Test pe_test_import_checks

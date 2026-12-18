@@ -6,6 +6,10 @@
 import "pe_fixups.ouro", "pe_unwind.ouro", "image_types.ouro",
   "pe_model.ouro", "pe_imports.ouro", "x64.ouro";
 
+private inductive PeImageProfile : Type :=
+  | PeConsoleImage : PeImageProfile
+  | PeKernelImage : PeImageProfile;
+
 def pe_section_name (kind : PeSection) : List Nat :=
     match kind with
     | PeText => ([46, 116, 101, 120, 116, 0, 0, 0] : List Nat)
@@ -57,8 +61,8 @@ def pe_initialized_size (sections : List PePlacedSection) : Nat :=
           match pe_section_equal kind PeText with | True => size | False => add raw_size size end
         end) 0 sections;
 
-private def pe_optional_header_with_directories (layout : PeLayout) (entry : Nat) (text_rva : Nat)
-    (text_size : Nat) (directories : List Nat) : List Nat :=
+private def pe_optional_header_with_directories (profile : PeImageProfile) (layout : PeLayout)
+    (entry text_rva text_size : Nat) (directories : List Nat) : List Nat :=
     pe_join
       ([ ([11, 2, 0, 0] : List Nat)
        , pe_le32 text_size, pe_le32 (pe_initialized_size (pe_layout_sections layout)), pe_zeros 4
@@ -67,9 +71,10 @@ private def pe_optional_header_with_directories (layout : PeLayout) (entry : Nat
        , pe_le32 pe_section_alignment, pe_le32 pe_file_alignment
        , ([6, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0] : List Nat)
        , pe_zeros 4, pe_le32 (pe_layout_rva layout), pe_le32 pe_header_size, pe_zeros 4
-       , ([3, 0, 96, 129] : List Nat)
-       , pe_le64_rva pe_stack_reserve, pe_le64_rva pe_section_alignment
-       , ([0, 0, 16, 0, 0, 0, 0, 0] : List Nat), pe_le64_rva pe_section_alignment
+       , match profile with
+         | PeConsoleImage => pe_join [[3, 0, 96, 129], pe_le64_rva pe_stack_reserve, pe_le64_rva pe_section_alignment,
+             [0, 0, 16, 0, 0, 0, 0, 0], pe_le64_rva pe_section_alignment]
+         | PeKernelImage => append Nat [1, 0, 96, 1] (pe_zeros 32) end
        , pe_zeros 4, pe_le32 16, directories
        ] : List (List Nat));
 
@@ -82,16 +87,37 @@ def pe_dos_header : List Nat :=
        , pe_zeros 32, pe_le32 128, ([184, 1, 76, 205, 33] : List Nat), pe_zeros 59
        ] : List (List Nat));
 
-def pe_file_header : List Nat :=
+private def pe_file_header_for (profile : PeImageProfile) : List Nat :=
     pe_join ([([80, 69, 0, 0, 100, 134, 8, 0] : List Nat), pe_zeros 12,
-      ([240, 0, 34, 0] : List Nat)] : List (List Nat));
+      match profile with | PeConsoleImage => [240, 0, 34, 0] | PeKernelImage => [240, 0, 34, 16] end] : List (List Nat));
+
+private def pe_checksum_add (sum word : Nat) : Nat :=
+    let total : Nat := add word sum in
+    if ltb_nat total pe_byte2_place then total else S (sub total pe_byte2_place);
+
+-- The optional header supplies a zero checksum. Include all file padding.
+private def pe_checksum_zeroed (image : List Nat) : Nat :=
+    (fix scan (bytes : List Nat) (sum size : Nat) : Nat :=
+      match bytes with | Nil => add size sum
+      | Cons low rest => match rest with
+        | Nil => add (S size) (pe_checksum_add sum low)
+        | Cons high tail => scan tail (pe_checksum_add sum (add low (mul high native_byte_base))) (S (S size))
+        end end) image 0 0;
+
+private def pe_finish_bytes (profile : PeImageProfile) (image : List Nat) : List Nat :=
+    match profile with | PeConsoleImage => image
+    | PeKernelImage =>
+      let checksum_offset : Nat := 128 + 24 + 64 in
+      let (MkPair before field) := pe_patch_prefix checksum_offset image in
+      append Nat before (append Nat (pe_le32 (pe_checksum_zeroed image)) (drop Nat 4 field)) end;
 
 private def pe_prepend_section_payload (measured : Pair PePlacedSection Nat) (tail : List Nat) : List Nat :=
     let (MkPair section size) := measured in
     let (PeSectionAt _ _ _ raw_size bytes) := section in
     append Nat bytes (append Nat (pe_zeros (sub raw_size size)) tail);
 
-def pe_serialize_image_with (run_check : (Unit -> Either PeError (List Nat)) -> Either PeError (List Nat))
+private def pe_serialize_for (profile : PeImageProfile)
+    (run_check : (Unit -> Either PeError (List Nat)) -> Either PeError (List Nat))
     (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
     (addresses : List PeFunctionAddress) : Either PeError PeImage :=
     let sections : List PePlacedSection := pe_layout_sections layout in
@@ -103,20 +129,25 @@ def pe_serialize_image_with (run_check : (Unit -> Either PeError (List Nat)) -> 
             map PePlacedSection (Pair PePlacedSection Nat) pe_section_measure sections in
           let directories : List Nat := pe_directories_with sections
             (fun (kind : PeSection) => pe_measured_section_directory (pe_cached_section_lookup measured kind)) imports in
-          let optional : List Nat := pe_optional_header_with_directories layout entry text_rva text_size directories in
+          let optional : List Nat := pe_optional_header_with_directories profile layout entry text_rva text_size directories in
           let headers : List Nat := pe_pad pe_file_alignment
-            (pe_join ([pe_dos_header, pe_file_header, optional,
+            (pe_join ([pe_dos_header, pe_file_header_for profile, optional,
               pe_join (map (Pair PePlacedSection Nat) (List Nat) pe_measured_section_header measured)] : List (List Nat))) in
           match eq_nat (length Nat headers) pe_header_size with
           | False => Left PeError PeImage PeImageTooLarge
           | True =>
             let payload : List Nat := foldr (Pair PePlacedSection Nat) (List Nat) pe_prepend_section_payload
               ([] : List Nat) measured in
-            mapRight PeError (List Nat) PeImage (fun (bytes : List Nat) => PeImageFile bytes addresses)
+            mapRight PeError (List Nat) PeImage (fun (bytes : List Nat) => PeImageFile (pe_finish_bytes profile bytes) addresses)
               (pe_check_bytes_with(run_check, append Nat headers payload))
           end
       end end
     end;
+
+def pe_serialize_image_with (run_check : (Unit -> Either PeError (List Nat)) -> Either PeError (List Nat))
+    (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
+    (addresses : List PeFunctionAddress) : Either PeError PeImage :=
+    pe_serialize_for PeConsoleImage run_check layout entry imports addresses;
 
 -- Validation and placement consume the same immutable input arrays. Splitting
 -- their composition lets a development host release checking temporaries;
@@ -152,7 +183,7 @@ def pe_place_metadata (layout : PeLayout) (pdata : List Nat) (xdata : List Nat)
         | Right map_layout => pe_place_section map_layout PeRelocations relocations end
     end end;
 
-def pe_complete_image_with (run_check : (Unit -> Either PeError (List Nat)) -> Either PeError (List Nat))
+private def pe_complete_for (profile : PeImageProfile)
     (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
     (functions : List PeFunctionInfo) (relocations : List Nat) : Either PeError PeImage :=
     let function_count : Nat := length PeFunctionInfo functions in
@@ -161,17 +192,17 @@ def pe_complete_image_with (run_check : (Unit -> Either PeError (List Nat)) -> E
     | Right xdata_rva => match pe_encode_function_tables functions xdata_rva with
       | PeFunctionTablesData pdata xdata map_entries addresses =>
         let names : List Nat := append Nat (pe_function_map_header function_count) map_entries in
-        match pe_place_metadata layout pdata xdata names relocations with
+        -- An ABSOLUTE entry describes a relocatable image with no absolute pointers.
+        let relocs : List Nat := match profile with | PeConsoleImage => relocations
+          | PeKernelImage => match relocations with | Nil => pe_relocation_block pe_section_alignment [0]
+            | Cons _ _ => relocations end end in
+        match pe_place_metadata layout pdata xdata names relocs with
         | Left err => Left PeError PeImage err
-        | Right complete_layout => pe_serialize_image_with run_check complete_layout entry imports addresses
+        | Right complete_layout => pe_serialize_for profile pe_run_byte_check complete_layout entry imports addresses
         end
     end end;
 
-def pe_complete_image (layout : PeLayout) (entry : Nat) (imports : PeImportTable)
-    (functions : List PeFunctionInfo) (relocations : List Nat) : Either PeError PeImage :=
-    pe_complete_image_with pe_run_byte_check layout entry imports functions relocations;
-
-def pe_link_program (layout : PeLayout) (symbols : List PeSymbol) (imports : PeImportTable)
+private def pe_link_for (profile : PeImageProfile) (layout : PeLayout) (symbols : List PeSymbol) (imports : PeImportTable)
     (fixups : List PeFixup) (functions : List PeFunction) (entry : Nat) : Either PeError PeImage :=
     let (PeImportTableData _ targets _ _ _) := imports in
     match pe_plan_fixups (pe_layout_sections layout) symbols targets fixups with
@@ -183,18 +214,19 @@ def pe_link_program (layout : PeLayout) (symbols : List PeSymbol) (imports : PeI
         | Left err => Left PeError PeImage err
         | Right entry_rva => match pe_build_relocations(pe_layout_sections patched_layout, patches) with
           | Left err => Left PeError PeImage err
-          | Right relocations => pe_complete_image patched_layout entry_rva imports checked_functions relocations
+          | Right relocations => pe_complete_for profile patched_layout entry_rva
+              imports checked_functions relocations
         end end
     end end;
 
-def pe_prepare_imports (layout : PeLayout) (symbols : List PeSymbol) (libraries : List PeLibrary)
+private def pe_prepare_for (profile : PeImageProfile) (layout : PeLayout) (symbols : List PeSymbol) (libraries : List PeLibrary)
     (fixups : List PeFixup) (functions : List PeFunction) (entry : Nat) : Either PeError PeImage :=
     match pe_validate_symbols(pe_layout_sections layout, symbols) with | Left err => Left PeError PeImage err
     | Right _ => match pe_build_imports(pe_layout_rva layout, libraries) with
       | Left err => Left PeError PeImage err
       | Right imports => match imports with | PeImportTableData bytes _ _ _ _ =>
           match pe_place_section layout PeImports bytes with | Left err => Left PeError PeImage err
-          | Right import_layout => pe_link_program import_layout symbols imports fixups functions entry end
+          | Right import_layout => pe_link_for profile import_layout symbols imports fixups functions entry end
       end end
     end;
 
@@ -203,4 +235,10 @@ def pe_prepare_imports (layout : PeLayout) (symbols : List PeSymbol) (libraries 
 def pe_write_image (program : PeProgram) : Either PeError PeImage :=
     let (PeProgramParts text read_only writable symbols libraries fixups functions entry) := program in
     match pe_input_layout text read_only writable with | Left err => Left PeError PeImage err
-    | Right layout => pe_prepare_imports layout symbols libraries fixups functions entry end;
+    | Right layout => pe_prepare_for PeConsoleImage layout symbols libraries fixups functions entry end;
+
+def pe_write_kernel_image (program : PeProgram) : Either PeError PeImage :=
+    let (PeProgramParts text read_only writable symbols libraries fixups functions entry) := program in
+    match libraries with | Cons _ _ => Left PeError PeImage PeKernelImportsUnsupported
+    | Nil => match pe_input_layout text read_only writable with | Left err => Left PeError PeImage err
+      | Right layout => pe_prepare_for PeKernelImage layout symbols [] fixups functions entry end end;

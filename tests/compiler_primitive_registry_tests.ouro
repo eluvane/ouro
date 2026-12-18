@@ -358,9 +358,9 @@ def pr_name_case (label : String) (dll : List Nat) (symbol : List Nat) : Test :=
 def pr_extern_gc (gc : PrimitiveGc) : Test :=
     match pr_extern pr_win pr_winabi pr_dll pr_symbol False gc with
     | Left err => test_fail("extern metadata", pr_error_text err)
-    | Right checked => match checked with | CheckedExternOf PrimitiveWindowsX64 abi dll symbol signature actual =>
+    | Right checked => match checked with | CheckedExternOf target abi dll symbol signature actual =>
         assert_true "extern metadata preserves names, signature and GC contract"
-          (andb (eqNat (primitive_abi_code abi) 0)
+          (andb (andb (eqNat (primitive_target_code target) 0) (eqNat (primitive_abi_code abi) 0))
             (andb (primitive_bytes_equal dll pr_dll) (andb (primitive_bytes_equal symbol pr_symbol)
             (andb (match signature with | PrimitiveAbiSignatureOf args result =>
               andb(eqNat(length PrimitiveAbiValue args, 1), match result with | Nothing => True | Just _ => False end) end)
@@ -393,6 +393,66 @@ private def pr_binary64_extern_tests : List Test :=
        (pr_binary64_extern ([word] : List CoreTerm) (CInd 42) False),
      pr_error CheckedExtern "binary64 rejects varargs" PrimitiveVariadicExtern
        (pr_binary64_extern ([word] : List CoreTerm) word True)];
+
+private def pr_kernel_extern (abi library symbol : List Nat) (gc : PrimitiveGc) (signature : CoreTerm)
+    : Either PrimitiveError CheckedExtern :=
+    primitive_check_extern primitive_default_fuel pr_nf pr_bindings pr_roles
+      (ExternRequestOf b"windows-kernel-x86_64" abi library symbol False gc) signature;
+
+private def pr_kernel_accept (name : String) (signature : CoreTerm) : Test :=
+    match pr_kernel_extern b"win64" b"ouro.memory" (str_codes name) PrimitiveNoGc signature with
+    | Left err => test_fail name (pr_error_text err)
+    | Right external => match external with | CheckedExternOf target _ _ _ _ _ =>
+        assert_true name (eqNat (primitive_target_code target) 1) end end;
+
+private def pr_kernel_width_tests (word : PrimitiveWord) (suffix : String) (atomic : Bool) : List Test :=
+    let value : CoreTerm := pr_word_type word in
+    let pointer : CoreTerm := pr_pointer value in
+    let read : CoreTerm := CPi pointer (pr_runtime value) in
+    let write : CoreTerm := CPi pointer (CPi value (pr_runtime (CInd 42))) in
+    append Test
+      [pr_kernel_accept (str_concat "VolatileRead" suffix) read,
+       pr_kernel_accept (str_concat "VolatileWrite" suffix) write,
+       pr_kernel_accept (str_concat "MmioRead" suffix) read,
+       pr_kernel_accept (str_concat "MmioWrite" suffix) write]
+      (if atomic then
+        [pr_kernel_accept (str_concat "AtomicFetchAdd" suffix) (CPi pointer (CPi value (pr_runtime value))),
+         pr_kernel_accept (str_concat "AtomicCompareExchange" suffix) (CPi pointer (CPi value (CPi value (pr_runtime value))))]
+       else ([] : List Test));
+
+private def pr_kernel_extern_tests : List Test :=
+    let word : CoreTerm := pr_word_type PrimitiveWordU32 in
+    let signed : CoreTerm := pr_word_type PrimitiveWordI32 in
+    let pointer : CoreTerm := pr_pointer word in
+    let unit_action : CoreTerm := pr_runtime (CInd 42) in
+    let bad (label : String) (symbol : List Nat) (typ : CoreTerm) : Test :=
+      pr_error CheckedExtern label PrimitiveUnsupportedAbiType
+        (pr_kernel_extern b"win64" b"ouro.memory" symbol PrimitiveNoGc typ) in
+    foldr (List Test) (List Test) (append Test) ([] : List Test)
+      [pr_kernel_width_tests PrimitiveWordU8 "8" False, pr_kernel_width_tests PrimitiveWordU16 "16" False,
+       pr_kernel_width_tests PrimitiveWordU32 "32" True, pr_kernel_width_tests PrimitiveWordU64 "64" True,
+       [pr_kernel_accept "MemoryBarrier" unit_action,
+        bad "barrier with argument" b"MemoryBarrier" (CPi word unit_action),
+        bad "barrier with result" b"MemoryBarrier" (pr_runtime word),
+        bad "signed pointee" b"MmioRead32" (CPi (pr_pointer signed) (pr_runtime word)),
+        bad "wrong pointer width" b"VolatileWrite64" (CPi pointer (CPi (pr_word_type PrimitiveWordU64) unit_action)),
+        bad "wrong read width" b"MmioRead32" (CPi pointer (pr_runtime (pr_word_type PrimitiveWordU64))),
+        bad "write returns value" b"MmioWrite32" (CPi pointer (CPi word (pr_runtime word))),
+        bad "fetch-add missing operand" b"AtomicFetchAdd32" (CPi pointer (pr_runtime word)),
+        bad "CAS address in second position" b"AtomicCompareExchange32" (CPi word (CPi pointer (CPi word (pr_runtime word)))),
+        bad "CAS signed operand" b"AtomicCompareExchange32" (CPi pointer (CPi word (CPi signed (pr_runtime word)))),
+        pr_error CheckedExtern "kernel read requires Runtime" PrimitiveRuntimeResultRequired
+          (pr_kernel_extern b"win64" b"ouro.memory" b"VolatileRead32" PrimitiveNoGc (CPi pointer word)),
+        pr_error CheckedExtern "kernel rejects binary64 ABI" PrimitiveUnsupportedAbi
+          (pr_kernel_extern b"win64-binary64" b"ouro.memory" b"MemoryBarrier" PrimitiveNoGc unit_action),
+        pr_error CheckedExtern "kernel rejects MayGc" PrimitiveUnsupportedAbi
+          (pr_kernel_extern b"win64" b"ouro.memory" b"MemoryBarrier" PrimitiveMayGc unit_action),
+        pr_error CheckedExtern "kernel rejects DLL" PrimitiveInvalidExternName
+          (pr_kernel_extern b"win64" b"ntoskrnl.exe" b"MemoryBarrier" PrimitiveNoGc unit_action),
+        pr_error CheckedExtern "kernel rejects unknown symbol" PrimitiveInvalidExternName
+          (pr_kernel_extern b"win64" b"ouro.memory" b"memorybarrier" PrimitiveNoGc unit_action),
+        pr_error CheckedExtern "kernel rejects narrow atomic" PrimitiveInvalidExternName
+          (pr_kernel_extern b"win64" b"ouro.memory" b"AtomicFetchAdd16" PrimitiveNoGc unit_action)]];
 
 def pr_extern_tests : List Test :=
     [pr_extern_gc PrimitiveMayGc, pr_extern_gc PrimitiveNoGc,
@@ -809,7 +869,7 @@ def pr_file_copy_tests : List Test :=
 def main : IO Unit :=
     test_run (foldr (List Test) (List Test) (fun (tests : List Test) (tail : List Test) => append Test tests tail) (Nil Test)
       ([map (Pair PrimitiveId String) Test pr_key_test pr_all_specs, pr_operation_tests, pr_conversion_tests,
-        pr_context_tests, pr_numeric_registry_tests, pr_binding_name_tests, pr_template_tests, pr_abi_tests, pr_extern_tests, pr_binary64_extern_tests, pr_layout_tests, pr_misc_tests, pr_additional_tests, pr_storage_tests, pr_stdio_tests, pr_startup_tests, pr_time_tests, pr_stdin_tests, pr_file_tests, pr_fs_kind_tests, pr_fs_predicate_tests, pr_directory_tests, pr_fs_mutation_tests, pr_file_copy_tests,
+        pr_context_tests, pr_numeric_registry_tests, pr_binding_name_tests, pr_template_tests, pr_abi_tests, pr_extern_tests, pr_binary64_extern_tests, pr_kernel_extern_tests, pr_layout_tests, pr_misc_tests, pr_additional_tests, pr_storage_tests, pr_stdio_tests, pr_startup_tests, pr_time_tests, pr_stdin_tests, pr_file_tests, pr_fs_kind_tests, pr_fs_predicate_tests, pr_directory_tests, pr_fs_mutation_tests, pr_file_copy_tests,
         map PrimitiveStringOp Test (fun (op : PrimitiveStringOp) => pr_signature "String predicate signature"
           (PrimitiveStringOperation op) (CPi(CConst 18, CPi(CConst 18, CInd 41))))
           ([PrimitiveStringEqual, PrimitiveStringStarts, PrimitiveStringEnds, PrimitiveStringContains, PrimitiveStringLessEqual] : List PrimitiveStringOp),
